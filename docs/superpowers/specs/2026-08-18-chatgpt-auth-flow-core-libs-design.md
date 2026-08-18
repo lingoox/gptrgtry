@@ -29,13 +29,15 @@
 
 ## 2. 范围划分
 
-| 交付 | 归属 |
-|---|---|
-| 复制 7 个基础库到 gptrgtry 并落地编译 | **本项目（Claude）** |
-| 新增挑战库 `internal/solver`（接口 + CloakSolver + VMSolver + Router） | **本项目（Claude）** |
-| 登录/注册流程步骤编排 | **用户** |
-| 服务壳 / HTTP API | **用户** |
-| 真实流程抓包（cloakbrowser + js-reverse MCP） | **用户**；抓包结果以 md 形式交本项目校准核心库 |
+| 交付 | 归属 | 状态 |
+|---|---|---|
+| 复制 7 个基础库到 gptrgtry 并落地编译 | **本项目（Claude）** | **当前里程碑** |
+| 登录/注册流程步骤编排 | **用户** | 用户负责 |
+| 服务壳 / HTTP API | **用户** | 用户负责 |
+| 真实流程抓包（cloakbrowser + js-reverse MCP） | **用户** | 用户负责；抓包结果以 md 形式交本项目校准核心库 |
+| 挑战库 `internal/solver`（接口 + CloakSolver + VMSolver + Router） | **本项目（Claude）** | **推迟**：用户尚未定集成方式，等定后另起里程碑 |
+
+**当前里程碑 = 复制 7 个基础库并编译运行通过。**
 
 **边界**：复制的库**原样落地**（只改 import 路径），不在 gptrgtry 内改进它们；改进回 aurora_upstream 做。
 
@@ -100,6 +102,8 @@ D:/lingoox_workspace/gptrgtry/
 - `FixedUserAgent` 等（按实际复制）
 
 ## 5. 挑战库 `internal/solver`（新增）
+
+> **状态：推迟。** 本节保留设计作为参考；实现待用户定 cloakbrowser/solver 的集成方式后另起里程碑。
 
 ### 5.1 类型与接口
 
@@ -181,10 +185,11 @@ resp: {"ok":true,"turnstile_token":"...","cf_clearance":"...","cookies":[{"name"
 
 ## 8. 开发流程（与用户协作）
 
-1. 本项目先落地复制库 + `solver` 骨架与测试。
-2. 用户用 cloakbrowser/js-reverse 抓真实注册/登录流，产出 md（URL/请求体/头/时序/turnstile 时机/cf_clearance/验证形态）。
-3. 按 md 校准：常量表（sitekey、端点路径、header 名）、`CloakSolver` 契约、需要时补齐库的缺函数。
+1. **当前里程碑**：本项目落地复制 7 个基础库，改写 import 路径，`go build` + `go test` 通过。
+2. 用户用 cloakbrowser/js-reverse 抓真实注册/登录流，产出 md。
+3. 按 md 校准：常量表（sitekey、端点路径、header 名）、需要时补齐库的缺函数。
 4. 用户在上层实现流程步骤并集成。
+5. `solver` 挑战库：待用户定集成方式后，另起里程碑实现。
 
 ## 9. 边界与不做的
 
@@ -195,6 +200,7 @@ resp: {"ok":true,"turnstile_token":"...","cf_clearance":"...","cookies":[{"name"
 
 ## 10. 开放项（Phase 1 抓包后定）
 
+- `solver` 挑战库的集成方式未定（cloakbrowser 通过 HTTP 服务还是 MCP 接入），实现整体推迟。
 - CloakSolver 与 cloakbrowser 服务的确切请求/响应字段。
 - 表单页 turnstile 的 sitekey、提交端点、csrf 机制。
 - 邮箱验证是"验证码"还是"验证链接"。
