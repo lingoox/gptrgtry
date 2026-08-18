@@ -3,7 +3,10 @@ package fingerprint
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
+
+	"gptrgtry/internal/browserfp"
 )
 
 func TestBuild25_MatchesSample(t *testing.T) {
@@ -77,9 +80,9 @@ func TestBuild25_MatchesSample(t *testing.T) {
 	if got[4] != opts.UserAgent {
 		t.Errorf("[4]: got %v", got[4])
 	}
-	// [5]: SDK script URL (NOT null)
-	if got[5] != "https://chatgpt.com/backend-api/sentinel/sdk.js" {
-		t.Errorf("[5]: got %v want SDK URL", got[5])
+	// [5]: SDK script URL (one of browserfp.ScriptURLs, randomly drawn)
+	if !slices.Contains(browserfp.ScriptURLs, got[5].(string)) {
+		t.Errorf("[5]: got %v, want one of %v", got[5], browserfp.ScriptURLs)
 	}
 	// [6]: buildID
 	if got[6] != opts.BuildID {
@@ -136,9 +139,9 @@ func TestBuild25_Default(t *testing.T) {
 	if _, ok := got[2].(int64); !ok {
 		t.Errorf("[2] should be int64 (number), got %T", got[2])
 	}
-	// [5] must be SDK URL string
-	if got[5] != "https://chatgpt.com/backend-api/sentinel/sdk.js" {
-		t.Errorf("[5] should be SDK URL, got %v", got[5])
+	// [5] must be one of the SDK script URLs (randomly drawn from pool)
+	if !slices.Contains(browserfp.ScriptURLs, got[5].(string)) {
+		t.Errorf("[5] should be an SDK URL, got %v, want one of %v", got[5], browserfp.ScriptURLs)
 	}
 	// [8] must be comma-separated languages string
 	if _, ok := got[8].(string); !ok {
