@@ -194,7 +194,7 @@ func Generate(rng *rand.Rand) *Profile {
 		NetworkDownlink: networkDownlinks[rng.Intn(len(networkDownlinks))],
 		NetworkRTT:      networkRTTs[rng.Intn(len(networkRTTs))],
 
-			DevicePixelRatio: devicePixelRatios[rng.Intn(len(devicePixelRatios))],
+		DevicePixelRatio: devicePixelRatios[rng.Intn(len(devicePixelRatios))],
 
 		TimezoneOffset: (rng.Intn(23) - 12) * 60,
 	}
@@ -203,5 +203,5 @@ func Generate(rng *rand.Rand) *Profile {
 // ─── 内部辅助 ──────────────────────────────────────────────────────────────
 
 func pickStr(rng *rand.Rand, opts []string) string { return opts[rng.Intn(len(opts))] }
-func pickInt(rng *rand.Rand, opts []int) int        { return opts[rng.Intn(len(opts))] }
-func pickInt64(rng *rand.Rand, opts []int64) int64  { return opts[rng.Intn(len(opts))] }
+func pickInt(rng *rand.Rand, opts []int) int       { return opts[rng.Intn(len(opts))] }
+func pickInt64(rng *rand.Rand, opts []int64) int64 { return opts[rng.Intn(len(opts))] }

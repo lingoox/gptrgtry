@@ -14,11 +14,11 @@
 package so
 
 import (
-	"gptrgtry/internal/browserfp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"gptrgtry/internal/browserfp"
 	"math/rand"
 	"regexp"
 	"sort"
@@ -663,15 +663,15 @@ func (s *soSolver) buildWindow() map[string]any {
 		"location":    location,
 		"performance": perf,
 		"screen": map[string]any{
-			"width":       fp.ScreenWidth,
-			"height":      fp.ScreenHeight,
-			"availWidth":  fp.ScreenWidth,
-			"availHeight": fp.ScreenAvailHeight,
-			"availLeft":   0,
-			"availTop":    0,
-			"colorDepth":  fp.ScreenColorDepth,
-			"pixelDepth":  fp.ScreenColorDepth,
-				"devicePixelRatio": fp.DevicePixelRatio,
+			"width":            fp.ScreenWidth,
+			"height":           fp.ScreenHeight,
+			"availWidth":       fp.ScreenWidth,
+			"availHeight":      fp.ScreenAvailHeight,
+			"availLeft":        0,
+			"availTop":         0,
+			"colorDepth":       fp.ScreenColorDepth,
+			"pixelDepth":       fp.ScreenColorDepth,
+			"devicePixelRatio": fp.DevicePixelRatio,
 		},
 		"localStorage":    newStorageProxy(),
 		"sessionStorage":  newStorageProxy(),
