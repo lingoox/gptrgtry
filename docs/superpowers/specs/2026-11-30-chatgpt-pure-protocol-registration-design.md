@@ -81,6 +81,12 @@ cookie 规则：
 
 ### 3.2 登录链路：Python 有、我们完全没有（可直接移植，约 300 行）
 
+> **P1 现状**：这张表记的是**动手之前**的缺口。缺口已全部补上 ——
+> `internal/pkce` / `internal/sentinel` / `internal/totp` 就位，
+> 登录与注册由 `internal/auth`（端点）+ `internal/register`（状态机）承载，
+> 并且 passwordless 登录已对着真实服务跑通（证据见 §11）。
+> 剩下的只有 **MFA 端点**没抓到（§12.2）。
+
 | 缺口 | 来源 | 说明 |
 |---|---|---|
 | `internal/pkce` | `utils/pkce.py` | verifier / S256 challenge |
@@ -310,7 +316,9 @@ cmd/regtest -login
 | **P0 token 交换成功** | ✅ 同源 `fetch` → HTTP 200，拿到 access_token（JWT claim 已解） |
 | **P0 登录路径（第三次补抓）** | ✅ `password/verify`（200→code=ac.1.…）、`passwordless/send-otp`（空 body）、`email-otp/resend`（空 body，无 sentinel 头）；flow 全表确定；sentinel 响应有无 `so` ⇔ 请求带不带 so 头 |
 | **P1 纯协议端到端（真实服务）** | ✅ Go 端 `cmd/regtest -register` 跑通全链路：`authorize`(302) → `sentinel/req` → `authorize/continue`(200, `page.type=email_otp_verification`) → `user/register`(200) → `email-otp/send`(302) → 自动取码 → `email-otp/validate`(200, `page.type=about_you`) → `create_account`(200, `code=ac.1.…`) → `oauth/token`(200)，拿到 access/refresh/id_token；token 实测可用（`chatgpt.com/backend-api/me` → 200）。**纯协议没有撞 Cloudflare** |
-| **P1 纯协议端到端（登录）** | ❌ 新注册账号在 `auth.openai.com` 侧查不到存在性：`authorize/continue` 仍返回 `email_otp_verification`（而不是 `login_password`），走不到 `password/verify`。同一客户端对**浏览器**建的账号能正确分支（`login_password`），故客户端无恙；详见抓包报告 §9.2 |
+| **P1 纯协议端到端（登录）** | ✅ **passwordless 登录（邮箱验证码登录）全链路跑通**：`authorize`(302) → `authorize/continue`(200, `page.type=email_otp_verification` + **`email_verification_mode=passwordless_login`**) → `passwordless/send-otp`(200，验证码邮件真的发出来) → 自动取码 → `email-otp/validate`(200) → `oauth/token`(200) → access/refresh/id_token；token 实测可用（`chatgpt.com/backend-api/me` → 200） |
+| **P1 纯协议端到端（passwordless 注册）** | ✅ 全程**不设密码**：`authorize` → `authorize/continue`(200, `email_verification_mode=passwordless_signup`) → 自动取码 → `email-otp/validate`(200, `page.type=about_you`) → `create_account`(200, `code=ac.1.…`) → `oauth/token`(200) → access/refresh/id_token |
+| **P1 分支判定修正** | ✅ `authorize/continue` 的 `page.type=email_otp_verification` 这一支**还要看 `page.payload.email_verification_mode`**：`passwordless_signup` = 账号不存在（注册），`passwordless_login` = 账号存在（验证码登录）。只看 `page.type` 会把「账号存在」误判成「账号不存在」 |
 | CloakBrowser 免费 license | ❌ `free/confirm` 返回 `{"state":"review"}`（进人工审核）；**js-reverse 自带 stealth 浏览器已足够完成抓包**，不阻塞 |
 
 ---
@@ -333,26 +341,33 @@ cmd/regtest -login
 - token 交换需**同源**（`Origin: https://auth.openai.com`）+ 带会话 cookie；code **一次性**
 - OpenAI 有出口 IP 风控：同 IP 连续注册后账号会被 `account_deactivated`
 - **设密码的密码长度下限 = 12 位**（P1 实测：8 位密码被
-  `POST /api/accounts/user/register` 以 400 `string_below_min_length` 拒绝；
-  `outlook.txt` 池里 100 行密码**全是 8 位**，password 路径整池当前都不可用）
+  `POST /api/accounts/user/register` 以 400 `string_below_min_length` 拒绝）。
+  ⚠️ 修正（P1 复查）：撞上这条的 8 位密码是**邮箱清单第 2 段**（那是**邮箱本身**的密码，
+  上游 `jocker-l/mailclient` 只读第 1/3/4 段，`internal/mailbox` 走 OAuth 也用不到密码）——
+  是 CLI 把它**误当成了 OpenAI 账号密码**。账号密码必须由 `-password` 单独给；
+  与这批邮箱匹配的用法是 **passwordless**（注册与登录都不设密码）
 
 ### 12.2 仍待确定
 
 - **登录时的 MFA 端点**（`/api/accounts/mfa/verify` 一类）—— 抓的号没绑 2FA，触达不到
 - **2FA 绑定**端点与载荷（注册时可选绑）
 - `internal/turnstile` 对 `20260810913b` 版 dx 的求解正确性 —— ✅ **已验证可用**（P1 实测：纯协议注册全链路用它解出的 sentinel token 头跑通）
-- `internal/so` 对新版 collector_dx/snapshot_dx 的求解正确性 —— ❌ **仍未解出**（Task 12），
+- `internal/so` 对新版 collector_dx/snapshot_dx 的求解正确性 —— ❌ **仍未解出**，
   但 **P1 实测表明它不阻塞注册链路**：少了 `openai-sentinel-so-token` 头服务端照收不误
+  ⇒ 按 Task 12 brief 里的条件性条款**推迟到 P2**（连同 `en-US` 语言缝、
+  `browserfp.Get()` 的 nil 保护、collector 缺步数上限三项）
 - ~~纯协议端（不走浏览器）能否通过 Cloudflare~~ —— ✅ **已解决**（P1 实测：走代理即可，
   `authorize` 302、sentinel 200、账号端点全 200；UA Chrome/148 与 TLS Chrome_146 不一致也**没有**触发 403）
 - ~~`refresh_token` / `id_token` 的实际返回字段名~~ —— ✅ **已解决**（P1 实测：三个字段都拿到了）
 - **`openai-sentinel-so-token` 到底要不要** —— P1 实测**不带也能注册成功**，
   但要确认"不带 so 的账号会不会更容易被风控"（与下面那条强相关）
-- **纯协议新建的账号在 `auth.openai.com` 查不到存在性**（P1 实测新发现）：
-  账号是真的建出来了（token 里 `is_signup=true`/`email_verified=true`，`chatgpt.com/backend-api/me` 读得到），
-  但 `authorize/continue` 仍返回 `email_otp_verification` 而不是 `login_password`，
-  于是登录分支永远进不去。同一出口 IP 上抓包时建的账号则已被 `account_deactivated`。
-  ⇒ 待查：这是风控把纯协议账号隐藏了，还是账号索引只认浏览器路径建的记录
-  （可疑项：缺 `openai-sentinel-so-token`、UA/TLS 指纹不一致、出口 IP 复用）
+- ~~纯协议新建的账号在 `auth.openai.com` 查不到存在性~~ —— ✅ **已解决（P1 复查，推翻原结论）**：
+  账号**一直是可见的**。`authorize/continue` 返回 `page.type=email_otp_verification`，
+  但 `page.payload.email_verification_mode` = **`passwordless_login`**（不是 `passwordless_signup`）——
+  只看 `page.type` 就会把「账号存在、服务端提供验证码登录」误判成「账号不存在」。
+  根因已修（`internal/register` 现在按 mode 分支），passwordless 登录已实测跑通
+- **账号被风控停用时，mode 仍会报 `passwordless_login`** —— `mode` 只能区分「注册 vs 登录」，
+  区分不了「可用 vs 已停用」：停用要等到 `email-otp/validate` / `password/verify` 才暴露
+  （403 `account_deactivated`）。同一出口 IP 连续注册会踩到（抓包 §7.7）⇒ 纯协议端需要出口 IP 池
 - `oai-sc` cookie 的域与后续步骤是否必须携带
 - 手机号路径（用户明确排除）
