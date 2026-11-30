@@ -2,7 +2,7 @@
 
 日期：2026-11-30
 项目：`gptrgtry`（Go 模块）
-状态：设计定稿，待评审
+状态：已实现并实测通过（P1 完成，2026-11-30；整分支评审已过）
 前序 spec：`2026-08-18-chatgpt-auth-flow-core-libs-design.md`（核心库设计，已完成 7 库移植）
 抓包报告：**`docs/capture/2026-11-30-auth-openai-registration-flow.md`**（P0 已完成，§2/§3 的结论以该报告为准）
 本 spec 是前序 spec 的**延续**：前序只做了"核心库"，本 spec 补上**auth.openai.com 域的登录 + 注册状态机**。
@@ -319,6 +319,7 @@ cmd/regtest -login
 | **P1 纯协议端到端（登录）** | ✅ **passwordless 登录（邮箱验证码登录）全链路跑通**：`authorize`(302) → `authorize/continue`(200, `page.type=email_otp_verification` + **`email_verification_mode=passwordless_login`**) → `passwordless/send-otp`(200，验证码邮件真的发出来) → 自动取码 → `email-otp/validate`(200) → `oauth/token`(200) → access/refresh/id_token；token 实测可用（`chatgpt.com/backend-api/me` → 200） |
 | **P1 纯协议端到端（passwordless 注册）** | ✅ 全程**不设密码**：`authorize` → `authorize/continue`(200, `email_verification_mode=passwordless_signup`) → 自动取码 → `email-otp/validate`(200, `page.type=about_you`) → `create_account`(200, `code=ac.1.…`) → `oauth/token`(200) → access/refresh/id_token |
 | **P1 分支判定修正** | ✅ `authorize/continue` 的 `page.type=email_otp_verification` 这一支**还要看 `page.payload.email_verification_mode`**：`passwordless_signup` = 账号不存在（注册），`passwordless_login` = 账号存在（验证码登录）。只看 `page.type` 会把「账号存在」误判成「账号不存在」 |
+| **P1 auth 域指纹对齐抓包** | ✅ auth 域用自己的 **Chrome/146** UA（与抓包 §2.3/§3 及 TLS profile `profiles.Chrome_146` 同版本），并补上抓包里有的 `sec-ch-ua` 头；`internal/so` 的 mock UA 也改成从指纹 [4] 取，三处不会再对不上版本。线上复验：带新头跑完整注册 + 登录，服务端照收 |
 | **P1 auth 域 UA / client hints 对齐抓包** | ✅ auth 域改用自己的 Chrome/146 UA（`internal/auth.Chrome146UserAgent`）—— 与抓包 §2.3 的浏览器版本、也与 TLS profile `profiles.Chrome_146` 同版本；并补上了抓包里本来就有、代码里漏发的 `sec-ch-ua` 头（`internal/sentinel.secCHUA`）。`util.FixedUserAgent`（Chrome/148）是 chatgpt.com 那条路在用的，按全局约束没有改动 |
 | CloakBrowser 免费 license | ❌ `free/confirm` 返回 `{"state":"review"}`（进人工审核）；**js-reverse 自带 stealth 浏览器已足够完成抓包**，不阻塞 |
 
