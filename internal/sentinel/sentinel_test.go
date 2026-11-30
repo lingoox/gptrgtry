@@ -1,10 +1,19 @@
 package sentinel
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"gptrgtry/internal/browserfp"
+	"gptrgtry/internal/httpclient/bogdanfinn"
 )
 
 type captureFixture struct {
@@ -151,5 +160,174 @@ func TestTokens_FixtureFileReadable(t *testing.T) {
 	}
 	if f.DeviceID == "" || f.SentinelToken == "" {
 		t.Fatalf("fixture missing device_id/sentinel_token")
+	}
+}
+
+// TestClient_PrepareAgainstFakeServer 用假 sentinel 服务器验证请求形状与
+// 挑战求解链路(不含 so —— so 求解尚不可用,见计划 Task 12)。
+func TestClient_PrepareAgainstFakeServer(t *testing.T) {
+	browserfp.Init()
+
+	var gotPath, gotContentType, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotContentType = r.Header.Get("Content-Type")
+		raw, _ := io.ReadAll(r.Body)
+		gotBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{
+  "persona": "chatgpt-noauth",
+  "token": "sentinel-token-value",
+  "expire_after": 540,
+  "turnstile": {"required": false},
+  "proofofwork": {"required": false},
+  "so": {"required": false}
+}`)
+	}))
+	defer srv.Close()
+
+	client := NewClient(bogdanfinn.NewStdClient(), Config{
+		DeviceID:    "device-1",
+		UserAgent:   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
+		Language:    "zh-CN",
+		Languages:   "zh-CN,zh",
+		Timezone:    "Asia/Shanghai",
+		SentinelSV:  SDKVersion,
+		NullBuildID: true,
+	})
+	client.ReqURL = srv.URL + "/backend-api/sentinel/req"
+
+	tokens, err := client.Prepare(context.Background(), "authorize_continue", time.Now())
+	if err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	if gotPath != "/backend-api/sentinel/req" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if gotContentType != "text/plain;charset=UTF-8" {
+		t.Fatalf("content-type = %q, want text/plain;charset=UTF-8", gotContentType)
+	}
+	if !strings.Contains(gotBody, `"flow":"authorize_continue"`) {
+		t.Fatalf("body missing flow: %q", gotBody)
+	}
+	if !strings.Contains(gotBody, `"p":"gAAAAAC`) {
+		t.Fatalf("body missing requirements token: %q", gotBody)
+	}
+	if tokens.Sentinel != "sentinel-token-value" {
+		t.Fatalf("sentinel token = %q", tokens.Sentinel)
+	}
+	if tokens.Flow != "authorize_continue" || tokens.DeviceID != "device-1" {
+		t.Fatalf("tokens meta wrong: %#v", tokens)
+	}
+}
+
+// decodeFingerprint 从 requirements token (gAAAAAC<base64>~S) 里解出 25 字段指纹。
+func decodeFingerprint(t *testing.T, requirements string) []any {
+	t.Helper()
+	if !strings.HasPrefix(requirements, "gAAAAAC") || !strings.HasSuffix(requirements, "~S") {
+		t.Fatalf("requirements token has wrong shape: %.30q", requirements)
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(requirements, "gAAAAAC"), "~S")
+	raw, err := base64.StdEncoding.DecodeString(body)
+	if err != nil {
+		t.Fatalf("decode fingerprint: %v", err)
+	}
+	var fp []any
+	if err := json.Unmarshal(raw, &fp); err != nil {
+		t.Fatalf("parse fingerprint: %v", err)
+	}
+	if len(fp) != 25 {
+		t.Fatalf("fingerprint length = %d, want 25", len(fp))
+	}
+	return fp
+}
+
+// TestClient_Prepare_FingerprintFields auth 域专用的四个指纹维度必须真的进到
+// prooftoken.Config 里:[6] 为 null、[14] 是 SDK 会话 id 且在同一个 client 上
+// 保持稳定、[15] 是 auth_page、[13] 是页面加载至今的真实秒数。
+func TestClient_Prepare_FingerprintFields(t *testing.T) {
+	browserfp.Init()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"persona":"chatgpt-noauth","token":"sentinel-token-value","turnstile":{"required":false},"proofofwork":{"required":false},"so":{"required":false}}`)
+	}))
+	defer srv.Close()
+
+	client := NewClient(bogdanfinn.NewStdClient(), Config{
+		DeviceID:   "device-1",
+		UserAgent:  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
+		SentinelSV: SDKVersion,
+	})
+	client.ReqURL = srv.URL + "/backend-api/sentinel/req"
+
+	pageOpen := time.Now().Add(-3 * time.Second)
+	first, err := client.Prepare(context.Background(), "email_otp_validate", pageOpen)
+	if err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	fp := decodeFingerprint(t, first.Requirements)
+
+	if fp[6] != nil {
+		t.Fatalf("fingerprint [6] = %v, want null (auth domain has no data-build)", fp[6])
+	}
+	if fp[14] != client.SessionID {
+		t.Fatalf("fingerprint [14] = %v, want session id %q", fp[14], client.SessionID)
+	}
+	if fp[15] != "auth_page" {
+		t.Fatalf("fingerprint [15] = %v, want auth_page", fp[15])
+	}
+	opened, ok := fp[13].(float64)
+	if !ok || opened < 2500 {
+		t.Fatalf("fingerprint [13] = %v, want page opened seconds >= 2500", fp[13])
+	}
+
+	// 同一个 client 上的第二次调用必须复用同一个 SessionID。
+	second, err := client.Prepare(context.Background(), "email_otp_validate", pageOpen)
+	if err != nil {
+		t.Fatalf("Prepare() second call error = %v", err)
+	}
+	fp2 := decodeFingerprint(t, second.Requirements)
+	if fp2[14] != fp[14] {
+		t.Fatalf("session id changed between calls: %v -> %v", fp[14], fp2[14])
+	}
+}
+
+// TestClient_Prepare_EmptyFlowIsRejected flow 为空时必须报错,否则
+// prooftoken 会把它换成 chatgpt.com 的 "chatgpt" flow,在 auth 域是错的。
+func TestClient_Prepare_EmptyFlowIsRejected(t *testing.T) {
+	client := NewClient(bogdanfinn.NewStdClient(), Config{DeviceID: "device-1"})
+	if _, err := client.Prepare(context.Background(), "", time.Now()); err == nil {
+		t.Fatal("Prepare() with empty flow should fail")
+	}
+}
+
+// TestClient_Prepare_SOFailureDoesNotFailPrepare so 段解不出来时 Prepare 必须
+// 继续成功(只是不带 so 头),抓包里 password_verify 就是不带 so 头的。
+func TestClient_Prepare_SOFailureDoesNotFailPrepare(t *testing.T) {
+	browserfp.Init()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"persona":"chatgpt-noauth","token":"sentinel-token-value","turnstile":{"required":false},"proofofwork":{"required":false},"so":{"required":true,"collector_dx":"!!not-base64!!","snapshot_dx":"!!not-base64!!"}}`)
+	}))
+	defer srv.Close()
+
+	client := NewClient(bogdanfinn.NewStdClient(), Config{
+		DeviceID:   "device-1",
+		UserAgent:  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
+		SentinelSV: SDKVersion,
+	})
+	client.ReqURL = srv.URL + "/backend-api/sentinel/req"
+
+	tokens, err := client.Prepare(context.Background(), "password_verify", time.Now())
+	if err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	if tokens.SO != "" {
+		t.Fatalf("expected empty so token, got %q", tokens.SO)
+	}
+	if h := tokens.SOTokenHeader(); h != "" {
+		t.Fatalf("expected empty so header, got %q", h)
 	}
 }

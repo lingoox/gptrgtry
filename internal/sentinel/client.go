@@ -1,0 +1,300 @@
+package sentinel
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"gptrgtry/internal/browserfp"
+	"gptrgtry/internal/httpclient"
+	"gptrgtry/internal/prooftoken"
+	"gptrgtry/internal/so"
+	"gptrgtry/internal/turnstile"
+)
+
+// auth.openai.com 的 flow 取值表:每个 flow 对应一个账号端点的用途
+// (抓包报告 docs/capture/2026-11-30-auth-openai-registration-flow.md §7.5/§7.6)。
+//
+// 注意:auth 域**不能**用 chatgpt.com 的 "chatgpt" flow,prooftoken 里的
+// DefaultFlow 只是 chatgpt 域的历史默认值。
+const (
+	// FlowAuthorizeContinue 对应 authorize/continue 与 passwordless/send-otp。
+	FlowAuthorizeContinue = "authorize_continue"
+	// FlowEmailOTPValidate 对应 email-otp/validate。
+	FlowEmailOTPValidate = "email_otp_validate"
+	// FlowUsernamePasswordCreate 对应 user/register。
+	FlowUsernamePasswordCreate = "username_password_create"
+	// FlowOAuthCreateAccount 对应 create_account。
+	FlowOAuthCreateAccount = "oauth_create_account"
+	// FlowPasswordVerify 对应 password/verify。
+	FlowPasswordVerify = "password_verify"
+)
+
+// authPageSearchKeys 是 auth 域页面的 query key 列表,进 25 字段指纹的 [15]。
+const authPageSearchKeys = "auth_page"
+
+// Config 是 sentinel 客户端需要的全部上下文。
+type Config struct {
+	// DeviceID 是设备 id (UUID),进 sentinel/req 的 id 与两个头的 id。
+	DeviceID string
+	// UserAgent 是浏览器 UA,进 25 字段指纹的 [4]。
+	UserAgent string
+	// Language 是 navigator.language,进 [7]。
+	Language string
+	// Languages 是 navigator.languages 逗号连接,进 [8]。
+	Languages string
+	// Timezone 是 IANA 时区名,进 [1]。
+	Timezone string
+	// ScreenWidth / ScreenHeight 决定 [0]。留 0 时取 browserfp 的画像值。
+	ScreenWidth  int
+	ScreenHeight int
+	// HardwareConcurrency 进 [16]。留 0 时取 browserfp 的画像值。
+	HardwareConcurrency int
+	// SentinelSV 是 SDK 版本,进 [5]。留空时用 SDKVersion。
+	SentinelSV string
+	// NullBuildID 为 true 时 25 字段的 [6] 置 null(auth 域实测就是 null)。
+	// 本包只服务 auth 域,NewClient 会强制置 true。
+	NullBuildID bool
+	// SkipSO 为 true 时完全不解 so 段(不发 so 头)。
+	SkipSO bool
+	// SOBudget 是 so 求解的时间预算,超时即放弃 so 头。默认 5s。
+	SOBudget time.Duration
+}
+
+// Client 是 sentinel.openai.com 的客户端。
+type Client struct {
+	// HTTP 是底层 TLS 指纹客户端;为 nil 时 Prepare 会报错。
+	HTTP httpclient.AuroraHttpClient
+	// Cfg 是指纹与流程上下文。
+	Cfg Config
+	// ReqURL 是 sentinel 请求地址,测试时可改写。
+	ReqURL string
+	// FrameURL 是 Referer 用的 iframe 地址。
+	FrameURL string
+	// SessionID 是 SDK 会话 id(对应指纹 [14]),一次页面加载内保持不变。
+	SessionID string
+}
+
+// NewClient 构造 sentinel 客户端。内部会调用 browserfp.Init(),
+// 保证 browserfp.Get() 不返回 nil(否则 turnstile/so 的 window mock 会 panic)。
+//
+// SessionID 在构造时生成一次并固定下来:它对应 SDK 的 this.sid,必须在一个
+// 页面加载的生命周期内保持稳定,不能每次请求重新生成。
+func NewClient(httpClient httpclient.AuroraHttpClient, cfg Config) *Client {
+	browserfp.Init()
+	fp := browserfp.Get()
+	if cfg.SentinelSV == "" {
+		cfg.SentinelSV = SDKVersion
+	}
+	if cfg.SOBudget <= 0 {
+		cfg.SOBudget = 5 * time.Second
+	}
+	// auth 域的页面没有 data-build 属性,25 字段的 [6] 必须是 null。
+	cfg.NullBuildID = true
+	// 指纹里没给的维度统一取 browserfp 画像,避免和 turnstile/so 的
+	// window mock 描述的浏览器对不上。
+	if cfg.ScreenWidth == 0 {
+		cfg.ScreenWidth = fp.ScreenWidth
+	}
+	if cfg.ScreenHeight == 0 {
+		cfg.ScreenHeight = fp.ScreenHeight
+	}
+	if cfg.HardwareConcurrency == 0 {
+		cfg.HardwareConcurrency = fp.HardwareConcurrency
+	}
+	if cfg.Language == "" {
+		cfg.Language = fp.Language
+	}
+	if cfg.Languages == "" {
+		cfg.Languages = browserfp.LanguageJoin(fp.Language)
+	}
+	return &Client{
+		HTTP:      httpClient,
+		Cfg:       cfg,
+		ReqURL:    ReqURL,
+		FrameURL:  FrameURL,
+		SessionID: newUUID(),
+	}
+}
+
+// Prepare 发一次 sentinel/req,并把三类挑战解成两个请求头的值。
+//
+// flow 必须是**这一步要服务的账号端点的 flow**(抓包报告 §7.6):
+// authorize_continue / email_otp_validate / username_password_create /
+// oauth_create_account / password_verify。flow 不能为空 —— 空值会被
+// prooftoken 换成 chatgpt.com 的 "chatgpt",在 auth 域是错的。
+// pageOpen 是当前页面加载的时刻,用来算 25 字段的 [13]。
+func (c *Client) Prepare(ctx context.Context, flow string, pageOpen time.Time) (*Tokens, error) {
+	if c.HTTP == nil {
+		return nil, fmt.Errorf("sentinel: http client is nil")
+	}
+	if flow == "" {
+		return nil, fmt.Errorf("sentinel: flow must not be empty")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// 兜底:直接用结构体字面量构造 Client 时可能没走过 NewClient,
+	// 而 turnstile/so 依赖 browserfp.Get() 非 nil。
+	ensureBrowserProfile()
+
+	pc := c.proofConfig(pageOpen)
+	requirements := pc.GenerateRequirementsToken()
+
+	body := prooftoken.BuildSentinelRequestBody(requirements, c.Cfg.DeviceID, flow)
+	resp, err := c.HTTP.Request(httpclient.POST, c.ReqURL, c.reqHeaders(), nil, strings.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("sentinel: request: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("sentinel: read body: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("sentinel: unexpected status %d: %s", resp.StatusCode, truncate(raw, 300))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	ch, err := ParseChallenge(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	tokens := &Tokens{
+		Requirements: requirements,
+		Sentinel:     ch.Token,
+		DeviceID:     c.Cfg.DeviceID,
+		Flow:         flow,
+	}
+	if ch.ProofOfWork.Required {
+		tokens.Proof = pc.SolveProofOfWork(ch.ProofOfWork.Seed, ch.ProofOfWork.Difficulty)
+	}
+	if ch.Turnstile.Required {
+		t, err := turnstile.SolveDX(requirements, ch.Turnstile.DX)
+		if err != nil {
+			return nil, fmt.Errorf("sentinel: solve turnstile: %w", err)
+		}
+		tokens.Turnstile = t
+	}
+	if ch.SO.Required && !c.Cfg.SkipSO {
+		soToken, err := c.solveSO(ctx, requirements, ch)
+		if err == nil {
+			tokens.SO = soToken
+		}
+		// so 解不出来时**不阻断流程**:抓包显示 password_verify 这类步骤
+		// 本来就不带 so 头,服务端是能接受的。
+	}
+	return tokens, nil
+}
+
+// proofConfig 构造本次 sentinel 用的 25 字段上下文。
+//
+// auth 域专用:SessionID 固定进 [14],SearchKeys 进 [15],NullBuildID 让 [6]
+// 置 null,PageOpenedSeconds 是页面加载至今的真实秒数(进 [13])。
+func (c *Client) proofConfig(pageOpen time.Time) *prooftoken.Config {
+	opened := time.Since(pageOpen).Seconds()
+	if opened < 0 {
+		opened = 0
+	}
+	return &prooftoken.Config{
+		DeviceID:            c.Cfg.DeviceID,
+		SessionID:           c.SessionID,
+		UserAgent:           c.Cfg.UserAgent,
+		Language:            c.Cfg.Language,
+		Languages:           c.Cfg.Languages,
+		Timezone:            c.Cfg.Timezone,
+		ScreenWidth:         c.Cfg.ScreenWidth,
+		ScreenHeight:        c.Cfg.ScreenHeight,
+		HardwareConcurrency: c.Cfg.HardwareConcurrency,
+		SentinelSV:          c.Cfg.SentinelSV,
+		NullBuildID:         c.Cfg.NullBuildID,
+		SearchKeys:          authPageSearchKeys,
+		PageOpenedSeconds:   opened,
+	}
+}
+
+// reqHeaders 是 sentinel/req 的请求头。
+// content-type 必须是 text/plain;charset=UTF-8,不是 application/json。
+func (c *Client) reqHeaders() httpclient.AuroraHeaders {
+	h := httpclient.AuroraHeaders{
+		"accept":             "*/*",
+		"content-type":       "text/plain;charset=UTF-8",
+		"origin":             "https://sentinel.openai.com",
+		"referer":            c.FrameURL,
+		"user-agent":         c.Cfg.UserAgent,
+		"sec-ch-ua-mobile":   "?0",
+		"sec-ch-ua-platform": "Windows",
+	}
+	return h
+}
+
+// soSnapshotResult 是 snapshot 的返回值。
+type soSnapshotResult struct {
+	value string
+	err   error
+}
+
+// solveSO 跑 collector + snapshot,产出 so 值。
+//
+// collector 在 so 包内部跑(可能长达 60s),这里用 SOBudget 兜底:
+// 超预算就放弃 so 段,让调用方继续走不带 so 头的流程。被放弃的 goroutine
+// 只写自己的 session,不会挡住调用方。
+func (c *Client) solveSO(ctx context.Context, requirements string, ch *Challenge) (string, error) {
+	budget := c.Cfg.SOBudget
+	deadline := time.Now().Add(budget)
+
+	session := so.NewSession(requirements, ch.SO.CollectorDX)
+	done := session.Start()
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-timer.C:
+		return "", fmt.Errorf("sentinel: so collector exceeded budget %v", budget)
+	}
+
+	// snapshot 与 collector 共用同一 VM 寄存器,必须等 collector 跑完。
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return "", fmt.Errorf("sentinel: so snapshot exceeded budget %v", budget)
+	}
+	snapCh := make(chan soSnapshotResult, 1)
+	go func() {
+		v, err := session.Snapshot(ch.SO.SnapshotDX)
+		snapCh <- soSnapshotResult{value: v, err: err}
+	}()
+	snapTimer := time.NewTimer(remaining)
+	defer snapTimer.Stop()
+	select {
+	case r := <-snapCh:
+		return r.value, r.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-snapTimer.C:
+		return "", fmt.Errorf("sentinel: so snapshot exceeded budget %v", budget)
+	}
+}
+
+// ensureBrowserProfile 保证 browserfp.Get() 非 nil。
+// browserfp.Init() 幂等地生成全局画像,只在没初始化过时补一次。
+func ensureBrowserProfile() {
+	if browserfp.Get() == nil {
+		browserfp.Init()
+	}
+}
+
+// truncate 截断长字符串,用于错误信息。
+func truncate(b []byte, n int) string {
+	if len(b) <= n {
+		return string(b)
+	}
+	return string(b[:n]) + "..."
+}
