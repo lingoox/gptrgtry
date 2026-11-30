@@ -3542,4 +3542,56 @@ git commit -m "fix(so): add Date/timer support so the session-observer token res
 
 brief 的四个测试从**请求体**里读 `openai-sentinel-token`，但该 token 只出现在**请求头**里（`stepHeaders` 组装）。照抄 brief 会让两个 flow 断言永远失败（`gotFlow` 恒为 `""`）。实现改为从请求头解析 flow（新增测试 helper `sentinelFlowFromHeader`）。断言的仍然是「端点发了正确的 flow」，只是取值的来源改成头。
 
+### A3 —— 新增 Task 13：按 `email_verification_mode` 分支 + 补齐 passwordless 登录 + CLI 密码来源修正
+
+**发现（Task 11 的 e2e 暴露，两条都是真缺陷）**：
+
+1. **分支判定漏了 payload。** Task 11 用纯协议建好账号后跑 `-login`，
+   `authorize/continue` 返回 `page.type=email_otp_verification` 而不是 `login_password`，
+   CLI 报「账号不存在」。当时的结论是「账号在 auth 侧的账号索引里查不到」。
+   **这个结论是错的。** 抓包报告 §7.2/§7.3 写得很清楚：`email_otp_verification` 这一支
+   还要看 `page.payload.email_verification_mode`：
+   - `passwordless_signup` → 账号不存在（本次是注册）
+   - `passwordless_login` → **账号存在**，服务端在提供「邮箱验证码登录」这条路
+
+   一次性探针（用完即删）对 Task 11 建的那个账号打印出来是
+   **`page.type=email_otp_verification` + `email_verification_mode=passwordless_login`**
+   ⇒ 账号**是**可见的，Task 11 的「账号查不到」结论被推翻。
+   根因在 `internal/register`：`Start` / `Login` 只看 `page.type`，
+   **从不读 payload 里的 mode** —— 这正是 Task 8 记账里那条 deferred minor
+   「`Start` 忽略 `page.payload.email_verification_mode`」，e2e 把它升级成了 Important。
+
+2. **CLI 把邮箱密码当成了账号密码。** `cmd/regtest` 的 `resolvePassword(flagPwd, filePwd)`
+   会把**邮箱清单第 2 段**填进 `register.Config.Password`。但那 2 段是**邮箱本身**的密码：
+   上游 `jocker-l/mailclient` 的 `cmd/code`、`cmd/probe`、`cmd/link` 都只取 `f[0]/f[2]/f[3]`
+   （邮箱 / client_id / refresh_token），从不用 `f[1]`；`internal/mailbox` 也完全不用密码
+   （取码走 Graph / IMAP 的 OAuth）。
+   ⇒ **Task 11 §9.3 踩坑 1 的结论「池里密码全是 8 位所以 password 路径不可用」也是错的**：
+   那 8 位是**邮箱密码**，从来没被当成账号密码用过；账号密码必须由 `-password` 单独给。
+
+**修订**：新增 Task 13（落在 `internal/register` + `cmd/regtest` 两个包，不新增包）：
+
+- `internal/register`：
+  - 导出 `ModePasswordlessSignup` / `ModePasswordlessLogin` 两个常量；
+  - `Start` / `Login` 按 `email_verification_mode` 分支（不再是「`email_otp_verification` ⇒ 账号不存在」）；
+  - 新增 `LoginWithCode(cfg Config) (*State, error)`：passwordless 登录状态机
+    （authorize → session dump → continue → `passwordless/send-otp` → 停在 `StageNeedOTP`；
+     之后 `SubmitOTP` → `email-otp/validate` → 直接拿 code → `oauth/token`）；
+  - `State` 加 `kind` 字段，`SubmitOTP` 按 kind 分派后续（注册：validate → about_you → create_account → exchange；
+    passwordless 登录：validate → code → exchange）。
+- `cmd/regtest`：`-login` 且给了 `-password` → 密码登录；`-login` 且**没给** `-password` → passwordless 登录
+  （要 `-code` 或 `-mail-file`）；**邮箱清单里的密码不再当账号密码用**。
+- 文档：修正抓包报告 §9.2/§9.3/§9.4 里被推翻的结论。
+
+**理由**：交付物是「库 + 一个 CLI」，登录必须真能跑通；而且这批邮箱的清单里根本没有账号密码，
+与之一致的登录方式就是 passwordless。
+
+### A4 —— Task 12（`internal/so`）推迟到 P2
+
+**判定依据**：Task 12 的 brief 里写明「如果 Task 11 的 e2e 在**不带 so 头**的情况下也跑通了，
+说明服务端不强制要求 so 头，本 Task 可以推迟到 P2」。实测：整条注册链路在 so 求解快速失败
+（没有 so token）的情况下**全通**，服务端照单全收 ⇒ 满足推迟条件。
+连带的三个小项（`en-US` 语言缝、`browserfp.Get()` 的 nil 保护、collector 没有步数上限）
+一并留到 P2 处理。
+
 
