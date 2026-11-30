@@ -9,9 +9,10 @@
 
 ## 0. 结论摘要
 
-注册是 **passwordless（邮箱验证码即凭证）**，全程 **7 个 HTTP 交互**，无浏览器表单 Turnstile。
+注册是 **passwordless（邮箱验证码即凭证）** 或 **password（邮箱+密码）** 两条路径，全程 **7~8 个 HTTP 交互**，无浏览器表单 Turnstile。
 
 ```
+passwordless:
 1. GET  /api/accounts/authorize            → 302 → /log-in-or-create-account?auth_page=A
 2. GET  /api/accounts/client_auth_session_dump
 3. POST sentinel.openai.com/backend-api/sentinel/req   {p,id,flow:"authorize_continue"}
@@ -20,7 +21,12 @@
 4. POST /api/accounts/authorize/continue   → /email-verification?auth_page=B
 5. POST /api/accounts/email-otp/validate   → /about-you?auth_page=C
 6. POST /api/accounts/create_account       → continue_url = platform.openai.com/auth/callback?code=ac.1.…
-7. POST /api/accounts/oauth/token           → access_token / refresh_token / id_token
+7. POST /api/accounts/oauth/token           → access_token / refresh_token / id_token  ← code 一次性，必须立刻换
+
+password（在第 4 步后插入两步）:
+4'. POST /api/accounts/user/register        {password,username} → continue_url=/api/accounts/email-otp/send
+5'. GET  /api/accounts/email-otp/send       → 302（跳回 email-verification 页并发码）
+   …之后与 passwordless 相同
 ```
 
 **每一步都要带三个头**（缺一不可）：
@@ -250,13 +256,98 @@ Set-Cookie：`__Host-usc_<random>=<JWT>`、`__Host-unified_session_manifest=<JWT
 
 ---
 
-## 6. 未验证项（留给 P1/P2）
+## 6. 补抓：password 路径 + token 交换（第二账号，2026-11-30 追加）
 
-- [ ] **token 交换的真实成功响应**（`access_token`/`refresh_token`/`id_token`）——本次缺 PKCE verifier，浏览器侧无法补
-- [ ] **password 路径**（点「使用密码继续」）的端点与载荷 —— 号池场景需要邮箱+密码
-- [ ] **登录路径**（`/api/accounts/password/verify`、MFA）的 auth 域实际端点 —— Python 参考是旧版，可能已变
-- [ ] 2FA 绑定的端点与载荷
+### 6.1 行为：auth 流是 cookie 感知的
+
+带着已登录 cookie 再走 `/api/accounts/authorize`，**不会**跳到 `log-in-or-create-account`，
+而是跳到 **`/choose-an-account?auth_page=…`**（页面显示上次登录的账号 + 「使用其他账户」）。
+
+→ 纯协议端应使用**全新的 cookie jar**，否则会走 choose-an-account 分支。
+
+### 6.2 password 路径
+
+`/email-verification` 页面的「使用密码继续」是**纯前端路由**（不发请求）：
+跳到 `https://auth.openai.com/create-account/password?auth_page=<同一个 auth_page>`，
+表单字段：`username`(hidden)、`usernameKind`(hidden)、可见的 email 输入框、`new-password`。
+
+提交 →
+
+**`POST /api/accounts/user/register`**
+- body：`{"password":"<pwd>","username":"<email>"}`
+- 头：`openai-auth-page` + `openai-sentinel-token`（**无** `openai-sentinel-so-token`）
+- 响应：
+```json
+{"continue_url":"https://auth.openai.com/api/accounts/email-otp/send",
+ "method":"GET",
+ "page":{"type":"email_otp_send","backstack_behavior":"default"},
+ "oai-client-auth-session":{"…","session_id":"authsess_bh_…","signup_mode":"email_signup",…}}
+```
+
+**`GET /api/accounts/email-otp/send`** → **302**（跳到 email-verification 页并发码）
+
+→ 之后的 `email-otp/validate` → `create_account` → `oauth/token` 与 passwordless 路径完全相同。
+
+**两条路径对比**：
+
+| | passwordless | password |
+|---|---|---|
+| 提交密码 | 无 | `POST /api/accounts/user/register` |
+| 发码 | `authorize/continue` 隐含 | `GET /api/accounts/email-otp/send` 显式 |
+| 后续 | `email-otp/validate` → `create_account` | 同左 |
+| 账号凭证 | 邮箱验证码 | 邮箱+密码 |
+
+> 号池场景（`邮箱----密码----2FA密钥`）需要 **password 路径**。
+
+### 6.3 token 交换：**成功**
+
+在 `auth.openai.com` **同源**（页面内 `fetch`，带 cookie，`Origin: https://auth.openai.com`）：
+
+```
+POST /api/accounts/oauth/token
+  {"client_id":"app_2SKx67EdpoN0G6j64rFvigXD",
+   "code_verifier":"<PKCE verifier>",
+   "grant_type":"authorization_code",
+   "code":"ac.1.…",
+   "redirect_uri":"https://platform.openai.com/auth/callback"}
+→ HTTP 200
+```
+
+access_token 的 JWT claim：
+
+```json
+{"https://api.openai.com/auth":{"is_signup":true,"user_id":"usr_41qRa7YREkZgNyzsOIZ0Cm5Vib",
+  "session_id":"authsess_bh_PCFvEvGzl7wzdLafZS8qHa14","pwd_auth_time":1796015488960,
+  "chatgpt_data_residency":"no_constraint","chatgpt_compute_residency":"no_constraint",
+  "iss":"https://auth.openai.com","aud":"https://api.openai.com/v1"},
+ "https://api.openai.com/profile":{"email":"ColetonCelik2039@hotmail.com","email_verified":true,
+  "name":"Test User Two"},
+ "client_id":"app_2SKx67EdpoN0G6j64rFvigXD","scopes":["openid","profile","email","offline_access"]}
+```
+
+**两个关键坑**：
+
+1. **code 是一次性的**。同一个 code 换第二次 → `HTTP 400 {"error":"invalid_grant"}`。
+   → 协议端必须在 `create_account` 之后**立刻**换 token。
+2. **交换请求要同源**。用 Python/curl 从外部带 `Origin: https://platform.openai.com` 发，
+   即使 code/verifier 都对，也返回 `invalid_grant`；从 `auth.openai.com` 同源发则成功。
+   → 协议端应设 `Origin: https://auth.openai.com`（或干脆不发 Origin），并带上会话 cookie。
+
+### 6.4 补抓用掉两个测试邮箱
+
+| 邮箱 | 结果 |
+|---|---|
+| `AlmediaGeisert3090@hotmail.com`（outlook.txt 第 1 行） | passwordless 注册成功，拿到 `code=ac.1.AABn5VAtns_…`（verifier 丢失，未换到 token） |
+| `ColetonCelik2039@hotmail.com`（第 2 行） | password 注册成功（密码 `Tg7#xQm2vLp9!Rk4`），**换到 token** |
+
+---
+
+## 7. 未验证项（留给 P1/P2）
+
+- [ ] **password 路径的 2FA 绑定**端点与载荷
+- [ ] **登录路径**（`/api/accounts/password/verify`、MFA）在 auth 域的现行端点 —— Python 参考是旧版，可能已变
 - [ ] `internal/turnstile.SolveDX` 对 **20260810913b 版 dx** 的求解正确性（我们 Go 版是按更早的 SDK 逆向的）
 - [ ] `internal/so` 对新版 collector_dx/snapshot_dx 的求解正确性
-- [ ] 纯协议端（不走浏览器）能否通过 Cloudflare —— 需要真实 e2e 验证
-- [ ] `oai-sc` cookie 的域与后续步骤是否必须携带
+- [ ] 纯协议端（不走浏览器）能否通过 Cloudflare / `__cf_bm` 挑战 —— 需真实 e2e 验证
+- [ ] `oai-sc` / `oai-did` cookie 在后续步骤中的确切作用与域
+- [ ] `refresh_token` / `id_token` 的实际返回字段名（本次只确认了 access_token）
