@@ -665,6 +665,32 @@ func TestLogin_PasswordlessReturnsReusableSession(t *testing.T) {
 	}
 }
 
+// TestContinuePasswordless_RejectsRegistrationState 注册流程的 State 不能被当成
+// 「验证码登录」的会话用:那会把 kind 悄悄改掉,后面的 SubmitOTP 走的是
+// 「只换 token、不建号」的路,建号这一步就丢了 —— 是个很难查的错。
+func TestContinuePasswordless_RejectsRegistrationState(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{})
+	defer srv.Close()
+
+	st, err := Start(Config{
+		Email:     "user@example.com",
+		Name:      "Test User",
+		Birthdate: "1996-11-30",
+		BaseURL:   srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	if _, err := ContinuePasswordless(st); err == nil {
+		t.Fatal("ContinuePasswordless() should reject a registration state")
+	}
+	if strings.Contains(log.joined(), "/api/accounts/passwordless/send-otp") {
+		t.Fatalf("calls %q must not send an otp for a rejected state", log.joined())
+	}
+}
+
 // TestLoginWithCode_UnknownModeFails 同上,验证码登录也不能把未知 mode 当成 signup。
 func TestLoginWithCode_UnknownModeFails(t *testing.T) {
 	log := newRequestLog()

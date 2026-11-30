@@ -141,6 +141,10 @@ type soSolver struct {
 	resolved string
 	rejected string
 	profile  *browserfp.Profile
+	// userAgent 是 mock 里 navigator.userAgent 的值。
+	// 它必须与**请求头**的 UA 同版本 —— 请求头的 UA 来自 25 字段指纹的 [4],
+	// 所以这里也从 requirements token 的 [4] 取,两者永远一致。
+	userAgent string
 }
 
 func newSOSolver() *soSolver { return &soSolver{regs: map[string]any{}} }
@@ -152,6 +156,9 @@ type regMapRef struct{ s *soSolver }
 // run 跑一段字节码。collector=true 时不设 success/error(不终止 VM,只填 regs);
 // collector=false 时设 success/error,期待 VM 通过 reg 3/4 退出。
 func (s *soSolver) run(reqToken, dx string, collector bool) (string, error) {
+	// mock 的 navigator.userAgent 要与请求头的 UA 同版本 —— 请求头的 UA 就是
+	// 指纹 [4],所以也从 token 的 [4] 取。取不到就留空(buildWindow 会退回 defaultUA)。
+	s.userAgent = userAgentFromToken(reqToken)
 	if collector || s.regs == nil {
 		s.regs = map[string]any{}
 		s.profile = browserfp.Get()
@@ -548,7 +555,15 @@ func (s *soSolver) initRuntime() {
 
 func (s *soSolver) buildWindow() map[string]any {
 	fp := s.profile
-	ua := defaultUA
+	if fp == nil {
+		// browserfp 没 Init 过时 Get() 返回 nil —— 用零值 profile 顶上,
+		// 免得在 mock 构造里空指针崩掉(取不到指纹总比崩掉好)。
+		fp = &browserfp.Profile{}
+	}
+	ua := s.userAgent
+	if ua == "" {
+		ua = defaultUA
+	}
 
 	body := mkElement("body")
 	head := mkElement("head")
@@ -971,6 +986,34 @@ func toStr(value any) string {
 }
 
 const defaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+
+// userAgentFromToken 从 requirements token 里取 25 字段指纹的 [4](navigator.userAgent)。
+//
+// token 是 base64 编码的 JSON 数组(与 internal/turnstile 解析的是同一个东西)。
+// 取不到就返回空串 —— 调用方退回 defaultUA。
+//
+// 为什么必须取而不是写死:请求头的 UA 就是这个指纹的 [4](auth 域现在是 Chrome/146),
+// mock 里写死一个别的版本号,等于让 so 的取值和请求头对不上浏览器版本。
+func userAgentFromToken(reqToken string) string {
+	if reqToken == "" {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(reqToken)
+	if err != nil {
+		return ""
+	}
+	var fields []any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return ""
+	}
+	if len(fields) < 5 {
+		return ""
+	}
+	if s, ok := fields[4].(string); ok {
+		return s
+	}
+	return ""
+}
 
 func absDiff(a, b float64) float64 {
 	if a > b {

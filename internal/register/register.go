@@ -427,7 +427,11 @@ func ContinuePasswordless(st *State) (*State, error) {
 	if st == nil {
 		return nil, fmt.Errorf("register: nil state")
 	}
-	st.kind = flowPasswordlessLogin
+	// 只接受「验证码登录」的会话。注册流程的 State 传进来会被静默改成
+	// 验证码登录(不建号、只换 token),那是一个很难查的错 —— 这里直接拒绝。
+	if st.kind != flowPasswordlessLogin {
+		return nil, fmt.Errorf("register: state is not a passwordless-login session")
+	}
 	st.stage = StageNeedOTP
 	if _, err := st.client.SendPasswordlessOTP(); err != nil {
 		st.warnings = append(st.warnings, fmt.Sprintf("send passwordless otp: %v", err))
