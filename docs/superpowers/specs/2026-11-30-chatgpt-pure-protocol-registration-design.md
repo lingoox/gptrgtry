@@ -4,6 +4,7 @@
 项目：`gptrgtry`（Go 模块）
 状态：设计定稿，待评审
 前序 spec：`2026-08-18-chatgpt-auth-flow-core-libs-design.md`（核心库设计，已完成 7 库移植）
+抓包报告：**`docs/capture/2026-11-30-auth-openai-registration-flow.md`**（P0 已完成，§2/§3 的结论以该报告为准）
 本 spec 是前序 spec 的**延续**：前序只做了"核心库"，本 spec 补上**auth.openai.com 域的登录 + 注册状态机**。
 
 ---
@@ -88,12 +89,30 @@ cookie 规则：
 | `internal/totp` | `get_totp` | MFA 用。**已验证**（见 §6.2） |
 | JWT payload 解析 | `parse_jwt_payload` | 免验签取 claim |
 
-### 3.3 注册链路：谁都没有，必须抓
+### 3.3 注册链路：已由 P0 抓包补齐（此前判断有误，已修正）
 
-- 账号创建端点状态机（邮箱可用性 → 建号 → 推进 `continue_url` → 邮箱验证码 → 取 code）
-- 注册 flow 名（可能 `username_password_create`）
-- **auth 域 `p` 配置格式：19 字段 vs 25 字段** —— 两个版本并存，抓包定
-- 表单级 CF Turnstile → 需要 `internal/solver`（前序 spec §5 已设计接口但推迟）
+> **原判断"注册端点零参考、必须猜"已被抓包推翻。** 实际端点、载荷、头全部确认，见抓包报告 §2。
+> 尤其重要的修正：**auth 域 sentinel 与 chatgpt.com 的 `chat-requirements/prepare` 结构完全一致**
+> （都返回 `turnstile.dx` / `proofofwork` / `so.{collector,snapshot}_dx`），
+> 因此我们 Go 的 `internal/turnstile`、`internal/so`、`internal/prooftoken` **在注册流里直接可用**，
+> 不需要另写 solver，`internal/solver` 推迟不影响注册。
+
+注册 7 步（每步都要带 `openai-auth-page` + `openai-sentinel-token` + `openai-sentinel-so-token` 三个头）：
+
+| # | 端点 | 关键载荷 |
+|---|---|---|
+| 1 | `GET /api/accounts/authorize` | → 302，`auth_page` 从跳转 URL 取 |
+| 2 | `GET /api/accounts/client_auth_session_dump` | 取 `session_id` / `country_code_hint` |
+| 3 | `POST sentinel.openai.com/backend-api/sentinel/req` | `{"p","id","flow":"authorize_continue"}`，`content-type: text/plain` |
+| 4 | `POST /api/accounts/authorize/continue` | `{"username":{"value":email,"kind":"email"},"screen_hint":"login_or_signup"}` |
+| 5 | `POST /api/accounts/email-otp/validate` | `{"code":"123456"}` |
+| 6 | `POST /api/accounts/create_account` | `{"name":…,"birthdate":"YYYY-MM-DD"}` → 拿到 `code=ac.1.…` |
+| 7 | `POST /api/accounts/oauth/token` | `{client_id, code_verifier, grant_type, code, redirect_uri}` |
+
+**每一步都要重跑第 3 步**（dx / pow / so 三个挑战逐页刷新），不是只跑一次。
+
+**注册默认 passwordless**：`email_verification_mode: "passwordless_signup"`，全程不设密码。
+「使用密码继续」是另一条路径（**未抓**，留给 P1/P2；号池场景需要邮箱+密码）。
 
 ---
 
@@ -149,8 +168,17 @@ totp ─────────────────────────
 
 ### 5.2 flow 与 `p` 格式参数化，不污染现有库
 
-- 新增 `internal/sentinel` 时 **flow 是入参**，`prooftoken.DefaultFlow` 保持 `"chatgpt"` 不动（那是 chatgpt.com 会话流）。
-- 若抓包确认 auth 域用 19 字段 `p`：**在 `internal/sentinel` 内建变体**，不改 `internal/prooftoken`（前序 spec §3 的"原样复制、不改库逻辑"原则继续适用）。
+- **P0 抓包已确认**：`p` 是 **25 字段**，与我们 `internal/fingerprint.Build25` **逐位对齐**；
+  requirements 前缀 `gAAAAAC`、proof 前缀 `gAAAAAB`、后缀 `~S` —— 与我们 `prooftoken` 完全一致。
+  **"19 vs 25 字段"的担心不成立**，无需新建变体。
+- 需要修的只有 3 处（都在 `internal/prooftoken` / `internal/fingerprint`，见抓包报告 §3.1）：
+  - **[14]** 现在被覆盖为 `DeviceID`，实测应是 **SDK session id**（与 device_id 不同）→ 改为独立字段
+  - **[15]** 现在恒为 `""`，实测应为当前页 URL 的 query keys（auth 域为 `"auth_page"`）
+  - **[13]** 现在默认 0，实测应为真实 `performance.now()`
+- **flow 仍需参数化**：`prooftoken.DefaultFlow="chatgpt"` 是 chatgpt.com 会话流专用，
+  auth 域用 `authorize_continue`（实测）。新增 `internal/sentinel` 时 flow 作为入参，**不动 prooftoken 的默认值**。
+- **SDK 版本**：实测 `20260810913b`（对照：Python 参考 `20260124ceb8`、我们 Go 默认 `20260423af3c`），
+  需作为可配置项而非硬编码。
 
 ### 5.3 验证码 = 外部注入（接口形状预留）
 
@@ -227,10 +255,10 @@ cmd/regtest -login
 
 | 阶段 | 内容 | 产物 | 依赖 |
 |---|---|---|---|
-| **P0** | cloakbrowser + js-reverse 抓注册流程 | md：端点、payload、flow 名、`p` 字段数、验证码形式（码/链接）、2FA 绑定端点 | MCP 已就绪 |
+| **P0** | cloakbrowser + js-reverse 抓注册流程 | ✅ **已完成** → `docs/capture/2026-11-30-auth-openai-registration-flow.md` | MCP 已就绪 |
 | **P1** | 实现 `pkce`/`sentinel`/`totp`/`auth`/`register` + `cmd/regtest` | 库 + CLI，跑通到「验证码待注入」 | P0 |
 | **P2** | `mailbox` 自动取码 | 全自动单账号注册 | P1 |
-| **P3** | 批量 / 代理池 / 其他挑战形态 | 可选 | P2 |
+| **P3** | password 路径 / 2FA 绑定 / 批量 / 代理池 | 可选 | P2 |
 
 ---
 
@@ -272,15 +300,30 @@ cmd/regtest -login
 | mailclient 抓信 | graph 协议成功（count=6），imap 该账号 501 |
 | TOTP 与 Python 参考实现对拍 | **200/200 逐位一致**（md5 相同；含带空格分组 Base32、10/16/20/32 字节密钥） |
 | cloakbrowser / js-reverse MCP | 已装入 `.mcp.json` + `settings.local.json`，`uvx`/`npx` 预热验证可启动，工具已加载 |
+| **P0 抓包（js-reverse stealth 浏览器）** | ✅ 全流程 7 步跑通：`authorize` → `sentinel/req` → `authorize/continue` → `email-otp/validate` → `create_account` → 拿到 `code=ac.1.…`；`oauth/token` 端点返回 `400 invalid_grant`（证明载荷形状正确） |
+| **P0 验证码自动取回** | ✅ `otp@tm1.openai.com` → `616515`，经 mailclient 自动取回并提交成功 |
+| CloakBrowser 免费 license | ❌ `free/confirm` 返回 `{"state":"review"}`（进人工审核）；**js-reverse 自带 stealth 浏览器已足够完成抓包**，不阻塞 |
 
 ---
 
-## 12. 开放项（P0 抓包后定）
+## 12. 开放项（P0 已定，剩 P1/P2 待定）
 
-- 注册端点全路径 + payload 字段
-- 注册 sentinel flow 名
-- auth 域 `p` 配置是 19 还是 25 字段、SDK 版本号
-- 邮箱验证是验证码还是验证链接
-- 2FA 绑定端点与 payload
-- 注册是否需要表单级 CF Turnstile（决定 `internal/solver` 是否必须）
-- `oai-sc` / `oai-did` 在注册流中的确切设置时机
+### 12.1 P0 抓包已确定
+
+- 注册端点全路径 + 载荷（见抓包报告 §2）
+- 注册 sentinel flow = `authorize_continue`；SDK 版本 `20260810913b`
+- auth 域 `p` = **25 字段**，与 `Build25` 对齐（3 处小修）
+- 邮箱验证 = **验证码**（6 位数字），不是验证链接
+- 每步都要重跑 sentinel req + 解三个挑战；`auth_page` 逐页变化
+- 注册默认 passwordless（不设密码）
+
+### 12.2 仍待确定
+
+- token 交换的真实成功响应（本次抓包缺 PKCE verifier）
+- **password 路径**（点「使用密码继续」）的端点与载荷 —— 号池场景需要
+- **登录路径**（`/api/accounts/password/verify`、MFA）在 auth 域的现行端点 —— Python 参考是旧版，可能已变
+- 2FA 绑定的端点与载荷
+- `internal/turnstile` / `internal/so` 对 `20260810913b` 版 dx 的求解正确性（我们 Go 版按更早 SDK 逆向）
+- 纯协议端（不走浏览器）能否通过 Cloudflare —— 需真实 e2e 验证
+- `oai-sc` cookie 的域与后续步骤是否必须携带
+- 手机号路径（用户明确排除）
