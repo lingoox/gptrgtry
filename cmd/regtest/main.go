@@ -35,6 +35,16 @@ const (
 	actionLogin
 )
 
+// 注册/登录入口的包级间接层。
+//
+// run() 必须按动作分别走 register.Start 与 register.Login(计划修订 A1),
+// 这两个间接层让测试能替换成假实现,断言 run() 到底调用了哪一个 ——
+// 只测 resolveAction() 是测不出「又把登录写成注册」这种回归的。
+var (
+	registerStart = register.Start
+	registerLogin = register.Login
+)
+
 // options 是 CLI 的全部输入。
 type options struct {
 	doRegister bool
@@ -45,10 +55,12 @@ type options struct {
 	code       string
 	mailFile   string
 	mailIndex  int
-	name       string
-	birthdate  string
-	skipSO     bool
-	asJSON     bool
+	// mailIndexSet 记录 -mail-index 是否被显式给过。
+	mailIndexSet bool
+	name         string
+	birthdate    string
+	skipSO       bool
+	asJSON       bool
 }
 
 // validate 校验参数组合。
@@ -58,6 +70,9 @@ func (o options) validate() error {
 	}
 	if o.doLogin && o.doRegister {
 		return errors.New("-login and -register are mutually exclusive")
+	}
+	if o.mailIndexSet && o.mailFile == "" {
+		return errors.New("-mail-index requires -mail-file")
 	}
 	return nil
 }
@@ -72,21 +87,38 @@ func (o options) resolveAction() action {
 	return actionRegister
 }
 
+// resolvePassword 决定用哪个密码:命令行给的优先,否则用邮箱清单里的。
+func resolvePassword(flagPwd, filePwd string) string {
+	if flagPwd != "" {
+		return flagPwd
+	}
+	return filePwd
+}
+
 func main() {
-	opts, err := parseFlags(os.Args[1:], os.Stderr)
+	os.Exit(exitCode(os.Args[1:], os.Stderr))
+}
+
+// exitCode 是 main 的可测版本:返回进程退出码,而不是直接 os.Exit。
+func exitCode(args []string, stderr io.Writer) int {
+	opts, err := parseFlags(args, stderr)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			// 用法已经由 flag 打印过了,按 flag 的惯例以 2 退出。
-			os.Exit(2)
+			return 2
 		}
-		fatal(err.Error())
+		// flag 已经把错误信息和使用方法写进 stderr 了,不要再打一遍。
+		return 1
 	}
 	if err := opts.validate(); err != nil {
-		fatal(err.Error())
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
 	}
 	if err := run(*opts); err != nil {
-		fatal(err.Error())
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
 	}
+	return 0
 }
 
 // parseFlags 解析命令行参数。
@@ -114,6 +146,11 @@ func parseFlags(args []string, out io.Writer) (*options, error) {
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "mail-index" {
+			o.mailIndexSet = true
+		}
+	})
 	return &o, nil
 }
 
@@ -127,10 +164,12 @@ func run(o options) error {
 		return err
 	}
 
-	// 密码优先用命令行给的,没给就用邮箱清单里那一行的密码。
-	password := o.password
-	if password == "" {
-		password = filePassword
+	password := resolvePassword(o.password, filePassword)
+
+	// 要用邮箱清单取码时,清单里那一行的邮箱必须就是 -email 那个,
+	// 否则验证码永远等不到(而且报错会推迟到很后面,很难看出是哪里配错了)。
+	if o.code == "" && provider != nil && mailParams.Email != "" && !strings.EqualFold(mailParams.Email, o.email) {
+		return fmt.Errorf("mail file entry %s does not match -email %s", mailParams.Email, o.email)
 	}
 
 	cfg := register.Config{
@@ -146,15 +185,18 @@ func run(o options) error {
 		if password == "" {
 			return errors.New("login needs a password: pass -password or -mail-file")
 		}
-		st, err := register.Login(cfg)
+		st, err := registerLogin(cfg)
 		if err != nil {
 			return fmt.Errorf("login failed: %w", err)
+		}
+		if st == nil {
+			return errors.New("no state returned")
 		}
 		fmt.Printf("[1/1] stage=%s, login done\n", st.Stage())
 		return printTokens(st.Tokens(), o.asJSON)
 	}
 
-	st, err := register.Start(cfg)
+	st, err := registerStart(cfg)
 	if err != nil {
 		return fmt.Errorf("start failed: %w", err)
 	}
@@ -164,9 +206,6 @@ func run(o options) error {
 	if otp == "" {
 		if provider == nil {
 			return errors.New("no OTP provided: pass -code or -mail-file")
-		}
-		if mailParams.Email != "" && !strings.EqualFold(mailParams.Email, o.email) {
-			fmt.Fprintf(os.Stderr, "warning: mail file entry %s differs from -email %s\n", mailParams.Email, o.email)
 		}
 		// 只认本次运行开始之后收到的邮件,免得捡到上一次的旧验证码。
 		mailParams.Since = start
@@ -205,9 +244,10 @@ func printTokens(tok *auth.TokenResponse, asJSON bool) error {
 
 // buildProvider 按 -mail-file / -mail-index 构造取码 provider。
 //
-// 清单每行的格式是 email----password----client_id----refresh_token。
-// 第三个返回值是该行的密码,供命令行没给 -password 时补上;
-// 密码不会被打印,也不会写到磁盘。
+// 清单每行的格式固定是四段:email----password----client_id----refresh_token。
+// 段数不对就报错 —— 多一段会让 client_id/refresh_token 错位,而这种错
+// 只有打到线上服务时才看得出来。第三个返回值是该行的密码,供命令行
+// 没给 -password 时补上;密码不会被打印,也不会写到磁盘。
 func buildProvider(path string, index int) (mailbox.Provider, mailbox.Params, string, error) {
 	if path == "" {
 		return nil, mailbox.Params{}, "", nil
@@ -226,8 +266,10 @@ func buildProvider(path string, index int) (mailbox.Provider, mailbox.Params, st
 		return nil, mailbox.Params{}, "", fmt.Errorf("mail index %d out of range (%d lines)", index, len(lines))
 	}
 	parts := strings.Split(lines[index], "----")
-	if len(parts) < 4 {
-		return nil, mailbox.Params{}, "", fmt.Errorf("mail file line %d is not email----password----client_id----refresh_token", index)
+	if len(parts) != 4 {
+		return nil, mailbox.Params{}, "", fmt.Errorf(
+			"mail file line %d has %d fields, want 4 (email----password----client_id----refresh_token)",
+			index, len(parts))
 	}
 	params := mailbox.Params{
 		Email:        parts[0],
@@ -235,9 +277,4 @@ func buildProvider(path string, index int) (mailbox.Provider, mailbox.Params, st
 		RefreshToken: parts[3],
 	}
 	return mailbox.NewMicrosoft(mailbox.DefaultBaseURL), params, parts[1], nil
-}
-
-func fatal(msg string) {
-	fmt.Fprintln(os.Stderr, "error:", msg)
-	os.Exit(1)
 }
