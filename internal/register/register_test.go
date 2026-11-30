@@ -215,3 +215,70 @@ func TestStart_WithPasswordRegistersAndSendsOTP(t *testing.T) {
 		t.Fatalf("user/register body = %q", body)
 	}
 }
+
+// TestLogin_Succeeds 密码登录:authorize/continue 返回 login_password,
+// 之后校验密码并换到 token。
+func TestLogin_Succeeds(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinuePageType: "login_password"})
+	defer srv.Close()
+
+	st, err := Login(Config{
+		Email:    "user@example.com",
+		Password: "pwd-123",
+		BaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Login() error = %v", err)
+	}
+	if st.Stage() != StageDone {
+		t.Fatalf("stage = %v, want StageDone", st.Stage())
+	}
+	tok := st.Tokens()
+	if tok == nil || tok.AccessToken != "AT" || tok.RefreshToken != "RT" || tok.IDToken != "IT" {
+		t.Fatalf("tokens = %#v", tok)
+	}
+	joined := log.joined()
+	for _, want := range []string{"/api/accounts/authorize", "/api/accounts/authorize/continue", "/api/accounts/password/verify", "/api/accounts/oauth/token"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("calls %q missing %q", joined, want)
+		}
+	}
+	body := log.lastBody("/api/accounts/password/verify")
+	if body != `{"password":"pwd-123"}` {
+		t.Fatalf("password/verify body = %q", body)
+	}
+}
+
+// TestLogin_AccountDoesNotExist 账号不存在(服务端返回 email_otp_verification)
+// 时 Login 必须报错,而不是把注册当登录做下去。
+func TestLogin_AccountDoesNotExist(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinuePageType: "email_otp_verification"})
+	defer srv.Close()
+
+	_, err := Login(Config{
+		Email:    "user@example.com",
+		Password: "pwd-123",
+		BaseURL:  srv.URL,
+	})
+	if err == nil {
+		t.Fatal("Login() should fail when the account does not exist")
+	}
+	if !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("error = %v, want mention of missing account", err)
+	}
+	if strings.Contains(log.joined(), "/api/accounts/password/verify") {
+		t.Fatal("Login() must not verify the password when the account does not exist")
+	}
+}
+
+// TestLogin_RequiresEmailAndPassword 登录必须有邮箱与密码。
+func TestLogin_RequiresEmailAndPassword(t *testing.T) {
+	if _, err := Login(Config{Password: "pwd-123"}); err == nil {
+		t.Fatal("Login() should fail without an email")
+	}
+	if _, err := Login(Config{Email: "user@example.com"}); err == nil {
+		t.Fatal("Login() should fail without a password")
+	}
+}
