@@ -10,6 +10,9 @@ type AuroraHttpClient interface {
 	SetProxy(url string) error
 	SetCookies(rawUrl string, cookies []*http.Cookie)
 	GetCookies(rawUrl string) []*http.Cookie
+	// SetFollowRedirect 控制是否自动跟随 3xx。auth.openai.com 的 authorize
+	// 端点必须读到 302 的 Location(里面是 auth_page),所以要能关掉。
+	SetFollowRedirect(follow bool)
 }
 
 type HttpMethod string

@@ -129,6 +129,11 @@ func (t *TlsClient) SetCookies(rawUrl string, cookies []*http.Cookie) {
 	t.Client.GetCookieJar().SetCookies(u, fcookies)
 }
 
+// SetFollowRedirect 控制是否自动跟随 3xx。
+func (t *TlsClient) SetFollowRedirect(follow bool) {
+	t.Client.SetFollowRedirect(follow)
+}
+
 func (t *TlsClient) GetCookies(rawUrl string) []*http.Cookie {
 	currUrl, err := url.Parse(rawUrl)
 	if err != nil {
