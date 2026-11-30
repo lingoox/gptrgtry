@@ -261,3 +261,247 @@ func TestClient_StepHeadersFlowIsPassedToSentinel(t *testing.T) {
 		t.Fatalf("sentinel token header wrong: %q", h["openai-sentinel-token"])
 	}
 }
+
+// sentinelFlowFromHeader 从 openai-sentinel-token 头里解析出 flow。
+//
+// 注意:sentinel token 是**请求头**,不在 body 里(抓包报告 §2.4)。
+func sentinelFlowFromHeader(t *testing.T, r *http.Request) string {
+	t.Helper()
+	raw := r.Header.Get("openai-sentinel-token")
+	if raw == "" {
+		return ""
+	}
+	var h map[string]any
+	if err := json.Unmarshal([]byte(raw), &h); err != nil {
+		t.Fatalf("parse sentinel token header %q: %v", raw, err)
+	}
+	flow, _ := h["flow"].(string)
+	return flow
+}
+
+// TestClient_ContinueRequestShape 验证 authorize/continue 的 URL/body/头。
+func TestClient_ContinueRequestShape(t *testing.T) {
+	var mu sync.Mutex
+	var gotPath, gotBody, gotAuthPage, gotFlow string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/backend-api/sentinel/req") {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"token":"sentinel-token","turnstile":{"required":false},"proofofwork":{"required":false},"so":{"required":false}}`)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotPath = r.URL.Path
+		gotAuthPage = r.Header.Get("openai-auth-page")
+		gotBody = string(raw)
+		gotFlow = sentinelFlowFromHeader(t, r)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.X","method":"GET","page":{"type":"email_otp_verification","payload":{"email_verification_mode":"passwordless_signup"}}}`)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	c.AuthPage = "PAGE1"
+	resp, err := c.Continue("user@example.com")
+	if err != nil {
+		t.Fatalf("Continue() error = %v", err)
+	}
+
+	mu.Lock()
+	path, body, authPage, flow := gotPath, gotBody, gotAuthPage, gotFlow
+	mu.Unlock()
+
+	if path != "/api/accounts/authorize/continue" {
+		t.Fatalf("path = %q", path)
+	}
+	if authPage != "PAGE1" {
+		t.Fatalf("openai-auth-page = %q", authPage)
+	}
+	if flow != "authorize_continue" {
+		t.Fatalf("flow = %q", flow)
+	}
+	if !strings.Contains(body, `"kind":"email"`) || !strings.Contains(body, `"value":"user@example.com"`) {
+		t.Fatalf("body wrong: %q", body)
+	}
+	if resp.PageType() != "email_otp_verification" {
+		t.Fatalf("page type = %q", resp.PageType())
+	}
+	if resp.PayloadString("email_verification_mode") != "passwordless_signup" {
+		t.Fatalf("payload wrong: %#v", resp.Page.Payload)
+	}
+	if resp.Code() != "ac.1.X" {
+		t.Fatalf("code = %q", resp.Code())
+	}
+}
+
+// TestClient_VerifyPasswordRequestShape 验证 password/verify 的 body 与 flow。
+func TestClient_VerifyPasswordRequestShape(t *testing.T) {
+	var mu sync.Mutex
+	var gotBody, gotFlow string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/backend-api/sentinel/req") {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"token":"sentinel-token","turnstile":{"required":false},"proofofwork":{"required":false},"so":{"required":false}}`)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotBody = string(raw)
+		gotFlow = sentinelFlowFromHeader(t, r)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.Y","method":"GET","page":{"type":"external_url"}}`)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	c.AuthPage = "PAGE2"
+	resp, err := c.VerifyPassword("secret-pass")
+	if err != nil {
+		t.Fatalf("VerifyPassword() error = %v", err)
+	}
+
+	mu.Lock()
+	body, flow := gotBody, gotFlow
+	mu.Unlock()
+
+	if body != `{"password":"secret-pass"}` {
+		t.Fatalf("body = %q", body)
+	}
+	if flow != "password_verify" {
+		t.Fatalf("flow = %q", flow)
+	}
+	if resp.Code() != "ac.1.Y" {
+		t.Fatalf("code = %q", resp.Code())
+	}
+}
+
+// TestClient_ResendOTPSendsNoSentinelHeader resend 不带任何 sentinel 头。
+func TestClient_ResendOTPSendsNoSentinelHeader(t *testing.T) {
+	var mu sync.Mutex
+	var gotPath, gotSentinel string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPath = r.URL.Path
+		gotSentinel = r.Header.Get("openai-sentinel-token")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"success":true}`)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	c.AuthPage = "PAGE3"
+	if err := c.ResendOTP(); err != nil {
+		t.Fatalf("ResendOTP() error = %v", err)
+	}
+
+	mu.Lock()
+	path, sentinel := gotPath, gotSentinel
+	mu.Unlock()
+
+	if path != "/api/accounts/email-otp/resend" {
+		t.Fatalf("path = %q", path)
+	}
+	if sentinel != "" {
+		t.Fatalf("resend must not carry sentinel header, got %q", sentinel)
+	}
+}
+
+// TestClient_ExchangeTokenSameOrigin oauth/token 必须同源且带 PKCE。
+func TestClient_ExchangeTokenSameOrigin(t *testing.T) {
+	var mu sync.Mutex
+	var gotBody, gotOrigin string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotOrigin = r.Header.Get("Origin")
+		gotBody = string(raw)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"access_token":"AT","refresh_token":"RT","id_token":"IT","expires_in":3600}`)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	tok, err := c.ExchangeToken("ac.1.Z")
+	if err != nil {
+		t.Fatalf("ExchangeToken() error = %v", err)
+	}
+	if tok.AccessToken != "AT" {
+		t.Fatalf("access token = %q", tok.AccessToken)
+	}
+
+	mu.Lock()
+	origin, body := gotOrigin, gotBody
+	mu.Unlock()
+
+	if origin != "https://auth.openai.com" {
+		t.Fatalf("origin = %q, want https://auth.openai.com", origin)
+	}
+	for _, want := range []string{`"client_id":"app_2SKx67EdpoN0G6j64rFvigXD"`, `"grant_type":"authorization_code"`, `"code":"ac.1.Z"`, `"code_verifier"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body missing %s: %q", want, body)
+		}
+	}
+}
+
+// TestClient_TrackAuthPage continue_url 里的 auth_page 必须更新到 Client.AuthPage。
+// 后续每一步的 openai-auth-page 头都取自这个字段,这里静默失效会拖垮整条流程。
+func TestClient_TrackAuthPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/backend-api/sentinel/req") {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"token":"sentinel-token","turnstile":{"required":false},"proofofwork":{"required":false},"so":{"required":false}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"continue_url":"https://auth.openai.com/email-verification?auth_page=NEXTPAGE","method":"GET","page":{"type":"email_otp_verification"}}`)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	c.AuthPage = "PAGE1"
+	if _, err := c.Continue("user@example.com"); err != nil {
+		t.Fatalf("Continue() error = %v", err)
+	}
+	if c.AuthPage != "NEXTPAGE" {
+		t.Fatalf("auth page = %q, want NEXTPAGE", c.AuthPage)
+	}
+}
+
+// TestClient_SessionDump 取会话信息:路径必须是 client_auth_session_dump,
+// 且要从响应里解出 session id。
+func TestClient_SessionDump(t *testing.T) {
+	var mu sync.Mutex
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPath = r.URL.Path
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"client_auth_session":{"auth_session_logging_id":"server_log_id","country_code_hint":"US","destination_app_name":"OpenAI Platform","openai_client_id":"app_2SKx67EdpoN0G6j64rFvigXD","requested_oauth_scopes":["email","offline_access","openid","profile"],"session_id":"authsess_bh_abc"},"session_id":"authsess_bh_abc"}`)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	dump, err := c.SessionDump()
+	if err != nil {
+		t.Fatalf("SessionDump() error = %v", err)
+	}
+
+	mu.Lock()
+	path := gotPath
+	mu.Unlock()
+
+	if path != "/api/accounts/client_auth_session_dump" {
+		t.Fatalf("path = %q", path)
+	}
+	if dump.SessionID != "authsess_bh_abc" {
+		t.Fatalf("session id = %q", dump.SessionID)
+	}
+	if dump.CountryCodeHint != "US" {
+		t.Fatalf("country hint = %q", dump.CountryCodeHint)
+	}
+}
