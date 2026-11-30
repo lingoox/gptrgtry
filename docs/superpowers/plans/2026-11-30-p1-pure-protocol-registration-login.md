@@ -3518,3 +3518,28 @@ git commit -m "fix(so): add Date/timer support so the session-observer token res
 | `mailclient` API | `D:/lingoox_workspace/_research/mailclient` | `NewClient/InitSession/FetchGraph`、`Payload{Email,ClientID,RefreshToken}`、`GraphResponse{Success,Protocol,Count,Emails}` ✅ |
 | 抓包样本 | `internal/sentinel/testdata/sentinel_20260810913b.json` | 字段与 Task 4 的 `captureFixture` 结构一致 ✅ |
 
+---
+
+## 计划修订（控制器）
+
+执行期发现的问题，按发现顺序记录。修订只改必要的地方，不重排既有任务。
+
+### A1 —— Task 8 追加 `Login`：密码登录状态机（**新增能力**）
+
+**发现**：本计划第 49 行的文件结构表写明 `cmd/regtest/main.go` 要提供 `-login`，第 2911 行的用法示例也是 `regtest -login`（配 `-password`）。但 Task 10 给出的 `main.go` 代码**只声明了 `doLogin` 这个 flag、校验了它与 `-register` 互斥，之后就再也没用过它** —— `-login` 跑起来会走完整的注册流程，是一个哑开关。
+
+同时，全计划**没有任何一层代码承载登录流程**：`internal/register` 只有注册用的 `Start`/`SubmitOTP`；而抓包报告 §7.1 的密码登录流程（authorize → session dump → authorize/continue（`page.type=login_password`）→ password/verify → oauth/token）没有对应实现。Task 7 已经把 `auth.Client` 的 `VerifyPassword` / `ExchangeToken` 准备好了，只差编排。
+
+**修订**：Task 8 在 `internal/register` 里**追加** `func Login(cfg Config) (*State, error)`（**不新增包**，依赖链 `… → auth → register → cmd/regtest` 不变）：
+
+- 流程：`Authorize()` → `SessionDump()` → `Continue(cfg.Email)` → 要求 `step.PageType() == "login_password"`（若返回 `email_otp_verification` 说明账号不存在 → 报错退出）→ `VerifyPassword(cfg.Password)` → 从 `continue_url` 取 `code` → `ExchangeToken(code)` → `stage = StageDone` 且 `tokens` 落库。
+- `cfg.Password` 为空时 `Login` 直接报错（密码登录必须有密码）。
+- Task 10 的 CLI：`-login` 分支改走 `register.Login(...)`，**不再**走 OTP 等待与 `SubmitOTP`。
+
+**理由**：交付物是「库 + 一个 CLI」，登录必须真能跑通；`-login` 不能是个哑开关。
+
+### A2 —— Task 7 的 brief 测试有事实错误（已由 implementer 修正并披露）
+
+brief 的四个测试从**请求体**里读 `openai-sentinel-token`，但该 token 只出现在**请求头**里（`stepHeaders` 组装）。照抄 brief 会让两个 flow 断言永远失败（`gotFlow` 恒为 `""`）。实现改为从请求头解析 flow（新增测试 helper `sentinelFlowFromHeader`）。断言的仍然是「端点发了正确的 flow」，只是取值的来源改成头。
+
+
