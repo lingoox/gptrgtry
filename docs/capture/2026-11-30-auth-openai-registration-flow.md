@@ -652,3 +652,31 @@ email-otp/validate → oauth/token`。
 要到 `email-otp/validate`（或 `password/verify`）才暴露 403。
 这与 §7.7 的观察一致：OpenAI 对同一出口 IP 的连续注册/登录有风控
 ⇒ 纯协议端要跑多个号，**需要出口 IP 池**（本轮 100 个邮箱只有 1 个出口 IP）。
+
+**实测复现了三次**：池子 index 1（抓包时建的）、index 2（§9.1 建的）、index 3（§9.5 建的）
+都被 `account_deactivated`；只有刚建好、还没被风控扫到的号还能用。
+
+### 9.7 第三轮实测（最终代码）：Chrome/146 UA + `sec-ch-ua`，注册与登录都跑通
+
+最终修复（见 §9.1 末尾）把 auth 域的 UA 对齐成抓包里的 **Chrome/146**，
+并补上了抓包 §2.3 里有的 `sec-ch-ua` 头之后，用**最终代码**重跑：
+
+被测账号：池子第 5 行（1 基）= `-mail-index 4`（0 基），此前从未用过。
+
+| 步骤 | 注册（passwordless） | 登录（passwordless，同一个号） |
+|---|---|---|
+| `GET /api/accounts/authorize` | 302 ✅ | 302 ✅ |
+| `POST sentinel/req`（**带 `sec-ch-ua: …v="146"…`**） | 200 ✅ —— **新头被服务端照收** | 200 ✅ |
+| `POST /api/accounts/authorize/continue` | 200，`passwordless_signup` ✅ | 200，`passwordless_login` ✅ |
+| 邮箱取码 → `POST /api/accounts/email-otp/validate` | 200，`about_you` ✅ | 200 ✅ |
+| `POST /api/accounts/create_account` → `POST /api/accounts/oauth/token` | 200 → 200，拿到 token ✅ | — |
+| `POST /api/accounts/oauth/token` | — | 200，拿到 token ✅ |
+
+登录 token 实测可用：`GET chatgpt.com/backend-api/me` → **200**，读回账号资料。
+
+另外验证了**「服务端把这次登录导向验证码登录 ⇒ 在同一条会话上继续」**这条回退路径：
+命令行给了账号密码时，CLI 先走密码登录，服务端回 `passwordless_login`，
+CLI **不另起会话**（不再跑一遍 authorize/continue），直接在同一份 cookie 上发码 → 取码 → 换 token；
+只有账号本身被风控停用时才会在 `email-otp/validate` 撞 403。
+
+⇒ **最终代码的注册与登录两条纯协议链路都对真实服务跑通，且 token 实测可用。**
