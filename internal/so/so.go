@@ -152,9 +152,11 @@ type regMapRef struct{ s *soSolver }
 // run 跑一段字节码。collector=true 时不设 success/error(不终止 VM,只填 regs);
 // collector=false 时设 success/error,期待 VM 通过 reg 3/4 退出。
 func (s *soSolver) run(reqToken, dx string, collector bool) (string, error) {
-	s.regs = map[string]any{}
-	s.profile = browserfp.Get()
-	s.window = s.buildWindow()
+	if collector || s.regs == nil {
+		s.regs = map[string]any{}
+		s.profile = browserfp.Get()
+		s.window = s.buildWindow()
+	}
 	s.done = false
 	s.resolved = ""
 	s.rejected = ""
@@ -709,7 +711,10 @@ func (s *soSolver) runQueue() error {
 		}
 		fn, ok := s.getReg(ins[0]).(vmFunc)
 		if !ok {
-			return fmt.Errorf("so: opcode %v not callable", ins[0])
+			// 对齐 Python 参考实现 (resolver/vm_solver.py:_qM): handler 未注册时
+			// 直接跳过该指令,而不是中断整个队列。字节码大量使用"把 handler
+			// 拷贝到新寄存器再调用"的自修改手法,中途遇到未注册的寄存器很常见。
+			continue
 		}
 		if _, err := fn(ins[1:]...); err != nil {
 			return err
