@@ -56,7 +56,8 @@ type Config struct {
 	// SentinelSV 是 SDK 版本,进 [5]。留空时用 SDKVersion。
 	SentinelSV string
 	// NullBuildID 为 true 时 25 字段的 [6] 置 null(auth 域实测就是 null)。
-	// 本包只服务 auth 域,NewClient 会强制置 true。
+	// 本包只服务 auth 域,NewClient 会**强制**把它置 true:这个字段只是为了在
+	// 调用点显式写出这条不变式,并不用于选择行为 —— 传 false 的行为仍然是 true。
 	NullBuildID bool
 	// SkipSO 为 true 时完全不解 so 段(不发 so 头)。
 	SkipSO bool
@@ -78,13 +79,18 @@ type Client struct {
 	SessionID string
 }
 
-// NewClient 构造 sentinel 客户端。内部会调用 browserfp.Init(),
+// NewClient 构造 sentinel 客户端。内部会确保 browserfp 的全局画像已初始化,
 // 保证 browserfp.Get() 不返回 nil(否则 turnstile/so 的 window mock 会 panic)。
+//
+// 注意这里**只补初始化、不重建画像**:browserfp.Init() 会重新随机生成全局画像,
+// 如果每次构造 client 都重建,指纹(屏幕/语言/并发数,来自调用方先前读到的画像)
+// 与 turnstile/so 的 window mock(来自新画像)就会描述两个不同的浏览器,
+// 同一请求里的两处自相矛盾。画像在整个进程内保持稳定。
 //
 // SessionID 在构造时生成一次并固定下来:它对应 SDK 的 this.sid,必须在一个
 // 页面加载的生命周期内保持稳定,不能每次请求重新生成。
 func NewClient(httpClient httpclient.AuroraHttpClient, cfg Config) *Client {
-	browserfp.Init()
+	ensureBrowserProfile()
 	fp := browserfp.Get()
 	if cfg.SentinelSV == "" {
 		cfg.SentinelSV = SDKVersion
@@ -284,7 +290,10 @@ func (c *Client) solveSO(ctx context.Context, requirements string, ch *Challenge
 }
 
 // ensureBrowserProfile 保证 browserfp.Get() 非 nil。
-// browserfp.Init() 幂等地生成全局画像,只在没初始化过时补一次。
+//
+// 只在全局画像还没初始化时补一次 Init —— browserfp.Init() 会**重新随机生成**
+// 画像,已经初始化过就再调一次会让指纹与 turnstile/so 的 window mock 描述
+// 两个不同的浏览器。
 func ensureBrowserProfile() {
 	if browserfp.Get() == nil {
 		browserfp.Init()
