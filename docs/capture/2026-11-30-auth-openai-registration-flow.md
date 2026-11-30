@@ -48,7 +48,7 @@ password 注册（在第 4 步后插入两步）:
 |---|---|---|
 | `openai-auth-page` | 当前页 URL 的 `auth_page` 查询参数 | 302 跳转目标 |
 | `openai-sentinel-token` | `{"p":<proof>,"t":<turnstile>,"c":<sentinel token>,"id":<device_id>,"flow":"authorize_continue"}` | 我们已有 `prooftoken.BuildSentinelTokenHeader` |
-| `openai-sentinel-so-token` | `{"so":<so token>,"c":<sentinel token>,"id":<device_id>,"flow":"authorize_continue"}` | 我们已有 `so.BuildToken` |
+| `openai-sentinel-so-token` | `{"so":<so token>,"c":<sentinel token>,"id":<device_id>,"flow":"authorize_continue"}` | `internal/sentinel` 的 `Tokens.SOTokenHeader`(裸 JSON)。⚠️ `so.BuildToken` 是 chatgpt.com 域的 base64 格式,auth 域不能用 |
 
 ---
 
@@ -257,7 +257,7 @@ Set-Cookie：`__Host-usc_<random>=<JWT>`、`__Host-unified_session_manifest=<JWT
 | 25 字段指纹数组 | `internal/fingerprint.Build25` | ✅ 直接用（3 处小修） |
 | fnv1a PoW（`gAAAAAB`+`~S`） | `internal/prooftoken.SolveProofOfWork` | ✅ 直接用 |
 | sentinel token 头 `{p,t,c,id,flow}` | `internal/prooftoken.BuildSentinelTokenHeader` | ✅ 直接用 |
-| so token 头 `{so,c,id,flow}` | `internal/so.BuildToken` | ✅ 直接用 |
+| so token 头 `{so,c,id,flow}` | `internal/sentinel.Tokens.SOTokenHeader`(裸 JSON) | ✅ 直接用（`so.BuildToken` 是 chatgpt.com 的 base64 格式,auth 域不用） |
 | turnstile dx VM | `internal/turnstile.SolveDX` | ✅ 直接用 |
 | TLS 指纹 HTTP | `internal/httpclient/bogdanfinn` | ✅ 直接用 |
 | **sentinel req 的 HTTP 调用 + 响应解析** | — | ❌ **缺**，要新建 `internal/sentinel` |
