@@ -1,6 +1,7 @@
 package register
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -502,5 +503,97 @@ func TestLoginWithCode_SendOTPFailureIsWarningOnly(t *testing.T) {
 	}
 	if !strings.Contains(warnings[0], "send passwordless otp") {
 		t.Fatalf("warnings = %q, want it to mention the failed send", warnings)
+	}
+}
+
+// TestWarnings_AreCopied Warnings() 不能把内部 slice 直接交出去:
+// 调用方改一下就把我们的状态改了。
+func TestWarnings_AreCopied(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinueMode: ModePasswordlessLogin,
+		SendOTPFails: true,
+	})
+	defer srv.Close()
+
+	st, err := LoginWithCode(Config{
+		Email:   "user@example.com",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("LoginWithCode() error = %v", err)
+	}
+	warnings := st.Warnings()
+	if len(warnings) == 0 {
+		t.Fatal("Warnings() is empty, want the failed send to be reported")
+	}
+	original := warnings[0]
+	warnings[0] = "mutated by the caller"
+	if got := st.Warnings()[0]; got != original {
+		t.Fatalf("Warnings()[0] = %q after the caller mutated its copy, want %q", got, original)
+	}
+}
+
+// TestLogin_PasswordlessLoginErrorIsSentinel passwordless 分支的错误要用
+// %w 包上 ErrPasswordlessLogin,调用方才能据此自动改走验证码登录。
+func TestLogin_PasswordlessLoginErrorIsSentinel(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinueMode: ModePasswordlessLogin})
+	defer srv.Close()
+
+	_, err := Login(Config{
+		Email:    "user@example.com",
+		Password: "pwd-123",
+		BaseURL:  srv.URL,
+	})
+	if err == nil {
+		t.Fatal("Login() should fail when the account is served by the passwordless flow")
+	}
+	if !errors.Is(err, ErrPasswordlessLogin) {
+		t.Fatalf("error = %v, want it to wrap ErrPasswordlessLogin", err)
+	}
+	if !strings.Contains(err.Error(), "passwordless") {
+		t.Fatalf("error = %v, want it to mention the passwordless login flow", err)
+	}
+}
+
+// TestStart_UnknownModeFails 未知的 email_verification_mode 必须明确报错:
+// 当成新账号往下走只会撞上服务端一个语焉不详的 400。
+func TestStart_UnknownModeFails(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinueMode: "mystery_mode"})
+	defer srv.Close()
+
+	_, err := Start(Config{
+		Email:    "user@example.com",
+		Password: "pwd-123",
+		BaseURL:  srv.URL,
+	})
+	if err == nil {
+		t.Fatal("Start() should fail on an unknown email verification mode")
+	}
+	if !strings.Contains(err.Error(), "email verification mode") {
+		t.Fatalf("error = %v, want it to mention the unknown mode", err)
+	}
+	if joined := log.joined(); strings.Contains(joined, "/api/accounts/user/register") {
+		t.Fatalf("calls %q must not register an account on an unknown mode", joined)
+	}
+}
+
+// TestLoginWithCode_UnknownModeFails 同上,验证码登录也不能把未知 mode 当成 signup。
+func TestLoginWithCode_UnknownModeFails(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinueMode: "mystery_mode"})
+	defer srv.Close()
+
+	_, err := LoginWithCode(Config{
+		Email:   "user@example.com",
+		BaseURL: srv.URL,
+	})
+	if err == nil {
+		t.Fatal("LoginWithCode() should fail on an unknown email verification mode")
+	}
+	if !strings.Contains(err.Error(), "email verification mode") {
+		t.Fatalf("error = %v, want it to mention the unknown mode", err)
 	}
 }

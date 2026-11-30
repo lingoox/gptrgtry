@@ -2931,7 +2931,7 @@ regtest -json                     # 以 JSON 输出 token
 //
 //	regtest -register -email user@hotmail.com -proxy http://127.0.0.1:7890 -code 123456
 //	regtest -register -email user@hotmail.com -mail-file outlook.txt -mail-index 2
-//	regtest -login -email user@hotmail.com -password 'Tg7#xQm2vLp9!Rk4'
+//	regtest -login -email user@hotmail.com -password '<password>'
 package main
 
 import (

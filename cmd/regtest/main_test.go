@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -280,6 +281,64 @@ func TestPoolPasswordIsNotTheAccountPassword(t *testing.T) {
 	if calls.loginWithCodeCfg.Password != "" {
 		t.Errorf("register config password = %q, want empty (the pool password is the mailbox's own)", calls.loginWithCodeCfg.Password)
 	}
+}
+
+// TestLogin_PasswordPathFallsBackToCodeLogin 服务端把这次登录导向验证码登录时,
+// CLI 要自动改走 passwordless 路径(用户给了 -password 也照样能登录)。
+func TestLogin_PasswordPathFallsBackToCodeLogin(t *testing.T) {
+	calls := stubEntryPoints(t)
+	registerLogin = func(cfg register.Config) (*register.State, error) {
+		calls.loginCalls++
+		calls.loginCfg = cfg
+		return nil, fmt.Errorf("stub: %w", register.ErrPasswordlessLogin)
+	}
+
+	var runErr error
+	_, stderr := captureStdoutStderr(t, func() {
+		runErr = run(options{doLogin: true, email: "user@example.com", password: "pwd-123"})
+	})
+	if runErr == nil {
+		t.Fatal("run() error = nil, want the stub error")
+	}
+	if calls.loginCalls != 1 {
+		t.Fatalf("register.Login called %d times, want 1", calls.loginCalls)
+	}
+	if calls.loginWithCodeCalls != 1 {
+		t.Fatalf("register.LoginWithCode called %d times, want 1", calls.loginWithCodeCalls)
+	}
+	if !strings.Contains(stderr, "switching to the passwordless login path") {
+		t.Errorf("stderr = %q, want it to explain the switch to the passwordless path", stderr)
+	}
+}
+
+// captureStdoutStderr 跑 fn,返回它写到标准输出与标准错误的内容。
+func captureStdoutStderr(t *testing.T, fn func()) (string, string) {
+	t.Helper()
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	origOut, origErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = outW, errW
+	outCh := make(chan string, 1)
+	errCh := make(chan string, 1)
+	go func() {
+		raw, _ := io.ReadAll(outR)
+		outCh <- string(raw)
+	}()
+	go func() {
+		raw, _ := io.ReadAll(errR)
+		errCh <- string(raw)
+	}()
+	fn()
+	os.Stdout, os.Stderr = origOut, origErr
+	outW.Close()
+	errW.Close()
+	return <-outCh, <-errCh
 }
 
 // TestRun_LoginUsesFlagPassword 命令行给的账号密码要传给 register.Login。

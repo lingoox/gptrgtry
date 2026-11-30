@@ -200,6 +200,13 @@ func run(o options) error {
 		if o.resolveLoginMode() == loginModePassword {
 			st, err := registerLogin(cfg)
 			if err != nil {
+				// 服务端把这次登录导向了验证码登录:自动改走 passwordless 路径。
+				// 用户给不给 -password 是一回事,服务端给哪条路是另一回事 —— 别让
+				// 用户对着「use passwordless login」这句话猜命令行该怎么改。
+				if errors.Is(err, register.ErrPasswordlessLogin) {
+					fmt.Fprintln(os.Stderr, "notice: the server routed this login to the email-code flow; switching to the passwordless login path")
+					return loginWithCode(o, cfg, provider, mailParams, start)
+				}
 				return fmt.Errorf("login failed: %w", err)
 			}
 			if st == nil {
@@ -208,36 +215,41 @@ func run(o options) error {
 			fmt.Printf("[1/1] stage=%s, login done\n", st.Stage())
 			return printTokens(st.Tokens(), o.asJSON)
 		}
-
-		// 验证码登录:先让服务端发码,再等邮箱里的码。
-		st, err := registerLoginWithCode(cfg)
-		if err != nil {
-			return fmt.Errorf("login failed: %w", err)
-		}
-		if st == nil {
-			return errors.New("no state returned")
-		}
-		for _, w := range st.Warnings() {
-			fmt.Fprintf(os.Stderr, "warning: %s\n", w)
-		}
-		fmt.Printf("[1/2] stage=%s, waiting for OTP…\n", st.Stage())
-
-		otp, err := waitForOTP(o, provider, mailParams, start)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("[2/2] otp=%s\n", otp)
-
-		st, err = st.SubmitOTP(otp)
-		if err != nil {
-			return fmt.Errorf("submit otp failed: %w", err)
-		}
-		return printTokens(st.Tokens(), o.asJSON)
+		return loginWithCode(o, cfg, provider, mailParams, start)
 	}
 
 	st, err := registerStart(cfg)
 	if err != nil {
 		return fmt.Errorf("start failed: %w", err)
+	}
+	fmt.Printf("[1/2] stage=%s, waiting for OTP…\n", st.Stage())
+
+	otp, err := waitForOTP(o, provider, mailParams, start)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("[2/2] otp=%s\n", otp)
+
+	st, err = st.SubmitOTP(otp)
+	if err != nil {
+		return fmt.Errorf("submit otp failed: %w", err)
+	}
+	return printTokens(st.Tokens(), o.asJSON)
+}
+
+// loginWithCode 走「邮箱验证码登录」:先让服务端发码,再等邮箱里的码,校验后换 token。
+//
+// 密码登录被服务端导向验证码登录时也会落到这里(见 run 里的 ErrPasswordlessLogin 分支)。
+func loginWithCode(o options, cfg register.Config, provider mailbox.Provider, mailParams mailbox.Params, start time.Time) error {
+	st, err := registerLoginWithCode(cfg)
+	if err != nil {
+		return fmt.Errorf("login failed: %w", err)
+	}
+	if st == nil {
+		return errors.New("no state returned")
+	}
+	for _, w := range st.Warnings() {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
 	}
 	fmt.Printf("[1/2] stage=%s, waiting for OTP…\n", st.Stage())
 

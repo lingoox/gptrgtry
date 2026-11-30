@@ -8,6 +8,7 @@
 package register
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -43,6 +44,74 @@ const (
 	// ModePasswordlessLogin 表示账号存在,服务端提供「邮箱验证码登录」。
 	ModePasswordlessLogin = "passwordless_login"
 )
+
+// ErrPasswordlessLogin 表示服务端把这次登录导向了「邮箱验证码登录」,
+// 而不是密码登录。
+//
+// 调用方(例如 cmd/regtest)可以用 errors.Is 识别它,并自动改走验证码登录 ——
+// 用户给不给 -password 是一回事,服务端给哪条路是另一回事。
+var ErrPasswordlessLogin = errors.New("account is served by the passwordless login flow; use passwordless login")
+
+// accountState 是服务端对「这个邮箱」的判定。
+type accountState int
+
+const (
+	// accountUnknown 是判定不出来的状态(未知的 page.type 或未知的 mode)。
+	accountUnknown accountState = iota
+	// accountSignup 是账号不存在,这次是注册。
+	accountSignup
+	// accountPasswordlessLogin 是账号存在,服务端提供「邮箱验证码登录」。
+	accountPasswordlessLogin
+	// accountPasswordLogin 是账号存在,走密码登录。
+	accountPasswordLogin
+)
+
+// classifyAccount 把 authorize/continue 的响应翻译成账号判定。
+//
+// 分支依据(抓包报告 §7.2/§7.3):
+//
+//	page.type=email_otp_verification + mode=passwordless_signup → 账号不存在(注册)
+//	page.type=email_otp_verification + mode=passwordless_login  → 账号存在(验证码登录)
+//	page.type=login_password                                    → 账号存在(密码登录)
+//
+// 未知 mode 必须明确报错,不能当成新账号:那样会一路走到 user/register,
+// 服务端只会回一个语焉不详的 400,排查起来要多绕一大圈。
+func classifyAccount(step *auth.StepResponse) (accountState, error) {
+	switch step.PageType() {
+	case "email_otp_verification":
+		mode := step.PayloadString("email_verification_mode")
+		switch mode {
+		case ModePasswordlessSignup:
+			return accountSignup, nil
+		case ModePasswordlessLogin:
+			return accountPasswordlessLogin, nil
+		default:
+			return accountUnknown, fmt.Errorf("register: unexpected email verification mode %q", mode)
+		}
+	case "login_password":
+		return accountPasswordLogin, nil
+	default:
+		return accountUnknown, fmt.Errorf("register: unexpected page type %q", step.PageType())
+	}
+}
+
+// continueStep 跑「协议前奏」:authorize → session dump → authorize/continue。
+//
+// 三个入口(Start / Login / LoginWithCode)的前奏完全一样。抄三份已经开始漂移 ——
+// 分支判定一旦改了就会漏改一处,所以收在这里,让判定逻辑也只有一份。
+func continueStep(client *auth.Client, email string) (*auth.StepResponse, error) {
+	if _, err := client.Authorize(); err != nil {
+		return nil, fmt.Errorf("register: authorize: %w", err)
+	}
+	if _, err := client.SessionDump(); err != nil {
+		return nil, fmt.Errorf("register: session dump: %w", err)
+	}
+	step, err := client.Continue(email)
+	if err != nil {
+		return nil, fmt.Errorf("register: continue: %w", err)
+	}
+	return step, nil
+}
 
 // Config 是注册/登录的配置。
 type Config struct {
@@ -93,7 +162,11 @@ func (s *State) Stage() Stage { return s.stage }
 func (s *State) Tokens() *auth.TokenResponse { return s.tokens }
 
 // Warnings 返回流程中遇到的、不影响成功但值得知道的告警。
-func (s *State) Warnings() []string { return s.warnings }
+//
+// 返回一份拷贝:把内部 slice 直接交出去,调用方就能改到我们的状态。
+func (s *State) Warnings() []string {
+	return append([]string(nil), s.warnings...)
+}
 
 // newClient 按配置造一个 auth 客户端,并按需改写服务地址(测试用)。
 func newClient(cfg Config) (*auth.Client, error) {
@@ -149,28 +222,26 @@ func Start(cfg Config) (*State, error) {
 		return nil, err
 	}
 
-	if _, err := client.Authorize(); err != nil {
-		return nil, fmt.Errorf("register: authorize: %w", err)
-	}
-	if _, err := client.SessionDump(); err != nil {
-		return nil, fmt.Errorf("register: session dump: %w", err)
-	}
-
-	step, err := client.Continue(cfg.Email)
+	step, err := continueStep(client, cfg.Email)
 	if err != nil {
-		return nil, fmt.Errorf("register: continue: %w", err)
+		return nil, err
 	}
-	switch step.PageType() {
-	case "email_otp_verification":
-		if step.PayloadString("email_verification_mode") == ModePasswordlessLogin {
-			// 账号已存在,只是服务端在提供验证码登录这条路。
-			return nil, fmt.Errorf("register: account %s already exists; use passwordless login", cfg.Email)
-		}
+	state, err := classifyAccount(step)
+	if err != nil {
+		return nil, err
+	}
+	switch state {
+	case accountSignup:
 		// 新账号:验证码已发。
-	case "login_password":
+	case accountPasswordlessLogin:
+		// 账号已存在,只是服务端在提供验证码登录这条路。
+		return nil, fmt.Errorf("register: account %s already exists; use passwordless login", cfg.Email)
+	case accountPasswordLogin:
 		return nil, fmt.Errorf("register: account %s already exists", cfg.Email)
 	default:
-		return nil, fmt.Errorf("register: unexpected page type %q", step.PageType())
+		// classifyAccount 不会带着 accountUnknown 回来(未知情形已经在那里报错),
+		// 这里只是兜底。
+		return nil, fmt.Errorf("register: unexpected account state for %s", cfg.Email)
 	}
 
 	if cfg.Password != "" {
@@ -183,7 +254,7 @@ func Start(cfg Config) (*State, error) {
 		}
 	}
 
-	return &State{client: client, stage: StageNeedOTP, name: cfg.Name, birthdate: cfg.Birthdate}, nil
+	return &State{client: client, kind: flowRegister, stage: StageNeedOTP, name: cfg.Name, birthdate: cfg.Birthdate}, nil
 }
 
 // SubmitOTP 注入邮箱验证码,继续走完建号与 token 交换。
@@ -246,7 +317,8 @@ func (s *State) SubmitOTP(code string) (*State, error) {
 // 账号存不存在同样由服务端判定:authorize/continue 返回
 // email_otp_verification 说明账号不存在,登录无从谈起 —— 但要先看
 // page.payload.email_verification_mode:passwordless_login 表示账号**存在**,
-// 只是服务端在提供验证码登录这条路(抓包报告 §7.3),那种情况要改用 LoginWithCode。
+// 只是服务端在提供验证码登录这条路(抓包报告 §7.3),那种情况会返回
+// ErrPasswordlessLogin,调用方应改用 LoginWithCode。
 //
 // Login 不需要 Name / Birthdate —— 那两个只有建号才用得上。
 func Login(cfg Config) (*State, error) {
@@ -262,27 +334,26 @@ func Login(cfg Config) (*State, error) {
 		return nil, err
 	}
 
-	if _, err := client.Authorize(); err != nil {
-		return nil, fmt.Errorf("register: authorize: %w", err)
-	}
-	if _, err := client.SessionDump(); err != nil {
-		return nil, fmt.Errorf("register: session dump: %w", err)
-	}
-
-	step, err := client.Continue(cfg.Email)
+	step, err := continueStep(client, cfg.Email)
 	if err != nil {
-		return nil, fmt.Errorf("register: continue: %w", err)
+		return nil, err
 	}
-	switch step.PageType() {
-	case "login_password":
+	state, err := classifyAccount(step)
+	if err != nil {
+		return nil, err
+	}
+	switch state {
+	case accountPasswordLogin:
 		// 账号已存在:可以走密码登录。
-	case "email_otp_verification":
-		if step.PayloadString("email_verification_mode") == ModePasswordlessLogin {
-			return nil, fmt.Errorf("register: account %s is served by the passwordless login flow; use passwordless login", cfg.Email)
-		}
+	case accountPasswordlessLogin:
+		// 账号存在,但服务端给的是验证码登录这条路 —— 密码登录走不通。
+		return nil, fmt.Errorf("register: account %s: %w", cfg.Email, ErrPasswordlessLogin)
+	case accountSignup:
 		return nil, fmt.Errorf("register: account %s does not exist", cfg.Email)
 	default:
-		return nil, fmt.Errorf("register: unexpected page type %q", step.PageType())
+		// classifyAccount 不会带着 accountUnknown 回来(未知情形已经在那里报错),
+		// 这里只是兜底。
+		return nil, fmt.Errorf("register: unexpected account state for %s", cfg.Email)
 	}
 
 	step, err = client.VerifyPassword(cfg.Password)
@@ -318,32 +389,25 @@ func LoginWithCode(cfg Config) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := client.Authorize(); err != nil {
-		return nil, fmt.Errorf("register: authorize: %w", err)
-	}
-	if _, err := client.SessionDump(); err != nil {
-		return nil, fmt.Errorf("register: session dump: %w", err)
-	}
-
-	step, err := client.Continue(cfg.Email)
+	step, err := continueStep(client, cfg.Email)
 	if err != nil {
-		return nil, fmt.Errorf("register: continue: %w", err)
+		return nil, err
 	}
-	mode := step.PayloadString("email_verification_mode")
-	switch step.PageType() {
-	case "email_otp_verification":
-		switch mode {
-		case ModePasswordlessLogin:
-			// 账号存在,继续。
-		case ModePasswordlessSignup:
-			return nil, fmt.Errorf("register: account %s does not exist", cfg.Email)
-		default:
-			return nil, fmt.Errorf("register: unexpected email verification mode %q", mode)
-		}
-	case "login_password":
+	state, err := classifyAccount(step)
+	if err != nil {
+		return nil, err
+	}
+	switch state {
+	case accountPasswordlessLogin:
+		// 账号存在,继续。
+	case accountSignup:
+		return nil, fmt.Errorf("register: account %s does not exist", cfg.Email)
+	case accountPasswordLogin:
 		return nil, fmt.Errorf("register: account %s requires a password; use password login", cfg.Email)
 	default:
-		return nil, fmt.Errorf("register: unexpected page type %q", step.PageType())
+		// classifyAccount 不会带着 accountUnknown 回来(未知情形已经在那里报错),
+		// 这里只是兜底。
+		return nil, fmt.Errorf("register: unexpected account state for %s", cfg.Email)
 	}
 
 	st := &State{client: client, kind: flowPasswordlessLogin, stage: StageNeedOTP}

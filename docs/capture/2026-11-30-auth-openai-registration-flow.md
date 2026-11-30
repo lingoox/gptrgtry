@@ -171,7 +171,7 @@ Set-Cookie：`auth-session-minimized=<JWT>`、`auth-session-minimized-client-che
 
 响应：
 ```json
-{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.AABn5VAtns_VdapB21R1t1kXo6A4eO2k-…&scope=openid+profile+email+offline_access&state=…&iss=https%3A%2F%2Fauth.openai.com",
+{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.<redacted>&scope=openid+profile+email+offline_access&state=…&iss=https%3A%2F%2Fauth.openai.com",
  "method":"GET",
  "page":{"type":"external_url","backstack_behavior":"default","payload":{"url":"<同上>"}},
  "oai-client-auth-session":{"…","email_verified":true,…}}
@@ -333,7 +333,7 @@ access_token 的 JWT claim：
   "session_id":"authsess_bh_PCFvEvGzl7wzdLafZS8qHa14","pwd_auth_time":1796015488960,
   "chatgpt_data_residency":"no_constraint","chatgpt_compute_residency":"no_constraint",
   "iss":"https://auth.openai.com","aud":"https://api.openai.com/v1"},
- "https://api.openai.com/profile":{"email":"ColetonCelik2039@hotmail.com","email_verified":true,
+ "https://api.openai.com/profile":{"email":"pool-line-2@example.com","email_verified":true,
   "name":"Test User Two"},
  "client_id":"app_2SKx67EdpoN0G6j64rFvigXD","scopes":["openid","profile","email","offline_access"]}
 ```
@@ -350,25 +350,25 @@ access_token 的 JWT claim：
 
 | 邮箱 | 结果 |
 |---|---|
-| `AlmediaGeisert3090@hotmail.com`（outlook.txt 第 1 行） | passwordless 注册成功，拿到 `code=ac.1.AABn5VAtns_…`（verifier 丢失，未换到 token） |
-| `ColetonCelik2039@hotmail.com`（第 2 行） | password 注册成功（密码 `Tg7#xQm2vLp9!Rk4`），**换到 token** |
+| `pool-line-1@example.com`（outlook.txt 第 1 行） | passwordless 注册成功，拿到 `code=ac.1.<redacted>`（verifier 丢失，未换到 token） |
+| `pool-line-2@example.com`（第 2 行） | password 注册成功（密码 `<password>`），**换到 token** |
 
 ---
 
 ## 7. 补抓：登录路径（2026-11-30 第三次追加）
 
-账号 `ColetonCelik2039@hotmail.com`（第 2 行，密码 `Tg7#xQm2vLp9!Rk4`）。
+账号 `pool-line-2@example.com`（第 2 行，密码 `<password>`）。
 
 ### 7.1 密码登录
 
 **`POST /api/accounts/password/verify`**
 
-- body：`{"password":"Tg7#xQm2vLp9!Rk4"}`
+- body：`{"password":"<password>"}`
 - 头：`openai-auth-page` + `openai-sentinel-token`（**无** `openai-sentinel-so-token`）
 - `openai-sentinel-token.flow` = **`password_verify`**
 - 响应 200：
 ```json
-{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.AACHgN9xdulww1qlG1pRIGf3Twk0ZNz_Rutl8IoaVrbNu8iSDkStbUwekiFP8B6FQnnj3QUCundKH6Gca70UueiTF8lKOZzMbte7WeNwflxzHmUys-363d4iHYQ&scope=openid+profile+email+offline_access&state=…&iss=https%3A%2F%2Fauth.openai.com",
+{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.<redacted>&scope=openid+profile+email+offline_access&state=…&iss=https%3A%2F%2Fauth.openai.com",
  "method":"GET",
  "page":{"type":"external_url","backstack_behavior":"default","payload":{"url":"<同上>"}},
  "oai-client-auth-session":{…}}
@@ -585,8 +585,9 @@ email-otp/validate → oauth/token`。
 
 6. **UA / TLS 指纹不一致这次没有暴露。** 请求头写的是 Chrome/148，
    TLS 指纹用的是 `profiles.Chrome_146`（抓包的浏览器是 Chrome/146），
-   按 §0 的怀疑点应该会 403 —— 实测**没有**。这条怀疑点可以降级，
-   但它仍然是"账号被风控隐藏"的可疑项之一。
+   按 §0 的怀疑点应该会 403 —— 实测**没有**。这条怀疑点可以降级：
+   登录拿到的是 passwordless 分支（见 §9.2），根因是**只看了 `page.type`、
+   没读 `email_verification_mode`**，与 UA / TLS 指纹无关。
 
 ### 9.4 结论
 
