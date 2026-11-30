@@ -342,6 +342,15 @@ cmd/regtest -login
 - 账号存在与否由服务端 `page.type` 判定，客户端不用自己猜
 - token 交换需**同源**（`Origin: https://auth.openai.com`）+ 带会话 cookie；code **一次性**
 - OpenAI 有出口 IP 风控：同 IP 连续注册后账号会被 `account_deactivated`
+- **refresh 授权端点与载荷** —— ✅ **P1 收尾实测（对照组：刚注册的新号）**：
+  `POST https://auth.openai.com/api/accounts/oauth/token`，
+  载荷 `{"client_id":"app_2SKx67EdpoN0G6j64rFvigXD","grant_type":"refresh_token",
+  "refresh_token":"<rt>","scope":"openid profile email offline_access"}`
+  （同源 `Origin: https://auth.openai.com`）→ **200**，返回新的 access_token，用它继续访问
+  `chatgpt.com/backend-api/me` 也是 200。
+  ⚠️ **本仓库 `internal/auth` 只实现了 `authorization_code`，尚未实现 refresh 授权** ⇒ **P2 必做**
+- **token 的真实寿命** —— access_token `expires_in=864000`（**10 天**）、id_token JWT `exp` **14 天**
+  ⇒ 日常使用确实需要 refresh 续命（但 refresh 救不回被停用的号，见 §12.2 最后一条）
 - **设密码的密码长度下限 = 12 位**（P1 实测：8 位密码被
   `POST /api/accounts/user/register` 以 400 `string_below_min_length` 拒绝）。
   ⚠️ 修正（P1 复查）：撞上这条的 8 位密码是**邮箱清单第 2 段**（那是**邮箱本身**的密码，
@@ -371,5 +380,11 @@ cmd/regtest -login
 - **账号被风控停用时，mode 仍会报 `passwordless_login`** —— `mode` 只能区分「注册 vs 登录」，
   区分不了「可用 vs 已停用」：停用要等到 `email-otp/validate` / `password/verify` 才暴露
   （403 `account_deactivated`）。同一出口 IP 连续注册会踩到（抓包 §7.7）⇒ 纯协议端需要出口 IP 池
+  ✅ **P1 收尾补强证据（不再只凭一次 403）**：被停用的号三处互相印证 ——
+  ①重新登录撞 403 `account_deactivated`；②旧 access_token 打 `/backend-api/me` 得
+  **401 `token_revoked`**；③拿它的 refresh_token 换 token 得
+  **400 `invalid_grant` / `refresh_token_invalidated`**（是**被吊销**，不是过期 ——
+  过期能换新、被吊销换不了；对照组：同一个请求形状在**活着的**新号上 200 并换出可用 token）。
+  ⇒ 「账号确实被停用，停用时服务端一并吊销了它的会话」；403 不必当成风控噪声，但也**不等于**「token 过期」
 - `oai-sc` cookie 的域与后续步骤是否必须携带
 - 手机号路径（用户明确排除）

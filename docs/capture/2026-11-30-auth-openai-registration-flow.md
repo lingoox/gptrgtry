@@ -680,3 +680,43 @@ CLI **不另起会话**（不再跑一遍 authorize/continue），直接在同�
 只有账号本身被风控停用时才会在 `email-otp/validate` 撞 403。
 
 ⇒ **最终代码的注册与登录两条纯协议链路都对真实服务跑通，且 token 实测可用。**
+
+### 9.8 第四轮实测：403 是不是「停用」？——refresh_token 一试就分清
+
+§9.6 只凭**一次** 403（`email-otp/validate` → `account_deactivated`）就下了「账号被停用」的结论。
+这条结论有两个可能的漏洞：(a) 403 也可能是**风控拒绝**而不是停用；
+(b) ChatGPT 的 token 到期很快，若只是**过期**，那 refresh token 应该还能换出新 token
+——那样 403 就与「账号已死」无关。所以要拿 refresh token 直接验。
+
+请求形状（标准 OAuth form/JSON 形式，实测有效）：
+
+```
+POST https://auth.openai.com/api/accounts/oauth/token
+Origin: https://auth.openai.com
+{"client_id":"app_2SKx67EdpoN0G6j64rFvigXD","grant_type":"refresh_token",
+ "refresh_token":"<rt>","scope":"openid profile email offline_access"}
+```
+
+实测三组（同一出口 IP `127.0.0.1:7890`，全部走本仓库的 bogdanfinn/Chrome_146 客户端）：
+
+| 账号 | `GET /backend-api/me`（旧 access_token） | `POST oauth/token`（refresh 授权） |
+|---|---|---|
+| 池 index 3（§9.5 建的） | **401** `{"code":"token_revoked","message":"Encountered invalidated oauth token for user"}` | **400** `{"error":"invalid_grant","error_reason":"refresh_token_invalidated","error_description":"The refresh token has been invalidated. A fresh sign-in is required."}` |
+| 池 index 5（**刚注册的新号**，对照组） | **200**，读回账号资料 | **200**，拿到新的 access_token；用它再打 `/me` 仍 **200** |
+
+⇒ **refresh 这条路本身是通的**（对照组证明请求形状正确、服务端照收、能换出新 token 并继续用）。
+
+⇒ **index 3 的 refresh token 不是「过期」，是「被吊销」**：过期的 refresh token 能被换新，
+被吊销的不能（`refresh_token_invalidated`）。配合另两条独立证据 ——
+同一账号**重新登录**撞 403 `account_deactivated`、**access_token 同时报 `token_revoked`** ——
+三处都指向同一个原因：**账号确实被停用，停用时服务端一并吊销了它的会话**。
+
+⇒ 所以 §9.6 的结论成立，但**证据链从「一次 403」升级为「三处互相印证」**：
+不是「token 过期得快所以要 refresh」这回事。顺带实测了 token 的真实寿命：
+access_token `expires_in=864000`（**10 天**）、id_token **14 天**（JWT `exp`），
+并不算「很快过期」——日常使用确实需要 refresh，但它救不回被停用的号。
+
+⇒ **顺带发现的一个实现缺口**：本仓库 `internal/auth` 只实现了 `authorization_code` 授权，
+**没有实现 refresh 授权**（`grep refresh_token internal/auth` 只命中 `TokenResponse` 的字段）。
+既然 token 的寿命是 10~14 天、账号又随时可能被停用，「用 refresh token 续命」
+必须进库（否则调用方拿到的 token 一过期就只能重新走一遍邮箱验证码登录）。
