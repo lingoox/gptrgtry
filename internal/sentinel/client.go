@@ -186,6 +186,10 @@ func (c *Client) Prepare(ctx context.Context, flow string, pageOpen time.Time) (
 		// so 解不出来时**不阻断流程**:抓包显示 password_verify 这类步骤
 		// 本来就不带 so 头,服务端是能接受的。
 	}
+	// so 段的错误被吞掉,但 ctx 取消不能被吞:取消要提前返回。
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return tokens, nil
 }
 

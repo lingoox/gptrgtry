@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -446,5 +447,71 @@ func TestClient_Prepare_ExplicitFingerprintOverridesWin(t *testing.T) {
 	}
 	if fp[7] != "zh-CN" {
 		t.Fatalf("fingerprint [7] = %v, want explicit zh-CN", fp[7])
+	}
+}
+
+// craftCollectorDX 把一段指令队列按 sentinel 的编码方式(XOR requirements + base64)
+// 变成 collector_dx。opcode 25 是空操作,用来把 collector 的执行时间拉长。
+func craftCollectorDX(t *testing.T, reqToken string, instructions int) string {
+	t.Helper()
+	queue := make([]any, 0, instructions)
+	for i := 0; i < instructions; i++ {
+		queue = append(queue, []any{25})
+	}
+	plain, err := json.Marshal(queue)
+	if err != nil {
+		t.Fatalf("marshal queue: %v", err)
+	}
+	key := []byte(reqToken)
+	out := make([]byte, len(plain))
+	for i, b := range plain {
+		out[i] = b ^ key[i%len(key)]
+	}
+	return base64.StdEncoding.EncodeToString(out)
+}
+
+// TestClient_Prepare_CancelledDuringSO ctx 在 so 段被取消时,Prepare 必须返回错误:
+// so 段的"解不出来就放过"逻辑不能把 ctx 取消也一起吞掉。
+func TestClient_Prepare_CancelledDuringSO(t *testing.T) {
+	browserfp.Init()
+	f := loadFixture(t)
+	// 200000 条空指令 ≈ 150ms 的 collector 执行时间,保证取消发生在 so 段中间。
+	collectorDX := craftCollectorDX(t, f.Requirements, 200000)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	served := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"persona":"chatgpt-noauth","token":"sentinel-token-value","turnstile":{"required":false},"proofofwork":{"required":false},"so":{"required":true,"collector_dx":"`+collectorDX+`","snapshot_dx":"!!not-base64!!"}}`)
+		close(served)
+	}))
+	defer srv.Close()
+
+	client := NewClient(bogdanfinn.NewStdClient(), Config{
+		DeviceID:  "device-1",
+		SOBudget:  30 * time.Second,
+		UserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
+	})
+	client.ReqURL = srv.URL + "/backend-api/sentinel/req"
+
+	// 服务端响应之后不久取消 ctx:此时 Prepare 正在跑 so 段。
+	go func() {
+		<-served
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	_, err := client.Prepare(ctx, "password_verify", time.Now())
+	if err == nil {
+		t.Fatal("Prepare() with cancelled context should fail")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Prepare() error = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed < 20*time.Millisecond {
+		t.Fatalf("Prepare() returned after %v, expected it to be cancelled during the so segment", elapsed)
 	}
 }
