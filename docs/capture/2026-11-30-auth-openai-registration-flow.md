@@ -12,7 +12,7 @@
 注册是 **passwordless（邮箱验证码即凭证）** 或 **password（邮箱+密码）** 两条路径，全程 **7~8 个 HTTP 交互**，无浏览器表单 Turnstile。
 
 ```
-passwordless:
+passwordless 注册:
 1. GET  /api/accounts/authorize            → 302 → /log-in-or-create-account?auth_page=A
 2. GET  /api/accounts/client_auth_session_dump
 3. POST sentinel.openai.com/backend-api/sentinel/req   {p,id,flow:"authorize_continue"}
@@ -23,10 +23,23 @@ passwordless:
 6. POST /api/accounts/create_account       → continue_url = platform.openai.com/auth/callback?code=ac.1.…
 7. POST /api/accounts/oauth/token           → access_token / refresh_token / id_token  ← code 一次性，必须立刻换
 
-password（在第 4 步后插入两步）:
+password 注册（在第 4 步后插入两步）:
 4'. POST /api/accounts/user/register        {password,username} → continue_url=/api/accounts/email-otp/send
 5'. GET  /api/accounts/email-otp/send       → 302（跳回 email-verification 页并发码）
    …之后与 passwordless 相同
+
+密码登录:
+1-3. 同上（authorize → sentinel → PoW）
+4. POST /api/accounts/authorize/continue    → 账号已存在 ⇒ page.type="login_password"
+5. POST sentinel/req flow=password_verify   → 解 challenge（响应无 so）
+6. POST /api/accounts/password/verify       {password} → continue_url 带 code=ac.1.…
+7. POST /api/accounts/oauth/token           → token
+
+无密码登录（邮箱验证码）:
+1-4. 同上（到 login_password 页）
+5. POST /api/accounts/passwordless/send-otp （空 body）→ /email-verification?auth_page=B
+6. POST /api/accounts/email-otp/validate     {code} → 推进 → code=ac.1.…
+7. POST /api/accounts/oauth/token             → token
 ```
 
 **每一步都要带三个头**（缺一不可）：
@@ -342,12 +355,106 @@ access_token 的 JWT claim：
 
 ---
 
-## 7. 未验证项（留给 P1/P2）
+## 7. 补抓：登录路径（2026-11-30 第三次追加）
+
+账号 `ColetonCelik2039@hotmail.com`（第 2 行，密码 `Tg7#xQm2vLp9!Rk4`）。
+
+### 7.1 密码登录
+
+**`POST /api/accounts/password/verify`**
+
+- body：`{"password":"Tg7#xQm2vLp9!Rk4"}`
+- 头：`openai-auth-page` + `openai-sentinel-token`（**无** `openai-sentinel-so-token`）
+- `openai-sentinel-token.flow` = **`password_verify`**
+- 响应 200：
+```json
+{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.AACHgN9xdulww1qlG1pRIGf3Twk0ZNz_Rutl8IoaVrbNu8iSDkStbUwekiFP8B6FQnnj3QUCundKH6Gca70UueiTF8lKOZzMbte7WeNwflxzHmUys-363d4iHYQ&scope=openid+profile+email+offline_access&state=…&iss=https%3A%2F%2Fauth.openai.com",
+ "method":"GET",
+ "page":{"type":"external_url","backstack_behavior":"default","payload":{"url":"<同上>"}},
+ "oai-client-auth-session":{…}}
+```
+→ **登录与注册的 `create_account` 返回形状完全一样**（`page.type=external_url`，url 里带 `code=ac.1.…`）。
+
+响应 Set-Cookie 新增 `oai-client-auth-info`（`{"last_login_method":{"by_user_id":{...,"method":"password"}}}` 的 base64+JWT），
+并清除 `auth-session-minimized` / `auth-session-minimized-client-checksum`。
+
+### 7.2 前置：账号存在与否由服务端判定
+
+同一个 `POST /api/accounts/authorize/continue`（body 不变）：
+- **账号已存在** → `page.type = "login_password"`，`continue_url = /log-in/password?auth_page=…`
+- **账号不存在（注册）** → `page.type = "email_otp_verification"`，`payload.email_verification_mode = "passwordless_signup"`
+
+> 纯协议端**不用**自己判断账号存不存在：**同一个请求发给服务端，返回的 `page.type` 就是分支依据**。
+
+### 7.3 无密码登录（邮箱验证码登录）
+
+密码页的「使用一次性验证码登录」按钮：`name=intent value=passwordless_login_send_otp`，属于**另一个 form**。
+
+**`POST /api/accounts/passwordless/send-otp`**
+- **空 body**（content-length 0）
+- 头：`openai-auth-page` + `openai-sentinel-token`（flow=`authorize_continue`）+ `openai-sentinel-so-token`
+- 响应 200：
+```json
+{"continue_url":"https://auth.openai.com/email-verification?auth_page=…",
+ "method":"GET",
+ "page":{"type":"email_otp_verification","backstack_behavior":"default",
+         "payload":{"email_verification_mode":"passwordless_login"}},
+ "oai-client-auth-session":{…}}
+```
+
+接着**复用注册时的同一个校验端点**：
+
+**`POST /api/accounts/email-otp/validate`**
+- body：`{"code":"321978"}`
+- `openai-sentinel-token.flow` = **`email_otp_validate`**
+- 头：带 `openai-sentinel-so-token`
+- 错误码：
+  - 验证码错 → `401 {"error":{"code":"wrong_email_otp_code","message":"Wrong code. Please check it and try again."}}`
+  - 账号被风控 → `403 {"error":{"code":"account_deactivated","message":"You do not have an account because it has been deleted or deactivated.","redirect_uri":"https://platform.openai.com/login"}}`
+
+### 7.4 重新发码
+
+**`POST /api/accounts/email-otp/resend`**
+- **空 body**
+- **不带任何 sentinel 头**（连 `openai-sentinel-token` 都没有）
+- 响应 200 `{"success":true}`
+
+### 7.5 flow 全表（sentinel req body 的 `flow` = 本步用途）
+
+| 步骤 | 端点 | flow | so 头 |
+|---|---|---|---|
+| 提交邮箱 | `POST /api/accounts/authorize/continue` | `authorize_continue` | ✅ |
+| 无密码登录发码 | `POST /api/accounts/passwordless/send-otp` | `authorize_continue` | ✅ |
+| 校验邮箱验证码 | `POST /api/accounts/email-otp/validate` | `email_otp_validate` | ✅ |
+| 设置密码（注册） | `POST /api/accounts/user/register` | `username_password_create` | ❌ |
+| 建号 | `POST /api/accounts/create_account` | `oauth_create_account` | ✅ |
+| 校验密码（登录） | `POST /api/accounts/password/verify` | `password_verify` | ❌ |
+| 重新发码 | `POST /api/accounts/email-otp/resend` | —（无 sentinel 交互） | ❌ |
+| 换 token | `POST /api/accounts/oauth/token` | —（无 sentinel 交互） | ❌ |
+
+**规律**：sentinel 响应里**有** `so` 字段 ⇔ 该步请求**要**带 `openai-sentinel-so-token`；
+`password_verify` / `username_password_create` 的 sentinel 响应**没有** `so` 字段，所以也不带 so 头。
+
+### 7.6 一个反直觉的坑
+
+`sentinel req` 的 body `flow` **不是** `authorize_continue` 固定值，而是**等于它要服务的那一步的 flow**：
+实测 `password_verify` 那一步之前的 sentinel req，body flow 就是 `password_verify`，且响应**无 `so` 键**。
+
+### 7.7 风控观察
+
+第 2 个测试账号在**密码登录成功（拿到 access_token）之后 2 分钟**，走无密码登录时被返回 `account_deactivated`。
+→ OpenAI 对同一出口 IP 的连续注册/登录有风控。纯协议端需要**出口 IP 池**，且注册节奏要控制。
+
+---
+
+## 8. 未验证项（留给 P1/P2）
 
 - [ ] **password 路径的 2FA 绑定**端点与载荷
-- [ ] **登录路径**（`/api/accounts/password/verify`、MFA）在 auth 域的现行端点 —— Python 参考是旧版，可能已变
+- [ ] **登录时的 MFA 端点**（`/api/accounts/mfa/verify` 一类）—— 本次抓的号没有绑 2FA，无法触达
 - [ ] `internal/turnstile.SolveDX` 对 **20260810913b 版 dx** 的求解正确性（我们 Go 版是按更早的 SDK 逆向的）
 - [ ] `internal/so` 对新版 collector_dx/snapshot_dx 的求解正确性
 - [ ] 纯协议端（不走浏览器）能否通过 Cloudflare / `__cf_bm` 挑战 —— 需真实 e2e 验证
 - [ ] `oai-sc` / `oai-did` cookie 在后续步骤中的确切作用与域
 - [ ] `refresh_token` / `id_token` 的实际返回字段名（本次只确认了 access_token）
+- [ ] `login_hint` 参数（预填邮箱）在纯协议端的实际效果
+- [ ] 风控阈值：同 IP 连续注册多少个会被 `account_deactivated`

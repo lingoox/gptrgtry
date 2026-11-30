@@ -84,7 +84,7 @@ cookie 规则：
 | 缺口 | 来源 | 说明 |
 |---|---|---|
 | `internal/pkce` | `utils/pkce.py` | verifier / S256 challenge |
-| auth 客户端 | `auth_worker.py` | authorize URL → `password/verify` → `mfa/verify` → `oauth/token` |
+| auth 客户端 | `auth_worker.py` | authorize URL → `password/verify` → `mfa/verify` → `oauth/token`（**`password/verify` 已由抓包确认**：`POST /api/accounts/password/verify`，body `{password}`，flow=`password_verify`） |
 | `internal/sentinel` | `sentinel.py` | **发请求 + 解析响应**。我们目前只有 builder（`BuildSentinelRequestBody`），没有 HTTP 调用与 `proofofwork{required,seed,difficulty}` 解析。**flow 必须参数化**：Python 用 `password_verify`/`verify_mfa`，我们 `prooftoken.DefaultFlow="chatgpt"` 是 chatgpt.com 会话流专用，**不可复用** |
 | `internal/totp` | `get_totp` | MFA 用。**已验证**（见 §6.2） |
 | JWT payload 解析 | `parse_jwt_payload` | 免验签取 claim |
@@ -235,11 +235,15 @@ cmd/regtest
 
 ```
 cmd/regtest -login
- └─ auth.Login(ctx, cfg{Email, Password, TOTPSecret, Proxy})
+ └─ auth.Login(ctx, cfg{Email, Password|TOTPSecret, Proxy})
      1-3. 同注册（authorize → sentinel → PoW）
-     4. POST /api/accounts/password/verify  body={"password"}
-        → 响应含 continue_url（取 code=）
-        → 或 page.type=="mfa_challenge" → POST /api/accounts/mfa/verify {id,type:"totp",code}
+     4. POST /api/accounts/authorize/continue
+        → page.type == "login_password"（账号存在）/ "email_otp_verification"（账号不存在）
+     4a. 密码：POST sentinel/req flow=password_verify → POST /api/accounts/password/verify {password}
+     4b. 验证码：POST /api/accounts/passwordless/send-otp（空 body）→ 注入 code
+                      → POST /api/accounts/email-otp/validate {code}
+        → 响应 page.type == "external_url"，payload.url 里带 code=ac.1.…
+        → 或 page.type == "mfa_challenge" → POST /api/accounts/mfa/verify {id,type:"totp",code}（未抓）
      5. POST /api/accounts/oauth/token → token
 ```
 
@@ -302,6 +306,9 @@ cmd/regtest -login
 | cloakbrowser / js-reverse MCP | 已装入 `.mcp.json` + `settings.local.json`，`uvx`/`npx` 预热验证可启动，工具已加载 |
 | **P0 抓包（js-reverse stealth 浏览器）** | ✅ 全流程 7 步跑通：`authorize` → `sentinel/req` → `authorize/continue` → `email-otp/validate` → `create_account` → 拿到 `code=ac.1.…`；`oauth/token` 端点返回 `400 invalid_grant`（证明载荷形状正确） |
 | **P0 验证码自动取回** | ✅ `otp@tm1.openai.com` → `616515`，经 mailclient 自动取回并提交成功 |
+| **P0 密码路径** | ✅ `POST /api/accounts/user/register` {password,username} → `GET /api/accounts/email-otp/send` → 建号成功 |
+| **P0 token 交换成功** | ✅ 同源 `fetch` → HTTP 200，拿到 access_token（JWT claim 已解） |
+| **P0 登录路径（第三次补抓）** | ✅ `password/verify`（200→code=ac.1.…）、`passwordless/send-otp`（空 body）、`email-otp/resend`（空 body，无 sentinel 头）；flow 全表确定；sentinel 响应有无 `so` ⇔ 请求带不带 so 头 |
 | CloakBrowser 免费 license | ❌ `free/confirm` 返回 `{"state":"review"}`（进人工审核）；**js-reverse 自带 stealth 浏览器已足够完成抓包**，不阻塞 |
 
 ---
@@ -311,19 +318,25 @@ cmd/regtest -login
 ### 12.1 P0 抓包已确定
 
 - 注册端点全路径 + 载荷（见抓包报告 §2）
+- **登录端点全路径 + 载荷**（见抓包报告 §7）：`password/verify` / `passwordless/send-otp` / `email-otp/resend`
 - 注册 sentinel flow = `authorize_continue`；SDK 版本 `20260810913b`
+- **flow 全表**（抓包报告 §7.5）：`authorize_continue` / `email_otp_validate` / `username_password_create` /
+  `oauth_create_account` / `password_verify`
+- **sentinel 响应有 `so` 字段 ⇔ 请求要带 `openai-sentinel-so-token`**（`password_verify` 无 so 字段也不带 so 头）
 - auth 域 `p` = **25 字段**，与 `Build25` 对齐（3 处小修）
 - 邮箱验证 = **验证码**（6 位数字），不是验证链接
 - 每步都要重跑 sentinel req + 解三个挑战；`auth_page` 逐页变化
 - 注册默认 passwordless（不设密码）
+- 账号存在与否由服务端 `page.type` 判定，客户端不用自己猜
+- token 交换需**同源**（`Origin: https://auth.openai.com`）+ 带会话 cookie；code **一次性**
+- OpenAI 有出口 IP 风控：同 IP 连续注册后账号会被 `account_deactivated`
 
 ### 12.2 仍待确定
 
-- token 交换的真实成功响应（本次抓包缺 PKCE verifier）
-- **password 路径**（点「使用密码继续」）的端点与载荷 —— 号池场景需要
-- **登录路径**（`/api/accounts/password/verify`、MFA）在 auth 域的现行端点 —— Python 参考是旧版，可能已变
-- 2FA 绑定的端点与载荷
+- **登录时的 MFA 端点**（`/api/accounts/mfa/verify` 一类）—— 抓的号没绑 2FA，触达不到
+- **2FA 绑定**端点与载荷（注册时可选绑）
 - `internal/turnstile` / `internal/so` 对 `20260810913b` 版 dx 的求解正确性（我们 Go 版按更早 SDK 逆向）
 - 纯协议端（不走浏览器）能否通过 Cloudflare —— 需真实 e2e 验证
 - `oai-sc` cookie 的域与后续步骤是否必须携带
+- `refresh_token` / `id_token` 的实际返回字段名
 - 手机号路径（用户明确排除）
