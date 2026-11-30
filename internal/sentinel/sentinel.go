@@ -88,7 +88,13 @@ func (t Tokens) SentinelTokenHeader() string {
 // 抓包实测格式:{"so":"…","c":"…","id":"…","flow":"…"}
 // 注意 internal/so.BuildToken 返回的是 base64(json),那是 chatgpt.com 域的格式,
 // auth 域不能那样用。
+//
+// 本次没有 so 产物时(SO 为空)返回空串,表示这个头整个不发:
+// 抓包里没有 so 字段的 sentinel 响应,对应的账号请求就不带 openai-sentinel-so-token。
 func (t Tokens) SOTokenHeader() string {
+	if t.SO == "" {
+		return ""
+	}
 	payload := map[string]string{
 		"so":   t.SO,
 		"c":    t.Sentinel,

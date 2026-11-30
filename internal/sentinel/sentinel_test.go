@@ -120,6 +120,29 @@ func TestTokens_SOTokenHeader(t *testing.T) {
 	}
 }
 
+// TestTokens_SOTokenHeader_EmptySO 没有 so 产物时整个 so 头都不发(返回空串);
+// 有 so 产物时仍然是裸 JSON 的 so/c/id/flow 四个字段。
+func TestTokens_SOTokenHeader_EmptySO(t *testing.T) {
+	tok := Tokens{Sentinel: "cccc", DeviceID: "device-1", Flow: "email_otp_validate"}
+	h := tok.SOTokenHeader()
+	if h != "" {
+		t.Fatalf("expected empty so header when no so token, got %q", h)
+	}
+
+	withSO := Tokens{SO: "sovalue", Sentinel: "cccc", DeviceID: "device-1", Flow: "email_otp_validate"}
+	h2 := withSO.SOTokenHeader()
+	if strings.HasPrefix(h2, "ey") {
+		t.Fatalf("so header must be raw JSON, got base64-looking %q", h2)
+	}
+	var m map[string]string
+	if err := json.Unmarshal([]byte(h2), &m); err != nil {
+		t.Fatalf("so header is not raw JSON: %v (%q)", err, h2)
+	}
+	if m["so"] != "sovalue" || m["c"] != "cccc" || m["id"] != "device-1" || m["flow"] != "email_otp_validate" {
+		t.Fatalf("so header fields wrong: %#v", m)
+	}
+}
+
 // TestTokens_FixtureFileReadable 确认抓包样本文件在位且字段齐全。
 func TestTokens_FixtureFileReadable(t *testing.T) {
 	f := loadFixture(t)
