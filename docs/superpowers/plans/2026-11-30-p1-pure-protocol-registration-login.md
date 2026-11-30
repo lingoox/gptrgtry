@@ -176,7 +176,7 @@ const Method = "S256"
 
 // Pair 是一组 code_verifier 与它对应的 code_challenge。
 type Pair struct {
-	// Verifier 是要保存在客户端、换 token 时回传的密��。
+	// Verifier 是要保存在客户端、换 token 时回传的密钥。
 	Verifier string
 	// Challenge 是 authorize 请求里的 code_challenge 参数。
 	Challenge string
