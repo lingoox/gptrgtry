@@ -458,3 +458,120 @@ access_token 的 JWT claim：
 - [ ] `refresh_token` / `id_token` 的实际返回字段名（本次只确认了 access_token）
 - [ ] `login_hint` 参数（预填邮箱）在纯协议端的实际效果
 - [ ] 风控阈值：同 IP 连续注册多少个会被 `account_deactivated`
+
+> §9 的实测把上面几条结掉了：turnstile 求解正确、纯协议能过 Cloudflare、
+> `refresh_token` / `id_token` 字段名确认。
+
+---
+
+## 9. 纯协议实测（Go 端）
+
+日期：2026-11-30
+执行者：`cmd/regtest`（纯 HTTP，**全程没有浏览器**）
+出口：代理 `http://127.0.0.1:7890`（直连仍是 403）
+被测账号：`outlook.txt` 第 3 行（1 基）= `-mail-index 2`（0 基），此前从未用于注册
+
+### 9.1 注册链路（password 路径）—— 全通
+
+| 步骤 | 结果 |
+|---|---|
+| `GET /api/accounts/authorize` | 302，拿到 `auth_page` ✅ **没有撞 Cloudflare** |
+| `GET /api/accounts/client_auth_session_dump` | 200 ✅ |
+| `POST sentinel/req`（flow=`authorize_continue`） | 200，PoW + turnstile dx 都解出来了 ✅ |
+| `POST /api/accounts/authorize/continue` | 200，`page.type=email_otp_verification` ✅ |
+| `POST /api/accounts/user/register` | **第一次 400**（见 §9.3 踩坑 1），换合规密码后 200 ✅ |
+| `GET /api/accounts/email-otp/send` | 302（发码）✅ |
+| 邮箱取码 | ✅ `mailbox.WaitOTP` 取到 6 位码（provider 先试 graph 再试 imap） |
+| `POST /api/accounts/email-otp/validate`（flow=`email_otp_validate`） | 200，`page.type=about_you` ✅ |
+| `POST /api/accounts/create_account`（flow=`oauth_create_account`） | 200，`continue_url` 里带 `code=ac.1.…` ✅ |
+| `POST /api/accounts/oauth/token` | 200，拿到 **access_token / refresh_token / id_token** ✅ |
+
+拿到的 token 是**真的能用**：用 access_token 请求 `GET chatgpt.com/backend-api/me`
+→ **200**，能读回账号资料（`user_id` / 名字 / 邮箱 / 注册时间）。
+
+⇒ **§8 里"纯协议端能否通过 Cloudflare"这一条：可以。**
+纯协议请求走代理就能拿到 302 / 200，`__cf_bm` 挑战没有拦住我们，
+UA（Chrome/148）与 TLS 指纹（`profiles.Chrome_146`）不一致也**没有**触发 403。
+⇒ `internal/turnstile.SolveDX` 对 `20260810913b` 版 dx 的求解是**对的**
+（sentinel token 头带着解出来的 turnstile 值被服务端接受了）。
+
+### 9.2 登录链路 —— **没有跑通**（新发现）
+
+同一个账号跑 `-login`：
+
+| 步骤 | 结果 |
+|---|---|
+| `GET /api/accounts/authorize` | 302 ✅ |
+| `POST sentinel/req` + `POST /api/accounts/authorize/continue` | 200，但 `page.type=email_otp_verification`（**不是** `login_password`）❌ |
+| —— | CLI 因此报 `register: account … does not exist`，走不到 `password/verify` |
+
+**但账号明明是存在的**：token 里 `is_signup=true`、`email_verified=true`、
+`pwd_auth_time` 有值，`chatgpt.com/backend-api/me` 也读得到它。
+换句话说：**账号建出来了，但 `auth.openai.com` 的"这个邮箱已存在"查询查不到它**，
+于是服务端把这次请求当成注册处理（重发验证码、分支回到 signup）。
+
+对照实验（用来判断是**我们的登录客户端**坏了还是**这个账号**有问题）：
+
+| 对照 | 账号 | `authorize/continue` 的 `page.type` | 后续 |
+|---|---|---|---|
+| 抓包时用**浏览器**建的第 2 个账号 | `outlook.txt` 第 2 行 | **`login_password`** ✅ | `password/verify` → **403 `account_deactivated`** |
+| 本次**纯协议**建的第 3 个账号 | `outlook.txt` 第 3 行 | `email_otp_verification` ❌ | 走不到 `password/verify` |
+
+⇒ **登录客户端的分支判定是对的**（对浏览器建的账号能正确拿到 `login_password`），
+问题出在**纯协议新建的账号在 auth 侧的账号索引里查不到**。
+第 2 个账号的 `account_deactivated` 与 §7.7 观察到的风控现象一致（同出口 IP 连续注册）。
+
+重试过 4 次（其中一次隔了 2.5 分钟），间隔合计 10 分钟以上，分支结果**完全一致**，
+所以不是"建号后还没同步"。
+
+### 9.3 踩坑记录
+
+1. **池里的密码现在不合规了 —— 全部 8 位，服务端要求 ≥12。**
+   第一次跑挂在 `POST /api/accounts/user/register`：
+
+   ```
+   HTTP 400
+   {"error":{"message":"Invalid 'password': string too short. Expected a string with
+     minimum length 12, but got a string with length 8 instead.",
+     "type":"invalid_request_error","param":"password","code":"string_below_min_length"}}
+   ```
+
+   查了一下：**池里 100 行的密码全是 8 位**（且**没有大写字母**，只有小写+数字+符号）。
+   → 整池的 password 路径当前都用不了，需要统一改密码（或改走 passwordless）。
+   这次只在命令行里把该账号的密码临时拼长到 16 位（后缀不落文档），
+   **没有改动 `outlook.txt`**，所以池里第 3 行的密码与实际注册用的密码**不一致**，
+   以后要用这个号得自己把池里那行的密码改过来。
+
+2. **第一次失败并没有消耗掉邮箱。** 失败发生在 `user/register`（设密码）这一步，
+   后面 `email-otp/send` / 验证码 / `create_account` 都没执行，账号也没建。
+   所以补长密码后重跑同一个 `-mail-index 2` 是安全的 —— 没有"重发验证码把旧码作废"的问题。
+   （`authorize/continue` 确实已经发过一封验证码邮件，但重跑时 `mailbox.WaitOTP`
+   按"本次运行开始之后"过滤，并且**从新到旧**挑邮件，所以不会挑到上一封。）
+
+3. **临时脚本绕开了命令行里的邮箱。** 为了不把真实邮箱写进命令行/记录，
+   跑的是 worktree 外面（仓库外）的一个临时 shell 脚本，邮箱和拼长的密码都在脚本里
+   从 `outlook.txt` 现取。仓库里没有留下任何凭据。
+
+4. **`internal/so` 很可能没有解出 so token，但整条注册链路照样跑通。**
+   对照实验：带 so（默认）与 `-skip-so` 各跑一次登录，**只差约 1 秒**，
+   且两种情况服务端返回的分支完全一样 —— 这强烈提示 so 求解是"快速失败"
+   （对应 §8 的未验证项，也是计划里 Task 12 的内容），而不是跑满 5 秒预算。
+   ⇒ **so token 不是注册路径的阻塞项**；少了 `openai-sentinel-so-token` 头，
+   服务端照单全收。
+
+5. **登录失败时的报错措辞会误导。**
+   `register.Login` 把 `page.type=email_otp_verification` 一律解释成"账号不存在"，
+   但它也可能是"账号被风控隐藏"。本次大概率是后者（账号活着，但 auth 侧查不到）。
+
+6. **UA / TLS 指纹不一致这次没有暴露。** 请求头写的是 Chrome/148，
+   TLS 指纹用的是 `profiles.Chrome_146`（抓包的浏览器是 Chrome/146），
+   按 §0 的怀疑点应该会 403 —— 实测**没有**。这条怀疑点可以降级，
+   但它仍然是"账号被风控隐藏"的可疑项之一。
+
+### 9.4 结论
+
+- 纯协议注册 **可用**：authorize → sentinel → continue → 设密码 → 发码 → 取码 →
+  validate → create_account → oauth/token 全通，拿到可用的 access/refresh/id_token。
+- 纯协议**登录暂时不可用**：新注册的账号在 `auth.openai.com` 侧查不到存在性，
+  分支永远回到 signup。登录客户端本身没问题（对浏览器建的账号能正确分支）。
+- 需要 IP 池 / 降低注册频率：同出口 IP 上第 2 个账号已经被 `account_deactivated`。

@@ -309,6 +309,8 @@ cmd/regtest -login
 | **P0 密码路径** | ✅ `POST /api/accounts/user/register` {password,username} → `GET /api/accounts/email-otp/send` → 建号成功 |
 | **P0 token 交换成功** | ✅ 同源 `fetch` → HTTP 200，拿到 access_token（JWT claim 已解） |
 | **P0 登录路径（第三次补抓）** | ✅ `password/verify`（200→code=ac.1.…）、`passwordless/send-otp`（空 body）、`email-otp/resend`（空 body，无 sentinel 头）；flow 全表确定；sentinel 响应有无 `so` ⇔ 请求带不带 so 头 |
+| **P1 纯协议端到端（真实服务）** | ✅ Go 端 `cmd/regtest -register` 跑通全链路：`authorize`(302) → `sentinel/req` → `authorize/continue`(200, `page.type=email_otp_verification`) → `user/register`(200) → `email-otp/send`(302) → 自动取码 → `email-otp/validate`(200, `page.type=about_you`) → `create_account`(200, `code=ac.1.…`) → `oauth/token`(200)，拿到 access/refresh/id_token；token 实测可用（`chatgpt.com/backend-api/me` → 200）。**纯协议没有撞 Cloudflare** |
+| **P1 纯协议端到端（登录）** | ❌ 新注册账号在 `auth.openai.com` 侧查不到存在性：`authorize/continue` 仍返回 `email_otp_verification`（而不是 `login_password`），走不到 `password/verify`。同一客户端对**浏览器**建的账号能正确分支（`login_password`），故客户端无恙；详见抓包报告 §9.2 |
 | CloakBrowser 免费 license | ❌ `free/confirm` 返回 `{"state":"review"}`（进人工审核）；**js-reverse 自带 stealth 浏览器已足够完成抓包**，不阻塞 |
 
 ---
@@ -330,13 +332,27 @@ cmd/regtest -login
 - 账号存在与否由服务端 `page.type` 判定，客户端不用自己猜
 - token 交换需**同源**（`Origin: https://auth.openai.com`）+ 带会话 cookie；code **一次性**
 - OpenAI 有出口 IP 风控：同 IP 连续注册后账号会被 `account_deactivated`
+- **设密码的密码长度下限 = 12 位**（P1 实测：8 位密码被
+  `POST /api/accounts/user/register` 以 400 `string_below_min_length` 拒绝；
+  `outlook.txt` 池里 100 行密码**全是 8 位**，password 路径整池当前都不可用）
 
 ### 12.2 仍待确定
 
 - **登录时的 MFA 端点**（`/api/accounts/mfa/verify` 一类）—— 抓的号没绑 2FA，触达不到
 - **2FA 绑定**端点与载荷（注册时可选绑）
-- `internal/turnstile` / `internal/so` 对 `20260810913b` 版 dx 的求解正确性（我们 Go 版按更早 SDK 逆向）
-- 纯协议端（不走浏览器）能否通过 Cloudflare —— 需真实 e2e 验证
+- `internal/turnstile` 对 `20260810913b` 版 dx 的求解正确性 —— ✅ **已验证可用**（P1 实测：纯协议注册全链路用它解出的 sentinel token 头跑通）
+- `internal/so` 对新版 collector_dx/snapshot_dx 的求解正确性 —— ❌ **仍未解出**（Task 12），
+  但 **P1 实测表明它不阻塞注册链路**：少了 `openai-sentinel-so-token` 头服务端照收不误
+- ~~纯协议端（不走浏览器）能否通过 Cloudflare~~ —— ✅ **已解决**（P1 实测：走代理即可，
+  `authorize` 302、sentinel 200、账号端点全 200；UA Chrome/148 与 TLS Chrome_146 不一致也**没有**触发 403）
+- ~~`refresh_token` / `id_token` 的实际返回字段名~~ —— ✅ **已解决**（P1 实测：三个字段都拿到了）
+- **`openai-sentinel-so-token` 到底要不要** —— P1 实测**不带也能注册成功**，
+  但要确认"不带 so 的账号会不会更容易被风控"（与下面那条强相关）
+- **纯协议新建的账号在 `auth.openai.com` 查不到存在性**（P1 实测新发现）：
+  账号是真的建出来了（token 里 `is_signup=true`/`email_verified=true`，`chatgpt.com/backend-api/me` 读得到），
+  但 `authorize/continue` 仍返回 `email_otp_verification` 而不是 `login_password`，
+  于是登录分支永远进不去。同一出口 IP 上抓包时建的账号则已被 `account_deactivated`。
+  ⇒ 待查：这是风控把纯协议账号隐藏了，还是账号索引只认浏览器路径建的记录
+  （可疑项：缺 `openai-sentinel-so-token`、UA/TLS 指纹不一致、出口 IP 复用）
 - `oai-sc` cookie 的域与后续步骤是否必须携带
-- `refresh_token` / `id_token` 的实际返回字段名
 - 手机号路径（用户明确排除）
