@@ -10,11 +10,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"gptrgtry/internal/browserfp"
 	"gptrgtry/internal/httpclient/bogdanfinn"
+	"gptrgtry/internal/so"
 )
 
 type captureFixture struct {
@@ -169,12 +171,17 @@ func TestTokens_FixtureFileReadable(t *testing.T) {
 func TestClient_PrepareAgainstFakeServer(t *testing.T) {
 	browserfp.Init()
 
+	// 服务端 handler 在另一个 goroutine 上跑,写入的三个变量必须加锁,
+	// 否则与测试 goroutine 的读取构成数据竞争(内存模型意义上的)。
+	var mu sync.Mutex
 	var gotPath, gotContentType, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
 		gotPath = r.URL.Path
 		gotContentType = r.Header.Get("Content-Type")
-		raw, _ := io.ReadAll(r.Body)
 		gotBody = string(raw)
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{
   "persona": "chatgpt-noauth",
@@ -202,17 +209,22 @@ func TestClient_PrepareAgainstFakeServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prepare() error = %v", err)
 	}
-	if gotPath != "/backend-api/sentinel/req" {
-		t.Fatalf("path = %q", gotPath)
+
+	mu.Lock()
+	path, contentType, body := gotPath, gotContentType, gotBody
+	mu.Unlock()
+
+	if path != "/backend-api/sentinel/req" {
+		t.Fatalf("path = %q", path)
 	}
-	if gotContentType != "text/plain;charset=UTF-8" {
-		t.Fatalf("content-type = %q, want text/plain;charset=UTF-8", gotContentType)
+	if contentType != "text/plain;charset=UTF-8" {
+		t.Fatalf("content-type = %q, want text/plain;charset=UTF-8", contentType)
 	}
-	if !strings.Contains(gotBody, `"flow":"authorize_continue"`) {
-		t.Fatalf("body missing flow: %q", gotBody)
+	if !strings.Contains(body, `"flow":"authorize_continue"`) {
+		t.Fatalf("body missing flow: %q", body)
 	}
-	if !strings.Contains(gotBody, `"p":"gAAAAAC`) {
-		t.Fatalf("body missing requirements token: %q", gotBody)
+	if !strings.Contains(body, `"p":"gAAAAAC`) {
+		t.Fatalf("body missing requirements token: %q", body)
 	}
 	if tokens.Sentinel != "sentinel-token-value" {
 		t.Fatalf("sentinel token = %q", tokens.Sentinel)
@@ -447,6 +459,37 @@ func TestClient_Prepare_ExplicitFingerprintOverridesWin(t *testing.T) {
 	}
 	if fp[7] != "zh-CN" {
 		t.Fatalf("fingerprint [7] = %v, want explicit zh-CN", fp[7])
+	}
+}
+
+// TestSolveSO_CollectorFinishesInsideBudget 用真实抓包字节码跑 collector,测量它
+// 到底要多久:必须远快于 SOBudget(默认 5s),否则每次 Prepare 都会白等满预算。
+//
+// snapshot 侧目前还解不出结果(Task 12 的活:snapshot 队列没有结果寄存器约定、
+// window mock 没有 Date、setInterval mock 不会触发回调),所以这里只测 collector
+// 的完成时间,不对 snapshot 的结果做断言。
+func TestSolveSO_CollectorFinishesInsideBudget(t *testing.T) {
+	browserfp.Init()
+	f := loadFixture(t)
+	if f.CollectorDX == "" {
+		t.Skip("fixture has no collector_dx")
+	}
+
+	client := NewClient(bogdanfinn.NewStdClient(), Config{DeviceID: "device-1"})
+	session := so.NewSession(f.Requirements, f.CollectorDX)
+
+	start := time.Now()
+	done := session.Start()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("so collector did not finish within 30s")
+	}
+	elapsed := time.Since(start)
+	t.Logf("so collector finished in %v (budget %v)", elapsed, client.Cfg.SOBudget)
+
+	if elapsed >= client.Cfg.SOBudget {
+		t.Fatalf("so collector took %v, must stay well inside the %v budget", elapsed, client.Cfg.SOBudget)
 	}
 }
 
