@@ -13,6 +13,7 @@ import (
 	"gptrgtry/internal/prooftoken"
 	"gptrgtry/internal/so"
 	"gptrgtry/internal/turnstile"
+	"gptrgtry/internal/util"
 )
 
 // auth.openai.com 的 flow 取值表:每个 flow 对应一个账号端点的用途
@@ -112,7 +113,7 @@ func NewClient(httpClient httpclient.AuroraHttpClient, cfg Config) *Client {
 		Cfg:       cfg,
 		ReqURL:    ReqURL,
 		FrameURL:  FrameURL,
-		SessionID: newUUID(),
+		SessionID: util.NewUUID(),
 	}
 }
 

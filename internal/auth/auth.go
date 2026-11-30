@@ -7,7 +7,6 @@ package auth
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -109,7 +108,7 @@ func NewClient(cfg Config) (*Client, error) {
 	ensureBrowserProfile()
 
 	if cfg.DeviceID == "" {
-		cfg.DeviceID = newUUID()
+		cfg.DeviceID = util.NewUUID()
 	}
 	// UA 只有一个来源:HTTP 请求的 user-agent 头与指纹的 [4] 必须是同一个字符串,
 	// 否则同一次请求的两处自相矛盾。所以这里不用 browserfp 的随机 UA 池。
@@ -145,7 +144,7 @@ func NewClient(cfg Config) (*Client, error) {
 		BaseURL:         Base,
 		PlatformURL:     PlatformBase,
 		PKCE:            pair,
-		DocNavigationID: newUUID(),
+		DocNavigationID: util.NewUUID(),
 		PageOpen:        time.Now(),
 	}
 	// 指纹维度(屏幕尺寸/并发数)**不在这里定格**:留 0 表示未设置,
@@ -193,8 +192,8 @@ func (c *Client) AuthorizeURL() string {
 	q.Set("scope", Scope)
 	q.Set("response_type", "code")
 	q.Set("response_mode", "query")
-	q.Set("state", newUUID())
-	q.Set("nonce", newUUID())
+	q.Set("state", util.NewUUID())
+	q.Set("nonce", util.NewUUID())
 	q.Set("code_challenge", c.PKCE.Challenge)
 	q.Set("code_challenge_method", c.PKCE.Method)
 	q.Set("auth0Client", Auth0Client)
@@ -253,7 +252,7 @@ func (c *Client) stepHeaders(flow string) (httpclient.AuroraHeaders, error) {
 		"origin":                          "https://auth.openai.com",
 		"referer":                         "https://auth.openai.com/",
 		"user-agent":                      c.Cfg.UserAgent,
-		"x-access-flow-invocation-id":     newUUID(),
+		"x-access-flow-invocation-id":     util.NewUUID(),
 		"x-openai-document-navigation-id": c.DocNavigationID,
 		"openai-sentinel-token":           tokens.SentinelTokenHeader(),
 	}
@@ -341,15 +340,4 @@ func ensureBrowserProfile() {
 	if browserfp.Get() == nil {
 		browserfp.Init()
 	}
-}
-
-// newUUID 生成 v4 UUID。
-func newUUID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return ""
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
