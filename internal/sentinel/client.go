@@ -42,16 +42,20 @@ type Config struct {
 	DeviceID string
 	// UserAgent 是浏览器 UA,进 25 字段指纹的 [4]。
 	UserAgent string
-	// Language 是 navigator.language,进 [7]。
+	// Language 是 navigator.language,进 [7]。留空表示未设置,
+	// Prepare 时从活的全局 browser 画像取。
 	Language string
-	// Languages 是 navigator.languages 逗号连接,进 [8]。
+	// Languages 是 navigator.languages 逗号连接,进 [8]。留空表示未设置,
+	// Prepare 时按 Language 推导(见 proofConfig)。
 	Languages string
 	// Timezone 是 IANA 时区名,进 [1]。
 	Timezone string
-	// ScreenWidth / ScreenHeight 决定 [0]。留 0 时取 browserfp 的画像值。
+	// ScreenWidth / ScreenHeight 决定 [0]。留 0 表示未设置,
+	// Prepare 时从活的全局 browser 画像取。
 	ScreenWidth  int
 	ScreenHeight int
-	// HardwareConcurrency 进 [16]。留 0 时取 browserfp 的画像值。
+	// HardwareConcurrency 进 [16]。留 0 表示未设置,
+	// Prepare 时从活的全局 browser 画像取。
 	HardwareConcurrency int
 	// SentinelSV 是 SDK 版本,进 [5]。留空时用 SDKVersion。
 	SentinelSV string
@@ -87,11 +91,14 @@ type Client struct {
 // 与 turnstile/so 的 window mock(来自新画像)就会描述两个不同的浏览器,
 // 同一请求里的两处自相矛盾。画像在整个进程内保持稳定。
 //
+// 指纹维度(屏幕尺寸/并发数/语言)**不在这里定格**:它们在 Prepare 时从活的
+// 全局画像取(见 proofConfig),这样即使 client 构造之后有人重新 Init 了
+// browserfp,指纹也跟着新画像走,始终与 turnstile/so 的 window mock 一致。
+//
 // SessionID 在构造时生成一次并固定下来:它对应 SDK 的 this.sid,必须在一个
 // 页面加载的生命周期内保持稳定,不能每次请求重新生成。
 func NewClient(httpClient httpclient.AuroraHttpClient, cfg Config) *Client {
 	ensureBrowserProfile()
-	fp := browserfp.Get()
 	if cfg.SentinelSV == "" {
 		cfg.SentinelSV = SDKVersion
 	}
@@ -100,23 +107,6 @@ func NewClient(httpClient httpclient.AuroraHttpClient, cfg Config) *Client {
 	}
 	// auth 域的页面没有 data-build 属性,25 字段的 [6] 必须是 null。
 	cfg.NullBuildID = true
-	// 指纹里没给的维度统一取 browserfp 画像,避免和 turnstile/so 的
-	// window mock 描述的浏览器对不上。
-	if cfg.ScreenWidth == 0 {
-		cfg.ScreenWidth = fp.ScreenWidth
-	}
-	if cfg.ScreenHeight == 0 {
-		cfg.ScreenHeight = fp.ScreenHeight
-	}
-	if cfg.HardwareConcurrency == 0 {
-		cfg.HardwareConcurrency = fp.HardwareConcurrency
-	}
-	if cfg.Language == "" {
-		cfg.Language = fp.Language
-	}
-	if cfg.Languages == "" {
-		cfg.Languages = browserfp.LanguageJoin(fp.Language)
-	}
 	return &Client{
 		HTTP:      httpClient,
 		Cfg:       cfg,
@@ -203,21 +193,52 @@ func (c *Client) Prepare(ctx context.Context, flow string, pageOpen time.Time) (
 //
 // auth 域专用:SessionID 固定进 [14],SearchKeys 进 [15],NullBuildID 让 [6]
 // 置 null,PageOpenedSeconds 是页面加载至今的真实秒数(进 [13])。
+//
+// 指纹维度(屏幕尺寸/并发数/语言)在**这里**才从活的全局 browser 画像取,
+// 而不是构造 client 时定格:turnstile/so 的 window mock 读的是活的画像,
+// 指纹必须跟它指向同一个浏览器。调用方显式给的值优先,没给的(0 / 空串)才回落到画像。
 func (c *Client) proofConfig(pageOpen time.Time) *prooftoken.Config {
+	fp := browserfp.Get()
+	if fp == nil {
+		ensureBrowserProfile()
+		fp = browserfp.Get()
+	}
 	opened := time.Since(pageOpen).Seconds()
 	if opened < 0 {
 		opened = 0
 	}
+
+	screenWidth := c.Cfg.ScreenWidth
+	if screenWidth == 0 {
+		screenWidth = fp.ScreenWidth
+	}
+	screenHeight := c.Cfg.ScreenHeight
+	if screenHeight == 0 {
+		screenHeight = fp.ScreenHeight
+	}
+	hardwareConcurrency := c.Cfg.HardwareConcurrency
+	if hardwareConcurrency == 0 {
+		hardwareConcurrency = fp.HardwareConcurrency
+	}
+	language := c.Cfg.Language
+	if language == "" {
+		language = fp.Language
+	}
+	languages := c.Cfg.Languages
+	if languages == "" {
+		languages = browserfp.LanguageJoin(language)
+	}
+
 	return &prooftoken.Config{
 		DeviceID:            c.Cfg.DeviceID,
 		SessionID:           c.SessionID,
 		UserAgent:           c.Cfg.UserAgent,
-		Language:            c.Cfg.Language,
-		Languages:           c.Cfg.Languages,
+		Language:            language,
+		Languages:           languages,
 		Timezone:            c.Cfg.Timezone,
-		ScreenWidth:         c.Cfg.ScreenWidth,
-		ScreenHeight:        c.Cfg.ScreenHeight,
-		HardwareConcurrency: c.Cfg.HardwareConcurrency,
+		ScreenWidth:         screenWidth,
+		ScreenHeight:        screenHeight,
+		HardwareConcurrency: hardwareConcurrency,
 		SentinelSV:          c.Cfg.SentinelSV,
 		NullBuildID:         c.Cfg.NullBuildID,
 		SearchKeys:          authPageSearchKeys,
