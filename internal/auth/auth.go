@@ -101,12 +101,11 @@ type Client struct {
 }
 
 // NewClient 构造 auth 客户端。
+//
+// 全局 browser 画像的初始化由 sentinel.NewClient 保证(它内部会在画像缺失时
+// 补一次 Init),这里不用重复调 —— browserfp.Init() 会**重新随机生成**画像,
+// 多调一次会让指纹与 turnstile/so 的 window mock 描述两个不同的浏览器。
 func NewClient(cfg Config) (*Client, error) {
-	// 只在全局画像还没初始化时补一次 Init:browserfp.Init() 会**重新随机生成**
-	// 画像,已经初始化过还再调一次,会让指纹与 turnstile/so 的 window mock
-	// 描述两个不同的浏览器(见 internal/sentinel 的同款说明)。
-	ensureBrowserProfile()
-
 	if cfg.DeviceID == "" {
 		cfg.DeviceID = util.NewUUID()
 	}
@@ -329,15 +328,4 @@ func parseTokenResponse(raw []byte) (*TokenResponse, error) {
 		return nil, fmt.Errorf("auth: token response has no access_token: %s", string(raw))
 	}
 	return &t, nil
-}
-
-// ensureBrowserProfile 保证 browserfp.Get() 非 nil。
-//
-// 只在全局画像还没初始化时补一次 Init —— browserfp.Init() 会**重新随机生成**
-// 画像,已经初始化过就再调一次会让指纹与 turnstile/so 的 window mock 描述
-// 两个不同的浏览器。
-func ensureBrowserProfile() {
-	if browserfp.Get() == nil {
-		browserfp.Init()
-	}
 }
