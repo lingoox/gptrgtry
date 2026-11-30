@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -119,6 +120,9 @@ func (m *Microsoft) WaitOTP(ctx context.Context, p Params) (string, error) {
 
 	fetcher, initSession := m.resolve()
 	deadline := time.Now().Add(p.Timeout)
+	// lastErr 记住最近一次抓取出现的协议错误,超时后一并报给调用方,
+	// 免得"某个协议一直在失败"这件事被一个笼统的"没找到验证码"盖掉。
+	var lastErr error
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -127,9 +131,12 @@ func (m *Microsoft) WaitOTP(ctx context.Context, p Params) (string, error) {
 		if err == nil && code != "" {
 			return code, nil
 		}
+		if err != nil {
+			lastErr = err
+		}
 		if time.Now().After(deadline) {
-			if err != nil {
-				return "", fmt.Errorf("mailbox: wait otp: %w", err)
+			if lastErr != nil {
+				return "", fmt.Errorf("mailbox: no otp found within %v (last protocol errors: %w)", p.Timeout, lastErr)
 			}
 			return "", fmt.Errorf("mailbox: no otp found within %v", p.Timeout)
 		}
@@ -148,7 +155,7 @@ func (m *Microsoft) WaitOTP(ctx context.Context, p Params) (string, error) {
 func (m *Microsoft) fetchOnce(fetcher protocolFetcher, initSession func() error, p Params, from string) (string, error) {
 	if initSession != nil {
 		if err := initSession(); err != nil {
-			return "", err
+			return "", fmt.Errorf("session: %w", err)
 		}
 	}
 	payload := mailclient.Payload{
@@ -181,39 +188,50 @@ func (m *Microsoft) fetchOnce(fetcher protocolFetcher, initSession func() error,
 			return code, nil
 		}
 	}
-	// 只有两种协议都失败才算错误;协议成功但没验证码时留给上层继续轮询。
-	if len(errs) == len(protocols) {
+	// 协议错误必须往上带:哪怕另一个协议成功但没找到验证码,
+	// 也要让调用方看到"某个协议一直在失败"(比如 refresh token 失效)。
+	if len(errs) > 0 {
 		return "", errors.Join(errs...)
 	}
 	return "", nil
 }
 
-// pickOTP 在满足发件人与时间条件的邮件里挑最新的一封,提取其中的验证码。
-// 上游的邮件列表没有保证顺序(通常新邮件在前),所以不能直接取第一封。
+// pickOTP 在满足发件人与时间条件的邮件里按时间从新到旧扫描,
+// 返回最新一封"确实含有验证码"的邮件里的验证码。
+//
+// 发件人关键字是子串匹配,欢迎信/营销信也会命中"openai";
+// 如果只看最新一封,一封没有验证码的新邮件会把真正带验证码的旧邮件挡住。
+// 所以候选按时间从新到旧逐封尝试,谁先吐出验证码就用谁 ——
+// 在"都带验证码"的邮件之间,依然是最新的一封赢。
 func pickOTP(emails []mailclient.Email, p Params, from string) string {
 	want := strings.ToLower(from)
 
-	var best *mailclient.Email
-	for i := range emails {
-		mail := &emails[i]
+	candidates := make([]mailclient.Email, 0, len(emails))
+	for _, mail := range emails {
 		if !strings.Contains(strings.ToLower(mail.From+" "+mail.Subject), want) {
 			continue
 		}
 		if !p.Since.IsZero() && !mailAfter(mail.Date, p.Since) {
 			continue
 		}
-		if best == nil || newerThan(mail.Date, best.Date) {
-			best = mail
+		candidates = append(candidates, mail)
+	}
+
+	// 按时间从新到旧排序;日期解析不出来的排在最后,彼此保持原列表顺序。
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return newerThan(candidates[i].Date, candidates[j].Date)
+	})
+
+	for _, mail := range candidates {
+		body := mail.BodyText
+		if body == "" {
+			body = mail.BodyHTML
+		}
+		if code := ExtractOTP(body); code != "" {
+			return code
 		}
 	}
-	if best == nil {
-		return ""
-	}
-	body := best.BodyText
-	if body == "" {
-		body = best.BodyHTML
-	}
-	return ExtractOTP(body)
+	return ""
 }
 
 // newerThan 判断邮件 a 是否比邮件 b 新。

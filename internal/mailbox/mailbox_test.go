@@ -3,6 +3,7 @@ package mailbox
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -280,6 +281,71 @@ func TestWaitOTP_SinceFilter(t *testing.T) {
 	}
 }
 
+// TestWaitOTP_OlderCodeUsedWhenNewerHasNone 新邮件没有验证码时应继续往旧邮件里找。
+func TestWaitOTP_OlderCodeUsedWhenNewerHasNone(t *testing.T) {
+	fake := &fakeFetcher{
+		graphRes: mailclient.GraphResponse{
+			Success: true,
+			Emails: []mailclient.Email{
+				mail("2026-11-30T05:00:00Z", "your code is 222222"), // 旧邮件带验证码
+				mail("2026-11-30T06:00:00Z", "welcome to chatgpt"),  // 新邮件没有验证码
+			},
+		},
+	}
+	m := newTestMicrosoft(fake)
+
+	got, err := m.WaitOTP(context.Background(), testParams())
+	if err != nil {
+		t.Fatalf("WaitOTP() error = %v", err)
+	}
+	if got != "222222" {
+		t.Fatalf("WaitOTP() = %q, want %q", got, "222222")
+	}
+}
+
+// TestWaitOTP_SkipsIMAPWhenGraphFindsCode Graph 已经拿到验证码时不应再调 IMAP。
+func TestWaitOTP_SkipsIMAPWhenGraphFindsCode(t *testing.T) {
+	fake := &fakeFetcher{
+		graphRes: mailclient.GraphResponse{
+			Success: true,
+			Emails:  []mailclient.Email{mail("2026-11-30T05:00:00Z", "your code is 777777")},
+		},
+	}
+	m := newTestMicrosoft(fake)
+
+	got, err := m.WaitOTP(context.Background(), testParams())
+	if err != nil {
+		t.Fatalf("WaitOTP() error = %v", err)
+	}
+	if got != "777777" {
+		t.Fatalf("WaitOTP() = %q, want %q", got, "777777")
+	}
+	if fake.imapCalls != 0 {
+		t.Fatalf("FetchIMAP called %d times, want 0", fake.imapCalls)
+	}
+}
+
+// TestWaitOTP_TimeoutMentionsProtocolError 超时错误里必须带上协议失败原因。
+func TestWaitOTP_TimeoutMentionsProtocolError(t *testing.T) {
+	fake := &fakeFetcher{
+		graphRes: mailclient.GraphResponse{Success: true},
+		imapErr:  errors.New("refresh token rejected"),
+	}
+	m := newTestMicrosoft(fake)
+
+	_, err := m.WaitOTP(context.Background(), testParams())
+	if err == nil {
+		t.Fatal("WaitOTP() error = nil, want timeout error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "imap") {
+		t.Fatalf("WaitOTP() error = %q, want it to mention the failing protocol", msg)
+	}
+	if !strings.Contains(msg, "refresh token rejected") {
+		t.Fatalf("WaitOTP() error = %q, want it to include the protocol error detail", msg)
+	}
+}
+
 // TestWaitOTP_NoCodeFound 两种协议都没有验证码时应超时返回错误。
 func TestWaitOTP_NoCodeFound(t *testing.T) {
 	fake := &fakeFetcher{
@@ -290,6 +356,8 @@ func TestWaitOTP_NoCodeFound(t *testing.T) {
 
 	if _, err := m.WaitOTP(context.Background(), testParams()); err == nil {
 		t.Fatal("WaitOTP() error = nil, want timeout error")
+	} else if !strings.Contains(err.Error(), "no otp found") {
+		t.Fatalf("WaitOTP() error = %q, want it to report no otp found", err.Error())
 	}
 }
 
