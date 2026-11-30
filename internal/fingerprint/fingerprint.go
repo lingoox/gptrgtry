@@ -30,6 +30,15 @@ type Options struct {
 	RandomWindowKey     string
 	JSHeapSizeLimit     int64
 	Rand                *rand.Rand
+	// SessionID 对应 25 字段的 [14]。auth.openai.com 域下它是 SDK 的会话 id
+	// (this.sid),与 device_id 不是一回事;chatgpt.com 域下留空(由调用方覆盖)。
+	SessionID string
+	// SearchKeys 对应 25 字段的 [15]:当前页 URL 的 query key 列表,
+	// auth 域为 "auth_page",chatgpt.com 域留空。
+	SearchKeys string
+	// NullBuildID 为 true 时 25 字段的 [6] 置 null —— auth 域的页面没有
+	// data-build 属性,实测就是 null。
+	NullBuildID bool
 }
 
 // DefaultOptions 返回测试用默认配置。
@@ -56,7 +65,7 @@ func DefaultOptions() Options {
 //	[3]  nonce (caller 覆盖)
 //	[4]  navigator.userAgent                 string
 //	[5]  script URL (hPt 随机选)             string
-//	[6]  buildID (data-build 属性)           string
+//	[6]  buildID (data-build 属性)           string (auth 域为 null)
 //	[7]  navigator.language                  string
 //	[8]  navigator.languages (逗号分隔)       string
 //	[9]  Math.random() / elapsedMs (caller 覆盖)
@@ -64,8 +73,8 @@ func DefaultOptions() Options {
 //	[11] document key (hPt 随机选)           string
 //	[12] window key (hPt 随机选)             string
 //	[13] performance.now()                   number
-//	[14] device_id (caller 覆盖)             string
-//	[15] location.search joined              string
+//	[14] device_id / SDK 会话 id (caller 覆盖) string
+//	[15] location.search keys                string
 //	[16] hardwareConcurrency                 number
 //	[17] performance.timeOrigin              number
 //	[18-24] "X in window" 检查               number (7 个, 默认 0)
@@ -118,7 +127,10 @@ func Build25(opts Options) []any {
 	}
 
 	r4 := r.Float64()
-	buildID := opts.BuildID
+	var buildID any = opts.BuildID
+	if opts.NullBuildID {
+		buildID = nil
+	}
 	langsStr := strings.Join(langs, ",")
 	navigatorProbe := browserfp.NavigatorProbes[r.Intn(len(browserfp.NavigatorProbes))]
 
@@ -136,9 +148,6 @@ func Build25(opts Options) []any {
 	if perfNow < 0 {
 		perfNow = 0
 	}
-
-	deviceID := ""
-	searchJoined := ""
 
 	hwConc := opts.HardwareConcurrency
 	if hwConc == 0 {
@@ -166,8 +175,8 @@ func Build25(opts Options) []any {
 		docKey,          // [11] hPt 随机选 document key
 		winKey,          // [12] hPt 随机选 window key
 		perfNow,         // [13]
-		deviceID,        // [14] (caller 覆盖)
-		searchJoined,    // [15]
+		opts.SessionID,  // [14] (caller 覆盖)
+		opts.SearchKeys, // [15]
 		hwConc,          // [16]
 		timeOrigin,      // [17]
 		windowProbes[0], // [18] ai in window

@@ -150,6 +150,50 @@ func TestBuild25_Default(t *testing.T) {
 	fmt.Println("TestBuild25_Default 通过")
 }
 
+// TestBuild25_AuthDomainFields 验证 auth.openai.com 域下的 4 个字段:
+// [6] null、[13] 真实 performance.now()、[14] SDK 会话 id、[15] query keys。
+func TestBuild25_AuthDomainFields(t *testing.T) {
+	opts := DefaultOptions()
+	opts.SessionID = "ac19109d-9ea9-4159-8aa2-fe3d436da4e1"
+	opts.SearchKeys = "auth_page"
+	opts.NullBuildID = true
+	opts.PageOpenedSeconds = 33.5
+	opts.Rand = rand.New(rand.NewSource(7))
+	got := Build25(opts)
+
+	if got[6] != nil {
+		t.Fatalf("[6] = %#v, want nil (auth domain has no data-build)", got[6])
+	}
+	if v, ok := got[13].(float64); !ok || v != 33500.0 {
+		t.Fatalf("[13] = %#v, want float64 33500", got[13])
+	}
+	if got[14] != opts.SessionID {
+		t.Fatalf("[14] = %#v, want %q", got[14], opts.SessionID)
+	}
+	if got[15] != "auth_page" {
+		t.Fatalf("[15] = %#v, want %q", got[15], "auth_page")
+	}
+}
+
+// TestBuild25_DefaultsUnchanged 默认 Options 下 [6]/[14]/[15] 的行为不变:
+// [6] 是 BuildID 字符串,[14]/[15] 是空串。
+func TestBuild25_DefaultsUnchanged(t *testing.T) {
+	opts := DefaultOptions()
+	opts.BuildID = "prod-ab8a6348980a3e1d771c463b9f4f3e4e584f2769"
+	opts.Rand = rand.New(rand.NewSource(42))
+	got := Build25(opts)
+
+	if got[6] != opts.BuildID {
+		t.Fatalf("[6] = %#v, want %q", got[6], opts.BuildID)
+	}
+	if got[14] != "" {
+		t.Fatalf("[14] = %#v, want empty string", got[14])
+	}
+	if got[15] != "" {
+		t.Fatalf("[15] = %#v, want empty string", got[15])
+	}
+}
+
 func typeOf(v any) string {
 	switch v.(type) {
 	case string:

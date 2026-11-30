@@ -62,3 +62,32 @@ func TestEncodeString(t *testing.T) {
 		t.Fatalf("EncodeString(\"hello\") = %q, want %q", got, "ImhlbGxvIg==")
 	}
 }
+
+// TestConfig_SessionIDOverridesDeviceID auth 域下 [14] 是 SDK 会话 id,
+// 不是 device_id;SessionID 为空时必须退回 DeviceID(保持 chatgpt.com 行为)。
+func TestConfig_SessionIDOverridesDeviceID(t *testing.T) {
+	c := &Config{DeviceID: "device-uuid", SessionID: "session-uuid"}
+	cfg := c.buildConfig(mathRandNew(1), nil, nil)
+	if cfg[14] != "session-uuid" {
+		t.Fatalf("[14] = %#v, want session-uuid", cfg[14])
+	}
+
+	c2 := &Config{DeviceID: "device-uuid"}
+	cfg2 := c2.buildConfig(mathRandNew(1), nil, nil)
+	if cfg2[14] != "device-uuid" {
+		t.Fatalf("[14] = %#v, want device-uuid (fallback)", cfg2[14])
+	}
+}
+
+// TestConfig_SearchKeysAndPageOpenedSeconds 验证 [15] query keys 与 [13] 页面时长。
+func TestConfig_SearchKeysAndPageOpenedSeconds(t *testing.T) {
+	c := &Config{SearchKeys: "auth_page", PageOpenedSeconds: 33.5}
+	cfg := c.buildConfig(mathRandNew(1), nil, nil)
+	if cfg[15] != "auth_page" {
+		t.Fatalf("[15] = %#v, want auth_page", cfg[15])
+	}
+	v, ok := cfg[13].(float64)
+	if !ok || v != 33500.0 {
+		t.Fatalf("[13] = %#v, want 33500", cfg[13])
+	}
+}

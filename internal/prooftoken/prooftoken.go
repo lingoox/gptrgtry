@@ -65,6 +65,15 @@ type Config struct {
 	HardwareConcurrency int
 	SentinelSV          string // SDK 版本, e.g. "20260423af3c"
 	BuildID             string // 来自 chatgpt.com 页面的 data-build
+	// SessionID 对应 25 字段的 [14]:SDK 会话 id (this.sid)。
+	// 非空时优先于 DeviceID 写入 [14];为空时退回 DeviceID(chatgpt.com 既有行为)。
+	SessionID string
+	// SearchKeys 对应 25 字段的 [15]:当前页 URL 的 query key 列表。
+	SearchKeys string
+	// NullBuildID 为 true 时 25 字段的 [6] 置 null (auth 域)。
+	NullBuildID bool
+	// PageOpenedSeconds 页面加载至今的秒数,对应 [13] performance.now() 的毫秒值。
+	PageOpenedSeconds float64
 	// 可选:固定 Math.random (用于测试)
 	FixedRandom *float64
 }
@@ -173,7 +182,11 @@ func (c *Config) buildConfig(rng *mathRand, attempt *int, elapsedMs *int64) []an
 		HardwareConcurrency: c.HardwareConcurrency,
 		JSHeapSizeLimit:     4294967296,
 		BuildID:             c.BuildID,
+		NullBuildID:         c.NullBuildID,
 		Timezone:            c.Timezone,
+		SessionID:           c.SessionID,
+		SearchKeys:          c.SearchKeys,
+		PageOpenedSeconds:   c.PageOpenedSeconds,
 		Rand:                rng,
 	}
 	// 如果 Languages 是 "en-US,en" 字符串形式,拆成 []string
@@ -204,8 +217,19 @@ func (c *Config) buildConfig(rng *mathRand, attempt *int, elapsedMs *int64) []an
 	}
 	// [14] device_id — 浏览器 SDK 用 localStorage 中存储的 device_id,
 	// 必须是非空 UUID, 否则服务器识别为空设备 → mini 池。
-	if c.DeviceID != "" {
-		config[14] = c.DeviceID
+	//
+	// auth 域下 [14] 是 SDK 会话 id(this.sid),chatgpt.com 域是 device_id。
+	// SessionID 优先,为空时退回 DeviceID —— 保持既有行为不变。
+	sessionID := c.SessionID
+	if sessionID == "" {
+		sessionID = c.DeviceID
+	}
+	if sessionID != "" {
+		config[14] = sessionID
+	}
+	// [15]:当前页 URL 的 query key 列表。
+	if c.SearchKeys != "" {
+		config[15] = c.SearchKeys
 	}
 	return config
 }
