@@ -4,8 +4,10 @@
 //
 //	regtest -register -email user@hotmail.com -proxy http://127.0.0.1:7890 -code 123456
 //	regtest -register -email user@hotmail.com -mail-file outlook.txt -mail-index 2
-//	regtest -login -email user@hotmail.com -password 'Tg7#xQm2vLp9!Rk4'
+//	regtest -login -email user@hotmail.com -password 'openai-account-password'
+//	regtest -login -email user@hotmail.com -mail-file outlook.txt
 //
+// 登录给了 -password 走密码登录,不给就走邮箱验证码登录(passwordless)。
 // 凭据只从命令行、邮箱清单或环境变量来;本工具不写任何凭据到磁盘。
 package main
 
@@ -41,8 +43,9 @@ const (
 // 这两个间接层让测试能替换成假实现,断言 run() 到底调用了哪一个 ——
 // 只测 resolveAction() 是测不出「又把登录写成注册」这种回归的。
 var (
-	registerStart = register.Start
-	registerLogin = register.Login
+	registerStart         = register.Start
+	registerLogin         = register.Login
+	registerLoginWithCode = register.LoginWithCode
 )
 
 // options 是 CLI 的全部输入。
@@ -87,12 +90,25 @@ func (o options) resolveAction() action {
 	return actionRegister
 }
 
-// resolvePassword 决定用哪个密码:命令行给的优先,否则用邮箱清单里的。
-func resolvePassword(flagPwd, filePwd string) string {
-	if flagPwd != "" {
-		return flagPwd
+// loginMode 是登录走哪条路。
+type loginMode int
+
+const (
+	// loginModePassword 用账号密码登录。
+	loginModePassword loginMode = iota
+	// loginModePasswordless 用邮箱验证码登录。
+	loginModePasswordless
+)
+
+// resolveLoginMode 决定登录方式:命令行给了账号密码就用密码,没给就用邮箱验证码。
+//
+// 注意:邮箱清单里那一行的第 2 段是**邮箱本身**的密码,不是 OpenAI 账号密码,
+// 永远不能拿来当账号密码用(上游 mailclient 取码只需要邮箱 + client_id + refresh_token)。
+func (o options) resolveLoginMode() loginMode {
+	if o.password != "" {
+		return loginModePassword
 	}
-	return filePwd
+	return loginModePasswordless
 }
 
 func main() {
@@ -159,12 +175,10 @@ func run(o options) error {
 	// 流程开始时间:取码时用它过滤掉本次运行之前收到的旧验证码。
 	start := time.Now()
 
-	provider, mailParams, filePassword, err := buildProvider(o.mailFile, o.mailIndex)
+	provider, mailParams, err := buildProvider(o.mailFile, o.mailIndex)
 	if err != nil {
 		return err
 	}
-
-	password := resolvePassword(o.password, filePassword)
 
 	// 要用邮箱清单取码时,清单里那一行的邮箱必须就是 -email 那个,
 	// 否则验证码永远等不到(而且报错会推迟到很后面,很难看出是哪里配错了)。
@@ -172,9 +186,10 @@ func run(o options) error {
 		return fmt.Errorf("mail file entry %s does not match -email %s", mailParams.Email, o.email)
 	}
 
+	// 账号密码只认 -password:邮箱清单第 2 段是邮箱自己的密码,不是账号密码。
 	cfg := register.Config{
 		Email:     o.email,
-		Password:  password,
+		Password:  o.password,
 		Proxy:     o.proxy,
 		Name:      o.name,
 		Birthdate: o.birthdate,
@@ -182,17 +197,41 @@ func run(o options) error {
 	}
 
 	if o.resolveAction() == actionLogin {
-		if password == "" {
-			return errors.New("login needs a password: pass -password or -mail-file")
+		if o.resolveLoginMode() == loginModePassword {
+			st, err := registerLogin(cfg)
+			if err != nil {
+				return fmt.Errorf("login failed: %w", err)
+			}
+			if st == nil {
+				return errors.New("no state returned")
+			}
+			fmt.Printf("[1/1] stage=%s, login done\n", st.Stage())
+			return printTokens(st.Tokens(), o.asJSON)
 		}
-		st, err := registerLogin(cfg)
+
+		// 验证码登录:先让服务端发码,再等邮箱里的码。
+		st, err := registerLoginWithCode(cfg)
 		if err != nil {
 			return fmt.Errorf("login failed: %w", err)
 		}
 		if st == nil {
 			return errors.New("no state returned")
 		}
-		fmt.Printf("[1/1] stage=%s, login done\n", st.Stage())
+		for _, w := range st.Warnings() {
+			fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+		}
+		fmt.Printf("[1/2] stage=%s, waiting for OTP…\n", st.Stage())
+
+		otp, err := waitForOTP(o, provider, mailParams, start)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("[2/2] otp=%s\n", otp)
+
+		st, err = st.SubmitOTP(otp)
+		if err != nil {
+			return fmt.Errorf("submit otp failed: %w", err)
+		}
 		return printTokens(st.Tokens(), o.asJSON)
 	}
 
@@ -202,17 +241,9 @@ func run(o options) error {
 	}
 	fmt.Printf("[1/2] stage=%s, waiting for OTP…\n", st.Stage())
 
-	otp := o.code
-	if otp == "" {
-		if provider == nil {
-			return errors.New("no OTP provided: pass -code or -mail-file")
-		}
-		// 只认本次运行开始之后收到的邮件,免得捡到上一次的旧验证码。
-		mailParams.Since = start
-		otp, err = provider.WaitOTP(context.Background(), mailParams)
-		if err != nil {
-			return fmt.Errorf("wait otp failed: %w", err)
-		}
+	otp, err := waitForOTP(o, provider, mailParams, start)
+	if err != nil {
+		return err
 	}
 	fmt.Printf("[2/2] otp=%s\n", otp)
 
@@ -221,6 +252,23 @@ func run(o options) error {
 		return fmt.Errorf("submit otp failed: %w", err)
 	}
 	return printTokens(st.Tokens(), o.asJSON)
+}
+
+// waitForOTP 拿验证码:命令行给了 -code 就用它,否则用邮箱清单等邮件。
+func waitForOTP(o options, provider mailbox.Provider, params mailbox.Params, start time.Time) (string, error) {
+	if o.code != "" {
+		return o.code, nil
+	}
+	if provider == nil {
+		return "", errors.New("no OTP provided: pass -code or -mail-file")
+	}
+	// 只认本次运行开始之后收到的邮件,免得捡到上一次的旧验证码。
+	params.Since = start
+	otp, err := provider.WaitOTP(context.Background(), params)
+	if err != nil {
+		return "", fmt.Errorf("wait otp failed: %w", err)
+	}
+	return otp, nil
 }
 
 // printTokens 把 token 打到标准输出;-json 时输出 JSON。
@@ -246,15 +294,18 @@ func printTokens(tok *auth.TokenResponse, asJSON bool) error {
 //
 // 清单每行的格式固定是四段:email----password----client_id----refresh_token。
 // 段数不对就报错 —— 多一段会让 client_id/refresh_token 错位,而这种错
-// 只有打到线上服务时才看得出来。第三个返回值是该行的密码,供命令行
-// 没给 -password 时补上;密码不会被打印,也不会写到磁盘。
-func buildProvider(path string, index int) (mailbox.Provider, mailbox.Params, string, error) {
+// 只有打到线上服务时才看得出来。
+//
+// 第 2 段是**邮箱本身**的密码,不是 OpenAI 账号密码:取码走 Graph / IMAP 的
+// OAuth,压根用不到它(上游 mailclient 也只取 f[0]/f[2]/f[3]),所以这里
+// 把它丢掉,不返回、更不会拿它当账号密码。
+func buildProvider(path string, index int) (mailbox.Provider, mailbox.Params, error) {
 	if path == "" {
-		return nil, mailbox.Params{}, "", nil
+		return nil, mailbox.Params{}, nil
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, mailbox.Params{}, "", fmt.Errorf("read mail file: %w", err)
+		return nil, mailbox.Params{}, fmt.Errorf("read mail file: %w", err)
 	}
 	var lines []string
 	for _, l := range strings.Split(string(raw), "\n") {
@@ -263,11 +314,11 @@ func buildProvider(path string, index int) (mailbox.Provider, mailbox.Params, st
 		}
 	}
 	if index < 0 || index >= len(lines) {
-		return nil, mailbox.Params{}, "", fmt.Errorf("mail index %d out of range (%d lines)", index, len(lines))
+		return nil, mailbox.Params{}, fmt.Errorf("mail index %d out of range (%d lines)", index, len(lines))
 	}
 	parts := strings.Split(lines[index], "----")
 	if len(parts) != 4 {
-		return nil, mailbox.Params{}, "", fmt.Errorf(
+		return nil, mailbox.Params{}, fmt.Errorf(
 			"mail file line %d has %d fields, want 4 (email----password----client_id----refresh_token)",
 			index, len(parts))
 	}
@@ -276,5 +327,5 @@ func buildProvider(path string, index int) (mailbox.Provider, mailbox.Params, st
 		ClientID:     parts[2],
 		RefreshToken: parts[3],
 	}
-	return mailbox.NewMicrosoft(mailbox.DefaultBaseURL), params, parts[1], nil
+	return mailbox.NewMicrosoft(mailbox.DefaultBaseURL), params, nil
 }

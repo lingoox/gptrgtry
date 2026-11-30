@@ -55,6 +55,14 @@ type fakeOptions struct {
 	// ContinuePageType 是 authorize/continue 返回的 page.type。
 	// 空表示 email_otp_verification(服务端判定为新账号)。
 	ContinuePageType string
+	// ContinueMode 是 page.payload.email_verification_mode。
+	// 空表示 passwordless_signup。
+	ContinueMode string
+	// ValidatePageType 是 email-otp/validate 返回的 page.type。
+	// 空表示 about_you(注册路径)。
+	ValidatePageType string
+	// SendOTPFails 让 passwordless/send-otp 返回 500。
+	SendOTPFails bool
 }
 
 // fakeServer 模拟 auth.openai.com 的注册与登录流程。
@@ -63,6 +71,14 @@ func fakeServer(t *testing.T, log *requestLog, opts fakeOptions) *httptest.Serve
 	pageType := opts.ContinuePageType
 	if pageType == "" {
 		pageType = "email_otp_verification"
+	}
+	mode := opts.ContinueMode
+	if mode == "" {
+		mode = "passwordless_signup"
+	}
+	validatePageType := opts.ValidatePageType
+	if validatePageType == "" {
+		validatePageType = "about_you"
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
@@ -80,16 +96,29 @@ func fakeServer(t *testing.T, log *requestLog, opts fakeOptions) *httptest.Serve
 			io.WriteString(w, `{"session_id":"authsess_x","client_auth_session":{"session_id":"authsess_x"}}`)
 		case path == "/api/accounts/authorize/continue":
 			w.Header().Set("Content-Type", "application/json")
-			io.WriteString(w, `{"continue_url":"https://auth.openai.com/email-verification?auth_page=BQ","method":"GET","page":{"type":"`+pageType+`","payload":{"email_verification_mode":"passwordless_signup"}}}`)
+			io.WriteString(w, `{"continue_url":"https://auth.openai.com/email-verification?auth_page=BQ","method":"GET","page":{"type":"`+pageType+`","payload":{"email_verification_mode":"`+mode+`"}}}`)
 		case path == "/api/accounts/user/register":
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, `{"continue_url":"https://auth.openai.com/api/accounts/email-otp/send","method":"GET","page":{"type":"email_otp_send"}}`)
 		case path == "/api/accounts/email-otp/send":
 			w.Header().Set("Location", "/email-verification?auth_page=DS")
 			w.WriteHeader(http.StatusFound)
+		case path == "/api/accounts/passwordless/send-otp":
+			if opts.SendOTPFails {
+				w.WriteHeader(http.StatusInternalServerError)
+				io.WriteString(w, `{"error":{"message":"send otp failed"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"continue_url":"https://auth.openai.com/email-verification?auth_page=CS","method":"GET","page":{"type":"email_otp_verification","payload":{"email_verification_mode":"passwordless_login"}}}`)
 		case path == "/api/accounts/email-otp/validate":
 			w.Header().Set("Content-Type", "application/json")
-			io.WriteString(w, `{"continue_url":"https://auth.openai.com/about-you?auth_page=CR","method":"GET","page":{"type":"about_you"}}`)
+			if validatePageType == "external_url" {
+				// 验证码登录:校验通过后 continue_url 里直接带 OAuth code。
+				io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.LOGINCODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
+				return
+			}
+			io.WriteString(w, `{"continue_url":"https://auth.openai.com/about-you?auth_page=CR","method":"GET","page":{"type":"`+validatePageType+`"}}`)
 		case path == "/api/accounts/create_account":
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.CODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
@@ -280,5 +309,198 @@ func TestLogin_RequiresEmailAndPassword(t *testing.T) {
 	}
 	if _, err := Login(Config{Email: "user@example.com"}); err == nil {
 		t.Fatal("Login() should fail without a password")
+	}
+}
+
+// TestStart_PasswordlessLoginModeMeansAccountExists mode=passwordless_login 时
+// 账号是存在的,注册必须报错停下,而不是当成新账号继续发码。
+func TestStart_PasswordlessLoginModeMeansAccountExists(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinueMode: ModePasswordlessLogin})
+	defer srv.Close()
+
+	// 带上密码:如果 mode 没被读,Start 就会走 user/register + email-otp/send。
+	_, err := Start(Config{
+		Email:    "user@example.com",
+		Password: "pwd-123",
+		BaseURL:  srv.URL,
+	})
+	if err == nil {
+		t.Fatal("Start() should fail when the account exists and is served by passwordless login")
+	}
+	if !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("error = %v, want mention of the existing account", err)
+	}
+	if joined := log.joined(); strings.Contains(joined, "/api/accounts/email-otp/send") {
+		t.Fatalf("calls %q must not send a signup OTP for an existing account", joined)
+	}
+}
+
+// TestLogin_PasswordlessLoginModeIsNotMissingAccount mode=passwordless_login
+// 不是「账号不存在」,报错里必须出现 passwordless,而且不能去校验密码。
+func TestLogin_PasswordlessLoginModeIsNotMissingAccount(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinueMode: ModePasswordlessLogin})
+	defer srv.Close()
+
+	_, err := Login(Config{
+		Email:    "user@example.com",
+		Password: "pwd-123",
+		BaseURL:  srv.URL,
+	})
+	if err == nil {
+		t.Fatal("Login() should fail when the account is served by the passwordless flow")
+	}
+	if !strings.Contains(err.Error(), "passwordless") {
+		t.Fatalf("error = %v, want it to mention the passwordless login flow", err)
+	}
+	if joined := log.joined(); strings.Contains(joined, "/api/accounts/password/verify") {
+		t.Fatalf("calls %q must not verify the password in the passwordless branch", joined)
+	}
+}
+
+// TestLogin_PasswordlessSignupModeIsMissingAccount mode=passwordless_signup
+// 才是真的「账号不存在」。
+func TestLogin_PasswordlessSignupModeIsMissingAccount(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinueMode: ModePasswordlessSignup})
+	defer srv.Close()
+
+	_, err := Login(Config{
+		Email:    "user@example.com",
+		Password: "pwd-123",
+		BaseURL:  srv.URL,
+	})
+	if err == nil {
+		t.Fatal("Login() should fail when the account does not exist")
+	}
+	if !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("error = %v, want mention of the missing account", err)
+	}
+}
+
+// TestLoginWithCode_SendsOTPAndWaits 验证码登录:发码后停在等验证码这一步。
+func TestLoginWithCode_SendsOTPAndWaits(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinueMode: ModePasswordlessLogin})
+	defer srv.Close()
+
+	st, err := LoginWithCode(Config{
+		Email:   "user@example.com",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("LoginWithCode() error = %v", err)
+	}
+	if st.Stage() != StageNeedOTP {
+		t.Fatalf("stage = %v, want StageNeedOTP", st.Stage())
+	}
+	if joined := log.joined(); !strings.Contains(joined, "/api/accounts/passwordless/send-otp") {
+		t.Fatalf("calls %q missing %q", joined, "/api/accounts/passwordless/send-otp")
+	}
+}
+
+// TestLoginWithCode_SubmitOTPExchangesToken 校验码通过后直接换 token,
+// 不经过 create_account。
+func TestLoginWithCode_SubmitOTPExchangesToken(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinueMode:     ModePasswordlessLogin,
+		ValidatePageType: "external_url",
+	})
+	defer srv.Close()
+
+	st, err := LoginWithCode(Config{
+		Email:   "user@example.com",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("LoginWithCode() error = %v", err)
+	}
+	st, err = st.SubmitOTP("123456")
+	if err != nil {
+		t.Fatalf("SubmitOTP() error = %v", err)
+	}
+	if st.Stage() != StageDone {
+		t.Fatalf("stage = %v, want StageDone", st.Stage())
+	}
+	tok := st.Tokens()
+	if tok == nil || tok.AccessToken != "AT" || tok.RefreshToken != "RT" {
+		t.Fatalf("tokens = %#v", tok)
+	}
+	joined := log.joined()
+	for _, want := range []string{"/api/accounts/email-otp/validate", "/api/accounts/oauth/token"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("calls %q missing %q", joined, want)
+		}
+	}
+	if strings.Contains(joined, "/api/accounts/create_account") {
+		t.Fatalf("calls %q must not create an account in the passwordless login flow", joined)
+	}
+}
+
+// TestLoginWithCode_AccountDoesNotExist mode=passwordless_signup 说明账号不存在,
+// 验证码登录无从谈起。
+func TestLoginWithCode_AccountDoesNotExist(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinueMode: ModePasswordlessSignup})
+	defer srv.Close()
+
+	_, err := LoginWithCode(Config{
+		Email:   "user@example.com",
+		BaseURL: srv.URL,
+	})
+	if err == nil {
+		t.Fatal("LoginWithCode() should fail when the account does not exist")
+	}
+	if !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("error = %v, want mention of the missing account", err)
+	}
+}
+
+// TestLoginWithCode_AccountNeedsPassword 服务端要密码时不能硬走验证码登录。
+func TestLoginWithCode_AccountNeedsPassword(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinuePageType: "login_password"})
+	defer srv.Close()
+
+	_, err := LoginWithCode(Config{
+		Email:   "user@example.com",
+		BaseURL: srv.URL,
+	})
+	if err == nil {
+		t.Fatal("LoginWithCode() should fail when the account requires a password")
+	}
+	if !strings.Contains(err.Error(), "password") {
+		t.Fatalf("error = %v, want it to mention the password requirement", err)
+	}
+}
+
+// TestLoginWithCode_SendOTPFailureIsWarningOnly 发码失败只是告警:
+// 真正会失败的是等不到验证码,不该在这里就报错。
+func TestLoginWithCode_SendOTPFailureIsWarningOnly(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinueMode: ModePasswordlessLogin,
+		SendOTPFails: true,
+	})
+	defer srv.Close()
+
+	st, err := LoginWithCode(Config{
+		Email:   "user@example.com",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("LoginWithCode() error = %v, want a warning instead", err)
+	}
+	if st.Stage() != StageNeedOTP {
+		t.Fatalf("stage = %v, want StageNeedOTP", st.Stage())
+	}
+	warnings := st.Warnings()
+	if len(warnings) == 0 {
+		t.Fatal("Warnings() is empty, want the failed send to be reported")
+	}
+	if !strings.Contains(warnings[0], "send passwordless otp") {
+		t.Fatalf("warnings = %q, want it to mention the failed send", warnings)
 	}
 }

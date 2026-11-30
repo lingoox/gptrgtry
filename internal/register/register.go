@@ -4,7 +4,7 @@
 // 拿到验证码后调 SubmitOTP 继续。mailbox 只是验证码来源的一种实现。
 //
 // 抓包报告: docs/capture/2026-11-30-auth-openai-registration-flow.md
-// 注册流程见 §2.4–§2.7、§6.2,密码登录流程见 §7.1。
+// 注册流程见 §2.4–§2.7、§6.2,密码登录流程见 §7.1,验证码登录见 §7.3。
 package register
 
 import (
@@ -36,6 +36,14 @@ func (s Stage) String() string {
 	}
 }
 
+// email_verification_mode 的取值(抓包报告 §7.2/§7.3)。
+const (
+	// ModePasswordlessSignup 表示账号不存在,这次是来注册的。
+	ModePasswordlessSignup = "passwordless_signup"
+	// ModePasswordlessLogin 表示账号存在,服务端提供「邮箱验证码登录」。
+	ModePasswordlessLogin = "passwordless_login"
+)
+
 // Config 是注册/登录的配置。
 type Config struct {
 	// Email 是要注册的邮箱。
@@ -57,13 +65,25 @@ type Config struct {
 	PlatformURL string
 }
 
+// flowKind 是这个 State 走的是哪条流程,决定 SubmitOTP 的后续动作。
+type flowKind int
+
+const (
+	// flowRegister 是注册流程:校验码之后还要建号。
+	flowRegister flowKind = iota
+	// flowPasswordlessLogin 是验证码登录流程:校验码之后直接换 token。
+	flowPasswordlessLogin
+)
+
 // State 是注册状态机的状态。
 type State struct {
 	client    *auth.Client
+	kind      flowKind
 	stage     Stage
 	tokens    *auth.TokenResponse
 	name      string
 	birthdate string
+	warnings  []string
 }
 
 // Stage 返回当前阶段。
@@ -71,6 +91,9 @@ func (s *State) Stage() Stage { return s.stage }
 
 // Tokens 返回换到的 token(未完成时为 nil)。
 func (s *State) Tokens() *auth.TokenResponse { return s.tokens }
+
+// Warnings 返回流程中遇到的、不影响成功但值得知道的告警。
+func (s *State) Warnings() []string { return s.warnings }
 
 // newClient 按配置造一个 auth 客户端,并按需改写服务地址(测试用)。
 func newClient(cfg Config) (*auth.Client, error) {
@@ -106,6 +129,10 @@ func newClient(cfg Config) (*auth.Client, error) {
 // 账号存不存在由服务端判定(抓包报告 §7.2):authorize/continue 返回
 // email_otp_verification 说明是新账号(验证码已发),返回 login_password
 // 说明账号已存在 —— 那条路要走登录,不是注册。
+//
+// email_otp_verification 还要看 payload 里的 email_verification_mode:
+// passwordless_signup 才是新账号;passwordless_login 说明账号**已经存在**,
+// 只是服务端在提供「邮箱验证码登录」这条路(抓包报告 §7.3)。
 func Start(cfg Config) (*State, error) {
 	if strings.TrimSpace(cfg.Email) == "" {
 		return nil, fmt.Errorf("register: email is required")
@@ -135,6 +162,10 @@ func Start(cfg Config) (*State, error) {
 	}
 	switch step.PageType() {
 	case "email_otp_verification":
+		if step.PayloadString("email_verification_mode") == ModePasswordlessLogin {
+			// 账号已存在,只是服务端在提供验证码登录这条路。
+			return nil, fmt.Errorf("register: account %s already exists; use passwordless login", cfg.Email)
+		}
 		// 新账号:验证码已发。
 	case "login_password":
 		return nil, fmt.Errorf("register: account %s already exists", cfg.Email)
@@ -168,6 +199,24 @@ func (s *State) SubmitOTP(code string) (*State, error) {
 	if err != nil {
 		return s, fmt.Errorf("register: validate otp: %w", err)
 	}
+
+	if s.kind == flowPasswordlessLogin {
+		// 验证码登录:校验通过后 continue_url 里直接带 OAuth code,
+		// 不经过 about_you / create_account。
+		authCode := step.Code()
+		if authCode == "" {
+			return s, fmt.Errorf("register: email-otp/validate did not return a code (page type %q)", step.PageType())
+		}
+		tokens, err := s.client.ExchangeToken(authCode)
+		if err != nil {
+			return s, fmt.Errorf("register: exchange token: %w", err)
+		}
+		s.tokens = tokens
+		s.stage = StageDone
+		return s, nil
+	}
+
+	// 注册路径:校验码之后是 about_you → create_account → oauth/token。
 	if step.PageType() != "about_you" {
 		return s, fmt.Errorf("register: unexpected page type %q after otp", step.PageType())
 	}
@@ -195,7 +244,9 @@ func (s *State) SubmitOTP(code string) (*State, error) {
 // 抓包报告 §7.1:authorize → session dump → authorize/continue
 // (page.type=login_password)→ password/verify → oauth/token。
 // 账号存不存在同样由服务端判定:authorize/continue 返回
-// email_otp_verification 说明账号不存在,登录无从谈起。
+// email_otp_verification 说明账号不存在,登录无从谈起 —— 但要先看
+// page.payload.email_verification_mode:passwordless_login 表示账号**存在**,
+// 只是服务端在提供验证码登录这条路(抓包报告 §7.3),那种情况要改用 LoginWithCode。
 //
 // Login 不需要 Name / Birthdate —— 那两个只有建号才用得上。
 func Login(cfg Config) (*State, error) {
@@ -226,6 +277,9 @@ func Login(cfg Config) (*State, error) {
 	case "login_password":
 		// 账号已存在:可以走密码登录。
 	case "email_otp_verification":
+		if step.PayloadString("email_verification_mode") == ModePasswordlessLogin {
+			return nil, fmt.Errorf("register: account %s is served by the passwordless login flow; use passwordless login", cfg.Email)
+		}
 		return nil, fmt.Errorf("register: account %s does not exist", cfg.Email)
 	default:
 		return nil, fmt.Errorf("register: unexpected page type %q", step.PageType())
@@ -245,4 +299,59 @@ func Login(cfg Config) (*State, error) {
 		return nil, fmt.Errorf("register: exchange token: %w", err)
 	}
 	return &State{client: client, stage: StageDone, tokens: tokens}, nil
+}
+
+// LoginWithCode 走「邮箱验证码登录」(passwordless 登录)流程。
+//
+// 抓包报告 §7.3:账号存在且服务端提供验证码登录时,authorize/continue 返回
+// email_otp_verification + email_verification_mode=passwordless_login;
+// 再 POST passwordless/send-otp 发码;之后复用 email-otp/validate 校验码,
+// 校验通过后 continue_url 里直接带 OAuth code(与 §7.1 的 password/verify 同样形状)。
+//
+// 返回的 State 处于 StageNeedOTP:调用方拿到验证码后调 SubmitOTP 继续。
+func LoginWithCode(cfg Config) (*State, error) {
+	if strings.TrimSpace(cfg.Email) == "" {
+		return nil, fmt.Errorf("register: email is required")
+	}
+
+	client, err := newClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := client.Authorize(); err != nil {
+		return nil, fmt.Errorf("register: authorize: %w", err)
+	}
+	if _, err := client.SessionDump(); err != nil {
+		return nil, fmt.Errorf("register: session dump: %w", err)
+	}
+
+	step, err := client.Continue(cfg.Email)
+	if err != nil {
+		return nil, fmt.Errorf("register: continue: %w", err)
+	}
+	mode := step.PayloadString("email_verification_mode")
+	switch step.PageType() {
+	case "email_otp_verification":
+		switch mode {
+		case ModePasswordlessLogin:
+			// 账号存在,继续。
+		case ModePasswordlessSignup:
+			return nil, fmt.Errorf("register: account %s does not exist", cfg.Email)
+		default:
+			return nil, fmt.Errorf("register: unexpected email verification mode %q", mode)
+		}
+	case "login_password":
+		return nil, fmt.Errorf("register: account %s requires a password; use password login", cfg.Email)
+	default:
+		return nil, fmt.Errorf("register: unexpected page type %q", step.PageType())
+	}
+
+	st := &State{client: client, kind: flowPasswordlessLogin, stage: StageNeedOTP}
+	// 发码是 best-effort:authorize/continue 可能已经发过码,重复发码被限流
+	// 不代表登录失败 —— 真正的失败信号是等不到验证码。所以这里不返回错误,
+	// 但要把失败记进 warnings,别把它吞掉。
+	if _, err := client.SendPasswordlessOTP(); err != nil {
+		st.warnings = append(st.warnings, fmt.Sprintf("send passwordless otp: %v", err))
+	}
+	return st, nil
 }

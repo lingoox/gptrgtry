@@ -24,10 +24,12 @@ func writePool(t *testing.T, content string) string {
 
 // entryCalls 记录注册/登录入口被调用的情况。
 type entryCalls struct {
-	startCalls int
-	loginCalls int
-	startCfg   register.Config
-	loginCfg   register.Config
+	startCalls         int
+	loginCalls         int
+	loginWithCodeCalls int
+	startCfg           register.Config
+	loginCfg           register.Config
+	loginWithCodeCfg   register.Config
 }
 
 // stubEntryPoints 把注册/登录入口换成假实现,返回调用记录器。
@@ -37,10 +39,11 @@ type entryCalls struct {
 func stubEntryPoints(t *testing.T) *entryCalls {
 	t.Helper()
 	calls := &entryCalls{}
-	origStart, origLogin := registerStart, registerLogin
+	origStart, origLogin, origLoginWithCode := registerStart, registerLogin, registerLoginWithCode
 	t.Cleanup(func() {
 		registerStart = origStart
 		registerLogin = origLogin
+		registerLoginWithCode = origLoginWithCode
 	})
 	registerStart = func(cfg register.Config) (*register.State, error) {
 		calls.startCalls++
@@ -52,6 +55,11 @@ func stubEntryPoints(t *testing.T) *entryCalls {
 		calls.loginCfg = cfg
 		return nil, errors.New("stub: register.Login")
 	}
+	registerLoginWithCode = func(cfg register.Config) (*register.State, error) {
+		calls.loginWithCodeCalls++
+		calls.loginWithCodeCfg = cfg
+		return nil, errors.New("stub: register.LoginWithCode")
+	}
 	return calls
 }
 
@@ -59,7 +67,7 @@ func stubEntryPoints(t *testing.T) *entryCalls {
 func TestBuildProvider_ParsesLine(t *testing.T) {
 	path := writePool(t, "user@example.com----pwd----client-id----refresh-token\n")
 
-	provider, params, password, err := buildProvider(path, 0)
+	provider, params, err := buildProvider(path, 0)
 	if err != nil {
 		t.Fatalf("buildProvider() error = %v", err)
 	}
@@ -75,14 +83,11 @@ func TestBuildProvider_ParsesLine(t *testing.T) {
 	if params.RefreshToken != "refresh-token" {
 		t.Errorf("params.RefreshToken = %q, want %q", params.RefreshToken, "refresh-token")
 	}
-	if password != "pwd" {
-		t.Errorf("password = %q, want %q", password, "pwd")
-	}
 }
 
 // TestBuildProvider_NoFile 没有清单时返回空 provider,不报错。
 func TestBuildProvider_NoFile(t *testing.T) {
-	provider, params, password, err := buildProvider("", 0)
+	provider, params, err := buildProvider("", 0)
 	if err != nil {
 		t.Fatalf("buildProvider() error = %v", err)
 	}
@@ -92,16 +97,13 @@ func TestBuildProvider_NoFile(t *testing.T) {
 	if params.Email != "" || params.ClientID != "" || params.RefreshToken != "" {
 		t.Errorf("params = %#v, want zero params without a mail file", params)
 	}
-	if password != "" {
-		t.Errorf("password = %q, want empty without a mail file", password)
-	}
 }
 
 // TestBuildProvider_ShortLine 字段不足四段的行要报错。
 func TestBuildProvider_ShortLine(t *testing.T) {
 	path := writePool(t, "user@example.com----pwd----client-id\n")
 
-	_, _, _, err := buildProvider(path, 0)
+	_, _, err := buildProvider(path, 0)
 	if err == nil {
 		t.Fatal("buildProvider() error = nil, want an error for a short line")
 	}
@@ -115,7 +117,7 @@ func TestBuildProvider_ShortLine(t *testing.T) {
 func TestBuildProvider_ExtraFieldRejected(t *testing.T) {
 	path := writePool(t, "user@example.com----pwd----client-id----refresh-token----extra\n")
 
-	_, _, _, err := buildProvider(path, 0)
+	_, _, err := buildProvider(path, 0)
 	if err == nil {
 		t.Fatal("buildProvider() error = nil, want an error for a line with five fields")
 	}
@@ -128,10 +130,10 @@ func TestBuildProvider_ExtraFieldRejected(t *testing.T) {
 func TestBuildProvider_IndexOutOfRange(t *testing.T) {
 	path := writePool(t, "user@example.com----pwd----client-id----refresh-token\n")
 
-	if _, _, _, err := buildProvider(path, 1); err == nil {
+	if _, _, err := buildProvider(path, 1); err == nil {
 		t.Error("buildProvider() error = nil, want an error for an out of range index")
 	}
-	if _, _, _, err := buildProvider(path, -1); err == nil {
+	if _, _, err := buildProvider(path, -1); err == nil {
 		t.Error("buildProvider() error = nil, want an error for a negative index")
 	}
 }
@@ -140,7 +142,7 @@ func TestBuildProvider_IndexOutOfRange(t *testing.T) {
 func TestBuildProvider_SkipsBlankLines(t *testing.T) {
 	path := writePool(t, "\nuser@example.com----pwd----client-id----refresh-token\n\n")
 
-	_, params, _, err := buildProvider(path, 0)
+	_, params, err := buildProvider(path, 0)
 	if err != nil {
 		t.Fatalf("buildProvider() error = %v", err)
 	}
@@ -149,22 +151,21 @@ func TestBuildProvider_SkipsBlankLines(t *testing.T) {
 	}
 }
 
-// TestResolvePassword 命令行密码优先,其次是清单里的密码。
-func TestResolvePassword(t *testing.T) {
+// TestResolveLoginMode 有账号密码就用密码登录,没给就用邮箱验证码登录。
+func TestResolveLoginMode(t *testing.T) {
 	cases := []struct {
-		name    string
-		flagPwd string
-		filePwd string
-		want    string
+		name     string
+		password string
+		want     loginMode
 	}{
-		{name: "flag wins", flagPwd: "flag-pwd", filePwd: "file-pwd", want: "flag-pwd"},
-		{name: "falls back to file", flagPwd: "", filePwd: "file-pwd", want: "file-pwd"},
-		{name: "both empty", flagPwd: "", filePwd: "", want: ""},
+		{name: "with password", password: "pwd-123", want: loginModePassword},
+		{name: "without password", password: "", want: loginModePasswordless},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := resolvePassword(tc.flagPwd, tc.filePwd); got != tc.want {
-				t.Errorf("resolvePassword(%q, %q) = %q, want %q", tc.flagPwd, tc.filePwd, got, tc.want)
+			o := options{email: "user@example.com", password: tc.password}
+			if got := o.resolveLoginMode(); got != tc.want {
+				t.Errorf("resolveLoginMode() = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -215,41 +216,74 @@ func TestRun_RegisterActionCallsStart(t *testing.T) {
 	}
 }
 
-// TestRun_LoginWithoutPasswordFails 登录没有密码时要报错,且不碰任何入口。
-func TestRun_LoginWithoutPasswordFails(t *testing.T) {
+// TestLogin_PasswordlessPathUsesCodeLogin 登录没给账号密码时走邮箱验证码登录,
+// 不碰密码登录入口。
+func TestLogin_PasswordlessPathUsesCodeLogin(t *testing.T) {
 	calls := stubEntryPoints(t)
 
 	err := run(options{doLogin: true, email: "user@example.com"})
 	if err == nil {
-		t.Fatal("run() error = nil, want an error for a missing password")
+		t.Fatal("run() error = nil, want the stub error")
 	}
-	if !strings.Contains(err.Error(), "password") {
-		t.Errorf("run() error = %v, want it to mention the missing password", err)
+	if calls.loginWithCodeCalls != 1 {
+		t.Errorf("register.LoginWithCode called %d times, want 1", calls.loginWithCodeCalls)
 	}
-	if calls.startCalls != 0 || calls.loginCalls != 0 {
-		t.Errorf("entry points called (start=%d login=%d), want none", calls.startCalls, calls.loginCalls)
+	if calls.loginCalls != 0 {
+		t.Errorf("register.Login called %d times, want 0", calls.loginCalls)
+	}
+	if calls.startCalls != 0 {
+		t.Errorf("register.Start called %d times, want 0", calls.startCalls)
 	}
 }
 
-// TestRun_LoginUsesPoolPassword 登录时密码可以来自邮箱清单。
-func TestRun_LoginUsesPoolPassword(t *testing.T) {
-	path := writePool(t, "user@example.com----pwd----client-id----refresh-token\n")
+// TestLogin_PasswordPathUsesPasswordLogin 给了账号密码时走密码登录。
+func TestLogin_PasswordPathUsesPasswordLogin(t *testing.T) {
 	calls := stubEntryPoints(t)
 
-	err := run(options{doLogin: true, email: "user@example.com", mailFile: path})
+	err := run(options{doLogin: true, email: "user@example.com", password: "pwd-123"})
 	if err == nil {
 		t.Fatal("run() error = nil, want the stub error")
 	}
 	if calls.loginCalls != 1 {
-		t.Fatalf("register.Login called %d times, want 1", calls.loginCalls)
+		t.Errorf("register.Login called %d times, want 1", calls.loginCalls)
 	}
-	if calls.loginCfg.Password != "pwd" {
-		t.Errorf("config password = %q, want %q from the pool file", calls.loginCfg.Password, "pwd")
+	if calls.loginWithCodeCalls != 0 {
+		t.Errorf("register.LoginWithCode called %d times, want 0", calls.loginWithCodeCalls)
 	}
 }
 
-// TestRun_LoginPrefersFlagPassword 命令行给的密码优先于清单里的密码。
-func TestRun_LoginPrefersFlagPassword(t *testing.T) {
+// TestPoolPasswordIsNotTheAccountPassword 邮箱清单第 2 段是**邮箱本身**的密码,
+// 永远不能当成 OpenAI 账号密码用 —— 注册与登录两条路都不许把它传下去。
+func TestPoolPasswordIsNotTheAccountPassword(t *testing.T) {
+	path := writePool(t, "user@example.com----mailbox-secret----client-id----refresh-token\n")
+	calls := stubEntryPoints(t)
+
+	err := run(options{email: "user@example.com", mailFile: path})
+	if err == nil {
+		t.Fatal("run() error = nil, want the stub error")
+	}
+	if calls.startCalls != 1 {
+		t.Fatalf("register.Start called %d times, want 1", calls.startCalls)
+	}
+	if calls.startCfg.Password != "" {
+		t.Errorf("register config password = %q, want empty (the pool password is the mailbox's own)", calls.startCfg.Password)
+	}
+
+	calls = stubEntryPoints(t)
+	err = run(options{doLogin: true, email: "user@example.com", mailFile: path})
+	if err == nil {
+		t.Fatal("run() error = nil, want the stub error")
+	}
+	if calls.loginWithCodeCalls != 1 {
+		t.Fatalf("register.LoginWithCode called %d times, want 1", calls.loginWithCodeCalls)
+	}
+	if calls.loginWithCodeCfg.Password != "" {
+		t.Errorf("register config password = %q, want empty (the pool password is the mailbox's own)", calls.loginWithCodeCfg.Password)
+	}
+}
+
+// TestRun_LoginUsesFlagPassword 命令行给的账号密码要传给 register.Login。
+func TestRun_LoginUsesFlagPassword(t *testing.T) {
 	path := writePool(t, "user@example.com----pwd----client-id----refresh-token\n")
 	calls := stubEntryPoints(t)
 

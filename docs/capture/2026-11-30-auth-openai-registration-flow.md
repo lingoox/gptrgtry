@@ -495,38 +495,50 @@ UA（Chrome/148）与 TLS 指纹（`profiles.Chrome_146`）不一致也**没有*
 ⇒ `internal/turnstile.SolveDX` 对 `20260810913b` 版 dx 的求解是**对的**
 （sentinel token 头带着解出来的 turnstile 值被服务端接受了）。
 
-### 9.2 登录链路 —— **没有跑通**（新发现）
+### 9.2 登录链路 —— 走的是 **passwordless 分支**（结论已修正）
 
 同一个账号跑 `-login`：
 
 | 步骤 | 结果 |
 |---|---|
 | `GET /api/accounts/authorize` | 302 ✅ |
-| `POST sentinel/req` + `POST /api/accounts/authorize/continue` | 200，但 `page.type=email_otp_verification`（**不是** `login_password`）❌ |
-| —— | CLI 因此报 `register: account … does not exist`，走不到 `password/verify` |
+| `POST sentinel/req` + `POST /api/accounts/authorize/continue` | 200，`page.type=email_otp_verification`，**`page.payload.email_verification_mode=passwordless_login`** ✅ |
+| —— | 账号**是存在的**：服务端给的不是密码登录，而是「邮箱验证码登录」这条路 |
 
-**但账号明明是存在的**：token 里 `is_signup=true`、`email_verified=true`、
-`pwd_auth_time` 有值，`chatgpt.com/backend-api/me` 也读得到它。
-换句话说：**账号建出来了，但 `auth.openai.com` 的"这个邮箱已存在"查询查不到它**，
-于是服务端把这次请求当成注册处理（重发验证码、分支回到 signup）。
+一次性探针对同一个账号打印出的 `page.payload`：
 
-对照实验（用来判断是**我们的登录客户端**坏了还是**这个账号**有问题）：
+```
+page.type="email_otp_verification"
+page.payload=map[email_verification_mode:passwordless_login]
+```
 
-| 对照 | 账号 | `authorize/continue` 的 `page.type` | 后续 |
-|---|---|---|---|
-| 抓包时用**浏览器**建的第 2 个账号 | `outlook.txt` 第 2 行 | **`login_password`** ✅ | `password/verify` → **403 `account_deactivated`** |
-| 本次**纯协议**建的第 3 个账号 | `outlook.txt` 第 3 行 | `email_otp_verification` ❌ | 走不到 `password/verify` |
+⇒ **账号在 auth 侧是可见的**：服务端知道它存在，并因此把这次请求导向了验证码登录分支。
+之前「账号在 auth 侧查不到」的判断是**误判** —— 只看了 `page.type`、
+**没读 `page.payload.email_verification_mode`**，把「账号存在 + 服务端改用验证码登录」
+当成了「账号不存在 + 走注册」。
 
-⇒ **登录客户端的分支判定是对的**（对浏览器建的账号能正确拿到 `login_password`），
-问题出在**纯协议新建的账号在 auth 侧的账号索引里查不到**。
-第 2 个账号的 `account_deactivated` 与 §7.7 观察到的风控现象一致（同出口 IP 连续注册）。
+分支依据见 §7.2 / §7.3：
 
-重试过 4 次（其中一次隔了 2.5 分钟），间隔合计 10 分钟以上，分支结果**完全一致**，
-所以不是"建号后还没同步"。
+| `page.type` | `page.payload.email_verification_mode` | 含义 |
+|---|---|---|
+| `email_otp_verification` | `passwordless_signup` | 账号**不存在**，这次是注册 |
+| `email_otp_verification` | `passwordless_login` | 账号**存在**，服务端提供「邮箱验证码登录」 |
+| `login_password` | （无） | 账号存在，走密码登录 |
+
+⇒ **纯协议登录是能走的**，只是要走 passwordless 分支：
+`authorize → session dump → authorize/continue → passwordless/send-otp →
+email-otp/validate → oauth/token`。
+（对照实验：抓包时用**浏览器**建的第 2 个账号返回的是 `login_password`，
+之后 `password/verify` 撞上 403 `account_deactivated` —— 那条路本身是通的，
+只是那个号被风控了。）
+
+根因与修法见 Task 13：`internal/register` 按 mode 分支 + 新增
+`register.LoginWithCode`（passwordless 登录状态机），
+`cmd/regtest -login` 不给 `-password` 时自动走这条路。
 
 ### 9.3 踩坑记录
 
-1. **池里的密码现在不合规了 —— 全部 8 位，服务端要求 ≥12。**
+1. **CLI 拿错了密码：把邮箱清单第 2 段当成了 OpenAI 账号密码。**
    第一次跑挂在 `POST /api/accounts/user/register`：
 
    ```
@@ -536,11 +548,16 @@ UA（Chrome/148）与 TLS 指纹（`profiles.Chrome_146`）不一致也**没有*
      "type":"invalid_request_error","param":"password","code":"string_below_min_length"}}
    ```
 
-   查了一下：**池里 100 行的密码全是 8 位**（且**没有大写字母**，只有小写+数字+符号）。
-   → 整池的 password 路径当前都用不了，需要统一改密码（或改走 passwordless）。
-   这次只在命令行里把该账号的密码临时拼长到 16 位（后缀不落文档），
-   **没有改动 `outlook.txt`**，所以池里第 3 行的密码与实际注册用的密码**不一致**，
-   以后要用这个号得自己把池里那行的密码改过来。
+   被拒的那 8 位**不是账号密码**，而是**邮箱本身**的密码：清单第 2 段是邮箱密码，
+   上游 `jocker-l/mailclient` 的 `cmd/code` / `cmd/probe` / `cmd/link` 都只取
+   `f[0]/f[2]/f[3]`（邮箱 / client_id / refresh_token），从不用 `f[1]`；
+   `internal/mailbox` 取码走 Graph / IMAP 的 OAuth，也完全不需要密码。
+   ⇒ 之前「池里的 password 路径当前都用不了」的判断，前提就是错的：
+   **CLI 把它误当成了 OpenAI 账号密码**，才撞上 ≥12 的校验。
+   **账号密码必须由 `-password` 单独给**（`cmd/regtest` 已改成只认 `-password`，
+   清单里的第 2 段一律丢掉，见 Task 13）。
+   这次只在命令行里临时给了一个合规长度的账号密码（不落文档），
+   **没有改动 `outlook.txt`** —— 池里那一行的第 2 段与实际注册用的账号密码**无关**。
 
 2. **第一次失败并没有消耗掉邮箱。** 失败发生在 `user/register`（设密码）这一步，
    后面 `email-otp/send` / 验证码 / `create_account` 都没执行，账号也没建。
@@ -559,9 +576,12 @@ UA（Chrome/148）与 TLS 指纹（`profiles.Chrome_146`）不一致也**没有*
    ⇒ **so token 不是注册路径的阻塞项**；少了 `openai-sentinel-so-token` 头，
    服务端照单全收。
 
-5. **登录失败时的报错措辞会误导。**
+5. **登录失败时的报错措辞会误导：根因是只看了 `page.type`、没读 `email_verification_mode`。**
    `register.Login` 把 `page.type=email_otp_verification` 一律解释成"账号不存在"，
-   但它也可能是"账号被风控隐藏"。本次大概率是后者（账号活着，但 auth 侧查不到）。
+   但同一个 `page.type` 下 `payload.email_verification_mode` 还有
+   `passwordless_login`（账号**存在**，服务端提供验证码登录）这一支。
+   分支表见 §7.2 / §7.3。已按 mode 分支修好（Task 13）：
+   `passwordless_login` 的报错里出现 "passwordless"，`passwordless_signup` 的才是 "does not exist"。
 
 6. **UA / TLS 指纹不一致这次没有暴露。** 请求头写的是 Chrome/148，
    TLS 指纹用的是 `profiles.Chrome_146`（抓包的浏览器是 Chrome/146），
@@ -572,6 +592,11 @@ UA（Chrome/148）与 TLS 指纹（`profiles.Chrome_146`）不一致也**没有*
 
 - 纯协议注册 **可用**：authorize → sentinel → continue → 设密码 → 发码 → 取码 →
   validate → create_account → oauth/token 全通，拿到可用的 access/refresh/id_token。
-- 纯协议**登录暂时不可用**：新注册的账号在 `auth.openai.com` 侧查不到存在性，
-  分支永远回到 signup。登录客户端本身没问题（对浏览器建的账号能正确分支）。
+- 纯协议**登录**：走的是 **passwordless 分支**
+  （`page.payload.email_verification_mode=passwordless_login`），
+  根因已定位并已修（见 Task 13）：`internal/register` 按 mode 分支、
+  新增 `register.LoginWithCode`（验证码登录状态机），
+  `cmd/regtest -login` 不给 `-password` 时自动走这条路
+  （给了 `-password` 时仍走密码登录：`page.type=login_password` → `password/verify`）。
+- **账号密码只认 `-password`**：邮箱清单第 2 段是邮箱自己的密码，不能当账号密码用。
 - 需要 IP 池 / 降低注册频率：同出口 IP 上第 2 个账号已经被 `account_deactivated`。
