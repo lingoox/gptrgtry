@@ -33,7 +33,7 @@ type SessionDump struct {
 func (c *Client) postJSON(path, flow string, payload any) (*StepResponse, error) {
 	headers, err := c.stepHeaders(flow)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("auth: %s sentinel headers: %w", path, err)
 	}
 	var body io.Reader
 	if payload != nil {

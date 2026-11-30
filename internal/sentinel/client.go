@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -263,7 +264,29 @@ func (c *Client) reqHeaders() httpclient.AuroraHeaders {
 		"sec-ch-ua-mobile":   "?0",
 		"sec-ch-ua-platform": "Windows",
 	}
+	// 抓包 §2.3 里有 sec-ch-ua 头,不发就是一处指纹缺口。
+	// UA 里取不到 Chrome 版本时干脆不发这个键(见 secCHUA)。
+	if v := secCHUA(c.Cfg.UserAgent); v != "" {
+		h["sec-ch-ua"] = v
+	}
 	return h
+}
+
+// chromeVersionRe 从 UA 里取 Chrome 的主版本号。
+var chromeVersionRe = regexp.MustCompile(`Chrome/(\d+)`)
+
+// secCHUA 从 UA 里取出 Chrome 主版本,拼出 sec-ch-ua 头。
+//
+// 格式照抓包 §2.3:"Chromium";v="146", "Not-A.Brand";v="24", "Google Chrome";v="146"。
+// 油醋品牌(Not-A.Brand)那一项固定用 24(抓包里的值)—— 真实 Chrome 每次会话会随机它,
+// 但固定一个值本身不构成指纹不一致。UA 里取不到 Chrome 版本就返回空串(干脆不发这个头)。
+func secCHUA(userAgent string) string {
+	m := chromeVersionRe.FindStringSubmatch(userAgent)
+	if m == nil {
+		return ""
+	}
+	version := m[1]
+	return `"Chromium";v="` + version + `", "Not-A.Brand";v="24", "Google Chrome";v="` + version + `"`
 }
 
 // soSnapshotResult 是 snapshot 的返回值。

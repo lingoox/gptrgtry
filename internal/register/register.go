@@ -76,6 +76,7 @@ const (
 //
 // 未知 mode 必须明确报错,不能当成新账号:那样会一路走到 user/register,
 // 服务端只会回一个语焉不详的 400,排查起来要多绕一大圈。
+// (唯一例外是设密码路径上的未知 mode,见 Start。)
 func classifyAccount(step *auth.StepResponse) (accountState, error) {
 	switch step.PageType() {
 	case "email_otp_verification":
@@ -86,13 +87,26 @@ func classifyAccount(step *auth.StepResponse) (accountState, error) {
 		case ModePasswordlessLogin:
 			return accountPasswordlessLogin, nil
 		default:
-			return accountUnknown, fmt.Errorf("register: unexpected email verification mode %q", mode)
+			return accountUnknown, &unknownModeError{mode: mode}
 		}
 	case "login_password":
 		return accountPasswordLogin, nil
 	default:
 		return accountUnknown, fmt.Errorf("register: unexpected page type %q", step.PageType())
 	}
+}
+
+// unknownModeError 表示 email_verification_mode 是个没见过的值。
+//
+// 用一个专门的错误类型(而不是一个哨兵错误变量)是为了把「mode 未知」与
+// 「page.type 未知」区分开:只有 mode 未知在设密码路径上可以放行。
+type unknownModeError struct {
+	mode string
+}
+
+// Error 实现 error 接口。
+func (e *unknownModeError) Error() string {
+	return fmt.Sprintf("register: unexpected email verification mode %q", e.mode)
 }
 
 // continueStep 跑「协议前奏」:authorize → session dump → authorize/continue。
@@ -206,6 +220,16 @@ func newClient(cfg Config) (*auth.Client, error) {
 // email_otp_verification 还要看 payload 里的 email_verification_mode:
 // passwordless_signup 才是新账号;passwordless_login 说明账号**已经存在**,
 // 只是服务端在提供「邮箱验证码登录」这条路(抓包报告 §7.3)。
+//
+// **未知的 mode 在设密码路径上不再直接报错**:设密码本来就是 /email-verification
+// 页上的纯前端跳转(抓包 §6.2),authorize/continue 返回的 mode 本来就该是
+// signup 支。实测也证明这道门是通的 —— A3 之后跑的那次注册(抓包 §9.5)里,
+// 新鲜邮箱的 authorize/continue 返回的就是 passwordless_signup,Start 顺利过去了。
+// 但 mode 是服务端将来可能加的新值,为了一个「服务端将来加的第三种 mode」
+// 把一个本来能注册成功的号挡在门外,代价太大 —— 让服务端裁决:
+// user/register 的响应才是「账号存不存在」的权威。
+// 已知 mode 的判定不变(passwordless_login 在设密码路径上仍然报「账号已存在」);
+// 无密码的注册路径遇到未知 mode 仍然明确报错。
 func Start(cfg Config) (*State, error) {
 	if strings.TrimSpace(cfg.Email) == "" {
 		return nil, fmt.Errorf("register: email is required")
@@ -228,7 +252,13 @@ func Start(cfg Config) (*State, error) {
 	}
 	state, err := classifyAccount(step)
 	if err != nil {
-		return nil, err
+		// 未知的 mode:设密码路径上继续往下走(让 user/register 裁决),
+		// 其余情况(无密码的注册路径、未知 page.type)仍然明确报错。
+		var unknownMode *unknownModeError
+		if cfg.Password == "" || !errors.As(err, &unknownMode) {
+			return nil, err
+		}
+		state = accountSignup
 	}
 	switch state {
 	case accountSignup:
@@ -318,7 +348,14 @@ func (s *State) SubmitOTP(code string) (*State, error) {
 // email_otp_verification 说明账号不存在,登录无从谈起 —— 但要先看
 // page.payload.email_verification_mode:passwordless_login 表示账号**存在**,
 // 只是服务端在提供验证码登录这条路(抓包报告 §7.3),那种情况会返回
-// ErrPasswordlessLogin,调用方应改用 LoginWithCode。
+// ErrPasswordlessLogin,调用方应改用 ContinuePasswordless。
+//
+// **返回值与错误可以同时给**:命中 passwordless 分支时,Login 会把
+// **那条已经走完前奏的会话**(同一个 auth.Client、同一份 cookie、同一个
+// auth_page)作为 State 一起返回,错误是 ErrPasswordlessLogin。调用方要用
+// errors.Is 判断,再用返回的 State 调 ContinuePasswordless 在**同一条会话**
+// 上继续 —— 另起一条 authorize/continue 会让服务端对同一个邮箱发两次码
+// (抓包 §7.7/§9.6:这个出口 IP 被限流)。
 //
 // Login 不需要 Name / Birthdate —— 那两个只有建号才用得上。
 func Login(cfg Config) (*State, error) {
@@ -347,7 +384,11 @@ func Login(cfg Config) (*State, error) {
 		// 账号已存在:可以走密码登录。
 	case accountPasswordlessLogin:
 		// 账号存在,但服务端给的是验证码登录这条路 —— 密码登录走不通。
-		return nil, fmt.Errorf("register: account %s: %w", cfg.Email, ErrPasswordlessLogin)
+		// 把这条已经走完前奏的会话一起带回去,调用方可以在**同一条会话**
+		// 上继续(见 ContinuePasswordless):另起一条 authorize/continue
+		// 会让服务端对同一个邮箱发两次码。
+		st := &State{client: client, kind: flowPasswordlessLogin, stage: StageNeedOTP}
+		return st, fmt.Errorf("register: account %s: %w", cfg.Email, ErrPasswordlessLogin)
 	case accountSignup:
 		return nil, fmt.Errorf("register: account %s does not exist", cfg.Email)
 	default:
@@ -370,6 +411,28 @@ func Login(cfg Config) (*State, error) {
 		return nil, fmt.Errorf("register: exchange token: %w", err)
 	}
 	return &State{client: client, stage: StageDone, tokens: tokens}, nil
+}
+
+// ContinuePasswordless 在已有的 auth 会话上触发「邮箱验证码登录」的发码,
+// 返回处于 StageNeedOTP 的 State。
+//
+// st 必须是 Login 在 ErrPasswordlessLogin 分支上带回来的那条会话 ——
+// 复用同一个客户端才能复用同一份 cookie 与 auth_page,
+// 不要在这里另起一条 authorize/continue(服务端会对同一个邮箱发两次码)。
+//
+// 发码失败不直接失败:authorize/continue 可能已经发过码,重复发码被限流
+// 不代表登录失败 —— 真正的失败信号是等不到验证码。所以失败降级成
+// st.warnings 里的一条 warning。
+func ContinuePasswordless(st *State) (*State, error) {
+	if st == nil {
+		return nil, fmt.Errorf("register: nil state")
+	}
+	st.kind = flowPasswordlessLogin
+	st.stage = StageNeedOTP
+	if _, err := st.client.SendPasswordlessOTP(); err != nil {
+		st.warnings = append(st.warnings, fmt.Sprintf("send passwordless otp: %v", err))
+	}
+	return st, nil
 }
 
 // LoginWithCode 走「邮箱验证码登录」(passwordless 登录)流程。
@@ -410,12 +473,5 @@ func LoginWithCode(cfg Config) (*State, error) {
 		return nil, fmt.Errorf("register: unexpected account state for %s", cfg.Email)
 	}
 
-	st := &State{client: client, kind: flowPasswordlessLogin, stage: StageNeedOTP}
-	// 发码是 best-effort:authorize/continue 可能已经发过码,重复发码被限流
-	// 不代表登录失败 —— 真正的失败信号是等不到验证码。所以这里不返回错误,
-	// 但要把失败记进 warnings,别把它吞掉。
-	if _, err := client.SendPasswordlessOTP(); err != nil {
-		st.warnings = append(st.warnings, fmt.Sprintf("send passwordless otp: %v", err))
-	}
-	return st, nil
+	return ContinuePasswordless(&State{client: client, kind: flowPasswordlessLogin, stage: StageNeedOTP})
 }

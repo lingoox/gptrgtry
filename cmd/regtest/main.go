@@ -204,6 +204,15 @@ func run(o options) error {
 				// 用户给不给 -password 是一回事,服务端给哪条路是另一回事 —— 别让
 				// 用户对着「use passwordless login」这句话猜命令行该怎么改。
 				if errors.Is(err, register.ErrPasswordlessLogin) {
+					// Login 把**那条已经走完前奏的会话**一起带回来了(state 非 nil):
+					// 必须在这条会话上继续,不能再另起一条 authorize/continue ——
+					// 服务端会对同一个邮箱发两次码,而这个出口 IP 被限流
+					// (抓包 §7.7/§9.6)。
+					if st != nil {
+						fmt.Fprintln(os.Stderr, "notice: the server routed this login to the email-code flow; continuing on the same session")
+						return continueOnSession(o, st, provider, mailParams, start)
+					}
+					// state 为 nil 只可能出现在测试替身上:退回到从头跑一遍。
 					fmt.Fprintln(os.Stderr, "notice: the server routed this login to the email-code flow; switching to the passwordless login path")
 					return loginWithCode(o, cfg, provider, mailParams, start)
 				}
@@ -248,6 +257,26 @@ func loginWithCode(o options, cfg register.Config, provider mailbox.Provider, ma
 	if st == nil {
 		return errors.New("no state returned")
 	}
+	return finishWithOTP(o, st, provider, mailParams, start)
+}
+
+// continueOnSession 在**已有会话**上继续走验证码登录:发码 → 等码 → 校验 → 换 token。
+//
+// st 是 register.Login 在 ErrPasswordlessLogin 分支上带回来的那条会话;
+// 这里只在这条会话上发码,不再重新 authorize —— 服务端会对同一个邮箱发两次码。
+func continueOnSession(o options, st *register.State, provider mailbox.Provider, mailParams mailbox.Params, start time.Time) error {
+	st, err := register.ContinuePasswordless(st)
+	if err != nil {
+		return fmt.Errorf("continue passwordless failed: %w", err)
+	}
+	if st == nil {
+		return errors.New("no state returned")
+	}
+	return finishWithOTP(o, st, provider, mailParams, start)
+}
+
+// finishWithOTP 等邮箱里的验证码,提交后换 token。
+func finishWithOTP(o options, st *register.State, provider mailbox.Provider, mailParams mailbox.Params, start time.Time) error {
 	for _, w := range st.Warnings() {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
 	}

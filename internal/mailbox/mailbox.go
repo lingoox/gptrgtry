@@ -122,6 +122,7 @@ func (m *Microsoft) WaitOTP(ctx context.Context, p Params) (string, error) {
 	deadline := time.Now().Add(p.Timeout)
 	// lastErr 记住最近一次抓取出现的协议错误,超时后一并报给调用方,
 	// 免得"某个协议一直在失败"这件事被一个笼统的"没找到验证码"盖掉。
+	// 只有**仍在复现**的错误才留在这里:某一次抓取干净成功后它就被清掉。
 	var lastErr error
 	for {
 		if err := ctx.Err(); err != nil {
@@ -131,8 +132,12 @@ func (m *Microsoft) WaitOTP(ctx context.Context, p Params) (string, error) {
 		if err == nil && code != "" {
 			return code, nil
 		}
+		// 某一次抓取**干净成功**(没有协议错误)时,把 lastErr 清掉:
+		// 那个旧错误早已不复现,挂在超时信息里只会把排查带偏。
 		if err != nil {
 			lastErr = err
+		} else {
+			lastErr = nil
 		}
 		if time.Now().After(deadline) {
 			if lastErr != nil {

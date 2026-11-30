@@ -492,6 +492,9 @@ access_token 的 JWT claim：
 ⇒ **§8 里"纯协议端能否通过 Cloudflare"这一条：可以。**
 纯协议请求走代理就能拿到 302 / 200，`__cf_bm` 挑战没有拦住我们，
 UA（Chrome/148）与 TLS 指纹（`profiles.Chrome_146`）不一致也**没有**触发 403。
+（**这条后来已修**：auth 域现在用自己的 Chrome/146 UA —— 与抓包 §2.3 里的
+浏览器版本、也与 TLS profile `profiles.Chrome_146` 同版本 —— 并补上了抓包
+§2.3 里有的 `sec-ch-ua` 头。上面那句实测结论保留：当时确实没有触发 403。）
 ⇒ `internal/turnstile.SolveDX` 对 `20260810913b` 版 dx 的求解是**对的**
 （sentinel token 头带着解出来的 turnstile 值被服务端接受了）。
 
@@ -588,6 +591,9 @@ email-otp/validate → oauth/token`。
    按 §0 的怀疑点应该会 403 —— 实测**没有**。这条怀疑点可以降级：
    登录拿到的是 passwordless 分支（见 §9.2），根因是**只看了 `page.type`、
    没读 `email_verification_mode`**，与 UA / TLS 指纹无关。
+   （**后来已修**：auth 域改用自己的 Chrome/146 UA —— 与抓包 §2.3 的浏览器
+   版本、也与 TLS profile 同版本 —— 并补上了抓包里有的 `sec-ch-ua` 头。
+   `util.FixedUserAgent` 是 Chrome/148，那是 chatgpt.com 那条路在用的，没有动。）
 
 ### 9.4 结论
 
@@ -625,6 +631,15 @@ email-otp/validate → oauth/token`。
 
 ⇒ **「注册 + 登录」的纯协议链路全部跑通**，而且是与这批邮箱相符的那条路：
 **不设密码、全程邮箱验证码**。
+
+⇒ **mode 的实测事实（A3 之后的这次注册）**：新鲜邮箱的 `authorize/continue`
+返回的就是 `email_verification_mode=passwordless_signup`（见上表第 4 行）——
+这是 `internal/register.Start` 里那道「mode 必须恰好是 `passwordless_signup`」
+的门的实测依据：**这道门是通的**。
+（**后来已放宽**：mode 是服务端将来可能加的新值，为了一个「服务端将来加的
+第三种 mode」把一个本来能注册成功的号挡在门外，代价太大 —— 设密码路径上
+遇到未知 mode 现在不再直接报错，而是继续走到 `user/register`，让服务端的
+响应裁决「账号存不存在」。已知 mode 的判定不变。）
 
 ### 9.6 风控：账号会被停用，而且 `mode` 区分不出来
 

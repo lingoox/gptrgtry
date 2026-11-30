@@ -346,6 +346,55 @@ func TestWaitOTP_TimeoutMentionsProtocolError(t *testing.T) {
 	}
 }
 
+// TestWaitOTP_ClearsStaleProtocolError 某一次抓取干净成功后,超时的报错里
+// 不该再挂着那个早已不复现的旧协议错误 —— 那会把排查带偏。
+func TestWaitOTP_ClearsStaleProtocolError(t *testing.T) {
+	fake := &sequenceFetcher{results: []sequenceResult{
+		{err: errors.New("graph unsupported for this account")},
+		{res: mailclient.GraphResponse{Success: true}},
+	}}
+	m := newTestMicrosoft(fake)
+
+	_, err := m.WaitOTP(context.Background(), testParams())
+	if err == nil {
+		t.Fatal("WaitOTP() error = nil, want timeout error")
+	}
+	if strings.Contains(err.Error(), "graph unsupported for this account") {
+		t.Fatalf("WaitOTP() error = %q, want the stale protocol error to be cleared", err.Error())
+	}
+	if !strings.Contains(err.Error(), "no otp found") {
+		t.Fatalf("WaitOTP() error = %q, want it to report no otp found", err.Error())
+	}
+}
+
+// sequenceResult 是 sequenceFetcher 的一次抓取结果。
+type sequenceResult struct {
+	res mailclient.GraphResponse
+	err error
+}
+
+// sequenceFetcher 按顺序返回预置结果的测试替身,不触网。
+type sequenceFetcher struct {
+	results []sequenceResult
+	calls   int
+}
+
+// FetchGraph 按顺序返回结果,用完以后一直返回最后一个结果。
+func (f *sequenceFetcher) FetchGraph(mailclient.Payload) (mailclient.GraphResponse, error) {
+	f.calls++
+	idx := f.calls - 1
+	if idx >= len(f.results) {
+		idx = len(f.results) - 1
+	}
+	r := f.results[idx]
+	return r.res, r.err
+}
+
+// FetchIMAP 永远返回「成功但没有验证码」。
+func (f *sequenceFetcher) FetchIMAP(mailclient.Payload) (mailclient.GraphResponse, error) {
+	return mailclient.GraphResponse{Success: true}, nil
+}
+
 // TestWaitOTP_NoCodeFound 两种协议都没有验证码时应超时返回错误。
 func TestWaitOTP_NoCodeFound(t *testing.T) {
 	fake := &fakeFetcher{

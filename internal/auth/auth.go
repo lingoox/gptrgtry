@@ -56,6 +56,13 @@ const (
 	FlowPasswordVerify = sentinel.FlowPasswordVerify
 )
 
+// Chrome146UserAgent 是 auth.openai.com 域的 UA。
+//
+// 取 Chrome/146 是因为抓包(§2.3/§3)里真实浏览器就是 146,
+// 而 TLS profile 也是 profiles.Chrome_146 —— UA 与 TLS 指纹必须同版本。
+// util.FixedUserAgent 是 Chrome/148,那是 chatgpt.com 那条路在用的,不要动。
+const Chrome146UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+
 // Config 是 auth 客户端的配置。
 type Config struct {
 	// Email 是要注册/登录的邮箱。
@@ -64,7 +71,7 @@ type Config struct {
 	Password string
 	// Proxy 是 HTTP 代理,例如 http://127.0.0.1:7890。空表示直连。
 	Proxy string
-	// UserAgent 是浏览器 UA。空则用 util.FixedUserAgent。
+	// UserAgent 是浏览器 UA。空则用 Chrome146UserAgent(auth 域自己的常量)。
 	UserAgent string
 	// Language / Languages 是 navigator.language / navigator.languages。
 	Language  string
@@ -111,8 +118,11 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	// UA 只有一个来源:HTTP 请求的 user-agent 头与指纹的 [4] 必须是同一个字符串,
 	// 否则同一次请求的两处自相矛盾。所以这里不用 browserfp 的随机 UA 池。
+	// 默认用 auth 域自己的 Chrome/146(抓包 §2.3/§3 的浏览器版本,
+	// 与 TLS 指纹 profiles.Chrome_146 同版本)—— util.FixedUserAgent 是
+	// Chrome/148,那是 chatgpt.com 那条路在用的,不能拿过来。
 	if cfg.UserAgent == "" {
-		cfg.UserAgent = util.FixedUserAgent
+		cfg.UserAgent = Chrome146UserAgent
 	}
 	// 语言默认值取自抓包:navigator.language=zh-CN,navigator.languages=zh-CN,zh。
 	if cfg.Language == "" {

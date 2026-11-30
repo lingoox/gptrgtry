@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"gptrgtry/internal/browserfp"
-	"gptrgtry/internal/util"
 )
 
 // newTestClient 造一个指向假服务器的 auth.Client。
@@ -214,18 +213,23 @@ func TestClient_UserAgentIsConsistent(t *testing.T) {
 	}
 }
 
-// TestNewClient_DefaultUserAgentIsFixed 默认 UA 必须是 util.FixedUserAgent,
-// 不能是 browserfp 的随机 UA 池里的某个值。
+// TestNewClient_DefaultUserAgentIsFixed 默认 UA 必须是 auth 域自己的
+// Chrome146UserAgent(与抓包 §2.3/§3 的浏览器版本、也与 TLS 指纹同版本),
+// 不能是 chatgpt.com 那条路的 util.FixedUserAgent(Chrome/148),更不能是
+// browserfp 的随机 UA 池里的某个值。
 func TestNewClient_DefaultUserAgentIsFixed(t *testing.T) {
 	c, err := NewClient(Config{DeviceID: "device-1"})
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}
-	if c.Cfg.UserAgent != util.FixedUserAgent {
-		t.Fatalf("default user agent = %q, want %q", c.Cfg.UserAgent, util.FixedUserAgent)
+	if c.Cfg.UserAgent != Chrome146UserAgent {
+		t.Fatalf("default user agent = %q, want %q", c.Cfg.UserAgent, Chrome146UserAgent)
 	}
-	if c.Sentinel.Cfg.UserAgent != util.FixedUserAgent {
-		t.Fatalf("sentinel user agent = %q, want %q", c.Sentinel.Cfg.UserAgent, util.FixedUserAgent)
+	if c.Sentinel.Cfg.UserAgent != Chrome146UserAgent {
+		t.Fatalf("sentinel user agent = %q, want %q", c.Sentinel.Cfg.UserAgent, Chrome146UserAgent)
+	}
+	if !strings.Contains(c.Cfg.UserAgent, "Chrome/146.") {
+		t.Fatalf("default user agent = %q, want a Chrome/146 UA", c.Cfg.UserAgent)
 	}
 }
 
@@ -240,6 +244,30 @@ func TestNewClient_DefaultLanguage(t *testing.T) {
 	}
 	if c.Sentinel.Cfg.Language != "zh-CN" || c.Sentinel.Cfg.Languages != "zh-CN,zh" {
 		t.Fatalf("sentinel language defaults = %q / %q", c.Sentinel.Cfg.Language, c.Sentinel.Cfg.Languages)
+	}
+}
+
+// TestPostJSON_SentinelHeaderErrorHasEndpointContext sentinel 头拿不到时,
+// 错误信息必须带上是哪个端点 —— 否则一屏报错里只有一个 sentinel 的错,
+// 根本看不出是哪一步挂的。
+func TestPostJSON_SentinelHeaderErrorHasEndpointContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		io.WriteString(w, `{"error":"sentinel is down"}`)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	// sentinel/req 指向同一个假服务器,它对所有路径都回 500。
+	_, err := c.Continue("user@example.com")
+	if err == nil {
+		t.Fatal("Continue() error = nil, want the sentinel header error")
+	}
+	if !strings.Contains(err.Error(), "/api/accounts/authorize/continue") {
+		t.Fatalf("error = %v, want it to mention the endpoint", err)
+	}
+	if !strings.Contains(err.Error(), "sentinel headers") {
+		t.Fatalf("error = %v, want it to mention the sentinel headers", err)
 	}
 }
 

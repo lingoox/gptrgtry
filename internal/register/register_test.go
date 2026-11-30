@@ -557,17 +557,16 @@ func TestLogin_PasswordlessLoginErrorIsSentinel(t *testing.T) {
 	}
 }
 
-// TestStart_UnknownModeFails 未知的 email_verification_mode 必须明确报错:
-// 当成新账号往下走只会撞上服务端一个语焉不详的 400。
+// TestStart_UnknownModeFails 未知的 email_verification_mode 在**无密码**的
+// 注册路径上必须明确报错:当成新账号往下走只会撞上服务端一个语焉不详的 400。
 func TestStart_UnknownModeFails(t *testing.T) {
 	log := newRequestLog()
 	srv := fakeServer(t, log, fakeOptions{ContinueMode: "mystery_mode"})
 	defer srv.Close()
 
 	_, err := Start(Config{
-		Email:    "user@example.com",
-		Password: "pwd-123",
-		BaseURL:  srv.URL,
+		Email:   "user@example.com",
+		BaseURL: srv.URL,
 	})
 	if err == nil {
 		t.Fatal("Start() should fail on an unknown email verification mode")
@@ -577,6 +576,92 @@ func TestStart_UnknownModeFails(t *testing.T) {
 	}
 	if joined := log.joined(); strings.Contains(joined, "/api/accounts/user/register") {
 		t.Fatalf("calls %q must not register an account on an unknown mode", joined)
+	}
+}
+
+// TestStart_UnknownModeWithPasswordProceedsToRegister 设密码路径上的未知 mode
+// 不该把注册卡死:设密码本来就是 /email-verification 页上的纯前端跳转
+// (抓包 §6.2),mode 是服务端将来可能加的新值 —— 让 user/register 的响应去裁决。
+func TestStart_UnknownModeWithPasswordProceedsToRegister(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinueMode: "mystery_mode"})
+	defer srv.Close()
+
+	st, err := Start(Config{
+		Email:    "user@example.com",
+		Password: "pwd-123",
+		BaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v, want the unknown mode to be tolerated on the password path", err)
+	}
+	if st.Stage() != StageNeedOTP {
+		t.Fatalf("stage = %v, want StageNeedOTP", st.Stage())
+	}
+	joined := log.joined()
+	if !strings.Contains(joined, "/api/accounts/user/register") {
+		t.Fatalf("calls %q missing %q", joined, "/api/accounts/user/register")
+	}
+}
+
+// TestLogin_PasswordlessReturnsReusableSession Login 命中 passwordless 分支时
+// 必须把**那条已经走完前奏的会话**带回来(同一个客户端、同一份 cookie):
+// 调用方才能在同一条会话上继续发码 —— 另起一条 authorize/continue 会让服务端
+// 对同一个邮箱发两次码(抓包 §7.7/§9.6 说这个出口 IP 被限流)。
+func TestLogin_PasswordlessReturnsReusableSession(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinueMode:     ModePasswordlessLogin,
+		ValidatePageType: "external_url",
+	})
+	defer srv.Close()
+
+	st, err := Login(Config{
+		Email:    "user@example.com",
+		Password: "pwd-123",
+		BaseURL:  srv.URL,
+	})
+	if !errors.Is(err, ErrPasswordlessLogin) {
+		t.Fatalf("Login() error = %v, want it to wrap ErrPasswordlessLogin", err)
+	}
+	if st == nil {
+		t.Fatal("Login() state = nil, want the session to be returned alongside the error")
+	}
+	if st.Stage() != StageNeedOTP {
+		t.Fatalf("stage = %v, want StageNeedOTP", st.Stage())
+	}
+
+	st, err = ContinuePasswordless(st)
+	if err != nil {
+		t.Fatalf("ContinuePasswordless() error = %v", err)
+	}
+	if st.Stage() != StageNeedOTP {
+		t.Fatalf("stage = %v, want StageNeedOTP", st.Stage())
+	}
+
+	st, err = st.SubmitOTP("123456")
+	if err != nil {
+		t.Fatalf("SubmitOTP() error = %v", err)
+	}
+	if st.Stage() != StageDone {
+		t.Fatalf("stage = %v, want StageDone", st.Stage())
+	}
+	tok := st.Tokens()
+	if tok == nil || tok.AccessToken != "AT" || tok.RefreshToken != "RT" {
+		t.Fatalf("tokens = %#v", tok)
+	}
+	joined := log.joined()
+	for _, want := range []string{"/api/accounts/email-otp/validate", "/api/accounts/oauth/token"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("calls %q missing %q", joined, want)
+		}
+	}
+	if strings.Contains(joined, "/api/accounts/create_account") {
+		t.Fatalf("calls %q must not create an account in the passwordless login flow", joined)
+	}
+	// 前奏只能跑一次:再来一遍就意味着另起了一条会话(服务端会发两次码)。
+	if n := strings.Count(joined, "/api/accounts/authorize/continue"); n != 1 {
+		t.Fatalf("authorize/continue called %d times, want 1 (the session must be reused)", n)
 	}
 }
 

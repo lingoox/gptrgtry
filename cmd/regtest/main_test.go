@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -308,6 +310,81 @@ func TestLogin_PasswordPathFallsBackToCodeLogin(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "switching to the passwordless login path") {
 		t.Errorf("stderr = %q, want it to explain the switch to the passwordless path", stderr)
+	}
+}
+
+// fakeAuthServer 模拟 auth.openai.com 的 passwordless 登录链路。
+//
+// 服务端把这次登录导向验证码登录(mode=passwordless_login),
+// 校验通过后 continue_url 里直接带 OAuth code。
+func fakeAuthServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		switch {
+		case path == "/api/accounts/authorize":
+			w.Header().Set("Location", "/log-in-or-create-account?auth_page=AP")
+			w.WriteHeader(http.StatusFound)
+		case strings.HasSuffix(path, "/backend-api/sentinel/req"):
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"token":"sentinel-token","turnstile":{"required":false},"proofofwork":{"required":false},"so":{"required":false}}`)
+		case path == "/api/accounts/client_auth_session_dump":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"session_id":"authsess_x","client_auth_session":{"session_id":"authsess_x"}}`)
+		case path == "/api/accounts/authorize/continue":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"continue_url":"https://auth.openai.com/email-verification?auth_page=BQ","method":"GET","page":{"type":"email_otp_verification","payload":{"email_verification_mode":"passwordless_login"}}}`)
+		case path == "/api/accounts/passwordless/send-otp":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"continue_url":"https://auth.openai.com/email-verification?auth_page=CS","method":"GET","page":{"type":"email_otp_verification","payload":{"email_verification_mode":"passwordless_login"}}}`)
+		case path == "/api/accounts/email-otp/validate":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.LOGINCODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
+		case path == "/api/accounts/oauth/token":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"access_token":"AT","refresh_token":"RT","id_token":"IT","expires_in":3600}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"error":"unexpected path"}`)
+		}
+	}))
+	return srv
+}
+
+// TestLogin_PasswordPathContinuesOnSameSession 服务端把这次密码登录导向验证码登录时,
+// CLI 必须在**同一条会话**上继续 —— 不能另起一条 authorize/continue:
+// 服务端会对同一个邮箱发两次码,而这个出口 IP 被限流(抓包 §7.7/§9.6)。
+func TestLogin_PasswordPathContinuesOnSameSession(t *testing.T) {
+	srv := fakeAuthServer(t)
+	defer srv.Close()
+
+	calls := stubEntryPoints(t)
+	registerLogin = func(cfg register.Config) (*register.State, error) {
+		calls.loginCalls++
+		calls.loginCfg = cfg
+		cfg.BaseURL = srv.URL
+		cfg.PlatformURL = srv.URL
+		return register.Login(cfg)
+	}
+
+	var runErr error
+	stdout, stderr := captureStdoutStderr(t, func() {
+		runErr = run(options{doLogin: true, email: "user@example.com", password: "pwd-123", code: "123456"})
+	})
+	if runErr != nil {
+		t.Fatalf("run() error = %v, want the flow to continue on the same session", runErr)
+	}
+	if calls.loginCalls != 1 {
+		t.Fatalf("register.Login called %d times, want 1", calls.loginCalls)
+	}
+	if calls.loginWithCodeCalls != 0 {
+		t.Fatalf("register.LoginWithCode called %d times, want 0 (the same session must be reused)", calls.loginWithCodeCalls)
+	}
+	if !strings.Contains(stdout, "access_token : AT") {
+		t.Fatalf("stdout = %q, want the token to be printed", stdout)
+	}
+	if !strings.Contains(stderr, "same session") {
+		t.Fatalf("stderr = %q, want it to explain that the flow continues on the same session", stderr)
 	}
 }
 

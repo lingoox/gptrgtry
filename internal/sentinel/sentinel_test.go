@@ -558,3 +558,51 @@ func TestClient_Prepare_CancelledDuringSO(t *testing.T) {
 		t.Fatalf("Prepare() returned after %v, expected it to be cancelled during the so segment", elapsed)
 	}
 }
+
+// TestClient_ReqHeaders_SecCHUA sec-ch-ua 必须带上,且主版本与 UA 一致
+// (抓包 §2.3):UA 里取不到 Chrome 版本时干脆不发这个头。
+func TestClient_ReqHeaders_SecCHUA(t *testing.T) {
+	cases := []struct {
+		name       string
+		userAgent  string
+		want       string
+		wantHeader bool
+	}{
+		{
+			name:       "chrome 146",
+			userAgent:  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+			want:       `"Chromium";v="146", "Not-A.Brand";v="24", "Google Chrome";v="146"`,
+			wantHeader: true,
+		},
+		{
+			name:       "chrome 148",
+			userAgent:  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+			want:       `"Chromium";v="148", "Not-A.Brand";v="24", "Google Chrome";v="148"`,
+			wantHeader: true,
+		},
+		{
+			name:       "no chrome version",
+			userAgent:  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36",
+			wantHeader: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient(bogdanfinn.NewStdClient(), Config{DeviceID: "device-1", UserAgent: tc.userAgent})
+			h := c.reqHeaders()
+			got, ok := h["sec-ch-ua"]
+			if !tc.wantHeader {
+				if ok {
+					t.Fatalf("sec-ch-ua = %q, want the header to be absent", got)
+				}
+				return
+			}
+			if !ok {
+				t.Fatal("sec-ch-ua header is missing")
+			}
+			if got != tc.want {
+				t.Fatalf("sec-ch-ua = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
