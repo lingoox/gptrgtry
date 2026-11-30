@@ -324,6 +324,9 @@ func captureStdoutStderr(t *testing.T, fn func()) (string, string) {
 	}
 	origOut, origErr := os.Stdout, os.Stderr
 	os.Stdout, os.Stderr = outW, errW
+	// 必须 defer 还原:fn 里一旦 panic,标准输出会一直指着这个 pipe,
+	// 后面的测试拿到的输出就全乱了。
+	defer func() { os.Stdout, os.Stderr = origOut, origErr }()
 	outCh := make(chan string, 1)
 	errCh := make(chan string, 1)
 	go func() {

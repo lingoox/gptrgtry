@@ -329,8 +329,8 @@ POST /api/accounts/oauth/token
 access_token 的 JWT claim：
 
 ```json
-{"https://api.openai.com/auth":{"is_signup":true,"user_id":"usr_41qRa7YREkZgNyzsOIZ0Cm5Vib",
-  "session_id":"authsess_bh_PCFvEvGzl7wzdLafZS8qHa14","pwd_auth_time":1796015488960,
+{"https://api.openai.com/auth":{"is_signup":true,"user_id":"usr_<redacted>",
+  "session_id":"authsess_bh_<redacted>","pwd_auth_time":1796015488960,
   "chatgpt_data_residency":"no_constraint","chatgpt_compute_residency":"no_constraint",
   "iss":"https://auth.openai.com","aud":"https://api.openai.com/v1"},
  "https://api.openai.com/profile":{"email":"pool-line-2@example.com","email_verified":true,
@@ -601,3 +601,39 @@ email-otp/validate → oauth/token`。
   （给了 `-password` 时仍走密码登录：`page.type=login_password` → `password/verify`）。
 - **账号密码只认 `-password`**：邮箱清单第 2 段是邮箱自己的密码，不能当账号密码用。
 - 需要 IP 池 / 降低注册频率：同出口 IP 上第 2 个账号已经被 `account_deactivated`。
+
+### 9.5 第二轮实测：passwordless 注册 + passwordless 登录 —— **两条都全通**
+
+§9.2 的分支判定修好之后（Task 13），换一个**从未用过**的邮箱重跑两条链路。
+被测账号：邮箱清单第 4 行（1 基）= `-mail-index 3`（0 基）。
+**两条路都是 passwordless —— 全程不设任何密码。**
+
+| 步骤 | 注册（passwordless） | 登录（passwordless，同一个号） |
+|---|---|---|
+| `GET /api/accounts/authorize` | 302，拿到 `auth_page` ✅ | 302 ✅ |
+| `GET /api/accounts/client_auth_session_dump` | 200 ✅ | 200 ✅ |
+| `POST sentinel/req`（flow=`authorize_continue`） | 200，PoW + turnstile 都解出来 ✅ | 200 ✅ |
+| `POST /api/accounts/authorize/continue` | 200，`page.type=email_otp_verification` + **`email_verification_mode=passwordless_signup`** ✅ | 200，`page.type=email_otp_verification` + **`email_verification_mode=passwordless_login`** ✅ |
+| `POST /api/accounts/passwordless/send-otp` | 不需要（码由 `authorize/continue` 隐含发出） | 200 ✅ **验证码邮件真的发出来了** |
+| 邮箱取码 | ✅ `mailbox.WaitOTP`（graph 先、imap 回退） | ✅ |
+| `POST /api/accounts/email-otp/validate`（flow=`email_otp_validate`） | 200，`page.type=about_you` ✅ | 200 ✅（校验通过后 `continue_url` 直接带 OAuth code，**不经过** `about_you`） |
+| `POST /api/accounts/create_account`（flow=`oauth_create_account`） | 200，`continue_url` 里带 `code=ac.1.…` ✅ | 登录不建号，不走这一步 |
+| `POST /api/accounts/oauth/token` | 200，拿到 **access/refresh/id_token** ✅ | 200，拿到 **access/refresh/id_token** ✅ |
+
+登录拿到的 token **实测可用**：`GET chatgpt.com/backend-api/me` → **200**，
+读回账号资料（`user_id` / 名字 / 邮箱 / 注册时间 / country）。
+
+⇒ **「注册 + 登录」的纯协议链路全部跑通**，而且是与这批邮箱相符的那条路：
+**不设密码、全程邮箱验证码**。
+
+### 9.6 风控：账号会被停用，而且 `mode` 区分不出来
+
+用 §9.1 建的号（`-mail-index 2`）跑 passwordless 登录：
+`authorize` → `authorize/continue`（**照样返回 `passwordless_login`**）→
+`passwordless/send-otp` 200（**邮件照样发出来了**）→ 取码 → `email-otp/validate` → **403 `account_deactivated`**。
+
+⇒ **`email_verification_mode` 只能区分「注册 vs 登录」，区分不了「账号可用 vs 已被停用」。**
+被停用的账号仍然会走 `passwordless_login` 分支、仍然会收到验证码邮件，
+要到 `email-otp/validate`（或 `password/verify`）才暴露 403。
+这与 §7.7 的观察一致：OpenAI 对同一出口 IP 的连续注册/登录有风控
+⇒ 纯协议端要跑多个号，**需要出口 IP 池**（本轮 100 个邮箱只有 1 个出口 IP）。

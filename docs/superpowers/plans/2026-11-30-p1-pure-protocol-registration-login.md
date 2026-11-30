@@ -2931,7 +2931,8 @@ regtest -json                     # 以 JSON 输出 token
 //
 //	regtest -register -email user@hotmail.com -proxy http://127.0.0.1:7890 -code 123456
 //	regtest -register -email user@hotmail.com -mail-file outlook.txt -mail-index 2
-//	regtest -login -email user@hotmail.com -password '<password>'
+//	regtest -login -email user@hotmail.com -password 'openai-account-password'
+//	regtest -login -email user@hotmail.com -mail-file outlook.txt
 package main
 
 import (
