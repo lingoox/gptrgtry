@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "cloakbrowser": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/ptbsare/cloakbrowser-mcp-server",
+        "cloakbrowser-mcp"
+      ],
+      "env": {}
+    },
+    "js-reverse": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "js-reverse-mcp",
+        "--cloak"
+      ],
+      "env": {}
+    }
+  }
+}

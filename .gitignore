@@ -1,3 +1,13 @@
 .idea/
 *.exe
 *.log
+
+# 真实凭据：邮箱/账号清单，绝不入库
+outlook.txt
+accounts*.txt
+credentials*.txt
+*.secret
+
+# 本地私有配置与临时产物
+.claude/settings.local.json
+.superpowers/
