@@ -213,6 +213,7 @@ def main():
             "tier": t.get("tier", "next"),
             "status": t.get("status"), "deps": t.get("deps", []),
             "stage": t.get("stage", ""),
+            "fix_round": t.get("fix_round", ""),
             "goal": t.get("goal"), "result": t.get("result"),
             "human_only": str(t.get("human_only", "false")).lower() == "true",
             "agent": t.get("agent", ""), "updated": t.get("updated", ""),

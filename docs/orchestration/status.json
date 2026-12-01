@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-01 17:44:20",
+  "generated_at": "2026-12-01 17:46:33",
   "counts": {
     "done": 7,
     "doing": 1,
@@ -21,6 +21,7 @@
       "status": "done",
       "deps": [],
       "stage": "",
+      "fix_round": "",
       "goal": "用纯 HTTP 协议完成 ChatGPT 账号注册：走完邮箱验证码校验并设置可用密码。",
       "result": "注册 + 设密码两段式跑通，产出的账号可用于后续登录；注册流程无真实凭据入库。",
       "human_only": false,
@@ -39,6 +40,7 @@
         "P0-1"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "用账号密码登录 auth.openai.com，二次验证走 TOTP。",
       "result": "登录能拿到可用的 access/refresh token。",
       "human_only": false,
@@ -57,6 +59,7 @@
         "P0-2"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "用 refresh token 换新 access token，作为账号存活探针。",
       "result": "能批量探测账号有效性，不触发重新登录。",
       "human_only": false,
@@ -73,6 +76,7 @@
       "status": "done",
       "deps": [],
       "stage": "",
+      "fix_round": "",
       "goal": "统一的代理来源抽象：本地文件、远端 API、粘性会话网关三类源，按身份决定出口 IP。",
       "result": "可从配置选源取代理；出口 IP 探活；同 IP 跨进程去重。",
       "human_only": false,
@@ -91,6 +95,7 @@
         "P0-4"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "让注册/登录/代理的运行参数走配置文件而不是散落的命令行参数。",
       "result": "config/**.example.* 与 config/*.service 模板入库，本地敏感配置不入库。",
       "human_only": false,
@@ -107,6 +112,7 @@
       "status": "done",
       "deps": [],
       "stage": "",
+      "fix_round": "",
       "goal": "把注册登录所需的全部底层件造齐：指纹画像、proof token、turnstile 求解、sentinel、OAuth PKCE、TOTP。",
       "result": "注册与登录链路全部依赖的底座齐备且有单测。",
       "human_only": false,
@@ -125,6 +131,7 @@
         "P0-6"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "建立指纹模板库：账号只存模板下标，不存画像大串；模板库 append-only，id 不复用、内容不修改。",
       "result": "12 条模板覆盖 Win/Mac/Linux × Chrome 146/147/148 × 多分辨率 × en-US/zh-CN，每条自洽且池内取值合法。",
       "human_only": false,
@@ -143,6 +150,7 @@
         "P2-1"
       ],
       "stage": "review",
+      "fix_round": "1/5",
       "goal": "让 prooftoken 与 turnstile 使用模板库给出的同一份画像，而不是各自读全局随机值。",
       "result": "两处产出的画像与模板 id 严格对应，同一账号多次运行画像不变。",
       "human_only": false,
@@ -161,6 +169,7 @@
         "P2-2"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel 求解、额度查询。",
       "result": "能拿到账号的 image_gen 剩余额度（remaining / reset_after），不消耗额度。",
       "human_only": false,
@@ -179,6 +188,7 @@
         "P2-3"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "打通生图主链：prepare → finalize → conversation(prepare) → conversation(SSE) → files/download → estuary。",
       "result": "能拿到一张真实生成的图片字节（PNG），并把 SSE 里的账号额度信息带出来。",
       "human_only": false,
@@ -197,6 +207,7 @@
         "P2-4"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "把上游响应分类成：额度用尽 / 内容策略拒绝 / 429 限流 / 401 token 失效 / 403 账号侧 / 上游错误。",
       "result": "每类错误有稳定的判定函数与建议重试时间，测试覆盖真实文案样本。",
       "human_only": false,
@@ -215,6 +226,7 @@
         "P2-5"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "给 cmd/regtest 加 -image 动作串起全链路，并删掉临时探针 cmd/imgprobe。",
       "result": "命令行能发起一次生图并落盘图片；仓库里不再有 cmd/imgprobe。",
       "human_only": false,
@@ -234,6 +246,7 @@
         "P1-2"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "把 v6-proxy 接进 internal/proxy 的代理源抽象，身份与账号绑定。",
       "result": "gptrgtry 能通过 proxy 抽象取到 v6-proxy 分配的 IPv6 出口，且账号级粘性。",
       "human_only": false,
@@ -252,6 +265,7 @@
         "P2-3"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "定义账号池存储接口（预留分布式租约的位置），并给出 SQLite 实现。",
       "result": "存储接口可替换实现，SQLite 版本通过单测；接口里留有租约原语。",
       "human_only": false,
@@ -271,6 +285,7 @@
         "P2-1"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "设计窄账号表：只存模板下标与标识字段，不存画像大串。",
       "result": "账号表能表达「这个账号绑了哪个指纹模板、哪个 device id、哪个出口 IP」。",
       "human_only": false,
@@ -289,6 +304,7 @@
         "P3-2"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "定义账号的 9 个状态与合法迁移，含额度用尽、429 冷却、401 待续期、403 隔离等。",
       "result": "状态机实现完备，非法迁移有测试覆盖。",
       "human_only": false,
@@ -307,6 +323,7 @@
         "P3-3"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "实现一请求一账号的取号与用完归还。",
       "result": "能借出一个账号、用完还回，租约超时自动回收。",
       "human_only": false,
@@ -326,6 +343,7 @@
         "P0-4"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "导入账号时把模板 id、device id、出口 IP 一次性固定下来。",
       "result": "批量导入后每个账号的画像与出口稳定不变。",
       "human_only": false,
@@ -345,6 +363,7 @@
         "P2-3"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "定时调 conversation/init 读取各账号 image_gen 的 remaining 与 reset_after。",
       "result": "账号额度能被定期刷新并落库。",
       "human_only": false,
@@ -363,6 +382,7 @@
         "P3-4"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "按设置的并发数动态加载足量账号（并发 × 2~3）而不是全量载入。",
       "result": "账号池规模随并发数动态伸缩，内存占用可控。",
       "human_only": false,
@@ -381,6 +401,7 @@
         "P3-3"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "按状态码分流处理：429 切号并打冷却标记；401 切号并走 refresh 或后台重登；403 切号并计数。",
       "result": "三种状态各有独立处理路径与测试。",
       "human_only": false,
@@ -399,6 +420,7 @@
         "P3-8"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "累计账号的 403 次数，超过阈值打标隔离。",
       "result": "阈值可配置，超阈账号被隔离且不再被取号。",
       "human_only": false,
@@ -418,6 +440,7 @@
         "P3-8"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "额度耗尽的账号标记并记录恢复时间，到期自动回池。",
       "result": "账号能在额度耗尽后被正确下架并在 reset_after 到期后恢复。",
       "human_only": false,
@@ -437,6 +460,7 @@
         "P2-4"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "对外暴露 OpenAI 兼容的生图接口。",
       "result": "客户端能按 OpenAI 的请求/响应格式调用并拿到图片。",
       "human_only": false,
@@ -455,6 +479,7 @@
         "P4-1"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "用户一次要 n 张图时，拆成 n 次单请求打到下游再聚合。",
       "result": "n>1 的请求能正确拆分与聚合，单次失败可单独重试。",
       "human_only": false,
@@ -473,6 +498,7 @@
         "P4-1"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "对 gpt-img2 网关接口做基础限流。",
       "result": "超过速率的请求被拒且返回可识别的错误；突发与持续速率都可配。",
       "human_only": false,
@@ -491,6 +517,7 @@
         "P4-1"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "对接口做 IP 白名单防护，防刷接口与爆破。",
       "result": "非白名单 IP 的请求被拒；白名单可热更新。",
       "human_only": false,
@@ -509,6 +536,7 @@
         "P4-3"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "创建对外访问 token，并把它绑定到白名单与限流策略。",
       "result": "能创建/吊销 token，请求凭 token 鉴权。",
       "human_only": false,
@@ -528,6 +556,7 @@
         "P4-5"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "记录每次生图的使用情况，支持按 apikey 查询。",
       "result": "能按 apikey 查出历史生图次数、成功数、消耗额。",
       "human_only": false,
@@ -547,6 +576,7 @@
         "P2-5"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "把内部错误分类映射成对外 HTTP 状态码。",
       "result": "策略拒绝 400、额度耗尽 429、上游故障 502、白名单拒绝 403，均有测试。",
       "human_only": false,
@@ -565,6 +595,7 @@
         "P4-1"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "多节点部署时，节点向主控注册并上报健康。",
       "result": "主控能看到所有节点及其健康状态。",
       "human_only": false,
@@ -583,6 +614,7 @@
         "P5-1"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "主控能统一下发并发数与限流规则，各节点热生效。",
       "result": "改配置后各节点在约定时间内生效，无需重启。",
       "human_only": false,
@@ -602,6 +634,7 @@
         "P5-1"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "账号池跨节点共享，保证同一账号不被两个节点同时使用。",
       "result": "跨节点场景下账号不被重复借出。",
       "human_only": false,
@@ -620,6 +653,7 @@
         "P0-6"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "修掉既有画像池里真实 Chrome 不存在的字段，以及 UA 池与 navigator.platform 硬编码的矛盾。",
       "result": "画像池自洽：DeviceMemory 取值合法；UA 声明的平台与 platform 字段一致。",
       "human_only": false,
@@ -638,6 +672,7 @@
         "P2-4"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "支持上传参考图并做改图/图生图。",
       "result": "能带参考图发起一次生图并拿到结果。",
       "human_only": false,
@@ -656,6 +691,7 @@
         "P2-2"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "让 internal/sentinel/client.go 与 internal/so/so.go 用上 P2-2 新增的 prooftoken.NewConfigForTemplate 与 turnstile.SolveDXWith，使注册/登录链路也能按账号绑定模板画像。",
       "result": "sentinel/client.go 与 so/so.go 不再调包级 turnstile.SolveDX 与手搓 prooftoken.Config，而是接受一个模板画像往下传；同一次 sentinel 请求里不再同时出现两台设备的描述。",
       "human_only": false,
@@ -674,6 +710,7 @@
         "P4-1"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "网关与账号池的运行状态可观测：错误率、取号等待时长、账号可用率。",
       "result": "关键指标可查询，能据此调并发与账号池规模。",
       "human_only": false,
@@ -693,6 +730,7 @@
         "P5-1"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "支持多 VPS 部署，配置与白名单统一下发。",
       "result": "多节点能在各自 VPS 上按同一份配置启动并互相协调。",
       "human_only": false,
@@ -711,6 +749,7 @@
         "P1-1"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "实现从 IPv6 段里为每个身份分配并绑定一个 IPv6 的代理服务。",
       "result": "服务可运行，能按身份稳定返回同一出口 IPv6。",
       "human_only": false,
@@ -727,6 +766,7 @@
       "status": "human",
       "deps": [],
       "stage": "",
+      "fix_round": "",
       "goal": "处置 6 个历史提交 blob 中的真实邮箱/密码/auth code/OTP。",
       "result": "仓库不再携带任何真实凭据历史（重写历史 或 轮换该账号密码，二选一或都做）。",
       "human_only": true,
@@ -743,6 +783,7 @@
       "status": "todo",
       "deps": [],
       "stage": "",
+      "fix_round": "",
       "goal": "把 IPv6 段代理服务单独立项，约定统一 token 与账号凭证模型：账号+密码作为凭证，从 ipv6 段里分配一个 ipv6。",
       "result": "接口契约文档成文并在 gptrgtry 侧登记代理源接入点。",
       "human_only": false,
@@ -761,6 +802,7 @@
         "P2-6"
       ],
       "stage": "",
+      "fix_round": "",
       "goal": "用一个真实账号跑通登录 → 生图 → 下载 PNG，确认线上协议仍然有效。",
       "result": "拿到一张能打开的真实图片，并记录账号本次消耗后的剩余额度。",
       "human_only": true,
@@ -777,6 +819,7 @@
       "status": "human",
       "deps": [],
       "stage": "",
+      "fix_round": "",
       "goal": "同 P0-8：处置历史提交里的真实凭据。",
       "result": "仓库历史不再含真实凭据。",
       "human_only": true,
