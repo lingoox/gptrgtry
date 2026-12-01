@@ -376,3 +376,218 @@ sentinel → conversation prepare → SSE → 资产下载 → 额度查询 → 
 - [ ] SSE 尾部到底有没有额度信息(这次没看到)
 - [ ] 一个出口 IP 承载多个账号生图,会不会被关联
 - [ ] 多 VPS 部署时的**每节点出口 IP 隔离**方案
+
+---
+
+## 12. P2 实现设计
+
+### 12.1 指纹模板库
+
+**不用逐字段随机,用模板。** 现在的 `browserfp.Generate` 是逐字段独立随机的,会造出自相矛盾的画像
+(platform 说 Mac 而 UA 说 Windows;语言是 `ja` 而时区是 `+08:00`;`Profile.TimezoneOffset`
+随机而 25 字段 `[1]` 用的是 `prooftoken` 里硬编码的 `America/Los_Angeles`)。
+模板库把「设备型号」变成一条**构造好、验证过自洽**的完整画像。
+
+```go
+// internal/browserfp/templates.go
+type Template struct {
+    ID       int     // 稳定 id,append-only
+    Name     string  // 人可读,便于运营挑
+    UA       string
+    Timezone string  // IANA 名(如 "Asia/Shanghai")—— 25 字段 [1] 的 Date.toString 要用
+    Profile  Profile // 完整画像(16 个维度)
+}
+```
+
+**模板自洽的硬要求**(构造时逐条断言,单测覆盖):
+
+| 关系 | 规则 |
+|---|---|
+| UA 平台 ↔ `Platform` | `Windows NT` → `Win32`;`Macintosh` → `MacIntel` |
+| `Language` ↔ `Timezone` ↔ `TimezoneOffset` | 同一时区区的语言(`en-US`→美区时区,`zh-CN`→`Asia/Shanghai`) |
+| `WebGLVendor` ↔ `WebGLRenderer` | 成对取值(现状已配对,继续保持) |
+| 硬件档位 ↔ UA 声称的设备 | `DeviceMemory`/`HardwareConcurrency`/`JSHeapSizeLimit` 要合理 |
+
+**append-only 规则:模板 id 不复用、内容不修改。** 改一条 = 新增一条新 id。
+否则改了模板 → 已绑定的老账号指纹跟着变 → 同一账号前后指纹不一致
+(注册一套、生图另一套)—— 比指纹随机更可疑,直接破坏「每账号固定指纹」这个前提。
+
+**存哪:代码内置静态表**(不是数据库表)。理由:
+- 指纹是**代码级资产**,集中可审计(git diff 看得出指纹库改了什么);
+- `imgapi` 保持纯库,不依赖 DB;
+- 换指纹 = 改 id 映射,或运行时 `UPDATE accounts SET fingerprint_id=…`。
+
+规模:8~12 条,覆盖 Win/Mac/Linux × Chrome 146/147/148 × 2~3 种分辨率 × `en-US`/`zh-CN`。
+
+**每模板可绑多个号** —— 现实里同型号机器成千上万,共用模板不构成异常信号。
+真正必须唯一的是 `device_id`。
+
+### 12.2 窄账号表
+
+```sql
+CREATE TABLE accounts (
+  id                INTEGER PRIMARY KEY,
+  email             TEXT NOT NULL UNIQUE,
+  access_token      TEXT,
+  refresh_token     TEXT,
+  status            TEXT NOT NULL,   -- fresh/in_use/cooldown/quota_exhausted/
+                                  -- need_refresh/suspect/banned/dead/disabled
+  status_until      INTEGER,        -- 状态解除时间戳
+  -- 指纹:两个整数就够,16 个维度全在 browserfp.Templates 里
+  fingerprint_id    INTEGER NOT NULL,    -- → browserfp.Templates[id]
+  device_id         TEXT NOT NULL UNIQUE, -- 每号唯一(见下)
+  -- 额度
+  image_remaining   INTEGER,
+  image_reset_at    INTEGER,
+  quota_checked_at  INTEGER,
+  -- 计数
+  forbidden_count   INTEGER NOT NULL DEFAULT 0,
+  used_count        INTEGER NOT NULL DEFAULT 0,
+  last_error        TEXT,
+  -- 代理绑定
+  proxy_url         TEXT,
+  proxy_identity    TEXT,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+```
+
+**`device_id` 不能省,也不能共用模板的值。** 它是每号唯一的设备标识:
+进 25 字段 `[14]`、`oai-device-id` 请求头、`oai-did` cookie、sentinel 请求体的 `id`。
+两个号共用一个 device_id = 「同一台机器登了两个号」,比共用指纹严重得多。
+
+### 12.3 `imgapi` 包
+
+职责边界:**只做纯协议调用 chatgpt.com 的生图能力**。
+不碰账号池、限流、网关、OpenAI 兼容层 —— 那些是 P3/P4 的事。
+
+```
+internal/imgapi/
+  imgapi.go       Client / Config / 公开接口
+  sentinel.go     chat-requirements prepare → finalize
+  conversation.go /f/conversation/prepare + /f/conversation 请求体
+  sse.go          SSE 解析(资产指针、文本、错误文案)
+  assets.go       资产定位 + estuary 取字节
+  quota.go        /conversation/init 额度
+  errors.go       上游错误 → 语义化分类
+```
+
+```go
+type Config struct {
+    AccessToken string
+    Proxy       string
+    // Fingerprint 是这个账号的固定画像,**整体传** ——
+    // 拆成零散字段就一定会配错(UA 说 Chrome 148 而 sec-ch-ua 说 146、
+    // 屏幕尺寸和 turnstile 的 window mock 对不上)。
+    Fingerprint browserfp.Template
+    // DeviceID 每号唯一;进 25 字段 [14] 和 oai-device-id 头。
+    DeviceID string
+}
+
+type Client struct{ /* ... */ }
+func New(cfg Config) (*Client, error)
+
+type GenerateOptions struct {
+    Prompt string
+    Model  string // 空 => "auto"
+}
+
+type Result struct {
+    ConversationID string
+    Images         []Image // 已下载到内存的字节
+    Text           string  // 上游文本(可能是拒绝说明)
+}
+
+type Image struct {
+    FileID   string
+    Filename string
+    MIME     string
+    Data     []byte
+}
+
+func (c *Client) Generate(ctx context.Context, opts GenerateOptions) (*Result, error)
+func (c *Client) Quota(ctx context.Context) (Quota, error) // 不消耗额度
+
+type Quota struct {
+    Remaining int
+    ResetAt   time.Time
+    HasLimit  bool
+}
+```
+
+### 12.4 配套改造:指纹必须「同一份」喂两处
+
+现在 p token 和 turnstile 的 window mock **各读各的全局画像**
+(`prooftoken` → `fingerprint.Build25` vs `turnstile.SolveDX` 内部 `browserfp.Get()`)。
+单账号没事,**多账号并发必崩** —— 两号共用画像,或请求中途画像被换掉。
+
+改造:
+
+```go
+// 现状:读全局单例
+func SolveDX(requirementsToken, dx string) (string, error)
+// 新增:显式传画像
+func SolveDXWith(requirementsToken, dx string, p *browserfp.Profile) (string, error)
+```
+
+`imgapi` 内部两处**必须吃同一份** `Fingerprint.Profile`:
+25 字段用到的维度(`ScreenWidth/Height`、`Language`、`HardwareConcurrency`、`BuildID`、`Timezone`)
+和 window mock 用到的维度(`WebGL*`、`DeviceMemory`、`Network*`、`DevicePixelRatio`、
+`ScreenAvailHeight`、`ScreenColorDepth`)。少一个维度就是一处指纹不一致。
+
+`prooftoken.Config` 也要跟着改:把 `Timezone` 从硬编码 `America/Los_Angeles`
+改成来自模板;`DeviceID` **必须覆盖**(现在的 `NewConfig` 内部是 `randomUUID()`)。
+
+### 12.5 错误分类(顺序不能反)
+
+```go
+var (
+    ErrUnauthorized   = errors.New("imgapi: token 无效")
+    ErrRateLimited    = errors.New("imgapi: 被限流")
+    ErrForbidden      = errors.New("imgapi: 账号被封")
+    ErrQuotaExhausted = errors.New("imgapi: 生图额度用完")
+    ErrContentPolicy  = errors.New("imgapi: 内容策略拒绝")
+)
+
+type Error struct {
+    Kind       error          // 上面五个之一
+    Status     int
+    RetryAfter time.Duration  // 429 / cooldown 用
+    ResetAt    time.Time      // 额度用完用
+    Message    string         // 上游原文
+}
+```
+
+| 顺序 | 信号 | Kind | 备注 |
+|---|---|---|---|
+| 1 | HTTP 401 | `ErrUnauthorized` | 走 refresh 续期 |
+| 2 | HTTP 429 | `ErrRateLimited` | `Retry-After` 头 / body 的 `retry_after`·`resets_in_seconds`·`clears_in` |
+| 3 | HTTP 403 | `ErrForbidden` | 账号侧问题,累计计数 |
+| 4 | **正文文案**「图像生成请求上限」「用量上限」… | `ErrQuotaExhausted` | **必须排在策略之前** |
+| 5 | **正文文案**「内容政策」「防护限制」「违反」… | `ErrContentPolicy` | 调用方的锅,不该换号 |
+
+第 4/5 条都是「HTTP 200 但正文是拒绝文案」—— ChatGPT 的常态。
+magpie 踩过:泛化文案(如「不能生成」)会把额度耗尽误判成策略拒绝,
+所以**额度识别排在策略识别之前**,策略关键词表里不能留泛化短语。
+
+### 12.6 三个必须写进注释的坑
+
+1. **estuary 取字节不能带 `Origin` / `Sec-Fetch-*` 头** —— 带了返回 404。
+   谁「顺手补全 header」谁就把它弄坏。
+2. **SSE 事件大多没有 `type` 字段**,消息类型在 `message_type` 里 ——
+   解析要按 `message_type` 走,不能只认 `type`。
+3. **sentinel token 只有 540 秒有效期** —— 长任务要能重跑 prepare,不能复用过期 token。
+
+### 12.7 测试策略
+
+全离线(`httptest` 假服务器),不碰真实网络:
+SSE 解析、错误文案分类顺序、额度解析、两跳下载、资产两种前缀(`file-service://` 与 `sediment://`)、
+模板自洽性断言、`prooftoken`/`turnstile` 用的是同一份画像。
+
+---
+
+## 13. 实现计划
+
+P2 的逐任务实现计划(7 个任务:模板库 → 指纹同一份 → imgapi 骨架 → 会话/SSE → 资产下载 → 错误分类 → CLI 接入):
+
+`docs/superpowers/plans/2026-12-01-p2-imgapi-and-fingerprint-templates.md`
