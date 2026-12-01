@@ -368,3 +368,151 @@
 - **状态**：todo（**等实测样本**，与 P2-7 联动）
 
 ---
+
+# P2-4 任务评审产出的 Minor
+
+> 来源：[P2-4](tasks/P2-4.md) 的任务评审（subagent(a5621ad6f5cb1111c)）。
+> 那一轮 spec ✅、无 Critical、**3 条 Important**（进修复循环）、12 条 Minor。
+> 标「已搭车修复」的 3 条跟着修复轮 1 一起做了；其余留在这里由最终整枝评审 triage。
+
+---
+
+## M24 · `walk` 遍历 map 用的是随机序 → 文本与资产的顺序会飘
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 任务评审的 Minor 1（**已搭车进修复轮 1**）
+- **位置**：`internal/imgapi/sse.go` 的 `walk` —— `for k, v := range m`（Go 的 map 迭代序随机）
+- **问题**：同一个事件里多个 text 块的拼接顺序、多个资产的顺序**都是不确定的**。
+  评审实测 200 次：`"ALPHABRAVO"` 出现 177 次、`"BRAVOALPHA"` 23 次；
+  资产顺序 `"file_A,file_B"` 168 次、`"file_B,file_A"` 32 次。
+- **为什么重要**：P2-5 的 `classifyText` 如果按「串里先匹配谁」而不是按「规则优先级」实现，
+  就会在 `ErrQuotaExhausted` 与 `ErrContentPolicy` 之间**随机翻转** ——
+  这正是规格 §3.4 点名的最坏误判（额度耗尽被误判成策略拒绝）。
+  `res.Images` 的顺序飘也会影响 P4 的多图聚合。
+- **建议**：`walk` 遍历 map 时**按 key 排序**再走。
+- **状态**：todo（已在修复轮 1 修）
+
+---
+
+## M25 · 资产指针不去重 → 同一张图可能被下载两次
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 任务评审的 Minor 2（**已搭车进修复轮 1**）
+- **位置**：`internal/imgapi/sse.go` 的 `collectAssets` + `internal/imgapi/conversation.go` 的 `Generate`
+- **问题**：上游若在两个事件里重复回显同一个指针（真实 SSE 有 **26 个 `(no type)` 事件**，
+  重复回显完全可能），同一张图会被**下载两次**并进 `res.Images` 两次。
+- **影响**：白白多一次两跳下载（每次都要过 estuary），还可能撞上限流。
+- **建议**：按 `Scheme + ID` 去重。
+- **状态**：todo（已在修复轮 1 修）
+
+---
+
+## M26 · 空提示词只判 `== ""`，纯空白会照打上游
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 任务评审的 Minor 6（**已搭车进修复轮 1**）
+- **位置**：`internal/imgapi/conversation.go` 的 `Generate`
+- **问题**：`opts.Prompt == ""` 才报错，`"   "` 这种纯空白会照发上游 ——
+  白白浪费一次生图额度，还可能拿到上游的一个无意义错误。
+- **建议**：`strings.TrimSpace(opts.Prompt) == ""` 就报错。
+- **状态**：todo（已在修复轮 1 修）
+
+---
+
+## M27 · `collectText` 把多个 parts 无分隔符拼起来
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 任务评审的 Minor 3
+- **位置**：`internal/imgapi/sse.go` 的 `collectText`
+- **问题**：parts 之间**不加任何分隔符**（`"ALPHABRAVO"`）。
+  真实探针是**按 list 收集、打印时才用空格 join** 的 —— 所以 parts 是**独立片段**，
+  无分隔符拼接会制造出**原文里不存在的相邻关系**。
+- **两面性**：既可能帮 P2-5 命中被拆开的关键词（`"用量"`+`"上限"` → `"用量上限"`），
+  也可能把两个无关片段凑成假命中。
+- **谁拥有这个决定**：**P2-5** —— 文本匹配语义是那张卡的活。
+  已在 P2-5 卡片里记下，让它的实现者明确选一边并写进注释。
+- **状态**：todo（**归 P2-5**）
+
+---
+
+## M28 · `bufio.Scanner` 超 8MB 时整条 SSE 流被丢弃
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 任务评审的 Minor 4
+- **位置**：`internal/imgapi/sse.go` 的 `parseSSE`（8MB 行上限）
+  + `internal/imgapi/conversation.go` 的 `runConversation`（`return parseSSE(...)` 直接把 err 抛掉）
+- **问题**：一帧超长 → `parseSSE` 返回 `(out, err)` → 上层**把已经解析出来的事件整个丢掉**
+  → 一次生图白费（连同那个 540 秒有效期的 sentinel token）。
+- **建议**：超限时**跳过该帧**继续解析，而不是放弃整条流。
+- **状态**：todo
+
+---
+
+## M29 · `meta.URL` 这个回退字段没有测试覆盖
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 任务评审的 Minor 5
+- **位置**：`internal/imgapi/assets.go` —— `download_url` 缺失时回退到 `url` 字段
+- **问题**：删掉这个回退分支，测试套件仍然全绿（评审做了变异验证）。
+  它来自真实探针（有实测依据），但**不是**规格 §9.2 点名的字段。
+- **状态**：todo
+
+---
+
+## M30 · `model()` 把任意 `opts.Model` 原样透传
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 任务评审的 Minor 7
+- **位置**：`internal/imgapi/conversation.go` 的 `model()`
+- **问题**：注释里写「上游只认 auto（gpt-image-2 这类名字会被换算成 auto）」——
+  但这**未实测**（规格 §9.2 没提）。若上游不认，会退化成一次无谓的 400。
+- **状态**：todo（与 P2-7 的「上游未实测行为」联动）
+
+---
+
+## M31 · `getJSON` 与 `postJSON` 近乎同构
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 任务评审的 Minor 8
+- **位置**：`internal/imgapi/assets.go` 的 `getJSON` + `internal/imgapi/imgapi.go` 的 `postJSON`
+- **问题**：两个函数结构几乎一样，只差 method、body 与 `Accept` 头。
+- **建议**：合并成一个带 method 参数的助手。
+- **状态**：todo（重构项，归最终整枝评审）
+
+---
+
+## M32 · 资产定位的第一跳不检查 `Content-Type`
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 任务评审的 Minor 9
+- **位置**：`internal/imgapi/assets.go` 的 `downloadAsset`
+- **问题**：万一上游哪天直接回字节，报错会是
+  `parse asset meta: invalid character ...` —— 不如「第一跳不是 JSON」直观。
+- **状态**：todo
+
+---
+
+## M33 · 实现者报告里 `gofmt -l` 「无输出」的说法只在一个时刻成立（**账本准确性**）
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 任务评审的 Minor 10
+- **位置**：`docs/orchestration/reports/P2-4-report.md` §3.3
+- **真相**：报告写「`gofmt -l ./internal/imgapi/` 无输出」—— **在报告写下的那一刻是真的**
+  （实现者刚写完文件，工作区是 LF）。但任务评审者做**变异测试**后用 `git checkout --` 还原，
+  那一还原经 `core.autocrlf=true` 把 3 个新文件重新物化成 **CRLF**，
+  于是 `gofmt -l` 开始列它们。
+- **结论**：**提交的 blob 是干净的** —— `git ls-files --eol` 显示
+  `i/lf`（index 全是 LF），`w/crlf` 只出现在工作区。**这不是格式问题，是 CRLF 伪影。**
+- **为什么记它**：账本里的输出与事实不符会误导下一个执行者 ——
+  下一个要改 `assets.go`/`conversation.go`/`sse.go` 的人若照着报告跑 `gofmt -w`，
+  会把整个文件的行尾改掉，产生巨大噪声 diff。
+- **处置**：已在 P2-4 修复轮 1 的 brief 里点名这 3 个文件并给了正确的验格式方法
+  （`git show :<file> | gofmt -d` 验 **index 版本**）。
+- **状态**：todo（**已在修复轮 1 的 brief 里处置**）
+
+---
+
+## M34 · 「estuary 请求不含凭据」这个说法说过头了 —— cookie 照样会被带上
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 任务评审的 Minor 11
+- **位置**：`internal/imgapi/assets.go` 的 estuary 请求（只组装了 `User-Agent` 头）
+  + `docs/orchestration/reports/P2-4-report.md` §7
+- **问题**：报告 §7 写「estuary 请求头不含 Authorization……凭据不该出现在图片下载请求里」。
+  **前半句对**（Authorization 头确实没有），**后半句说过头**：
+  共享的 bogdanfinn client **带 cookie jar**，而 estuary 的 URL 在 **chatgpt.com 域上**，
+  **cookie 照样会被自动带上**。真实探针也如此（无害）。
+- **影响**：测试只查 header，**看不到 cookie** —— 所以「没有凭据」这个结论
+  在测试层面是**无法证伪**的，别把它当成已验证的性质。
+- **状态**：todo（**表述纠正**；不是缺陷）
+
+---

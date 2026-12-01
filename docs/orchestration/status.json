@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-01 19:21:26",
+  "generated_at": "2026-12-01 19:37:53",
   "counts": {
     "done": 9,
     "doing": 1,
@@ -187,12 +187,12 @@
       "deps": [
         "P2-3"
       ],
-      "stage": "review",
-      "fix_round": "",
+      "stage": "impl",
+      "fix_round": "1/5",
       "goal": "打通生图主链：prepare → finalize → conversation(prepare) → conversation(SSE) → files/download → estuary。",
       "result": "能拿到一张真实生成的图片字节（PNG）；账号额度由 Client.Quota() 单独查（规格 §9.2 实测：SSE 尾部本次没看到额度信息）。",
       "human_only": false,
-      "agent": "subagent(a5621ad6f5cb1111c)",
+      "agent": "subagent(ad32ef56b9600330d)",
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P2-4.md"
