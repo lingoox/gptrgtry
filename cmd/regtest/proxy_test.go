@@ -229,3 +229,70 @@ func TestListProxies_DoesNotRunRefresh(t *testing.T) {
 		t.Errorf("stderr = %q, 不该走 refresh 那条路", stderr)
 	}
 }
+
+// TestResolveProxy_Sticky 粘性网关:身份决定出口,身份从邮箱派生。
+func TestResolveProxy_Sticky(t *testing.T) {
+	o := options{
+		proxySticky:   "http://127.0.0.1:2260",
+		proxyIdentity: "{platform}.{account}",
+		proxyPlatform: "Default",
+		proxyToken:    "my-token",
+		email:         "user@example.com",
+	}
+	o.proxyCheck = false
+
+	got, err := resolveProxy(context.Background(), o, true)
+	if err != nil {
+		t.Fatalf("resolveProxy 报错: %v", err)
+	}
+	if got == nil {
+		t.Fatal("resolveProxy 返回 nil,想要一条代理")
+	}
+	if !strings.HasPrefix(got.URL, "http://Default.acct-") {
+		t.Errorf("URL = %q, want 以 http://Default.acct- 开头", got.URL)
+	}
+	if !strings.HasSuffix(got.URL, ":my-token@127.0.0.1:2260") {
+		t.Errorf("URL = %q, want 口令与网关地址在末尾", got.URL)
+	}
+	// 同一个邮箱两次跑要落到同一个身份(否则重试会换出口)。
+	again, err := resolveProxy(context.Background(), o, true)
+	if err != nil {
+		t.Fatalf("第二次 resolveProxy 报错: %v", err)
+	}
+	if again.URL != got.URL {
+		t.Errorf("同一个邮箱两次拿到不同的代理: %q vs %q", got.URL, again.URL)
+	}
+}
+
+// TestValidate_StickyIsExclusive 粘性网关和别的代理来源不能同时给。
+func TestValidate_StickyIsExclusive(t *testing.T) {
+	o := options{email: "a@example.com", proxy: "http://1.2.3.4:8080", proxySticky: "http://127.0.0.1:2260"}
+	if err := o.validate(); err == nil {
+		t.Error("-proxy 与 -proxy-sticky 同时给应该报错")
+	}
+	o2 := options{email: "a@example.com", proxySticky: "http://127.0.0.1:2260", proxyFile: "p.txt"}
+	if err := o2.validate(); err == nil {
+		t.Error("-proxy-sticky 与 -proxy-file 同时给应该报错")
+	}
+}
+
+// TestListProxyPool_Sticky 粘性网关模式下列出的是网关与身份。
+func TestListProxyPool_Sticky(t *testing.T) {
+	stdout, _ := captureStdoutStderr(t, func() {
+		if err := listProxyPool(context.Background(), options{
+			proxySticky:   "http://127.0.0.1:2260",
+			proxyIdentity: "{platform}.{account}",
+			proxyPlatform: "Default",
+			proxyAccount:  "acct-1",
+			email:         "user@example.com",
+		}); err != nil {
+			t.Fatalf("listProxyPool 报错: %v", err)
+		}
+	})
+	if !strings.Contains(stdout, "粘性网关") {
+		t.Errorf("stdout = %q, want 提到粘性网关", stdout)
+	}
+	if !strings.Contains(stdout, "Default.acct-1") {
+		t.Errorf("stdout = %q, want 打印出身份", stdout)
+	}
+}

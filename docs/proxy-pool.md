@@ -84,10 +84,13 @@ regtest -list-proxies -proxy-file proxies.txt -proxy-user u -proxy-pass p
 
 命令行给的账号密码会**覆盖**文件里每行的凭据。
 
-## 适配「resin」这类代理池服务
+## 「拉列表」型代理池 API
 
 `-proxy-api` 是**通用**的:它只按「HTTP 拉一个列表」的形状读,不绑定任何一家服务。
-所以只要 resin 能按 HTTP 拉列表,用下面几个开关就能对上,**不用改代码**。
+所以只要对方能按 HTTP 拉列表,用下面几个开关就能对上,**不用改代码**。
+
+> ⚠️ 注意:Resin **不是**这一类(见下面的「粘性会话」一节)——
+> 它是统一入口 + 身份决定出口,没有「列表」可拉。
 
 | 开关 | 作用 | 默认 |
 |---|---|---|
@@ -141,7 +144,7 @@ regtest -list-proxies -proxy-file proxies.txt -proxy-user u -proxy-pass p
 -proxy-api-format text
 ```
 
-### 如果 resin 的接口形状不一样
+### 如果接口形状对不上
 
 先拉一次原始响应看看:
 
@@ -152,6 +155,9 @@ curl -s -H "Authorization: Bearer $POOL_TOKEN" https://pool.example.com/api/v1/p
 然后照着调 `-proxy-api-path` / `-proxy-api-fields` / `-proxy-api-template`。
 真的对不上(比如是 GraphQL、或者要分页翻很多页),就在 `internal/proxy/api.go` 里加一个
 `Provider` 实现 —— 接口就三个方法(`Next` / `Len` / `Close`)。
+
+对方压根不提供列表接口(比如 Resin 这种「身份决定出口」的网关),
+就别用 `-proxy-api`,改用 `-proxy-sticky`(见下一节)。
 
 ## 出口 IP:探测与去重
 
@@ -221,6 +227,77 @@ curl -s -H "Authorization: Bearer $POOL_TOKEN" https://pool.example.com/api/v1/p
 - **`-mail-proxy` 不接受写错的地址**。写错(少了端口、协议不认识)会直接报错,
   不会悄悄直连 —— 用户显式给了它就是想统一出口。
 
+## 粘性会话:Resin 这类网关
+
+[Resin](https://github.com/Resinat/Resin) 不是「拉一个代理列表」的服务 ——
+它是**统一入口 + 身份决定出口**的代理池网关:
+
+- 入口:HTTP 正向代理 / SOCKS5 正向代理 / 反向代理(同一个端口,默认 2260);
+- 身份写在**代理认证的用户名**里:`Platform.Account`;
+- 口令是网关的 proxy token(`RESIN_PROXY_TOKEN`);
+- **同一个身份一直落在同一个出口节点上**,换个身份就换节点
+  (节点挂了会在**同样 IP** 的另一个节点上无缝切换);
+- Platform 用来隔离节点池(比如只放美国节点,避开被区域封锁的出口)。
+
+所以在本项目里,「一个账号一个出口 IP」就变成「**一个 OpenAI 账号一个身份**」。
+
+### 用法
+
+```bash
+regtest -register -email a@hotmail.com -mail-file outlook.txt \
+        -proxy-sticky http://127.0.0.1:2260 \
+        -proxy-identity '{platform}.{account}' \
+        -proxy-platform Default \
+        -proxy-token "$RESIN_PROXY_TOKEN"
+```
+
+身份默认**按邮箱派生**(sha256 前 12 位,`acct-xxxxxxxxxxxx`):
+
+- 同一个邮箱永远得到同一个身份 ⇒ **重试同一个账号会落回同一个出口**
+  (账号就是在那个出口上建的,换出口反而可疑);
+- 不同邮箱得到不同身份 ⇒ 不同账号不会挤在同一个出口上。
+
+`-proxy-identity` 是身份模板,占位符:`{account}` `{platform}` `{email}`。
+模板里写错名字(比如 `{acount}`)会直接报错 —— 拼错的身份会拿到一个
+「谁也认不出」的出口,粘性名存实亡还不吭声。
+
+### 验收
+
+```bash
+regtest -list-proxies -proxy-sticky http://127.0.0.1:2260 \
+        -proxy-identity '{platform}.{account}' -proxy-platform Default \
+        -proxy-token "$RESIN_PROXY_TOKEN"
+```
+
+输出网关、身份、探活得到的出口 IP,以及 `[已经跑过号]` 标记。
+
+### 注意
+
+- **只能用正向代理模式**。Resin 的反向代理(`http://host:2260/token/platform.account/protocol/target`)
+  会终止 TLS —— 而我们要的是浏览器 TLS 指纹(uTLS),必须由客户端自己握手上游。
+  所以用 `http://` 或 `socks5h://` 入口。
+- 出口 IP 照旧记进 `.proxy-used-ips.txt`:万一两个身份被分到同一个出口节点,
+  状态文件会把第二个拦下来。
+- `-proxy-user` / `-proxy-pass` 在粘性模式下**被忽略**(身份与口令由
+  `-proxy-identity` / `-proxy-account` / `-proxy-token` 决定),会打一条 notice。
+
+## v6-proxy 那类「动态用户名 + 固定口令」
+
+[v6-proxy](https://github.com/learnLi/v6-proxy) 在本机开一个 HTTP 代理端口,
+从指定的 IPv6 段里取地址(默认 `--cidr` 给段,`--port 33300`)。
+它默认是**每次随机**取一个 IPv6 —— 要做成粘性,得让**用户名决定 IPv6**:
+
+```bash
+regtest -register -email a@hotmail.com -mail-file outlook.txt \
+        -proxy-sticky http://127.0.0.1:33300 \
+        -proxy-account "$DYNAMIC_USER" \
+        -proxy-token "$FIXED_TOKEN"
+```
+
+跟 Resin 是同一个模型(身份在用户名、口令固定),只是没有 Platform 这一层。
+服务端要做的改动:按用户名把请求固定到同一个 IPv6(而不是每次随机),
+这样「token + 动态 user/password ⇒ 一个固定 IPv6」才成立。
+
 ## 相关的命令行开关
 
 | 开关 | 说明 |
@@ -228,6 +305,11 @@ curl -s -H "Authorization: Bearer $POOL_TOKEN" https://pool.example.com/api/v1/p
 | `-proxy` | 单个代理(直连式用法) |
 | `-proxy-file` | 代理池文件 |
 | `-proxy-api` | 代理池 API 地址 |
+| `-proxy-sticky` | 粘性会话网关地址(resin 这类):`http://host:port` 或 `socks5://host:port` |
+| `-proxy-identity` | 粘性身份模板(占位符 `{account}` `{platform}` `{email}`;默认 `{account}`) |
+| `-proxy-platform` | 粘性网关的 Platform(resin 用,如 `Default`) |
+| `-proxy-account` | 粘性身份(留空则按邮箱派生,每个账号一个固定出口) |
+| `-proxy-token` | 粘性网关的口令(代理密码) |
 | `-proxy-user` / `-proxy-pass` | 给代理池里所有条目(或 `-proxy` 那一条)套的账号密码 |
 | `-proxy-check` | 探活 + 出口去重(默认开) |
 | `-proxy-probe` | 探活地址(逗号分隔) |

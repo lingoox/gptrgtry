@@ -16,6 +16,8 @@
 //
 // 代理:给了 -proxy-file / -proxy-api 就从代理池里取一条**出口 IP 没用过**的
 // 代理(每个账号一个出口 IP,这是 OpenAI 出口风控的要求,见 docs/proxy-pool.md)。
+// 给了 -proxy-sticky 则是走「身份决定出口」的粘性网关(resin 这类):
+// 同一个账号固定一个身份,也就固定一个出口。
 // -list-proxies 只打印池子与出口 IP,不跑账号 —— 换代理时先用它验收。
 //
 // 凭据只从命令行、邮箱清单或环境变量来;本工具不写任何凭据到磁盘。
@@ -172,6 +174,20 @@ type options struct {
 	proxyProbe string
 	// proxyState 是出口 IP 使用记录文件。
 	proxyState string
+	// proxySticky 是粘性会话网关的地址(resin 这类)。
+	//
+	// 与代理池的区别:代理池是「一堆代理,轮着取」,
+	// 粘性网关是「一个入口,出口由身份决定」——
+	// 同一个身份一直落在同一个出口,换个身份就换出口。
+	proxySticky string
+	// proxyIdentity 是粘性身份模板(占位符 {account} {platform} {email})。
+	proxyIdentity string
+	// proxyPlatform 是粘性网关的 Platform(resin 用)。
+	proxyPlatform string
+	// proxyAccount 是粘性身份,留空则按邮箱派生。
+	proxyAccount string
+	// proxyToken 是粘性网关的口令(代理密码)。
+	proxyToken string
 	// listProxies 为 true 时只打印代理池与出口 IP,不跑账号。
 	listProxies bool
 	// mailProxy 是取验证码时用的代理,空表示直连。
@@ -218,11 +234,14 @@ func (o options) validate() error {
 	}
 	// 代理池:一个池子一个来源。给了 -proxy 又给池子,到底走哪条代理
 	// 全靠猜 —— 这种时候直接报错,让人把话说清楚。
-	if o.proxy != "" && (o.proxyFile != "" || o.proxyAPI != "") {
-		return errors.New("-proxy and -proxy-file/-proxy-api are mutually exclusive")
+	if o.proxy != "" && (o.proxyFile != "" || o.proxyAPI != "" || o.proxySticky != "") {
+		return errors.New("-proxy and -proxy-file/-proxy-api/-proxy-sticky are mutually exclusive")
 	}
 	if o.proxyFile != "" && o.proxyAPI != "" {
 		return errors.New("-proxy-file and -proxy-api are mutually exclusive")
+	}
+	if o.proxySticky != "" && (o.proxyFile != "" || o.proxyAPI != "") {
+		return errors.New("-proxy-sticky and -proxy-file/-proxy-api are mutually exclusive")
 	}
 	// -watch 是「拿着 refresh_token 轮询」的巡检模式,没有 refresh_token
 	// 就无从谈起。之前它会被静默忽略,然后跑去注册账号 —— 那是在烧号。
@@ -332,6 +351,11 @@ func parseFlags(args []string, out io.Writer) (*options, error) {
 	fs.BoolVar(&o.proxyCheck, "proxy-check", true, "取用代理前探活,并保证一个账号一个出口 IP")
 	fs.StringVar(&o.proxyProbe, "proxy-probe", "", "探活用的回显地址(逗号分隔;留空用内置的)")
 	fs.StringVar(&o.proxyState, "proxy-state", defaultProxyStateFile, "出口 IP 使用记录文件(记下哪些出口已经跑过号)")
+	fs.StringVar(&o.proxySticky, "proxy-sticky", os.Getenv("OPENAI_PROXY_STICKY"), "粘性会话网关地址(resin 这类):http://host:port 或 socks5://host:port")
+	fs.StringVar(&o.proxyIdentity, "proxy-identity", "", "粘性身份模板(占位符 {account} {platform} {email};默认 {account})")
+	fs.StringVar(&o.proxyPlatform, "proxy-platform", "", "粘性网关的 Platform(resin 用,如 Default)")
+	fs.StringVar(&o.proxyAccount, "proxy-account", "", "粘性身份(留空则按邮箱派生,每个账号一个固定出口)")
+	fs.StringVar(&o.proxyToken, "proxy-token", os.Getenv("OPENAI_PROXY_TOKEN"), "粘性网关的口令(代理密码)")
 	fs.BoolVar(&o.listProxies, "list-proxies", false, "只打印代理池与出口 IP,不跑账号")
 	fs.StringVar(&o.code, "code", "", "手动注入的 6 位邮箱验证码(多个用逗号分隔,按轮次消费)")
 	fs.StringVar(&o.mailFile, "mail-file", "", "outlook.txt 格式的邮箱清单")

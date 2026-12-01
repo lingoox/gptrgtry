@@ -56,6 +56,27 @@ func buildProxyProvider(o options) (proxy.Provider, error) {
 	}
 }
 
+// buildStickyProvider 构造粘性会话网关的来源。
+//
+// 身份来自 -proxy-identity 模板,默认 "{account}";
+// -proxy-account 留空时按邮箱派生 —— 同一个邮箱永远得到同一个身份,
+// 于是「重试同一个账号」会落回同一个出口(账号就是在那个出口上建的),
+// 而不同账号拿到不同身份,也就拿到不同出口。
+func buildStickyProvider(o options) (proxy.Provider, error) {
+	token := o.proxyToken
+	if token == "" {
+		token = o.proxyPass
+	}
+	return proxy.NewStickyProvider(proxy.StickyConfig{
+		Endpoint: o.proxySticky,
+		Identity: o.proxyIdentity,
+		Platform: o.proxyPlatform,
+		Account:  o.proxyAccount,
+		Email:    o.email,
+		Token:    token,
+	})
+}
+
 // reportProxyProblems 把来源里「有问题的条目」打出来。
 //
 // 池子明明写了 50 条却只取到 30 条,或者字段名配错了 ——
@@ -130,7 +151,7 @@ func splitCSV(s string) []string {
 //
 // 返回 nil 表示直连(既没给 -proxy,也没给池子)。
 func resolveProxy(ctx context.Context, o options, fresh bool) (*proxy.Proxy, error) {
-	if o.proxyFile == "" && o.proxyAPI == "" {
+	if o.proxyFile == "" && o.proxyAPI == "" && o.proxySticky == "" {
 		if o.proxy == "" {
 			return nil, nil
 		}
@@ -149,15 +170,27 @@ func resolveProxy(ctx context.Context, o options, fresh bool) (*proxy.Proxy, err
 		return p, nil
 	}
 
-	provider, err := buildProxyProvider(o)
-	if err != nil {
-		return nil, err
+	var provider proxy.Provider
+	var err error
+	if o.proxySticky != "" {
+		// 粘性网关:身份与口令在 URL 里,不能再套 -proxy-user/-proxy-pass
+		// (套上去会把身份盖掉,出口就不再粘在同一个账号上了)。
+		provider, err = buildStickyProvider(o)
+		if err != nil {
+			return nil, err
+		}
+		if o.proxyUser != "" || o.proxyPass != "" {
+			fmt.Fprintln(os.Stderr, "notice: 粘性网关模式下 -proxy-user/-proxy-pass 被忽略(身份用 -proxy-identity/-proxy-account,口令用 -proxy-token)")
+		}
+	} else {
+		provider, err = buildProxyProvider(o)
+		if err != nil {
+			return nil, err
+		}
+		// 账号密码套在来源这一层:探活要走代理,带认证的代理不带上账号密码连不上。
+		provider = proxy.WithCredentials(provider, o.proxyUser, o.proxyPass)
 	}
 	defer provider.Close()
-
-	// 账号密码套在来源这一层:探活要走代理,带认证的代理不带上账号密码连不上。
-	provider = proxy.WithCredentials(provider, o.proxyUser, o.proxyPass)
-
 	used, err := proxy.LoadUsedIPs(o.proxyState)
 	if err != nil {
 		// 读不到使用记录不该让整次运行挂掉(比如工作目录不可写)。
@@ -211,13 +244,21 @@ func recordProxyUse(o options, p *proxy.Proxy) error {
 // 哪些出口已经跑过号 —— 一屏看完,不用拿真实账号去试。
 func listProxyPool(ctx context.Context, o options) error {
 	var provider proxy.Provider
-	if o.proxyFile == "" && o.proxyAPI == "" {
+	sticky := o.proxySticky != ""
+	switch {
+	case sticky:
+		p, err := buildStickyProvider(o)
+		if err != nil {
+			return err
+		}
+		provider = p
+	case o.proxyFile == "" && o.proxyAPI == "":
 		// 没给池子,只有 -proxy:那就看这一个。
 		if o.proxy == "" {
-			return errors.New("没有配置代理(-proxy-file / -proxy-api / -proxy)")
+			return errors.New("没有配置代理(-proxy-file / -proxy-api / -proxy-sticky / -proxy)")
 		}
 		provider = proxy.NewStatic(o.proxy)
-	} else {
+	default:
 		p, err := buildProxyProvider(o)
 		if err != nil {
 			return err
@@ -225,7 +266,9 @@ func listProxyPool(ctx context.Context, o options) error {
 		provider = p
 	}
 	defer provider.Close()
-	provider = proxy.WithCredentials(provider, o.proxyUser, o.proxyPass)
+	if !sticky {
+		provider = proxy.WithCredentials(provider, o.proxyUser, o.proxyPass)
+	}
 
 	entries, err := listProxyEntries(ctx, provider)
 	// 条目问题在这里才拿得到(拉列表/读文件都发生在列举的时候)。
@@ -240,7 +283,15 @@ func listProxyPool(ctx context.Context, o options) error {
 		used = map[string]bool{}
 	}
 
-	fmt.Printf("代理池: %d 条\n", len(entries))
+	if sticky {
+		// 粘性网关没有「池子」可言:入口只有一个,出口由身份决定。
+		fmt.Printf("粘性网关: %s\n", o.proxySticky)
+		if sp, ok := provider.(*proxy.StickyProvider); ok {
+			fmt.Printf("身份: %s\n", sp.Identity())
+		}
+	} else {
+		fmt.Printf("代理池: %d 条\n", len(entries))
+	}
 	var prober *proxy.Prober
 	if o.proxyCheck {
 		prober = &proxy.Prober{URLs: splitCSV(o.proxyProbe)}
