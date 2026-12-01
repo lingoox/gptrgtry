@@ -1436,3 +1436,41 @@
 - **可能的修法**：再补一条 —— 断言 `outDir` 里任一文件的**基名**也不出现在 stdout。
 - **状态**：todo（最终整枝评审 triage）
 ---
+
+---
+
+## M80 · `mapWriteError` 依赖驱动的扩展错误码，换驱动必须复验
+
+- **来源卡**：[P3-1](tasks/P3-1.md) 实施者顾虑 6
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `mapWriteError`
+- **问题**：modernc 驱动返回的 UNIQUE 冲突是**扩展错误码 2067**
+  （`SQLITE_CONSTRAINT_UNIQUE` 是主码 19，2067 = 19 | (8<<8)），
+  实现取**低 8 位**来判主码。
+  ⇒ 这段逻辑**绑死在 modernc 的错误码编码方式上**。
+  换成别的 SQLite 驱动（`mattn/go-sqlite3`、`ncruces/go-sqlite3`）
+  或将来换 Postgres 时，**必须重新验证这段映射** ——
+  否则「邮箱重复」会变成一个看不懂的原始驱动错误。
+- **为什么记**：不修（现在是对的），但**换驱动时是必查项**。
+  建议在 `mapWriteError` 的注释里写明「这段依赖驱动的错误码编码，换驱动要复验」。
+- **状态**：todo（最终整枝评审 triage；换驱动时**必须**先看这条）
+
+---
+
+## M81 · brief 的变异自证要求写错时，执行者交不出它要交的证据
+
+- **来源卡**：[P3-1](tasks/P3-1.md) 实施者顾虑 1（**协调方的错**）
+- **位置**：P3-1 brief 的 Step 7 与 Step 9
+- **问题**：Step 7 要求候选 SELECT 带 `WHERE status='fresh'`；
+  Step 9 要求「去掉 UPDATE 里的 `AND status='fresh'` ⇒
+  `TestAcquireLease_SecondCallTakesAnother` 必须变红」。
+  **单线程下这两条不可兼得** —— 候选 SELECT 本身只取 fresh，
+  去掉 UPDATE 的守卫并不改变端到端行为 ⇒ 那条自证**根本不可能变红**。
+- **后果**：执行者按字面做，第一次变异时整包仍全绿，
+  只好自己另加一条白盒测试才能让自证成立。
+  **执行者没有做错，但协调方的 brief 逼它做了一件本该由协调方想清楚的事。**
+- **教训**：**变异自证要求必须与实现路径自洽** ——
+  要求「去掉 X ⇒ 某测试变红」之前，先确认「在实现路径下，X 真的影响那个测试的**观测点**」。
+  自证要求写错 = 要求执行者交一份它交不出来的证据。
+- **状态**：**已转成 loop 硬约束 13**（`docs/orchestration/loop-prompt.md`），
+  账本留一条备查
+---
