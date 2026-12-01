@@ -212,6 +212,7 @@ def main():
             "id": t["id"], "title": t.get("title"), "phase": t.get("phase"),
             "tier": t.get("tier", "next"),
             "status": t.get("status"), "deps": t.get("deps", []),
+            "stage": t.get("stage", ""),
             "goal": t.get("goal"), "result": t.get("result"),
             "human_only": str(t.get("human_only", "false")).lower() == "true",
             "agent": t.get("agent", ""), "updated": t.get("updated", ""),

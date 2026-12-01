@@ -58,6 +58,17 @@ P1 v6-proxy（独立仓库）  ──┘
 
 图标：`✅ done` · `🔄 doing` · `⬜ todo` · `⚠️ blocked` · `👤 human`
 
+`status: doing` 的卡片另有一个 `stage` 字段，说明它现在卡在哪一步：
+
+| stage | 含义 | 执行者失联时 |
+|---|---|---|
+| `impl` | 实现者正在写代码 | 接管实现 / 重派实现者 |
+| `review` | 代码已提交，正在评审 | **重派评审者**，不要重新实现 |
+| `archive` | 评审通过，正在归档 | 直接归档 |
+
+**没有 `stage` 就没有竞态保护**：定时任务若在评审期间触发，看到「代码提交在」就归档，
+评审结论会被跳过。`stage: review` 的卡在评审者还活着时必须跳过。
+
 ## 执行层级（tier）
 
 `status` 说「做到哪」，`tier` 说「什么时候做」。两者正交。
@@ -86,6 +97,7 @@ title: internal/imgapi 骨架 —— Config / Client / 头 / sentinel / 额度
 phase: P2
 tier: now
 status: todo
+stage: ""
 deps: [P2-2]
 goal: "搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel 求解、额度查询。"
 result: "能拿到账号的 image_gen 剩余额度（remaining / reset_after），不消耗额度。"
