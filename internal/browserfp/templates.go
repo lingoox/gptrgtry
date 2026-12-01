@@ -55,12 +55,10 @@ func templateUserAgents() []string {
 // 手工维护:每加一条都要跑 TestTemplates_SelfConsistent。
 // 新增只追加到末尾,不要重排 —— ID 是账号表里的外键。
 //
-// ⚠️ 表里的值必须逐字取自本包的数据池
-// (UserAgents / webglUnmaskedVendors / webglUnmaskedRenderersMap /
-//
-//	screenResolutions / devicePixelRatios / networkDownlinks / networkRTTs),
-//
-// 不要手写「看起来对」的字符串 —— 单测会挡住不配对的 GPU。
+// ⚠️ 表里的值必须逐字取自本包的数据池,不要手写「看起来对」的字符串 ——
+// UA 取 templateUserAgents(),GPU 取 webglUnmaskedVendors 与
+// webglUnmaskedRenderersMap,分辨率取 screenResolutions,DPR 取 devicePixelRatios,
+// 网络取 networkDownlinks 与 networkRTTs。单测会挡住不配对的 GPU。
 var templates = []Template{
 	{
 		ID:       1,
@@ -160,54 +158,6 @@ var templates = []Template{
 	},
 	{
 		ID:       5,
-		Name:     "win-chrome148-2560x1440-en-US",
-		UA:       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
-		Timezone: "America/New_York",
-		Profile: Profile{
-			Language:              "en-US",
-			BuildID:               DefaultBuildID,
-			Platform:              "Win32",
-			ScreenWidth:           2560,
-			ScreenHeight:          1440,
-			ScreenAvailHeight:     1400,
-			ScreenColorDepth:      24,
-			HardwareConcurrency:   12,
-			DeviceMemory:          8,
-			JSHeapSizeLimit:       4294967296,
-			NetworkDownlink:       9.75,
-			NetworkRTT:            50,
-			DevicePixelRatio:      1,
-			TimezoneOffset:        -300,
-			WebGLUnmaskedVendor:   "Google Inc. (NVIDIA)",
-			WebGLUnmaskedRenderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-		},
-	},
-	{
-		ID:       6,
-		Name:     "win-chrome147-1366x768-zh-CN",
-		UA:       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-		Timezone: "Asia/Shanghai",
-		Profile: Profile{
-			Language:              "zh-CN",
-			BuildID:               DefaultBuildID,
-			Platform:              "Win32",
-			ScreenWidth:           1366,
-			ScreenHeight:          768,
-			ScreenAvailHeight:     728,
-			ScreenColorDepth:      24,
-			HardwareConcurrency:   8,
-			DeviceMemory:          8,
-			JSHeapSizeLimit:       4294967296,
-			NetworkDownlink:       9.35,
-			NetworkRTT:            100,
-			DevicePixelRatio:      1,
-			TimezoneOffset:        480,
-			WebGLUnmaskedVendor:   "Google Inc. (Intel)",
-			WebGLUnmaskedRenderer: "ANGLE (Intel, Intel(R) Arc(TM) A750 Graphics (0x000056A1) Direct3D11 vs_5_0 ps_5_0, D3D11)",
-		},
-	},
-	{
-		ID:       7,
 		Name:     "mac-chrome148-2560x1600-en-US",
 		UA:       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
 		Timezone: "America/New_York",
@@ -231,7 +181,7 @@ var templates = []Template{
 		},
 	},
 	{
-		ID:       8,
+		ID:       6,
 		Name:     "mac-chrome147-2880x1800-en-US",
 		UA:       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
 		Timezone: "America/Los_Angeles",
@@ -252,6 +202,54 @@ var templates = []Template{
 			TimezoneOffset:        -480,
 			WebGLUnmaskedVendor:   "Google Inc. (Apple)",
 			WebGLUnmaskedRenderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)",
+		},
+	},
+	{
+		ID:       7,
+		Name:     "win-chrome148-2560x1440-en-US",
+		UA:       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+		Timezone: "America/New_York",
+		Profile: Profile{
+			Language:              "en-US",
+			BuildID:               DefaultBuildID,
+			Platform:              "Win32",
+			ScreenWidth:           2560,
+			ScreenHeight:          1440,
+			ScreenAvailHeight:     1400,
+			ScreenColorDepth:      24,
+			HardwareConcurrency:   12,
+			DeviceMemory:          8,
+			JSHeapSizeLimit:       4294967296,
+			NetworkDownlink:       9.75,
+			NetworkRTT:            50,
+			DevicePixelRatio:      1,
+			TimezoneOffset:        -300,
+			WebGLUnmaskedVendor:   "Google Inc. (NVIDIA)",
+			WebGLUnmaskedRenderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+		},
+	},
+	{
+		ID:       8,
+		Name:     "win-chrome147-1366x768-zh-CN",
+		UA:       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+		Timezone: "Asia/Shanghai",
+		Profile: Profile{
+			Language:              "zh-CN",
+			BuildID:               DefaultBuildID,
+			Platform:              "Win32",
+			ScreenWidth:           1366,
+			ScreenHeight:          768,
+			ScreenAvailHeight:     728,
+			ScreenColorDepth:      24,
+			HardwareConcurrency:   8,
+			DeviceMemory:          8,
+			JSHeapSizeLimit:       4294967296,
+			NetworkDownlink:       9.35,
+			NetworkRTT:            100,
+			DevicePixelRatio:      1,
+			TimezoneOffset:        480,
+			WebGLUnmaskedVendor:   "Google Inc. (Intel)",
+			WebGLUnmaskedRenderer: "ANGLE (Intel, Intel(R) Arc(TM) A750 Graphics (0x000056A1) Direct3D11 vs_5_0 ps_5_0, D3D11)",
 		},
 	},
 	{
