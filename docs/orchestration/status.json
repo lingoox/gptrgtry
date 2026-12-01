@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-01 18:23:50",
+  "generated_at": "2026-12-01 18:34:23",
   "counts": {
     "done": 8,
     "doing": 1,
@@ -169,7 +169,7 @@
         "P2-2"
       ],
       "stage": "impl",
-      "fix_round": "",
+      "fix_round": "1/5",
       "goal": "搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel 求解、额度查询。",
       "result": "能拿到账号的 image_gen 剩余额度（remaining / reset_after），不消耗额度。",
       "human_only": false,
