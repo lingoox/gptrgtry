@@ -1,0 +1,218 @@
+// Package pool 定义账号池的存储契约。
+//
+// ⚠️ 为什么先定接口再定实现:规格 §4.6 说「SQLite 与多 VPS 分布式互斥,必须早定」。
+// 单机用 SQLite,分布式阶段换 Postgres ⇒ **接口里不能出现任何实现专有的类型**
+// (不出现 []byte、不出现裸整数时间戳、不出现 SQL 字符串、不出现 *sql.DB),
+// 否则换实现时要重写调度器 —— 而调度器是整个网关最不该重写的部分。
+//
+// ⚠️ 租约原语(AcquireLease/RenewLease/ReleaseLease/ReclaimExpiredLeases)在**接口里就要有位置**:
+// 分布式阶段要解决「两节点同时拿到同一账号」,靠的就是这套原语。
+//
+// ⚠️ 本包只定义**词表**与**契约**,不定义行为:
+//   - 状态**迁移规则**由状态机(P3-3)负责;
+//   - 取号**策略**(选哪个号、租约多长、冲突怎么办)由调度器(P3-4)负责;
+//   - 存储层只保证「原子领用」与「状态原样存取」。
+package pool
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// Status 是账号状态。
+//
+// ⚠️ 这里只是**词表**,不是状态机 —— 哪些迁移合法由 P3-3 定义。
+// 存储层只负责把状态原样存进去,不判断合不合法。
+type Status string
+
+const (
+	// StatusFresh 可用,可以被领用。
+	StatusFresh Status = "fresh"
+	// StatusInUse 持有租约,正在处理请求。
+	StatusInUse Status = "in_use"
+	// StatusCooldown 收到 429,短冷却中。
+	StatusCooldown Status = "cooldown"
+	// StatusQuotaExhausted 额度用完,等 reset_after 到期。
+	StatusQuotaExhausted Status = "quota_exhausted"
+	// StatusNeedRefresh 401,待续期。
+	StatusNeedRefresh Status = "need_refresh"
+	// StatusSuspect 403 累计中。
+	StatusSuspect Status = "suspect"
+	// StatusBanned 被封禁,等人工解禁。
+	StatusBanned Status = "banned"
+	// StatusDead 明确不可用,等人工处理。
+	StatusDead Status = "dead"
+	// StatusDisabled 人工禁用。
+	StatusDisabled Status = "disabled"
+)
+
+// Valid 判断 s 是不是词表里的状态。
+//
+// ⚠️ **大小写敏感**:状态是落库的字符串,写错一个大小写就是另一个状态,
+// 数据库里看不出来但取号永远取不到 —— 所以这里宁可严格。
+func (s Status) Valid() bool {
+	switch s {
+	case StatusFresh, StatusInUse, StatusCooldown, StatusQuotaExhausted,
+		StatusNeedRefresh, StatusSuspect, StatusBanned, StatusDead, StatusDisabled:
+		return true
+	}
+	return false
+}
+
+// DefaultLeaseTTL 是租约的默认时长。
+//
+// ⚠️ 5 分钟是拍的:一次生图请求正常在几十秒内跑完,
+// 5 分钟足够跑完又不会让崩掉的节点把账号占太久。
+// 真正的取值策略归 P3-4。
+const DefaultLeaseTTL = 5 * time.Minute
+
+// 存储层的 sentinel 错误。
+//
+// ⚠️ **一个都不能带凭据** —— 尤其不能带 email。
+// 调用方想加上下文就自己 `fmt.Errorf("%w: id=%d", pool.ErrNotFound, id)`。
+var (
+	// ErrNotFound 账号不存在。
+	ErrNotFound = errors.New("账号不存在")
+	// ErrNoAvailableAccount 没有可领用的账号。
+	ErrNoAvailableAccount = errors.New("没有可用的账号")
+	// ErrLeaseLost 租约已失效(超时、被顶掉、或令牌对不上)。
+	ErrLeaseLost = errors.New("租约已失效")
+	// ErrEmailExists 邮箱已存在。
+	ErrEmailExists = errors.New("邮箱已存在")
+)
+
+// Account 是账号池里的一条记录(窄表)。
+//
+// ⚠️ 这里**不存画像大串**:16 个指纹维度全在 browserfp 的模板库里,
+// 表里只存 fingerprint_id —— 这是规格 §12.2 的核心要求。
+type Account struct {
+	ID    int64
+	Email string
+
+	// AccessToken / RefreshToken 是上游凭据 —— 只走数据库,绝不进日志或错误文本。
+	AccessToken  string
+	RefreshToken string
+
+	// Status 是状态词表里的一个值。
+	Status Status
+	// StatusUntil 是状态解除时间;零值 = 不限时(比如 fresh、banned)。
+	StatusUntil time.Time
+
+	// FingerprintID 指向 browserfp 的模板;DeviceID 是每号唯一的设备标识
+	// (规格 §12.2:两个号共用 device_id 比共用指纹严重得多)。
+	FingerprintID int
+	DeviceID      string
+
+	// ImageRemaining 是 image_gen 的剩余额度。
+	// ⚠️ 用指针区分「额度是 0」与「额度未知」——
+	// 0 = 用完了(要下架),未知 = 还没查过(不能当成 0 处理)。
+	ImageRemaining *int
+	// ImageResetAt 是额度恢复时间;零值 = 未知。
+	ImageResetAt time.Time
+	// QuotaCheckedAt 是上次查额度的时刻;零值 = 没查过。
+	QuotaCheckedAt time.Time
+
+	// ForbiddenCount 是 403 累计次数;UsedCount 是被领用过多少次。
+	ForbiddenCount int
+	UsedCount      int
+
+	// LastError 是最近一次错误的**短描述**。
+	// ⚠️ 调用方传进来的必须是**已脱敏**的文本 ——
+	// 存储层不脱敏(它无从判断什么算凭据),脱敏是调用方的责任。
+	LastError string
+
+	// ProxyURL / ProxyIdentity 是该号绑定的代理与粘性身份。
+	// ⚠️ ProxyURL 里可能含代理口令 —— 同样不得进日志与错误文本。
+	ProxyURL      string
+	ProxyIdentity string
+
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// Lease 是一次取号的结果。
+//
+// ⚠️ Token 是**防 ABA** 的关键:归还时必须核对 token 一致,
+// 否则「A 的租约超时 → 被别人领走 → A 迟到的归还把 B 的租约释放了」。
+type Lease struct {
+	Account   Account
+	Token     string
+	ExpiresAt time.Time
+}
+
+// AcquireRequest 是取号请求。
+type AcquireRequest struct {
+	// Candidates 限定候选账号 id;为空表示全部。
+	// ⚠️ **选号是上层的责任**(P3-4 会按「最少使用」等策略挑),
+	// 存储层只负责在候选里**原子地**领走一个。
+	Candidates []int64
+	// Now 是「现在」;零值 = 用存储实现自己的时钟。
+	// ⚠️ 留这个字段是为了让租约到期能被**确定性地**测试(不用 sleep)。
+	Now time.Time
+	// TTL 是租约时长;零值 = DefaultLeaseTTL。
+	TTL time.Duration
+}
+
+// Store 是账号池的存储契约。
+//
+// ⚠️ 所有方法都吃 context —— 分布式阶段换 Postgres 后,
+// 网络往返要能被上层取消。
+//
+// ⚠️ **实现必须能替换**:任何在接口里出现 SQLite 专有类型的地方都是设计错误。
+type Store interface {
+	// ---- 账号 ----
+
+	// InsertAccount 插入一个账号,返回它的 id。
+	// 邮箱重复时返回 ErrEmailExists。
+	InsertAccount(ctx context.Context, a Account) (int64, error)
+	// GetAccount 按 id 取账号;不存在返回 ErrNotFound。
+	GetAccount(ctx context.Context, id int64) (Account, error)
+	// GetAccountByEmail 按邮箱取账号;不存在返回 ErrNotFound。
+	GetAccountByEmail(ctx context.Context, email string) (Account, error)
+	// UpdateAccount 更新账号的**资料字段**。
+	// ⚠️ **不改 status、也不改租约字段** —— 状态只能经 SetStatus 或租约操作改,
+	// 否则会绕开「in_use 的号不能被别人领走」这条不变量。
+	UpdateAccount(ctx context.Context, a Account) error
+	// ListAccounts 列出全部账号,按 id 升序。
+	ListAccounts(ctx context.Context) ([]Account, error)
+
+	// ---- 租约原语(分布式阶段就靠这套) ----
+
+	// AcquireLease 从候选里**原子地**领用一个账号并盖上租约令牌。
+	// 没有可领的返回 ErrNoAvailableAccount。
+	AcquireLease(ctx context.Context, req AcquireRequest) (Lease, error)
+	// RenewLease 续租;令牌对不上或已过期返回 ErrLeaseLost。
+	RenewLease(ctx context.Context, token string, ttl time.Duration) (Lease, error)
+	// ReleaseLease 归还租约,并把账号落到 next 状态。
+	// ⚠️ **为什么要 next**:正常归还落 fresh,但「用完发现 429」的归还要落 cooldown(P3-8)。
+	// 归还时顺手改状态必须和清租约在**同一个事务**里,否则中间态会被别的节点看到。
+	// 令牌对不上返回 ErrLeaseLost。
+	ReleaseLease(ctx context.Context, token string, next Status, until time.Time) error
+	// ReclaimExpiredLeases 把「in_use 且租约已过期」的账号改回 fresh 并清掉租约,
+	// 返回改了几条。
+	// ⚠️ 这是**机械动作**,不判断「该不该回收」—— 什么时候回收由上层(P3-4)决定。
+	ReclaimExpiredLeases(ctx context.Context, now time.Time) (int64, error)
+
+	// ---- 状态与计数 ----
+
+	// SetStatus 设置账号状态与解除时间;reason 是**已脱敏**的短描述,会存进 last_error。
+	SetStatus(ctx context.Context, id int64, s Status, until time.Time, reason string) error
+	// IncrementForbidden 把 403 计数 +1 并返回**新的**计数。
+	// ⚠️ 返回新计数是为了让上层(P3-9)能直接跟阈值比 —— 读-改-写必须原子。
+	IncrementForbidden(ctx context.Context, id int64) (int, error)
+	// IncrementUsed 把使用次数 +1。
+	IncrementUsed(ctx context.Context, id int64) error
+	// SetQuota 记一次额度查询结果。
+	SetQuota(ctx context.Context, id int64, remaining int, resetAt time.Time) error
+
+	// ---- 事务 ----
+
+	// WithTx 在一个事务里跑 fn。
+	// ⚠️ fn 收到的是**绑定在事务上的** Store;fn 返回错误 ⇒ 回滚,nil ⇒ 提交。
+	// fn 里绝不能再开外层事务(会死锁)。
+	WithTx(ctx context.Context, fn func(Store) error) error
+
+	// Close 关闭底层连接。
+	Close() error
+}
