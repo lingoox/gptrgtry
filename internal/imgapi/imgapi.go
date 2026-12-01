@@ -61,6 +61,8 @@ type Config struct {
 	SessionID string
 	// UserAgent 覆盖模板的 UA,一般不填。
 	UserAgent string
+	// BaseURL 是后端根,留空用 DefaultBaseURL。测试用它指向 httptest 假服务器。
+	BaseURL string
 }
 
 // Client 是生图客户端。
@@ -107,6 +109,11 @@ func New(cfg Config) (*Client, error) {
 	if sessionID == "" {
 		sessionID = cfg.DeviceID
 	}
+	// 后端根:留空走默认,测试可以指到 httptest 假服务器。
+	baseURL := cfg.BaseURL
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
 
 	httpClient := bogdanfinn.NewStdClient()
 	if err := httpClient.Err(); err != nil {
@@ -126,7 +133,7 @@ func New(cfg Config) (*Client, error) {
 
 	return &Client{
 		HTTP:        httpClient,
-		BaseURL:     DefaultBaseURL,
+		BaseURL:     baseURL,
 		accessToken: cfg.AccessToken,
 		proxy:       cfg.Proxy,
 		fingerprint: cfg.Fingerprint,

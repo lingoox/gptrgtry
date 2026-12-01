@@ -79,6 +79,8 @@ type Config struct {
 	SentinelSV string
 	// SkipSO 为 true 时不发 so 头。
 	SkipSO bool
+	// BaseURL 是 auth 域根,留空用 Base。测试用它指向 httptest 假服务器。
+	BaseURL string
 }
 
 // Client 是 auth.openai.com 的客户端。
@@ -128,6 +130,11 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.Timezone == "" {
 		cfg.Timezone = "Asia/Shanghai"
 	}
+	// 域根:留空走默认,测试可以指到 httptest 假服务器。
+	baseURL := cfg.BaseURL
+	if baseURL == "" {
+		baseURL = Base
+	}
 
 	httpClient := bogdanfinn.NewStdClient()
 	if err := httpClient.Err(); err != nil {
@@ -164,7 +171,7 @@ func NewClient(cfg Config) (*Client, error) {
 	c := &Client{
 		HTTP:            httpClient,
 		Cfg:             cfg,
-		BaseURL:         Base,
+		BaseURL:         baseURL,
 		PKCE:            pair,
 		DocNavigationID: util.NewUUID(),
 		PageOpen:        time.Now(),
