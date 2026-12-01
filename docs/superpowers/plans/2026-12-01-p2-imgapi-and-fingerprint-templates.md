@@ -95,7 +95,7 @@
 - Consumes: 现有 `browserfp.Profile`(16 字段)、`browserfp.UserAgents`、`browserfp.Languages`、`browserfp.DefaultBuildID`、
   同包私有的 `webglUnmaskedVendors` / `webglUnmaskedRenderersMap` / `screenResolutions` / `devicePixelRatios` / `networkDownlinks` / `networkRTTs`
 - Produces:
-  ```go
+```go
   type Template struct {
       ID       int     // 稳定 id,append-only
       Name     string  // 人可读,便于运营挑
@@ -106,7 +106,7 @@
   func Templates() []Template                    // 返回副本,调用方改不到内部状态
   func TemplateByID(id int) (*Template, bool)
   func RandomTemplate(rng *rand.Rand) *Template   // rng 为 nil 时用时间种子
-  ```
+```
 
 **背景(为什么不是继续随机):**
 现在的 `Generate(rng)` 是**逐字段独立随机**的,会造出自相矛盾的画像:
@@ -609,14 +609,14 @@ git commit -m "feat(browserfp): 指纹模板库 —— 账号绑定模板 id 而
 **Interfaces:**
 - Consumes: Task 1 的 `browserfp.Template` / `browserfp.TemplateByID`
 - Produces:
-  ```go
+```go
   // internal/prooftoken
   func NewConfigForTemplate(tpl browserfp.Template, deviceID string) *Config
 
   // internal/turnstile
   func SolveDX(requirementsToken, dx string) (string, error)                       // 保持:用全局画像
   func SolveDXWith(requirementsToken, dx string, p *browserfp.Profile) (string, error) // p 为 nil 时用全局
-  ```
+```
 
 **背景:**
 25 字段指纹(p token)和 turnstile 的 window mock 现在**各读各的全局画像**
@@ -1104,7 +1104,7 @@ git commit -m "feat(fingerprint): prooftoken/turnstile 支持显式指纹模板 
 - Consumes: Task 1 的 `browserfp.Template`;Task 2 的 `prooftoken.NewConfigForTemplate`、`turnstile.SolveDXWith`;
   现有 `httpclient.AuroraHttpClient`、`httpclient/bogdanfinn`、`util.NewUUID`
 - Produces:
-  ```go
+```go
   package imgapi
 
   const DefaultBaseURL = "https://chatgpt.com"
@@ -1152,7 +1152,7 @@ git commit -m "feat(fingerprint): prooftoken/turnstile 支持显式指纹模板 
   func isKind(err error, kind error) bool
   func kindForStatus(status int) error
   func snippet(b []byte, n int) string
-  ```
+```
 
 **Interfaces for later tasks:**
 ```go
@@ -1169,7 +1169,7 @@ git commit -m "feat(fingerprint): prooftoken/turnstile 支持显式指纹模板 
       TurnstileToken   string
   }
   func (c *Client) chatRequirementsToken(ctx context.Context) (*chatRequirements, string, error)
-  ```
+```
 
 - [ ] **Step 1: 写失败测试**
 
@@ -2075,7 +2075,7 @@ git commit -m "feat(imgapi): 生图客户端骨架 —— 账号身份、chat-re
 **Interfaces:**
 - Consumes: Task 3 的 `Client`、`chatRequirementsToken`、`httpError`
 - Produces:
-  ```go
+```go
   // conversation.go
   type GenerateOptions struct {
       Prompt string
@@ -2110,7 +2110,7 @@ git commit -m "feat(imgapi): 生图客户端骨架 —— 账号身份、chat-re
 
   // assets.go
   func (c *Client) downloadAsset(ctx context.Context, conversationID string, a assetPointer) (Image, error)
-  ```
+```
 
 **背景(两跳,踩过的坑):**
 1. 第一个端点返回 **JSON**,里面有 `download_url` —— 它**不是**图片字节。
@@ -2969,11 +2969,11 @@ git commit -m "feat(imgapi): 生图会话 + SSE 解析 + 资产两跳下载"
 **Interfaces:**
 - Consumes: Task 3 的 `Error` / `kindForStatus`;Task 4 的 `res.Text`
 - Produces:
-  ```go
+```go
   func classifyText(text string) error          // 把「HTTP 200 但正文是拒绝文案」分类
   func retryAfterFromBody(raw []byte) time.Duration
   func resetAfterDuration(text string) time.Duration
-  ```
+```
 
 **背景(顺序不能反):**
 上游的失败有两种形态 —— HTTP 状态码,和「200 但正文是拒绝文案」。后者是 ChatGPT 的常态:
@@ -3296,11 +3296,11 @@ git commit -m "feat(imgapi): 错误分类 —— 额度用完排在策略拒绝�
 **Interfaces:**
 - Consumes: Task 1~5 的 `imgapi` 包;已有的 `auth.Client.Refresh`、`resolveProxy`
 - Produces: CLI 动作 `-image`:
-  ```bash
+```bash
   regtest -image -refresh-token "$RT" -device-id "$DEVICE_ID" \
            -fingerprint-id 1 -proxy http://127.0.0.1:7890 \
            -prompt "a red apple on a wooden table" -out ./out
-  ```
+```
 
 **为什么要有这个动作:**
 P2 的价值不只在库里 —— 要能在真实账号上跑一次,验证整条链在改动后仍然通。
