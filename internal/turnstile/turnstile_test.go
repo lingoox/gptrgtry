@@ -20,6 +20,7 @@ package turnstile
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -322,12 +323,15 @@ func TestBuildWindow_UsesRequirementsProfile(t *testing.T) {
 		t.Fatalf("window.hardwareConcurrency = %v, want 8", window["hardwareConcurrency"])
 	}
 
-	// 探测键:window 上的 windowProbe 与 document 上的 documentProbe 必须存在且为 nil。
+	// 探测键:window 上的 windowProbe 与 document 上的 documentProbe 必须存在。
+	//
+	// 值不能一律断言成 nil:探测键是随机属性名,有可能正好命中 mock 自己
+	// 提供的成员(这条 fixture 的 window 探测键 "btoa" 就是 mock 的函数)。
+	// 命中时必须**保留** mock 的值 —— 抹成 nil 的话 VM 采集到的是
+	// undefined,挑战必败。没命中时登记成 nil(键存在、值为 null)。
+	// 完整的不变量见 TestBuildWindow_ProbeNeverClobbersMockMembers。
 	if _, exists := window[profile.WindowProbe]; !exists {
 		t.Fatalf("window is missing the window probe %q", profile.WindowProbe)
-	}
-	if window[profile.WindowProbe] != nil {
-		t.Fatalf("window[%q] = %v, want nil", profile.WindowProbe, window[profile.WindowProbe])
 	}
 	document, ok := window["document"].(map[string]any)
 	if !ok {
@@ -901,9 +905,11 @@ func TestBuildWindow_ExplicitMacProfileReportsMac(t *testing.T) {
 	if got := uaData["platform"]; got != "macOS" {
 		t.Errorf("userAgentData.platform = %v,想要 macOS", got)
 	}
-	// 高熵值里的 platformVersion 要跟 UA 的 "Mac OS X 10_15_7" 对上(10.15.7),
-	// 架构固定 x86_64 —— Chrome 的 UA 在 Apple Silicon 上也写 "Intel Mac OS X",
-	// 从 UA 判断不出真实架构(见 deriveBrowserHints 的注释)。
+	// 高熵值里的 platformVersion 要跟 UA 的 "Mac OS X 10_15_7" 对上(10.15.7);
+	// 架构取 Sec-CH-UA-Architecture 的真实取值 —— Apple Silicon 是 "arm"。
+	// ⚠️ 不是 "x86_64":Chrome 在 Apple Silicon 上也写 "Intel Mac OS X",
+	// 从 UA 判断不出真实架构,所以按模板机型(2020 年后的现代 Retina Mac)
+	// 取 arm(见 deriveBrowserHints 的注释)。
 	highEntropy, ok := uaData["getHighEntropyValues"].(vmFunc)
 	if !ok {
 		t.Fatalf("userAgentData.getHighEntropyValues is %T, want vmFunc", uaData["getHighEntropyValues"])
@@ -922,8 +928,8 @@ func TestBuildWindow_ExplicitMacProfileReportsMac(t *testing.T) {
 	if got := entropyMap["platformVersion"]; got != "10.15.7" {
 		t.Errorf("high entropy platformVersion = %v,想要 10.15.7", got)
 	}
-	if got := entropyMap["architecture"]; got != "x86_64" {
-		t.Errorf("high entropy architecture = %v,想要 x86_64", got)
+	if got := entropyMap["architecture"]; got != "arm" {
+		t.Errorf("high entropy architecture = %v,想要 arm", got)
 	}
 	// vendor 固定 "Google Inc." —— Chrome 全平台都是这个值。
 	// (不能用 browserfp.VendorForPlatform:它给的是 Safari 的 "Apple Computer, Inc.")
@@ -960,6 +966,25 @@ func TestBuildWindow_GlobalFallbackStaysWindows(t *testing.T) {
 	if got := uaData["platform"]; got != "Windows" {
 		t.Errorf("userAgentData.platform = %v,想要 Windows", got)
 	}
+	// 全局回退是 Windows(Intel/AMD)—— Sec-CH-UA-Architecture 报 "x86"。
+	highEntropy, ok := uaData["getHighEntropyValues"].(vmFunc)
+	if !ok {
+		t.Fatalf("userAgentData.getHighEntropyValues is %T, want vmFunc", uaData["getHighEntropyValues"])
+	}
+	entropy, err := highEntropy(nil)
+	if err != nil {
+		t.Fatalf("getHighEntropyValues: %v", err)
+	}
+	entropyMap, ok := entropy.(map[string]any)
+	if !ok {
+		t.Fatalf("getHighEntropyValues 返回 %T, want map[string]any", entropy)
+	}
+	if got := entropyMap["architecture"]; got != "x86" {
+		t.Errorf("high entropy architecture = %v,想要 x86", got)
+	}
+	if got := entropyMap["platformVersion"]; got != "10.0.0" {
+		t.Errorf("high entropy platformVersion = %v,想要 10.0.0", got)
+	}
 }
 
 // 探测键(window probe / document probe)是 requirements token 里带出来的
@@ -987,6 +1012,92 @@ func TestBuildWindow_ProbeKeyDoesNotNukeCoreObjects(t *testing.T) {
 	}
 	if _, ok := document["body"].(map[string]any); !ok {
 		t.Errorf("document.body = %v(%T),想要 map[string]any", document["body"], document["body"])
+	}
+}
+
+// 探测键**绝不能**抹掉 mock 自己提供的成员。
+//
+// 探测键是 requirements token 里带出来的随机属性名,池子
+// (browserfp.WindowKeys / DocumentKeys)里既有 "onchange" 这种普通名字,
+// 也有 "navigator" / "document" / "Math" / "btoa" 这种**mock 自己提供的
+// 成员**。命中时若把它写成 nil,VM 采集到的指纹就是残缺的,挑战必败。
+//
+// 这条测试把两个池里的**每个**名字都拿来当探测键跑一遍,再和
+// 「探测键用一个池外的名字」的基准逐键比对:mock 提供的成员必须一个不少、
+// 且都不是 nil(类型也不能变)。
+//
+// 守卫规则本身是「键在不在」:mock 已经提供了就保留,没提供才登记成 nil。
+// 用成员名单硬编码会很脆 —— mock 一演化名单就失效了。
+func TestBuildWindow_ProbeNeverClobbersMockMembers(t *testing.T) {
+	const neutralProbe = "__baseline_probe__"
+
+	baseline := buildWindowWithProbes(t, neutralProbe, neutralProbe)
+	baselineDocument, ok := baseline["document"].(map[string]any)
+	if !ok {
+		t.Fatalf("window.document is %T, want map[string]any", baseline["document"])
+	}
+	wantWindow := nonNilMembers(baseline)
+	wantDocument := nonNilMembers(baselineDocument)
+	if len(wantWindow) == 0 || len(wantDocument) == 0 {
+		t.Fatalf("基准成员数异常:window=%d document=%d", len(wantWindow), len(wantDocument))
+	}
+
+	for _, probe := range browserfp.WindowKeys {
+		window := buildWindowWithProbes(t, probe, neutralProbe)
+		assertMembersIntact(t, "window", wantWindow, window, probe)
+	}
+	for _, probe := range browserfp.DocumentKeys {
+		window := buildWindowWithProbes(t, neutralProbe, probe)
+		document, ok := window["document"].(map[string]any)
+		if !ok {
+			t.Fatalf("window.document is %T, want map[string]any", window["document"])
+		}
+		assertMembersIntact(t, "document", wantDocument, document, probe)
+	}
+}
+
+// buildWindowWithProbes 用指定的探测键造一份窗口 mock。
+func buildWindowWithProbes(t *testing.T, windowProbe, documentProbe string) map[string]any {
+	t.Helper()
+	requirements := craftRequirementsTokenWithProbes(t, 1, windowProbe, documentProbe)
+	solver, err := newSolver(requirements, "not-a-dx", nil)
+	if err != nil {
+		t.Fatalf("newSolver: %v", err)
+	}
+	return solver.buildWindow()
+}
+
+// nonNilMembers 收集 mock 里值非 nil 的成员(内部元数据键不算成员)。
+//
+// 记的是值的**类型**:每次构建出来的 map/闭包不是同一个对象,没法逐个比
+// 相等,但「成员还在、类型没变」正是我们要的不变量。
+func nonNilMembers(value map[string]any) map[string]string {
+	members := map[string]string{}
+	for key, item := range value {
+		if isInternalMetaKey(key) || item == nil {
+			continue
+		}
+		members[key] = fmt.Sprintf("%T", item)
+	}
+	return members
+}
+
+// assertMembersIntact 逐个检查基准里的成员在这次构建后还在、类型没变。
+func assertMembersIntact(t *testing.T, what string, want map[string]string, got map[string]any, probe string) {
+	t.Helper()
+	for key, wantType := range want {
+		item, exists := got[key]
+		if !exists {
+			t.Errorf("%s[%q] 在探测键 %q 下消失了", what, key, probe)
+			continue
+		}
+		if item == nil {
+			t.Errorf("%s[%q] 在探测键 %q 下被抹成了 nil", what, key, probe)
+			continue
+		}
+		if gotType := fmt.Sprintf("%T", item); gotType != wantType {
+			t.Errorf("%s[%q] 在探测键 %q 下类型变了:%s → %s", what, key, probe, wantType, gotType)
+		}
 	}
 }
 

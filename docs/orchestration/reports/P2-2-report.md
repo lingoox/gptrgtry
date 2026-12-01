@@ -482,3 +482,177 @@ $ gofmt -l /tmp/fmtchk3/
    `internal/browserfp` 的 `WindowKeys` / `DocumentKeys` 池里混着核心对象名。
    本卡在 turnstile 侧做了保护（不改 browserfp）—— 如果以后有人从别的角度
    用这两个池，需要知道这个约定。
+
+# 修复轮 2（第二轮代码评审反馈）
+
+本轮只处理 3 条在范围内的 Minor：`internal/browserfp/`、`internal/sentinel/`、
+`internal/so/`、`internal/fingerprint/`、`internal/imgapi/`、`cmd/` 都没动。
+
+## 1. Minor：探测键守卫要覆盖 mock **真正提供的**全部成员
+
+### 1.1 问题
+
+修复轮 1 的守卫是**黑名单**：`isCoreWindowObject` / `isCoreDocumentObject`
+硬编码了一份「核心对象名单」，命中就只登记键顺序、不覆盖值。名单之外的成员
+（mock 提供、但没进名单的）仍然会被探测键抹成 nil。
+
+### 1.2 我实际核了一遍 mock 提供了哪些成员
+
+不用猜，直接把 mock 构建出来、逐键列出（一次性探针，验完即删）：
+
+- **window 侧**：非 nil 成员 **53** 个（`navigator` / `document` / `screen` /
+  `location` / `history` / `localStorage` / `performance` / `Math` / `JSON` /
+  `atob` / `btoa` / `isSecureContext` / `crossOriginIsolated` /
+  `clientInformation` / `__reactRouterContext` / `$RB` / `$RV` / `$RC` /
+  `$RT` / `SentinelSDK` / `rwha4gh7no` / 一堆 React 运行时脚手架 …）。
+- **document 侧**：非 nil 成员 **8** 个 —— `location`、`body`、
+  `documentElement`、`scripts`、`_reactListeningj3rmi50kcy`，以及
+  `getElementById` / `querySelector` / `createElement` 三个函数。
+
+⚠️ **与评审给的清单不一致**：评审列的 `cookie` / `referrer` /
+`currentScript` / `head` 在 window mock / document mock 里**并不存在** ——
+它们只是 `browserfp.DocumentKeys` 池里的名字。命中它们时按「键存在、值为
+null」处理，正是 mock 想要的语义（真浏览器上 `document.cookie` 有值，但这里
+探的是「随机名字在不在」）。
+
+真正被漏掉的是 **window 侧的 `isSecureContext` 和 `crossOriginIsolated`** ——
+它们在 mock 里是实打实的值（`true` / `false`），而修复轮 1 的黑名单里没有，
+所以探测键撞上时会被抹成 nil。
+
+### 1.3 改法：把黑名单换成「键在不在」
+
+不再维护名单（名单会随 mock 演化而失效），改成：
+
+```go
+// 所以规则是「mock 已经提供了这个键 → 保留它;没提供 → 登记成 nil」。
+if _, exists := window[windowProbe]; !exists {
+    window[windowProbe] = nil
+}
+appendOrderedKey(window, windowProbe)
+if _, exists := document[documentProbe]; !exists {
+    document[documentProbe] = nil
+}
+```
+
+`isCoreWindowObject` / `isCoreDocumentObject` 两个函数删掉。这个规则是
+**自维护**的：mock 加成员 → 自动被保护；mock 删成员 → 自动不再保护。
+
+### 1.4 新测试：把两个池里的每个名字都拿来当探测键跑一遍
+
+`TestBuildWindow_ProbeNeverClobbersMockMembers`（新增）：以「池外的探测键」
+为基准，把 `browserfp.WindowKeys`（76 个）和 `browserfp.DocumentKeys`
+（11 个）里的**每个**名字都拿来当探测键各构建一次窗口，逐键比对基准 ——
+mock 提供的成员必须**一个不少、值不是 nil、类型没变**。
+
+变异测试（把守卫改回「一律写 nil」）确实会红：
+
+```
+--- FAIL: TestBuildWindow_ProbeNeverClobbersMockMembers
+    window["performance"] 在探测键 "performance" 下被抹成了 nil
+    window["navigator"] 在探测键 "navigator" 下被抹成了 nil
+    window["document"] 在探测键 "document" 下被抹成了 nil
+    window["location"] 在探测键 "location" 下被抹成了 nil
+    window["history"] 在探测键 "history" 下被抹成了 nil
+    window["localStorage"] 在探测键 "localStorage" 下被抹成了 nil
+    window["isSecureContext"] 在探测键 "isSecureContext" 下被抹成了 nil
+    window["crossOriginIsolated"] 在探测键 "crossOriginIsolated" 下被抹成了 nil
+    document["location"] 在探测键 "location" 下被抹成了 nil
+    document["body"] 在探测键 "body" 下被抹成了 nil
+    document["documentElement"] 在探测键 "documentElement" 下被抹成了 nil
+```
+
+### 1.5 既有测试的连带修改
+
+`TestBuildWindow_UsesRequirementsProfile` 原来断言「window 上的探测键必须
+为 nil」。这条 fixture 的 window 探测键是 `btoa` —— **mock 自己提供了这个
+函数**，新规则下必须保留，所以那个断言已经不成立。改成只断言「探测键存在」，
+值的语义交给上面那条不变量测试管。
+
+## 2. Minor：`architecture` 改成真实取值
+
+`Sec-CH-UA-Architecture` 的合法取值是 `x86`（Intel/AMD）和 `arm`
+（Apple Silicon），**没有 `x86_64`**。修复轮 1 写的 `x86_64` 是错的：
+
+| platform | platformName | platformVersion | architecture |
+|---|---|---|---|
+| `Win32`（及未知平台） | `Windows` | `10.0.0` | `x86` |
+| `MacIntel` | `macOS` | 从 UA 的 `Mac OS X 10_15_7` 取 → `10.15.7` | `arm` |
+| `Linux *` | `Linux` | `""`（真实 Chrome 在 Linux 上报空） | `x86` |
+
+**Mac 为什么是 `arm`**：Chrome 出于兼容性把 UA 冻结在 `Intel Mac OS X`，
+真机是 Apple Silicon 也这么写 —— 从 UA 判断不出真实架构。模板库里那三条
+Mac（2560x1600 / 2880x1800 / 1440x900）都是 2020 年后的现代 Retina 机型，
+均为 Apple Silicon → `arm`。
+
+⚠️ **这是自洽的近似，不是真机原样**：真机的 `platformVersion` 是真实 OS
+版本（UA 冻结在 `10_15_7`，client hints 不冻结），这里取的是 UA 里的版本。
+代码注释里写明了这一点。
+
+> **更正上文**：修复轮 1 的 §2 表格（architecture 列全写 `x86_64`）与
+> §12 第 4 条（「现在的取值与真机一致」）**都是错的**，以本节为准。
+> 原文的推理（「从 UA 判断不出真实架构 —— 只能取与 UA 一致的 `x86_64`」）
+> 把「UA 里的架构串」当成了 client hints 的取值依据；这两者不是一回事：
+> UA 里的 `Intel` / `x64` 是兼容性冻结，client hints 报的是真实架构。
+
+## 3. Minor：更正「与真机一致」的表述
+
+- **代码注释**：`deriveBrowserHints` 里改成显式写明「`x86`/`arm` 是
+  `Sec-CH-UA-Architecture` 的真实取值」+「这是自洽的近似，不是真机原样」。
+- **报告**：本节即更正（上文 §12.4 的说法作废）。
+
+## 4. 本轮测试证据（真实输出）
+
+```
+$ go build ./... && go vet ./... && go test ./... -count=1
+ok  	gptrgtry/cmd/regtest	0.345s
+ok  	gptrgtry/internal/auth	0.176s
+ok  	gptrgtry/internal/browserfp	0.572s
+ok  	gptrgtry/internal/fingerprint	0.540s
+ok  	gptrgtry/internal/httpclient	0.699s
+ok  	gptrgtry/internal/mailbox	1.717s
+ok  	gptrgtry/internal/pkce	0.492s
+ok  	gptrgtry/internal/prooftoken	0.770s
+ok  	gptrgtry/internal/proxy	0.191s
+ok  	gptrgtry/internal/register	0.238s
+ok  	gptrgtry/internal/sentinel	0.382s
+ok  	gptrgtry/internal/so	0.527s
+ok  	gptrgtry/internal/totp	0.482s
+ok  	gptrgtry/internal/turnstile	1.081s
+ok  	gptrgtry/internal/util	0.593s
+
+$ go test ./internal/turnstile/ ./internal/prooftoken/ -count=5
+ok  	gptrgtry/internal/turnstile	1.337s
+ok  	gptrgtry/internal/prooftoken	0.942s
+```
+
+格式检查（工作区 CRLF，先转 LF 再查真实差异）：
+
+```
+$ gofmt -l /tmp/fmtchk/     # 转 LF 后的四个改动文件
+(无输出)
+```
+
+golden 断言一个字没动：`TestSolveDX_RealCaptureFixture` 依然 PASS。
+
+## 5. 本轮改动的文件
+
+| 文件 | 改动 |
+|---|---|
+| `internal/turnstile/turnstile.go` | 探测键守卫从黑名单换成「键在不在」（删掉 `isCoreWindowObject`/`isCoreDocumentObject`）；client hints 的 `architecture` 改成 `x86`/`arm`；相关注释 |
+| `internal/turnstile/turnstile_test.go` | 新增 `TestBuildWindow_ProbeNeverClobbersMockMembers` + 3 个辅助函数；更新 `TestBuildWindow_UsesRequirementsProfile` 的探测键断言；Mac 用例的 architecture 期望改成 `arm`；全局回退用例补 architecture/platformVersion 断言 |
+
+## 6. 本轮之后还剩的顾虑
+
+1. **`internal/browserfp` 的池仍然混着核心对象名**（根因）。本卡在
+   turnstile 侧做了自维护的保护，但 `internal/so/so.go:164` 也有自己的
+   window mock —— 如果它也按池取键，同样的问题会在那里复现。
+   按评审指示本轮**没动** `internal/so/`（在 P2-9），也没动
+   `internal/browserfp`。评审提到会由 `internal/browserfp` 导出共享的
+   `IsCoreObjectName` —— 落地后 turnstile 侧的「键在不在」规则可以换成
+   「核心对象名 → 不登记」，语义等价但更显式。
+2. **上文的 §12.1 / §12.2 / §12.3 仍然成立**：`internal/fingerprint.Build25`
+   丢弃 platform、`internal/sentinel/client.go` 没接线、`internal/so/so.go`
+   的 window mock 仍读全局画像。这三条都在 P2-9 或单独卡里。
+3. **`architecture` 的 `arm` 是按模板机型推的**，不是按真机信号读的。
+   模板库以后如果加入 Intel Mac 的机型，这里要跟着分。
+

@@ -1096,19 +1096,22 @@ func (s *turnstileSolver) buildWindow() map[string]any {
 	window["SentinelSDK"] = withOrderedKeys(map[string]any{}, []string{})
 	window["rwha4gh7no"] = vmFunc(func(args ...any) (any, error) { return nil, nil })
 	// windowProbe / documentProbe 是 requirements token 里带出来的
-	// 「随机 window/document 属性名」(browserfp 的属性名池里既有
-	// "btoa" 这种普通成员,也有 "navigator" / "body" 这种**核心对象**)。
+	// 「随机 window/document 属性名」—— 25 字段的 [11]/[12] 就是从
+	// browserfp 的 DocumentKeys / WindowKeys 池里随机取的,
+	// 所以「探测键正好命中 mock 自己的成员」不是假想场景。
 	//
-	// 语义是「这个键存在,但读出来是 nil」(SDK 探测的就是它)。
-	// ⚠️ 但核心对象不能抹:window mock 自己的 navigator / document /
-	// screen 被写成 nil 的话,VM 采集到的就是一堆 undefined,
-	// 挑战必然失败(约 1/60 的概率踩中)。所以核心对象只登记键顺序,
-	// 不覆盖它的值。
-	if !isCoreWindowObject(windowProbe) {
+	// 语义:探测键要在 mock 上出现(真浏览器上它就是个普通成员)。
+	// ⚠️ 但**不能**把 mock 自己提供的成员抹成 nil:命中 navigator /
+	// Math / document.body 这种名字时,VM 采集到的就是 undefined,
+	// 挑战必然失败。
+	//
+	// 所以规则是「mock 已经提供了这个键 → 保留它;没提供 → 登记成 nil」。
+	// 用「键在不在」判断,而不是维护一份成员名单 —— 名单会随 mock 演化而失效。
+	if _, exists := window[windowProbe]; !exists {
 		window[windowProbe] = nil
 	}
 	appendOrderedKey(window, windowProbe)
-	if !isCoreDocumentObject(documentProbe) {
+	if _, exists := document[documentProbe]; !exists {
 		document[documentProbe] = nil
 	}
 	document["_reactListeningj3rmi50kcy"] = true
@@ -1122,28 +1125,6 @@ func (s *turnstileSolver) buildWindow() map[string]any {
 		}
 	}
 	return window
-}
-
-// isCoreWindowObject 判断这个 window 键是不是窗口 mock 自己提供的核心对象。
-//
-// 核心对象被探测键抹成 nil 的话,VM 读到的就是 undefined ——
-// 采集到的指纹是残缺的,挑战必败。
-func isCoreWindowObject(key string) bool {
-	switch key {
-	case "window", "self", "globalThis", "navigator", "document", "screen",
-		"location", "history", "localStorage", "performance":
-		return true
-	}
-	return false
-}
-
-// isCoreDocumentObject 判断这个 document 键是不是 document mock 自己的核心对象。
-func isCoreDocumentObject(key string) bool {
-	switch key {
-	case "document", "body", "documentElement", "location", "defaultView":
-		return true
-	}
-	return false
 }
 
 // deriveBrowserHints 推导 client hints。
@@ -1163,7 +1144,7 @@ func deriveBrowserHints(ua, platform, vendor string, fp *browserfp.Profile) brow
 		versionFull:     "148.0.0.0",
 		platformName:    "Windows",
 		platformVersion: "10.0.0",
-		architecture:    "x86_64",
+		architecture:    "x86",
 		vendor:          vendor,
 		webGLVendor:     fp.WebGLUnmaskedVendor,
 		webGLRenderer:   fp.WebGLUnmaskedRenderer,
@@ -1173,23 +1154,32 @@ func deriveBrowserHints(ua, platform, vendor string, fp *browserfp.Profile) brow
 	}
 	// client hints 必须跟 navigator.platform 对得上:UA 说 Mac 而
 	// userAgentData 报 Windows,是同一台设备上的两个矛盾答案。
+	//
+	// architecture 取的是 Sec-CH-UA-Architecture 的真实取值:
+	// x86(Intel/AMD)或 arm(Apple Silicon)—— **不是** "x86_64"。
 	switch {
 	case strings.EqualFold(strings.TrimSpace(platform), "MacIntel"):
 		hints.platformName = "macOS"
 		hints.platformVersion = macOSVersionFromUA(ua)
-		// Chrome 的 UA 出于兼容性在 Apple Silicon 上也写 "Intel Mac OS X",
-		// 从 UA 判断不出真实架构 —— 这里取 x86_64(与 UA 一致)。
-		hints.architecture = "x86_64"
+		// 为什么是 arm:Chrome 出于兼容性把 UA 冻结在 "Intel Mac OS X",
+		// 真机是 Apple Silicon 也这么写 —— 从 UA 判断不出真实架构。
+		// 模板库里那三条 Mac(2560x1600 / 2880x1800 / 1440x900)
+		// 都是 2020 年后的现代 Retina 机型,均为 Apple Silicon → arm。
+		//
+		// ⚠️ 这是**自洽的近似**,不是真机原样:真机的 platformVersion 是
+		// 真实 OS 版本(UA 冻结在 10_15_7,client hints 不冻结),
+		// 这里取的是 UA 里的版本。
+		hints.architecture = "arm"
 	case strings.HasPrefix(strings.TrimSpace(platform), "Linux"):
 		hints.platformName = "Linux"
 		// 真实 Chrome 在 Linux 上报空 platformVersion。
 		hints.platformVersion = ""
-		hints.architecture = "x86_64"
+		hints.architecture = "x86"
 	default:
 		// Win32(以及任何未知平台):保持 Windows。
 		hints.platformName = "Windows"
 		hints.platformVersion = "10.0.0"
-		hints.architecture = "x86_64"
+		hints.architecture = "x86"
 	}
 	if version := findUserAgentVersion(ua, `Chrome/([0-9]+(?:\.[0-9]+)*)`); version != "" {
 		hints.versionFull = version
