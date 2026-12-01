@@ -21,7 +21,7 @@ P3-1 存储接口 + SQLite  →  P3-2 身份模型  →  P3-3 状态机(已 done
 ```
 
 **P3-1 已经交付的（不要重做）**：`pool.Store` 接口（15 个方法，**含全套租约原语**）、
-`pool.Account` 窄模型、窄表 schema（20 列）、SQLite 实现、41 条单测（Task 1 已加 5 条 ⇒ 46 条）。
+`pool.Account` 窄模型、窄表 schema（20 列）、SQLite 实现、41 条单测（Task 1 加了 7 条 ⇒ 48 条）。
 
 **P3-3 已经交付的（不要重做）**：`pool.Trigger`（13 个触发信号）、`pool.Params`、`pool.Transition`、
 `Account.Step(trigger, params) (Transition, error)`、`pool.ErrIllegalTransition`、
@@ -566,6 +566,13 @@ WHERE lease_token = ? AND status = 'in_use'`,
 | B14 | `TestScheduler_ReleaseZeroUntilStoresNull` | 成功归还（`tr.Next=fresh`，`Until` 零值） | DB 里 `status_until` 是 **NULL**（**直接查 `st.db`**，`pool.Account.StatusUntil` 零值也可能是「NULL」或「零时间」，必须查库才分得清） |
 | B15 | `TestScheduler_ReleaseCallerThresholdOverridesScheduler` | 归还，`TriggerForbidden`，**调用方在 `params` 里显式给阈值 1**（调度器配的是 3） | `status=banned`（调用方优先，L19）；`forbidden_count == 1` |
 
+**载荷规则类**（修复轮 1 补 —— 这两条钉的是「403 到底会不会封号」）
+
+| # | 测试名 | 场景 | 期望 |
+|---|---|---|---|
+| D1 | `TestScheduler_ReleaseForbiddenUsesSchedulerSuspectWindow` | 调度器配 `SuspectWindow=2min`（**与状态机兜底的 30 分钟不同**），归还 `TriggerForbidden` | `status=suspect`；`status_until == base+2min`。⚠️ **调度器配的窗口必须与 `DefaultSuspectWindow` 不同** —— 否则「补齐」与「不补齐」行为一样，删掉补齐那两行也不会红 |
+| D2 | `TestScheduler_ReleaseForbiddenZeroThresholdOnlyCounts` | 调度器配 `ForbiddenThreshold=0`、账号 `forbidden_count` 起点 **2**，归还 `TriggerForbidden` | `status=suspect`；`forbidden_count == 3`；**不封号**（阈值 0 ⇒ 只累计，L20） |
+
 **续租 / 回收类**
 
 | # | 测试名 | 场景 | 期望 |
@@ -589,7 +596,7 @@ WHERE lease_token = ? AND status = 'in_use'`,
 
 ---
 
-## 六、变异自证（**十二条都要自己跑，交不出证据等于没做**）
+## 六、变异自证（**十四条都要自己跑，交不出证据等于没做**）
 
 改完之后**故意把实现改坏，确认对应测试变红，再 `git checkout --` 还原**。每条在报告里贴**真实的 RED 输出**。
 
@@ -607,6 +614,13 @@ WHERE lease_token = ? AND status = 'in_use'`,
 | **M10** | `acquireOnce` 里去掉 `tx.IncrementUsed` | **A3** |
 | **M11** | `Release` 里去掉 `if params.Now.IsZero() { params.Now = s.now() }` | **B4**（`status_until` 会用真实时钟，不再等于 `base+90s`） |
 | **M12** | `Release` 里去掉「阈值/嫌疑窗口由调度器补齐」那两行 | **B6**（阈值退化成 0 ⇒ 不封号，账号停在 `suspect` 而不是 `banned`） |
+| **M13** | `Release` 里**只**去掉「嫌疑窗口由调度器补齐」那两行（`params.SuspectWindow <= 0` ⇒ `s.suspectWindow`） | **D1**（`status_until` 退回状态机兜底的 30 分钟，而不是调度器配的 2 分钟） |
+| **M14** | `Release` 里把「阈值 0 时不封号」改成**编一个阈值 1**（`params.ForbiddenThreshold = 1`）⇒ 403 一次就封号 | **D2**（`Next = "banned"`，而阈值 0 应当只落 `suspect`） |
+
+> ⚠️ **M14 不能写成「删掉阈值补齐那两行」** —— D2 的调度器阈值**就是 0**，
+> 删掉补齐 ⇒ `params.ForbiddenThreshold` 仍是 0 ⇒ **行为完全一样**（恒等变换）
+> ⇒ **这条变异在数学上不可能让 D2 变红**。
+> 要证的是「**调度器不许自己编阈值**」，所以变异得落在「编阈值」那一侧。（2026-12-02 实施者实测发现）
 
 **临时探针跑完立刻 `git checkout --` 还原**，还原后 `go test ./internal/pool/... -count=1` 必须仍然全绿。
 
@@ -684,7 +698,7 @@ WHERE 后面加 `AND status = 'in_use'`。
 go test ./internal/pool/... -count=1
 ```
 
-Expected: 全绿。**既有 41 条 sqlite 测试不能受影响**（它们都先领用再归还，状态是 `in_use` ✓）。
+Expected: 全绿。**既有 48 条 sqlite 测试不能受影响**（它们都先领用再归还，状态是 `in_use` ✓）。
 
 - [ ] **Step 6: 跑 M1 / M2 / M3 三条变异**
 
@@ -724,7 +738,7 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>
 
 - [ ] **Step 1: 写失败的测试**
 
-按上面「五、测试用例表」的 **A1~A12 / B1~B15 / C1~C6**（共 33 条）写 `internal/pool/lease_test.go`，**包名 `pool_test`**。
+按上面「五、测试用例表」的 **A1~A12 / B1~B15 / C1~C6 / D1~D2**（共 35 条）写 `internal/pool/lease_test.go`，**包名 `pool_test`**。
 
 ⚠️ **需要查 `lease_token`/`lease_expires_at` 的用例**：外部测试包拿不到 `sqlite.Store` 的未导出 `db` 字段。
 **实现者的选择权**（两条路，选一条并在报告里说明）：
