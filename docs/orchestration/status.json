@@ -1,11 +1,11 @@
 {
-  "generated_at": "2026-12-01 17:46:33",
+  "generated_at": "2026-12-01 17:53:20",
   "counts": {
     "done": 7,
     "doing": 1,
-    "todo": 32,
+    "todo": 33,
     "blocked": 0,
-    "human": 3
+    "human": 4
   },
   "next": "P2-2",
   "next_todo": null,
@@ -149,8 +149,8 @@
       "deps": [
         "P2-1"
       ],
-      "stage": "review",
-      "fix_round": "1/5",
+      "stage": "impl",
+      "fix_round": "2/5",
       "goal": "让 prooftoken 与 turnstile 使用模板库给出的同一份画像，而不是各自读全局随机值。",
       "result": "两处产出的画像与模板 id 严格对应，同一账号多次运行画像不变。",
       "human_only": false,
@@ -688,7 +688,8 @@
       "tier": "later",
       "status": "todo",
       "deps": [
-        "P2-2"
+        "P2-2",
+        "P2-10"
       ],
       "stage": "",
       "fix_round": "",
@@ -699,6 +700,25 @@
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P2-9.md"
+    },
+    {
+      "id": "P2-10",
+      "title": "browserfp 探测键池与核心对象名混在一起（根因）",
+      "phase": "P2",
+      "tier": "later",
+      "status": "todo",
+      "deps": [
+        "P2-2"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "把 browserfp 的「随机探测键池」与「核心对象名」分开，或导出共享的 IsCoreObjectName 判定，让 turnstile / so 统一调用，而不是各处维护黑名单。",
+      "result": "任何用 DocumentKeys / WindowKeys 的调用方都不会把 mock 的核心成员写成 nil；「哪些名字不能被赋值」只有一份实现。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P2-10.md"
     },
     {
       "id": "X-2",
@@ -812,6 +832,23 @@
       "file": "docs/orchestration/tasks/P2-7.md"
     },
     {
+      "id": "P2-11",
+      "title": "25 字段要不要加 platform 槽位（产品决策）",
+      "phase": "P2",
+      "tier": "human",
+      "status": "human",
+      "deps": [],
+      "stage": "",
+      "fix_round": "",
+      "goal": "决定 sentinel 的 25 字段里要不要加一个 platform 槽位，并给出结论与理由。",
+      "result": "有明确结论：要么实现该槽位并补测试，要么写清「不加」的理由与替代方案。",
+      "human_only": true,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P2-11.md"
+    },
+    {
       "id": "X-1",
       "title": "git 历史凭据处置",
       "phase": "X",
@@ -832,6 +869,7 @@
   "human_queue": [
     "P0-8",
     "P2-7",
+    "P2-11",
     "X-1"
   ],
   "blocked_queue": []

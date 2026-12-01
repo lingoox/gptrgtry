@@ -23,14 +23,14 @@ docs/orchestration/
 ├── status.json        ← 机器可读状态（含 next 字段：下一个该干的卡片）
 ├── sync.py            ← 状态投影器。改完任何卡片状态就跑它
 ├── loop-prompt.md     ← loop 的提示词本体（也是给 /loop 用的）
-├── tasks/             ← 42 张任务卡片，每张一个文件
-│   ├── P0-1.md … P0-8.md
-│   ├── P1-1.md … P1-3.md
-│   ├── P2-1.md … P2-8.md
-│   ├── P3-1.md … P3-10.md
-│   ├── P4-1.md … P4-7.md
-│   ├── P5-1.md … P5-3.md
-│   └── X-1.md … X-3.md
+├── tasks/             ← 任务卡片，每张一个文件（编号规则：P<阶段>-<序号>）
+│   ├── P0-*.md   注册/代理底座
+│   ├── P1-*.md   v6-proxy（独立仓库）
+│   ├── P2-*.md   imgapi 纯协议生图核心
+│   ├── P3-*.md   账号池
+│   ├── P4-*.md   网关
+│   ├── P5-*.md   分布式控制面
+│   └── X-*.md    横切
 └── logs/              ← 每次 loop 运行的落盘记录（append-only）
 ```
 
@@ -162,13 +162,13 @@ acceptance:
 |---|---|---|---|---|---|---|---|
 | P0 | gptrgtry 注册/代理底座 | 6 | 0 | 1 | 0 | 1 | 8 |
 | P1 | v6-proxy（独立仓库） | 0 | 0 | 3 | 0 | 0 | 3 |
-| P2 | imgapi 纯协议生图核心 | 1 | 1 | 6 | 0 | 1 | 9 |
+| P2 | imgapi 纯协议生图核心 | 1 | 1 | 7 | 0 | 2 | 11 |
 | P3 | 账号池 | 0 | 0 | 10 | 0 | 0 | 10 |
 | P4 | 网关 | 0 | 0 | 7 | 0 | 0 | 7 |
 | P5 | 分布式控制面 | 0 | 0 | 3 | 0 | 0 | 3 |
 | X | 横切 | 0 | 0 | 2 | 0 | 1 | 3 |
 
-**合计 43 张卡片**：✅ done 7 · 🔄 doing 1 · ⬜ todo 32 · ⚠️ blocked 0 · 👤 human 3
+**合计 45 张卡片**：✅ done 7 · 🔄 doing 1 · ⬜ todo 33 · ⚠️ blocked 0 · 👤 human 4
 
 **正在做（loop 优先处理）**：`P2-2`
 
@@ -213,12 +213,14 @@ acceptance:
 | [`P5-3`](tasks/P5-3.md) | 🟡 next | 跨节点账号分配 | ⬜ todo | P3-4, P5-1 | 账号池跨节点共享，保证同一账号不被两个节点同时使用。 |
 | [`P0-7`](tasks/P0-7.md) | ⚪ later | 浏览器画像池修正（DeviceMemory 与 Platform/UA 矛盾） | ⬜ todo | P0-6 | 修掉既有画像池里真实 Chrome 不存在的字段，以及 UA 池与 navigator.p… |
 | [`P2-8`](tasks/P2-8.md) | ⚪ later | 改图 / 图生图（参考图上传） | ⬜ todo | P2-4 | 支持上传参考图并做改图/图生图。 |
-| [`P2-9`](tasks/P2-9.md) | ⚪ later | 注册/登录链路也走模板画像（sentinel/client.go） | ⬜ todo | P2-2 | 让 internal/sentinel/client.go 与 internal/so/s… |
+| [`P2-9`](tasks/P2-9.md) | ⚪ later | 注册/登录链路也走模板画像（sentinel/client.go） | ⬜ todo | P2-2, P2-10 | 让 internal/sentinel/client.go 与 internal/so/s… |
+| [`P2-10`](tasks/P2-10.md) | ⚪ later | browserfp 探测键池与核心对象名混在一起（根因） | ⬜ todo | P2-2 | 把 browserfp 的「随机探测键池」与「核心对象名」分开，或导出共享的 IsCore… |
 | [`X-2`](tasks/X-2.md) | ⚪ later | 可观测性（日志 / 指标） | ⬜ todo | P4-1 | 网关与账号池的运行状态可观测：错误率、取号等待时长、账号可用率。 |
 | [`X-3`](tasks/X-3.md) | ⚪ later | 多 VPS 部署编排 | ⬜ todo | P4-4, P5-1 | 支持多 VPS 部署，配置与白名单统一下发。 |
 | [`P1-2`](tasks/P1-2.md) | 🔵 other | IPv6 段代理服务实现 | ⬜ todo | P1-1 | 实现从 IPv6 段里为每个身份分配并绑定一个 IPv6 的代理服务。 |
 | [`P0-8`](tasks/P0-8.md) | 👤 human | git 历史凭据残留处置 | 👤 human | — | 处置 6 个历史提交 blob 中的真实邮箱/密码/auth code/OTP。 |
 | [`P1-1`](tasks/P1-1.md) | 👤 human | v6-proxy 立项与接口契约 | ⬜ todo | — | 把 IPv6 段代理服务单独立项，约定统一 token 与账号凭证模型：账号+密码作为凭证… |
 | [`P2-7`](tasks/P2-7.md) | 👤 human | 真实账号端到端验收 | 👤 human | P2-6 | 用一个真实账号跑通登录 → 生图 → 下载 PNG，确认线上协议仍然有效。 |
+| [`P2-11`](tasks/P2-11.md) | 👤 human | 25 字段要不要加 platform 槽位（产品决策） | 👤 human | — | 决定 sentinel 的 25 字段里要不要加一个 platform 槽位，并给出结论与… |
 | [`X-1`](tasks/X-1.md) | 👤 human | git 历史凭据处置 | 👤 human | — | 同 P0-8：处置历史提交里的真实凭据。 |
 <!-- END:SUMMARY -->
