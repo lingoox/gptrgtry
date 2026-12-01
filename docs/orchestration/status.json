@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-01 22:44:16",
+  "generated_at": "2026-12-01 22:47:39",
   "counts": {
-    "done": 11,
-    "doing": 1,
+    "done": 12,
+    "doing": 0,
     "todo": 29,
     "blocked": 0,
     "human": 4
   },
-  "next": "P2-6",
+  "next": "P3-1",
   "next_todo": "P3-1",
-  "in_flight": [
-    "P2-6"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -221,18 +219,18 @@
       "title": "-image 动作 + 端到端 + 删临时探针",
       "phase": "P2",
       "tier": "now",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P2-5"
       ],
-      "stage": "impl",
+      "stage": "",
       "fix_round": "3/5",
       "goal": "给 cmd/regtest 加 -image 动作串起全链路，并清掉临时探针 cmd/imgprobe 留下的 .gitignore 规则。",
       "result": "命令行能发起一次生图并落盘图片；.gitignore 里不再有 /cmd/imgprobe/ 规则（探针目录已由协调方在主仓库删除）。",
       "human_only": false,
       "agent": "impl=subagent(a82457cc8281419da); review=subagent(a82bfdb5356342076); fix1=subagent(a82457cc8281419da); re-review=subagent(ae1d0b5562e2b138e); fix2=subagent(a82457cc8281419da); re-review2=subagent(aea5a6860e5a808a7); fix3=subagent(a82457cc8281419da)",
       "updated": "2026-12-01",
-      "commit": "",
+      "commit": "235b202,4f1aee5,4d8154d,06731f1,9c0ac38,08f9972",
       "file": "docs/orchestration/tasks/P2-6.md"
     },
     {

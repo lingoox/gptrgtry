@@ -1382,3 +1382,57 @@
 - **状态**：todo（最终整枝评审 triage）
 
 ---
+
+---
+
+## M76 · `captureStdout`/`captureStderr` 里「先关管道、后恢复 stdout」的短窗口
+
+- **来源卡**：[P2-6](tasks/P2-6.md) scoped re-review 3 的 Minor 1
+- **位置**：`cmd/regtest/image_test.go` 的 `captureStdout` / `captureStderr`
+- **问题**：显式的那次 `_ = w.Close()` 发生在 `os.Stdout = orig` **之前**
+  ⇒ 存在一个「`os.Stdout` 指向已关闭的管道」的短窗口
+  （改前是「先恢复再关闭」，没有这个窗口）。窗口内任何并发写 stdout 会被**静默丢弃**
+  （`fmt.Fprintln` 的错误被忽略）。
+- **可能的修法**：在显式 Close **之前**先 `os.Stdout = orig`（`defer` 里再兜一次，幂等）。
+- **为什么记账**：只在**测试**里出现，且需要并发写 stdout 才会命中；本轮不改。
+- **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M77 · `captureStdout`/`captureStderr` 在 panic 路径下不关读端（fd 泄漏）
+
+- **来源卡**：[P2-6](tasks/P2-6.md) scoped re-review 3 的 Minor 2
+- **位置**：`cmd/regtest/image_test.go` 的 `captureStdout` / `captureStderr`
+- **问题**：`fn` panic 时读端 `r` 不会关闭（fd 泄漏）。
+  goroutine 本身**不泄漏**（`done` 是 cap=1 的缓冲 channel，发送不会阻塞）。
+- **为什么记账**：原有问题，本轮只把 stdout/stderr 的恢复挪进 `defer`。
+  panic 路径本来就带着整个测试进程一起崩，fd 泄漏在那条路径上无害。
+- **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M78 · Windows 保留名还剩 `CONIN$` / `CONOUT$` / `CLOCK$` 没挡
+
+- **来源卡**：[P2-6](tasks/P2-6.md) scoped re-review 3 的 Minor 3
+- **位置**：`cmd/regtest/image.go` 的 `isWindowsDeviceName`
+- **问题**：Windows 除了 `CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9`，还有
+  `CONIN$` / `CONOUT$` / `CLOCK$` 这类**带 `$` 的**保留名。
+  复审实测：这三个现在 `device=false` ⇒ **与 M64 同族的漏网**。
+- **为什么记账**：上游文件名一般不会撞这三个；且 `$` 结尾的名字已经能被
+  `sanitizeImageName` 的非法字符规则之外的路径挡住一部分风险（但没挡住）。
+- **可能的修法**：在 `isWindowsDeviceName` 的 switch 里补这三个（含 `CONIN$`、`CONOUT$`）。
+- **状态**：todo（最终整枝评审 triage；与 M64 同族，M64 的主体已修）
+
+---
+
+## M79 · stdout「不含图片路径」的断言不再覆盖「只打印了基名」的情形
+
+- **来源卡**：[P2-6](tasks/P2-6.md) scoped re-review 3 的 Minor 4
+- **位置**：`cmd/regtest/image_test.go` 的 `TestRunImage_EndToEndOfflineJSON`
+- **问题**：断言从「stdout 不含 `evil.png`」改成「stdout 不含 `o.outDir` 前缀」
+  ⇒ 如果代码只打印了**基名**（没打印目录），这条断言**不会**报错。
+- **为什么记账**：stdout 还必须是**合法 JSON**（`json.Unmarshal` 断言在同一测试里），
+  基名混进 stdout 会让 JSON 解析**先**失败 ⇒ 实际强度可接受。
+- **可能的修法**：再补一条 —— 断言 `outDir` 里任一文件的**基名**也不出现在 stdout。
+- **状态**：todo（最终整枝评审 triage）
+---
