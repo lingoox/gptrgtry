@@ -1,0 +1,208 @@
+# 编排总览 —— gptrgtry / gpt-img2 网关平台
+
+> 这份文档是整个项目的**唯一进度账本**。项目的每一件事都在 `tasks/` 下有一张卡片，
+> 卡片 frontmatter 的 `status` 是状态的**唯一真源**；本文件的汇总表由
+> `python docs/orchestration/sync.py` 自动投影生成，不要手改。
+
+## 这个目录解决什么问题
+
+要跑一个长时间自主任务（`/loop`），需要三样东西：
+
+1. **任务清单** —— 有据可循，每件事都能查；
+2. **状态** —— 一眼看出做到哪、还差哪；
+3. **可执行的契约** —— 一个没有上下文的 agent 拿到卡片就能干活。
+
+三者都在这里。`/loop` 读 `status.json` 拿下一个任务，读卡片正文当需求书，
+做完回来改状态、写执行记录、刷新汇总。
+
+## 目录结构
+
+```
+docs/orchestration/
+├── README.md          ← 本文件。汇总表在 SUMMARY 标记区，由 sync.py 生成
+├── status.json        ← 机器可读状态（含 next 字段：下一个该干的卡片）
+├── sync.py            ← 状态投影器。改完任何卡片状态就跑它
+├── loop-prompt.md     ← loop 的提示词本体（也是给 /loop 用的）
+├── tasks/             ← 42 张任务卡片，每张一个文件
+│   ├── P0-1.md … P0-8.md
+│   ├── P1-1.md … P1-3.md
+│   ├── P2-1.md … P2-8.md
+│   ├── P3-1.md … P3-10.md
+│   ├── P4-1.md … P4-7.md
+│   ├── P5-1.md … P5-3.md
+│   └── X-1.md … X-3.md
+└── logs/              ← 每次 loop 运行的落盘记录（append-only）
+```
+
+## 阶段与依赖
+
+```
+P0 gptrgtry 注册/代理底座 ──┐
+                             ├──▶ P2 imgapi 纯协议生图核心 ──▶ P3 账号池 ──▶ P4 网关 ──▶ P5 控制面
+P1 v6-proxy（独立仓库）  ──┘
+```
+
+- **P2 是全项目瓶颈**：P3/P4/P5 全部压在它上面。
+- **P1 是唯一可并行推进的**（在另一个仓库，gptrgtry 这边只做对接）。
+- P3 及之后的任务目前是**设计级卡片** —— 开工前要先写技术方案展开成 brief，见下节。
+
+## 状态词表
+
+| 状态 | 含义 | loop 行为 |
+|---|---|---|
+| `todo` | 未开始，依赖已满足 | **领走它开工** |
+| `doing` | 正在做 | 若执行者已失联且心跳过期 → 接管重派 |
+| `done` | 完成，验收命令通过，已提交 | 跳过 |
+| `blocked` | 被外部条件卡住 | 跳过并上报 |
+| `human` | 必须人工（真实凭据 / 消耗额度 / 改 git 历史） | **绝不碰**，只上报 |
+
+图标：`✅ done` · `🔄 doing` · `⬜ todo` · `⚠️ blocked` · `👤 human`
+
+## 执行层级（tier）
+
+`status` 说「做到哪」，`tier` 说「什么时候做」。两者正交。
+
+| tier | 含义 | loop 行为 |
+|---|---|---|
+| `now` | 当前主线 | 依赖一满足就领走 |
+| `next` | 下一阶段（P3/P4/P5） | 依赖一满足就领走，排在 `now` 之后 |
+| `later` | 延后（打磨项、增量功能） | **不自动进队列**，要人工改 tier 才放出来 |
+| `other` | 在别的仓库/系统里做 | 本仓库 loop 不碰 |
+| `human` | 必须人工拍板 | 只上报 |
+
+图标：`🔴 now` · `🟡 next` · `⚪ later` · `🔵 other` · `👤 human`
+
+排序规则：**tier → 阶段 → ID**。`next` 由 `status.json` 的 `next` 字段给出；
+如果还有卡处于 `doing`，`next` 优先指向它（先收尾，再开新卡）。
+
+## 卡片格式
+
+每张卡片 = **给零上下文 agent 的完整需求书**。frontmatter 是机器读的，正文是人读的。
+
+```yaml
+---
+id: P2-3
+title: internal/imgapi 骨架 —— Config / Client / 头 / sentinel / 额度
+phase: P2
+tier: now
+status: todo
+deps: [P2-2]
+goal: "搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel 求解、额度查询。"
+result: "能拿到账号的 image_gen 剩余额度（remaining / reset_after），不消耗额度。"
+human_only: false
+estimate: 3h
+agent: ""
+started: ""
+updated: "2026-12-01"
+commit: ""
+plan: docs/superpowers/plans/2026-12-01-p2-imgapi-and-fingerprint-templates.md
+acceptance:
+  - go test ./internal/imgapi/ -count=1
+  - go vet ./...
+---
+```
+
+正文固定七段：**目标 / 结果（完成的定义）/ 交付物 / 验收 / 依赖 / 坑 / 执行细则 / 执行记录**。
+
+- `goal` —— 要做成什么；
+- `result` —— 达到什么算做完（可判定的完成定义，不是"完成得不错"）；
+- `执行细则` —— 实现级步骤。P2 的卡片已内联完整 brief，可直接派发；其余卡片是设计级，
+  开工前需先写技术方案再把 brief 内联回来（见卡片正文里的四步）。
+- `执行记录` —— append-only 的表格：时间 / 动作 / 执行者 / commit / 结果。
+
+## 同步规则（硬约束）
+
+1. **状态只有一处**：`tasks/<ID>.md` 的 frontmatter。README 汇总与 `status.json` 都是投影。
+2. **状态推进必须伴随一个 commit**。`todo→doing` 记开工；`doing→done` 必须带上
+   **验收命令的输出**和 **commit SHA**，写回卡片的 `commit` 字段并追加一行执行记录。
+3. **一次一个任务**。派发 → 实现 → 验收 → 更新状态 → 提交 → 刷新汇总，六步齐了才算完。
+4. **`human_only: true` 或 `status: human` 的卡片，禁止自动执行**，只允许上报。
+5. 改完状态立刻跑 `python docs/orchestration/sync.py` 刷新汇总。
+
+## Loop 契约
+
+提示词本体在 [`loop-prompt.md`](loop-prompt.md)。要点：
+
+- 入口：`status.json` 的 `next` 字段（正在做的卡优先；否则取 `next_todo`）。
+- 每次迭代**只做一张卡**。
+- 每轮开始和结束都要往 `logs/YYYY-MM-DD.md` 追加记录（落盘入档）。
+- 检测执行者失联：先看 `git log` 里该卡的提交在不在（在 → 只差收尾），
+  再用 `ListAgents` 看执行者是否还活着（不在 → 接管重派）。
+
+## 硬护栏（所有自动执行都必须遵守）
+
+- **真实凭据只走 env / CLI 参数**。`outlook.txt`、`gptfree.txt`、`proxies*.txt`、`config/local.conf`
+  一律不得入库，不得出现在日志、文档、测试、提交信息里。
+- **不处理手机短信验证码**。
+- **不批量注册**，不反复登录同一账号（二次登录会吊销前一次 session 的 token）；
+  存活巡检走 refresh 探针。授权只用邮箱池 index ≥ 7。
+- **临时探针用完即删**（当前待删：`cmd/imgprobe`，见 P2-6）。
+- **git 历史里的凭据残留未获用户拍板前，不得擅自改写历史**（P0-8 / X-1），
+  也不得 push。
+
+<!-- BEGIN:SUMMARY -->
+## 进度总览
+
+| 阶段 | 说明 | done | doing | todo | blocked | human | 小计 |
+|---|---|---|---|---|---|---|---|
+| P0 | gptrgtry 注册/代理底座 | 6 | 0 | 1 | 0 | 1 | 8 |
+| P1 | v6-proxy（独立仓库） | 0 | 0 | 3 | 0 | 0 | 3 |
+| P2 | imgapi 纯协议生图核心 | 0 | 1 | 6 | 0 | 1 | 8 |
+| P3 | 账号池 | 0 | 0 | 10 | 0 | 0 | 10 |
+| P4 | 网关 | 0 | 0 | 7 | 0 | 0 | 7 |
+| P5 | 分布式控制面 | 0 | 0 | 3 | 0 | 0 | 3 |
+| X | 横切 | 0 | 0 | 2 | 0 | 1 | 3 |
+
+**合计 42 张卡片**：✅ done 6 · 🔄 doing 1 · ⬜ todo 32 · ⚠️ blocked 0 · 👤 human 3
+
+**正在做（loop 优先处理）**：`P2-1`
+
+**下一个该干的任务**：`P2-1`
+
+## 全量任务表
+
+| ID | 层级 | 事项 | 状态 | 依赖 | 目标 |
+|---|---|---|---|---|---|
+| [`P0-1`](tasks/P0-1.md) | 🔴 now | 纯协议注册闭环（邮箱验证码 + 设密码两段式） | ✅ done | — | 用纯 HTTP 协议完成 ChatGPT 账号注册：走完邮箱验证码校验并设置可用密码。 |
+| [`P0-2`](tasks/P0-2.md) | 🔴 now | 密码登录 + TOTP MFA | ✅ done | P0-1 | 用账号密码登录 auth.openai.com，二次验证走 TOTP。 |
+| [`P0-3`](tasks/P0-3.md) | 🔴 now | refresh 探针（账号存活巡检） | ✅ done | P0-2 | 用 refresh token 换新 access token，作为账号存活探针。 |
+| [`P0-4`](tasks/P0-4.md) | 🔴 now | 代理池（文件源 / API 源 / 粘性身份网关 / 出口探活 / 去重） | ✅ done | — | 统一的代理来源抽象：本地文件、远端 API、粘性会话网关三类源，按身份决定出口 IP。 |
+| [`P0-5`](tasks/P0-5.md) | 🔴 now | 配置文件入口（-config） | ✅ done | P0-4 | 让注册/登录/代理的运行参数走配置文件而不是散落的命令行参数。 |
+| [`P0-6`](tasks/P0-6.md) | 🔴 now | 浏览器画像与令牌底座（browserfp / fingerprint / prooftoken / turnstile / sentinel / so / pkce / totp） | ✅ done | — | 把注册登录所需的全部底层件造齐：指纹画像、proof token、turnstile 求解… |
+| [`P2-1`](tasks/P2-1.md) | 🔴 now | 指纹模板库（append-only，账号绑模板 id） | 🔄 doing | P0-6 | 建立指纹模板库：账号只存模板下标，不存画像大串；模板库 append-only，id 不复… |
+| [`P2-2`](tasks/P2-2.md) | 🔴 now | 指纹「同一份」喂两处（prooftoken + turnstile） | ⬜ todo | P2-1 | 让 prooftoken 与 turnstile 使用模板库给出的同一份画像，而不是各自读… |
+| [`P2-3`](tasks/P2-3.md) | 🔴 now | internal/imgapi 骨架 —— Config / Client / 头 / sentinel / 额度 | ⬜ todo | P2-2 | 搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel … |
+| [`P2-4`](tasks/P2-4.md) | 🔴 now | internal/imgapi 的会话 + SSE + 资产两跳下载 | ⬜ todo | P2-3 | 打通生图主链：prepare → finalize → conversation(prep… |
+| [`P2-5`](tasks/P2-5.md) | 🔴 now | 错误分类 —— 正文文案与重试时间 | ⬜ todo | P2-4 | 把上游响应分类成：额度用尽 / 内容策略拒绝 / 429 限流 / 401 token 失… |
+| [`P2-6`](tasks/P2-6.md) | 🔴 now | -image 动作 + 端到端 + 删临时探针 | ⬜ todo | P2-5 | 给 cmd/regtest 加 -image 动作串起全链路，并删掉临时探针 cmd/im… |
+| [`P1-3`](tasks/P1-3.md) | 🟡 next | 与 gptrgtry proxy 源对接（粘性身份） | ⬜ todo | P1-1, P1-2 | 把 v6-proxy 接进 internal/proxy 的代理源抽象，身份与账号绑定。 |
+| [`P3-1`](tasks/P3-1.md) | 🟡 next | 存储接口与 SQLite 实现 | ⬜ todo | P2-3 | 定义账号池存储接口（预留分布式租约的位置），并给出 SQLite 实现。 |
+| [`P3-2`](tasks/P3-2.md) | 🟡 next | 账号表结构（fingerprint_id + device_id + 出口 IP） | ⬜ todo | P3-1, P2-1 | 设计窄账号表：只存模板下标与标识字段，不存画像大串。 |
+| [`P3-3`](tasks/P3-3.md) | 🟡 next | 账号状态机（9 态） | ⬜ todo | P3-2 | 定义账号的 9 个状态与合法迁移，含额度用尽、429 冷却、401 待续期、403 隔离等。 |
+| [`P3-4`](tasks/P3-4.md) | 🟡 next | 租约 / 取号 / 归还（单节点） | ⬜ todo | P3-3 | 实现一请求一账号的取号与用完归还。 |
+| [`P3-5`](tasks/P3-5.md) | 🟡 next | 指纹 + IP 绑定与批量导入 | ⬜ todo | P3-2, P0-4 | 导入账号时把模板 id、device id、出口 IP 一次性固定下来。 |
+| [`P3-6`](tasks/P3-6.md) | 🟡 next | 额度巡检（conversation/init） | ⬜ todo | P3-3, P2-3 | 定时调 conversation/init 读取各账号 image_gen 的 remai… |
+| [`P3-7`](tasks/P3-7.md) | 🟡 next | 动态加载账号 + 动态并发（n*2~n*3） | ⬜ todo | P3-4 | 按设置的并发数动态加载足量账号（并发 × 2~3）而不是全量载入。 |
+| [`P3-8`](tasks/P3-8.md) | 🟡 next | 429 / 401 / 403 分级动作 | ⬜ todo | P3-3 | 按状态码分流处理：429 切号并打冷却标记；401 切号并走 refresh 或后台重登；… |
+| [`P3-9`](tasks/P3-9.md) | 🟡 next | 403 次数累计与阈值隔离 | ⬜ todo | P3-8 | 累计账号的 403 次数，超过阈值打标隔离。 |
+| [`P3-10`](tasks/P3-10.md) | 🟡 next | 额度用尽标记与恢复时间 | ⬜ todo | P3-6, P3-8 | 额度耗尽的账号标记并记录恢复时间，到期自动回池。 |
+| [`P4-1`](tasks/P4-1.md) | 🟡 next | POST /v1/images/generations（OpenAI 兼容接口） | ⬜ todo | P3-4, P2-4 | 对外暴露 OpenAI 兼容的生图接口。 |
+| [`P4-2`](tasks/P4-2.md) | 🟡 next | 多图拆分（n 次单请求） | ⬜ todo | P4-1 | 用户一次要 n 张图时，拆成 n 次单请求打到下游再聚合。 |
+| [`P4-3`](tasks/P4-3.md) | 🟡 next | 令牌桶限流 | ⬜ todo | P4-1 | 对 gpt-img2 网关接口做基础限流。 |
+| [`P4-4`](tasks/P4-4.md) | 🟡 next | IP 白名单 | ⬜ todo | P4-1 | 对接口做 IP 白名单防护，防刷接口与爆破。 |
+| [`P4-5`](tasks/P4-5.md) | 🟡 next | 访问 token 创建与绑定 | ⬜ todo | P4-3 | 创建对外访问 token，并把它绑定到白名单与限流策略。 |
+| [`P4-6`](tasks/P4-6.md) | 🟡 next | usage 落库（按 apikey 查生图用量） | ⬜ todo | P4-2, P4-5 | 记录每次生图的使用情况，支持按 apikey 查询。 |
+| [`P4-7`](tasks/P4-7.md) | 🟡 next | 对外错误码映射 | ⬜ todo | P4-1, P2-5 | 把内部错误分类映射成对外 HTTP 状态码。 |
+| [`P5-1`](tasks/P5-1.md) | 🟡 next | 节点注册与健康检查 | ⬜ todo | P4-1 | 多节点部署时，节点向主控注册并上报健康。 |
+| [`P5-2`](tasks/P5-2.md) | 🟡 next | 配置下发（并发数、限流规则） | ⬜ todo | P5-1 | 主控能统一下发并发数与限流规则，各节点热生效。 |
+| [`P5-3`](tasks/P5-3.md) | 🟡 next | 跨节点账号分配 | ⬜ todo | P3-4, P5-1 | 账号池跨节点共享，保证同一账号不被两个节点同时使用。 |
+| [`P0-7`](tasks/P0-7.md) | ⚪ later | 浏览器画像池修正（DeviceMemory 与 Platform/UA 矛盾） | ⬜ todo | P0-6 | 修掉既有画像池里真实 Chrome 不存在的字段，以及 UA 池与 navigator.p… |
+| [`P2-8`](tasks/P2-8.md) | ⚪ later | 改图 / 图生图（参考图上传） | ⬜ todo | P2-4 | 支持上传参考图并做改图/图生图。 |
+| [`X-2`](tasks/X-2.md) | ⚪ later | 可观测性（日志 / 指标） | ⬜ todo | P4-1 | 网关与账号池的运行状态可观测：错误率、取号等待时长、账号可用率。 |
+| [`X-3`](tasks/X-3.md) | ⚪ later | 多 VPS 部署编排 | ⬜ todo | P4-4, P5-1 | 支持多 VPS 部署，配置与白名单统一下发。 |
+| [`P1-2`](tasks/P1-2.md) | 🔵 other | IPv6 段代理服务实现 | ⬜ todo | P1-1 | 实现从 IPv6 段里为每个身份分配并绑定一个 IPv6 的代理服务。 |
+| [`P0-8`](tasks/P0-8.md) | 👤 human | git 历史凭据残留处置 | 👤 human | — | 处置 6 个历史提交 blob 中的真实邮箱/密码/auth code/OTP。 |
+| [`P1-1`](tasks/P1-1.md) | 👤 human | v6-proxy 立项与接口契约 | ⬜ todo | — | 把 IPv6 段代理服务单独立项，约定统一 token 与账号凭证模型：账号+密码作为凭证… |
+| [`P2-7`](tasks/P2-7.md) | 👤 human | 真实账号端到端验收 | 👤 human | P2-6 | 用一个真实账号跑通登录 → 生图 → 下载 PNG，确认线上协议仍然有效。 |
+| [`X-1`](tasks/X-1.md) | 👤 human | git 历史凭据处置 | 👤 human | — | 同 P0-8：处置历史提交里的真实凭据。 |
+<!-- END:SUMMARY -->

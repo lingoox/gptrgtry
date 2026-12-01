@@ -1,0 +1,735 @@
+{
+  "generated_at": "2026-12-01 16:46:34",
+  "counts": {
+    "done": 6,
+    "doing": 1,
+    "todo": 32,
+    "blocked": 0,
+    "human": 3
+  },
+  "next": "P2-1",
+  "next_todo": null,
+  "in_flight": [
+    "P2-1"
+  ],
+  "tasks": [
+    {
+      "id": "P0-1",
+      "title": "纯协议注册闭环（邮箱验证码 + 设密码两段式）",
+      "phase": "P0",
+      "tier": "now",
+      "status": "done",
+      "deps": [],
+      "goal": "用纯 HTTP 协议完成 ChatGPT 账号注册：走完邮箱验证码校验并设置可用密码。",
+      "result": "注册 + 设密码两段式跑通，产出的账号可用于后续登录；注册流程无真实凭据入库。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P0-1.md"
+    },
+    {
+      "id": "P0-2",
+      "title": "密码登录 + TOTP MFA",
+      "phase": "P0",
+      "tier": "now",
+      "status": "done",
+      "deps": [
+        "P0-1"
+      ],
+      "goal": "用账号密码登录 auth.openai.com，二次验证走 TOTP。",
+      "result": "登录能拿到可用的 access/refresh token。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P0-2.md"
+    },
+    {
+      "id": "P0-3",
+      "title": "refresh 探针（账号存活巡检）",
+      "phase": "P0",
+      "tier": "now",
+      "status": "done",
+      "deps": [
+        "P0-2"
+      ],
+      "goal": "用 refresh token 换新 access token，作为账号存活探针。",
+      "result": "能批量探测账号有效性，不触发重新登录。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P0-3.md"
+    },
+    {
+      "id": "P0-4",
+      "title": "代理池（文件源 / API 源 / 粘性身份网关 / 出口探活 / 去重）",
+      "phase": "P0",
+      "tier": "now",
+      "status": "done",
+      "deps": [],
+      "goal": "统一的代理来源抽象：本地文件、远端 API、粘性会话网关三类源，按身份决定出口 IP。",
+      "result": "可从配置选源取代理；出口 IP 探活；同 IP 跨进程去重。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P0-4.md"
+    },
+    {
+      "id": "P0-5",
+      "title": "配置文件入口（-config）",
+      "phase": "P0",
+      "tier": "now",
+      "status": "done",
+      "deps": [
+        "P0-4"
+      ],
+      "goal": "让注册/登录/代理的运行参数走配置文件而不是散落的命令行参数。",
+      "result": "config/**.example.* 与 config/*.service 模板入库，本地敏感配置不入库。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P0-5.md"
+    },
+    {
+      "id": "P0-6",
+      "title": "浏览器画像与令牌底座（browserfp / fingerprint / prooftoken / turnstile / sentinel / so / pkce / totp）",
+      "phase": "P0",
+      "tier": "now",
+      "status": "done",
+      "deps": [],
+      "goal": "把注册登录所需的全部底层件造齐：指纹画像、proof token、turnstile 求解、sentinel、OAuth PKCE、TOTP。",
+      "result": "注册与登录链路全部依赖的底座齐备且有单测。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P0-6.md"
+    },
+    {
+      "id": "P2-1",
+      "title": "指纹模板库（append-only，账号绑模板 id）",
+      "phase": "P2",
+      "tier": "now",
+      "status": "doing",
+      "deps": [
+        "P0-6"
+      ],
+      "goal": "建立指纹模板库：账号只存模板下标，不存画像大串；模板库 append-only，id 不复用、内容不修改。",
+      "result": "12 条模板覆盖 Win/Mac/Linux × Chrome 146/147/148 × 多分辨率 × en-US/zh-CN，每条自洽且池内取值合法。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "66376af",
+      "file": "docs/orchestration/tasks/P2-1.md"
+    },
+    {
+      "id": "P2-2",
+      "title": "指纹「同一份」喂两处（prooftoken + turnstile）",
+      "phase": "P2",
+      "tier": "now",
+      "status": "todo",
+      "deps": [
+        "P2-1"
+      ],
+      "goal": "让 prooftoken 与 turnstile 使用模板库给出的同一份画像，而不是各自读全局随机值。",
+      "result": "两处产出的画像与模板 id 严格对应，同一账号多次运行画像不变。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P2-2.md"
+    },
+    {
+      "id": "P2-3",
+      "title": "internal/imgapi 骨架 —— Config / Client / 头 / sentinel / 额度",
+      "phase": "P2",
+      "tier": "now",
+      "status": "todo",
+      "deps": [
+        "P2-2"
+      ],
+      "goal": "搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel 求解、额度查询。",
+      "result": "能拿到账号的 image_gen 剩余额度（remaining / reset_after），不消耗额度。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P2-3.md"
+    },
+    {
+      "id": "P2-4",
+      "title": "internal/imgapi 的会话 + SSE + 资产两跳下载",
+      "phase": "P2",
+      "tier": "now",
+      "status": "todo",
+      "deps": [
+        "P2-3"
+      ],
+      "goal": "打通生图主链：prepare → finalize → conversation(prepare) → conversation(SSE) → files/download → estuary。",
+      "result": "能拿到一张真实生成的图片字节（PNG），并把 SSE 里的账号额度信息带出来。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P2-4.md"
+    },
+    {
+      "id": "P2-5",
+      "title": "错误分类 —— 正文文案与重试时间",
+      "phase": "P2",
+      "tier": "now",
+      "status": "todo",
+      "deps": [
+        "P2-4"
+      ],
+      "goal": "把上游响应分类成：额度用尽 / 内容策略拒绝 / 429 限流 / 401 token 失效 / 403 账号侧 / 上游错误。",
+      "result": "每类错误有稳定的判定函数与建议重试时间，测试覆盖真实文案样本。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P2-5.md"
+    },
+    {
+      "id": "P2-6",
+      "title": "-image 动作 + 端到端 + 删临时探针",
+      "phase": "P2",
+      "tier": "now",
+      "status": "todo",
+      "deps": [
+        "P2-5"
+      ],
+      "goal": "给 cmd/regtest 加 -image 动作串起全链路，并删掉临时探针 cmd/imgprobe。",
+      "result": "命令行能发起一次生图并落盘图片；仓库里不再有 cmd/imgprobe。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P2-6.md"
+    },
+    {
+      "id": "P1-3",
+      "title": "与 gptrgtry proxy 源对接（粘性身份）",
+      "phase": "P1",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P1-1",
+        "P1-2"
+      ],
+      "goal": "把 v6-proxy 接进 internal/proxy 的代理源抽象，身份与账号绑定。",
+      "result": "gptrgtry 能通过 proxy 抽象取到 v6-proxy 分配的 IPv6 出口，且账号级粘性。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P1-3.md"
+    },
+    {
+      "id": "P3-1",
+      "title": "存储接口与 SQLite 实现",
+      "phase": "P3",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P2-3"
+      ],
+      "goal": "定义账号池存储接口（预留分布式租约的位置），并给出 SQLite 实现。",
+      "result": "存储接口可替换实现，SQLite 版本通过单测；接口里留有租约原语。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P3-1.md"
+    },
+    {
+      "id": "P3-2",
+      "title": "账号表结构（fingerprint_id + device_id + 出口 IP）",
+      "phase": "P3",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-1",
+        "P2-1"
+      ],
+      "goal": "设计窄账号表：只存模板下标与标识字段，不存画像大串。",
+      "result": "账号表能表达「这个账号绑了哪个指纹模板、哪个 device id、哪个出口 IP」。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P3-2.md"
+    },
+    {
+      "id": "P3-3",
+      "title": "账号状态机（9 态）",
+      "phase": "P3",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-2"
+      ],
+      "goal": "定义账号的 9 个状态与合法迁移，含额度用尽、429 冷却、401 待续期、403 隔离等。",
+      "result": "状态机实现完备，非法迁移有测试覆盖。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P3-3.md"
+    },
+    {
+      "id": "P3-4",
+      "title": "租约 / 取号 / 归还（单节点）",
+      "phase": "P3",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-3"
+      ],
+      "goal": "实现一请求一账号的取号与用完归还。",
+      "result": "能借出一个账号、用完还回，租约超时自动回收。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P3-4.md"
+    },
+    {
+      "id": "P3-5",
+      "title": "指纹 + IP 绑定与批量导入",
+      "phase": "P3",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-2",
+        "P0-4"
+      ],
+      "goal": "导入账号时把模板 id、device id、出口 IP 一次性固定下来。",
+      "result": "批量导入后每个账号的画像与出口稳定不变。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P3-5.md"
+    },
+    {
+      "id": "P3-6",
+      "title": "额度巡检（conversation/init）",
+      "phase": "P3",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-3",
+        "P2-3"
+      ],
+      "goal": "定时调 conversation/init 读取各账号 image_gen 的 remaining 与 reset_after。",
+      "result": "账号额度能被定期刷新并落库。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P3-6.md"
+    },
+    {
+      "id": "P3-7",
+      "title": "动态加载账号 + 动态并发（n*2~n*3）",
+      "phase": "P3",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-4"
+      ],
+      "goal": "按设置的并发数动态加载足量账号（并发 × 2~3）而不是全量载入。",
+      "result": "账号池规模随并发数动态伸缩，内存占用可控。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P3-7.md"
+    },
+    {
+      "id": "P3-8",
+      "title": "429 / 401 / 403 分级动作",
+      "phase": "P3",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-3"
+      ],
+      "goal": "按状态码分流处理：429 切号并打冷却标记；401 切号并走 refresh 或后台重登；403 切号并计数。",
+      "result": "三种状态各有独立处理路径与测试。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P3-8.md"
+    },
+    {
+      "id": "P3-9",
+      "title": "403 次数累计与阈值隔离",
+      "phase": "P3",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-8"
+      ],
+      "goal": "累计账号的 403 次数，超过阈值打标隔离。",
+      "result": "阈值可配置，超阈账号被隔离且不再被取号。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P3-9.md"
+    },
+    {
+      "id": "P3-10",
+      "title": "额度用尽标记与恢复时间",
+      "phase": "P3",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-6",
+        "P3-8"
+      ],
+      "goal": "额度耗尽的账号标记并记录恢复时间，到期自动回池。",
+      "result": "账号能在额度耗尽后被正确下架并在 reset_after 到期后恢复。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P3-10.md"
+    },
+    {
+      "id": "P4-1",
+      "title": "POST /v1/images/generations（OpenAI 兼容接口）",
+      "phase": "P4",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-4",
+        "P2-4"
+      ],
+      "goal": "对外暴露 OpenAI 兼容的生图接口。",
+      "result": "客户端能按 OpenAI 的请求/响应格式调用并拿到图片。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P4-1.md"
+    },
+    {
+      "id": "P4-2",
+      "title": "多图拆分（n 次单请求）",
+      "phase": "P4",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-1"
+      ],
+      "goal": "用户一次要 n 张图时，拆成 n 次单请求打到下游再聚合。",
+      "result": "n>1 的请求能正确拆分与聚合，单次失败可单独重试。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P4-2.md"
+    },
+    {
+      "id": "P4-3",
+      "title": "令牌桶限流",
+      "phase": "P4",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-1"
+      ],
+      "goal": "对 gpt-img2 网关接口做基础限流。",
+      "result": "超过速率的请求被拒且返回可识别的错误；突发与持续速率都可配。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P4-3.md"
+    },
+    {
+      "id": "P4-4",
+      "title": "IP 白名单",
+      "phase": "P4",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-1"
+      ],
+      "goal": "对接口做 IP 白名单防护，防刷接口与爆破。",
+      "result": "非白名单 IP 的请求被拒；白名单可热更新。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P4-4.md"
+    },
+    {
+      "id": "P4-5",
+      "title": "访问 token 创建与绑定",
+      "phase": "P4",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-3"
+      ],
+      "goal": "创建对外访问 token，并把它绑定到白名单与限流策略。",
+      "result": "能创建/吊销 token，请求凭 token 鉴权。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P4-5.md"
+    },
+    {
+      "id": "P4-6",
+      "title": "usage 落库（按 apikey 查生图用量）",
+      "phase": "P4",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-2",
+        "P4-5"
+      ],
+      "goal": "记录每次生图的使用情况，支持按 apikey 查询。",
+      "result": "能按 apikey 查出历史生图次数、成功数、消耗额。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P4-6.md"
+    },
+    {
+      "id": "P4-7",
+      "title": "对外错误码映射",
+      "phase": "P4",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-1",
+        "P2-5"
+      ],
+      "goal": "把内部错误分类映射成对外 HTTP 状态码。",
+      "result": "策略拒绝 400、额度耗尽 429、上游故障 502、白名单拒绝 403，均有测试。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P4-7.md"
+    },
+    {
+      "id": "P5-1",
+      "title": "节点注册与健康检查",
+      "phase": "P5",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-1"
+      ],
+      "goal": "多节点部署时，节点向主控注册并上报健康。",
+      "result": "主控能看到所有节点及其健康状态。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P5-1.md"
+    },
+    {
+      "id": "P5-2",
+      "title": "配置下发（并发数、限流规则）",
+      "phase": "P5",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P5-1"
+      ],
+      "goal": "主控能统一下发并发数与限流规则，各节点热生效。",
+      "result": "改配置后各节点在约定时间内生效，无需重启。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P5-2.md"
+    },
+    {
+      "id": "P5-3",
+      "title": "跨节点账号分配",
+      "phase": "P5",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-4",
+        "P5-1"
+      ],
+      "goal": "账号池跨节点共享，保证同一账号不被两个节点同时使用。",
+      "result": "跨节点场景下账号不被重复借出。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P5-3.md"
+    },
+    {
+      "id": "P0-7",
+      "title": "浏览器画像池修正（DeviceMemory 与 Platform/UA 矛盾）",
+      "phase": "P0",
+      "tier": "later",
+      "status": "todo",
+      "deps": [
+        "P0-6"
+      ],
+      "goal": "修掉既有画像池里真实 Chrome 不存在的字段，以及 UA 池与 navigator.platform 硬编码的矛盾。",
+      "result": "画像池自洽：DeviceMemory 取值合法；UA 声明的平台与 platform 字段一致。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P0-7.md"
+    },
+    {
+      "id": "P2-8",
+      "title": "改图 / 图生图（参考图上传）",
+      "phase": "P2",
+      "tier": "later",
+      "status": "todo",
+      "deps": [
+        "P2-4"
+      ],
+      "goal": "支持上传参考图并做改图/图生图。",
+      "result": "能带参考图发起一次生图并拿到结果。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P2-8.md"
+    },
+    {
+      "id": "X-2",
+      "title": "可观测性（日志 / 指标）",
+      "phase": "X",
+      "tier": "later",
+      "status": "todo",
+      "deps": [
+        "P4-1"
+      ],
+      "goal": "网关与账号池的运行状态可观测：错误率、取号等待时长、账号可用率。",
+      "result": "关键指标可查询，能据此调并发与账号池规模。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-2.md"
+    },
+    {
+      "id": "X-3",
+      "title": "多 VPS 部署编排",
+      "phase": "X",
+      "tier": "later",
+      "status": "todo",
+      "deps": [
+        "P4-4",
+        "P5-1"
+      ],
+      "goal": "支持多 VPS 部署，配置与白名单统一下发。",
+      "result": "多节点能在各自 VPS 上按同一份配置启动并互相协调。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-3.md"
+    },
+    {
+      "id": "P1-2",
+      "title": "IPv6 段代理服务实现",
+      "phase": "P1",
+      "tier": "other",
+      "status": "todo",
+      "deps": [
+        "P1-1"
+      ],
+      "goal": "实现从 IPv6 段里为每个身份分配并绑定一个 IPv6 的代理服务。",
+      "result": "服务可运行，能按身份稳定返回同一出口 IPv6。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P1-2.md"
+    },
+    {
+      "id": "P0-8",
+      "title": "git 历史凭据残留处置",
+      "phase": "P0",
+      "tier": "human",
+      "status": "human",
+      "deps": [],
+      "goal": "处置 6 个历史提交 blob 中的真实邮箱/密码/auth code/OTP。",
+      "result": "仓库不再携带任何真实凭据历史（重写历史 或 轮换该账号密码，二选一或都做）。",
+      "human_only": true,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P0-8.md"
+    },
+    {
+      "id": "P1-1",
+      "title": "v6-proxy 立项与接口契约",
+      "phase": "P1",
+      "tier": "human",
+      "status": "todo",
+      "deps": [],
+      "goal": "把 IPv6 段代理服务单独立项，约定统一 token 与账号凭证模型：账号+密码作为凭证，从 ipv6 段里分配一个 ipv6。",
+      "result": "接口契约文档成文并在 gptrgtry 侧登记代理源接入点。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P1-1.md"
+    },
+    {
+      "id": "P2-7",
+      "title": "真实账号端到端验收",
+      "phase": "P2",
+      "tier": "human",
+      "status": "human",
+      "deps": [
+        "P2-6"
+      ],
+      "goal": "用一个真实账号跑通登录 → 生图 → 下载 PNG，确认线上协议仍然有效。",
+      "result": "拿到一张能打开的真实图片，并记录账号本次消耗后的剩余额度。",
+      "human_only": true,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P2-7.md"
+    },
+    {
+      "id": "X-1",
+      "title": "git 历史凭据处置",
+      "phase": "X",
+      "tier": "human",
+      "status": "human",
+      "deps": [],
+      "goal": "同 P0-8：处置历史提交里的真实凭据。",
+      "result": "仓库历史不再含真实凭据。",
+      "human_only": true,
+      "agent": "",
+      "updated": "2026-12-01",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-1.md"
+    }
+  ],
+  "human_queue": [
+    "P0-8",
+    "P2-7",
+    "X-1"
+  ],
+  "blocked_queue": []
+}
