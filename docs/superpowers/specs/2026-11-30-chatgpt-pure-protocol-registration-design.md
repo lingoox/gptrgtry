@@ -323,6 +323,7 @@ cmd/regtest -login
 | **P1 auth 域 UA / client hints 对齐抓包** | ✅ auth 域改用自己的 Chrome/146 UA（`internal/auth.Chrome146UserAgent`）—— 与抓包 §2.3 的浏览器版本、也与 TLS profile `profiles.Chrome_146` 同版本；并补上了抓包里本来就有、代码里漏发的 `sec-ch-ua` 头（`internal/sentinel.secCHUA`）。`util.FixedUserAgent`（Chrome/148）是 chatgpt.com 那条路在用的，按全局约束没有改动 |
 | CloakBrowser 免费 license | ❌ `free/confirm` 返回 `{"state":"review"}`（进人工审核）；**js-reverse 自带 stealth 浏览器已足够完成抓包**，不阻塞 |
 | **2026-12-01 第六轮：MFA + refresh 全链路（纯协议复现成功）** | ✅ 浏览器给账号绑上身份验证器应用（`mfa/enroll` → `mfa/user/activate_enrollment` → `mfa/factor_decision`），抓下 auth 域的 `mfa/issue_challenge` + `mfa/verify`（**sentinel flow = `verify_mfa`**，且 `issue_challenge` **不带** sentinel 头）。纯协议实现后跑通：**chat 注册 + 密码 + TOTP → 纯协议 Platform 登录 → refresh 授权，全部 200**，id_token 里 `mfa.required=yes`。⚠️ 但账号在注册后约 **35 分钟**被停用（浏览器侧同时失效）⇒ 加固不延长寿命，出口 IP 是主因。详见抓包报告 §11 |
+| **2026-12-01 下午：「账号 + 密码」这条闭环打通** | ✅ 抓包发现浏览器注册的最后一步是 **`password/add`**（sentinel flow = **`password_reset`**），而且浏览器**一次 `user/register` 都没调** —— 这正是「`user/register` 设的密码永远登不进去」的根因。纯协议按同样形状改成**两段流程**（注册 + 设密码，各发一次验证码）：`cmd/regtest -register -password <pwd>` 跑完即得「有可用密码」的账号，`-login -password <pwd>` **实测登录成功**（池 index 12/13/15）。详见抓包报告 §12 |
 | **2026-12-01 补抓：chatgpt.com 侧完整链路（一直抓到聊天窗口）** | ✅ 浏览器从注册页点进聊天窗口，全程抓包。**建号之后还有一整套 chatgpt.com 域的「激活」步骤，我们一个都没做**：`accounts/check/v4-2023-04-27`、`accounts/optimized/check`（响应含 `deactivated:false`）、**`sentinel/chat-requirements/prepare` + `finalize`**（要解 turnstile/proofofwork/**so** 三件套）、`settings/announcement_viewed?announcement_id=oai/apps/hasSeenOnboardingFlow`、`conversation/init`；中间还有一个**「一切就绪」确认页**要点「继续」。并且 **chat app 用的是另一个 client_id**（`app_X8zY6vW2pQ9tR3dE7nK1jL5gH`，`redirect_uri=chatgpt.com/api/auth/callback/openai`，scope 多 `model.request/model.read/organization.read/organization.write`，`app_name_enum=chat`）⇒ **我们纯协议注册出来的是 Platform 账号，浏览器注册出来的是 chat 账号**。详见抓包报告 §10 |
 
 ---
@@ -334,13 +335,25 @@ cmd/regtest -login
 - 注册端点全路径 + 载荷（见抓包报告 §2）
 - **登录端点全路径 + 载荷**（见抓包报告 §7）：`password/verify` / `passwordless/send-otp` / `email-otp/resend`
 - 注册 sentinel flow = `authorize_continue`；SDK 版本 `20260810913b`
-- **flow 全表**（抓包报告 §7.5）：`authorize_continue` / `email_otp_validate` / `username_password_create` /
-  `oauth_create_account` / `password_verify`
+- **flow 全表**（抓包报告 §7.5，2026-12-01 补齐）：`authorize_continue` / `email_otp_validate` /
+  `username_password_create` / `oauth_create_account` / `password_verify` /
+  **`verify_mfa`**（mfa/verify）/ **`password_reset`**（password/add）
 - **sentinel 响应有 `so` 字段 ⇔ 请求要带 `openai-sentinel-so-token`**（`password_verify` 无 so 字段也不带 so 头）
 - auth 域 `p` = **25 字段**，与 `Build25` 对齐（3 处小修）
 - 邮箱验证 = **验证码**（6 位数字），不是验证链接
 - 每步都要重跑 sentinel req + 解三个挑战；`auth_page` 逐页变化
-- 注册默认 passwordless（不设密码）
+- 注册默认 passwordless（不设密码）；
+  ⚠️ **但「带密码的注册」是两段流程**（2026-12-01 实测，抓包报告 §12）：
+  第一段注册（authorize → continue → validate → create_account → token），
+  第二段设密码（authorize 带 `post_login_add_password=true` → continue → send-otp →
+  validate（`page.type=reset_password_new_password`）→ **`password/add`** → token），
+  **每段各发一次邮箱验证码**。
+  ⇒ **密码必须由 `password/add` 设**：`user/register` 设的密码**永远登不进去**
+  （`password/verify` 回 401 `password_reset_required`）——
+  浏览器注册时**一次 user/register 都没调**，最后一步就是 `password/add`。
+  ⇒ 在**注册那条会话**里建号后直接调 `password/add` 会 409 `invalid_state`
+  （建号后那条 `auth_page` 作废）—— 第二段必须另起一条会话。
+  ⚠️ 验证码**只能校验一次**（同一个码提交第二次 = 409 `invalid_state`）。
 - 账号存在与否由服务端 `page.type` 判定，客户端不用自己猜
 - token 交换需**同源**（`Origin: https://auth.openai.com`）+ 带会话 cookie；code **一次性**
 - OpenAI 有出口 IP 风控：同 IP 连续注册后账号会被 `account_deactivated`

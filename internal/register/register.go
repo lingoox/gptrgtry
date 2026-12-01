@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"gptrgtry/internal/auth"
 	"gptrgtry/internal/totp"
@@ -46,9 +47,16 @@ const (
 	ModePasswordlessLogin = "passwordless_login"
 )
 
-// ErrPasswordlessLogin 表示服务端把这次登录导向了「邮箱验证码登录」,
-// 而不是密码登录。
+// pageResetPasswordNewPassword 是「设/改密码」流程里,验证码校验通过之后
+// 服务端把页面推进到的页面类型(抓包 §12.2)。
 //
+// 页面类型不对就说明这条会话走错了分支 —— 比如服务端返回
+// email_otp_verification(还在要码)或 external_url(已经登录完),
+// 这时继续调 password/add 是白费劲,直接报错更容易定位。
+const pageResetPasswordNewPassword = "reset_password_new_password"
+
+// ErrPasswordlessLogin 表示服务端把这次登录导向了「邮箱验证码登录」,
+// 而不是密码登录。//
 // 调用方(例如 cmd/regtest)可以用 errors.Is 识别它,并自动改走验证码登录 ——
 // 用户给不给 -password 是一回事,服务端给哪条路是另一回事。
 var ErrPasswordlessLogin = errors.New("account is served by the passwordless login flow; use passwordless login")
@@ -132,7 +140,7 @@ func continueStep(client *auth.Client, email string) (*auth.StepResponse, error)
 type Config struct {
 	// Email 是要注册的邮箱。
 	Email string
-	// Password 非空时走「设密码」路径(user/register + email-otp/send)。
+	// Password 非空时,注册成功之后会用它设一次密码(password/add)。
 	Password string
 	// TOTPSecret 是账号绑定的身份验证器密钥(Base32)。
 	//
@@ -163,6 +171,9 @@ const (
 	flowRegister flowKind = iota
 	// flowPasswordlessLogin 是验证码登录流程:校验码之后直接换 token。
 	flowPasswordlessLogin
+	// flowPasswordSet 是「给已有账号设/改密码」流程:
+	// 校验码之后调 password/add,不换 token。
+	flowPasswordSet
 )
 
 // State 是注册状态机的状态。
@@ -173,8 +184,22 @@ type State struct {
 	tokens    *auth.TokenResponse
 	name      string
 	birthdate string
-	warnings  []string
+	// password 是「设/改密码」流程要用的新密码。
+	password string
+	// cfg 是这次运行的配置。第二段(设密码)要另起一条会话,
+	// 靠它重新造一个客户端 —— 记下来就不用调用方再传一遍。
+	cfg Config
+	// otpSince 是「验证码发出的时刻。调用方只应该等这之后收到的验证码 ——
+	// 否则会拿到上一次流程留下的旧码(码是单次性的,拿错会拿到
+	// wrong_email_otp_code)。
+	otpSince time.Time
+	warnings []string
 }
+
+// OTPSince 返回「应该从这个时刻之后的邮件里等验证码」的时刻。
+//
+// 零值表示没有限定(调用方自己决定)。
+func (s *State) OTPSince() time.Time { return s.otpSince }
 
 // Stage 返回当前阶段。
 func (s *State) Stage() Stage { return s.stage }
@@ -219,6 +244,15 @@ func newClient(cfg Config) (*auth.Client, error) {
 // Start 跑注册流程,直到「验证码待注入」这一步。
 //
 // 返回的 State 处于 StageNeedOTP;调用方拿到验证码后调 SubmitOTP 继续。
+//
+// 给了 Password 时,流程有**两段**:第一段注册,第二段设密码 ——
+// 浏览器注册带密码时也是这么走的(两封验证码,抓包报告 §12.2)。
+// 第二段开始时,SubmitOTP 返回的 State 仍然是 StageNeedOTP:
+// 调用方要**再注入一次验证码**,直到 Stage 变成 StageDone。
+//
+// ⚠️ 不要试图在注册会话里直接调 password/add 建号后设密码:
+// 建号那一刻这条会话的 auth_page 就作废了,同一个 auth_page 调 password/add
+// 服务端回 409 invalid_state(实测,抓包报告 §12.2)。
 //
 // 账号存不存在由服务端判定(抓包报告 §7.2):authorize/continue 返回
 // email_otp_verification 说明是新账号(验证码已发),返回 login_password
@@ -281,17 +315,97 @@ func Start(cfg Config) (*State, error) {
 		return nil, fmt.Errorf("register: unexpected account state for %s", cfg.Email)
 	}
 
-	if cfg.Password != "" {
-		// 设密码路径(抓包报告 §6.2):user/register 设密码,再显式发码。
-		if _, err := client.RegisterPassword(cfg.Email, cfg.Password); err != nil {
-			return nil, fmt.Errorf("register: set password: %w", err)
-		}
-		if _, err := client.SendSignupOTP(); err != nil {
-			return nil, fmt.Errorf("register: send signup otp: %w", err)
-		}
+	// ⚠️ 这里**不**调 user/register 设密码(抓包报告 §12.2)。
+	//
+	// 早先的实现是 user/register 设密码 + email-otp/send 发码,
+	// 注册确实成功、token 也能拿到 —— 但那个密码**登不进去**:
+	// password/verify 回 401 `password_reset_required`
+	// (「为了安全请修改密码后再登录」)。
+	//
+	// 抓包给出的真相:浏览器的注册流程**最后一步是 password/add**,
+	// 用的是注册表单里输入的同一个密码;而且浏览器**根本没调过 user/register**。
+	// ⇒ 密码真正生效的地方是 password/add,不是 user/register。
+	//
+	// 所以现在:密码留给 create_account 之后的 password/add 去设,
+	// 这里只等 authorize/continue 发来的那封验证码邮件。
+
+	return &State{client: client, kind: flowRegister, stage: StageNeedOTP, name: cfg.Name, birthdate: cfg.Birthdate, password: cfg.Password, cfg: cfg}, nil
+}
+
+// StartPasswordSet 跑「给已有账号设/改密码」的流程,
+// 直到「验证码待注入」这一步。
+//
+// 这条流程为什么必须单独有:注册时用 user/register 设的密码
+// **不能直接登录** —— 服务端会回 401
+// `password_reset_required`(「为了安全请修改密码后再登录」),要求先改一次。
+// 账号建好之后跑这条流程设的密码,才是能用的
+// (抓包报告 §12.1;实测白白白记下来的邮箱也是这个密码)。
+//
+// 流程:authorize(post_login_add_password=true) → session dump → authorize/continue
+// → passwordless/send-otp(发码) → [注入验证码] → email-otp/validate
+// → (page.type=reset_password_new_password) → password/add → oauth/token。
+//
+// 这条顺序是抓包 + 实测确认过的(抓包报告 §12.2):
+//   - authorize 必须带 post_login_add_password=true,否则服务端不知道
+//     「验证完邮箱码之后要进设置密码页」,validate 只会回 OAuth code;
+//   - authorize/continue 不能省:它把邮箱绑到这条会话上
+//     (账号已存在时它回 page.type=login_password,并不发码),
+//     随后的 passwordless/send-otp 才是真正发码的那一步;
+//   - passwordless/send-otp 的响应会带回**新的 auth_page**,
+//     email-otp/validate 必须用它(客户端会自动跟上,见 auth.Client.trackAuthPage)。
+//
+// 验证码**只能校验一次**:码是一次性的,第二次提交同一个码服务端回
+// 409 invalid_state(「登录会话已失效」)。
+func StartPasswordSet(cfg Config) (*State, error) {
+	if strings.TrimSpace(cfg.Email) == "" {
+		return nil, fmt.Errorf("register: email is required")
+	}
+	if cfg.Password == "" {
+		return nil, fmt.Errorf("register: password is required to set a password")
 	}
 
-	return &State{client: client, kind: flowRegister, stage: StageNeedOTP, name: cfg.Name, birthdate: cfg.Birthdate}, nil
+	client, err := newClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := client.AuthorizeForPasswordSet(cfg.Email); err != nil {
+		return nil, fmt.Errorf("register: authorize: %w", err)
+	}
+	if _, err := client.SessionDump(); err != nil {
+		return nil, fmt.Errorf("register: session dump: %w", err)
+	}
+	step, err := client.Continue(cfg.Email)
+	if err != nil {
+		return nil, fmt.Errorf("register: continue: %w", err)
+	}
+	state, err := classifyAccount(step)
+	if err != nil {
+		return nil, err
+	}
+	switch state {
+	case accountPasswordlessLogin, accountPasswordLogin:
+		// 账号存在,继续。
+	case accountSignup:
+		return nil, fmt.Errorf("register: account %s does not exist; register it first", cfg.Email)
+	default:
+		return nil, fmt.Errorf("register: unexpected account state for %s", cfg.Email)
+	}
+
+	// 发码:带 post_login_add_password 的会话里,authorize/continue 是不发码的
+	// (实测:邮箱里没有新码)——浏览器那次是显式调
+	// passwordless/send-otp 发的。这里补上那一步。
+	//
+	// 发码失败不直接失败:continue 可能已经发过码(重复发码会被限流),
+	// 真正的失败信号是等不到验证码。失败降级成一条 warning。
+	otpSince := time.Now()
+	if _, err := client.SendPasswordlessOTP(); err != nil {
+		st := &State{client: client, kind: flowPasswordSet, stage: StageNeedOTP, password: cfg.Password}
+		st.warnings = append(st.warnings, fmt.Sprintf("send passwordless otp: %v", err))
+		return st, nil
+	}
+
+	return &State{client: client, kind: flowPasswordSet, stage: StageNeedOTP, password: cfg.Password, otpSince: otpSince}, nil
 }
 
 // SubmitOTP 注入邮箱验证码,继续走完建号与 token 交换。
@@ -306,6 +420,37 @@ func (s *State) SubmitOTP(code string) (*State, error) {
 	step, err := s.client.ValidateOTP(code)
 	if err != nil {
 		return s, fmt.Errorf("register: validate otp: %w", err)
+	}
+
+	if s.kind == flowPasswordSet {
+		// 改密码流程:验证码校验通过后,页面被推进到「设置新密码」
+		// (page.type=reset_password_new_password),然后用当前 auth_page 调 password/add。
+		//
+		// ⚠️ 验证码**只能校验一次**:码是一次性的,第二次提交同一个码
+		// 服务端回 409 invalid_state(「登录会话已失效」)。
+		// 踩过这个坑:早先的实现在这里把 ValidateOTP 调了两次,第二次必然失败,
+		// 于是「设密码」流程永远走不到 password/add。
+		if step.PageType() != pageResetPasswordNewPassword {
+			return s, fmt.Errorf("register: unexpected page type %q after otp (want %q)",
+				step.PageType(), pageResetPasswordNewPassword)
+		}
+		step, err = s.client.AddPassword(s.password)
+		if err != nil {
+			return s, fmt.Errorf("register: add password: %w", err)
+		}
+		s.stage = StageDone
+		// password/add 的响应里带 OAuth code:换到 token 即证明新密码已经生效
+		// (服务端不再要求 password_reset)。换不到不算失败 —— 密码已经设上了,
+		// 降级成一条 warning。
+		if authCode := step.Code(); authCode != "" {
+			tokens, err := s.client.ExchangeToken(authCode)
+			if err != nil {
+				s.warnings = append(s.warnings, fmt.Sprintf("exchange token after password set: %v", err))
+			} else {
+				s.tokens = tokens
+			}
+		}
+		return s, nil
 	}
 
 	if s.kind == flowPasswordlessLogin {
@@ -343,8 +488,47 @@ func (s *State) SubmitOTP(code string) (*State, error) {
 		return s, fmt.Errorf("register: exchange token: %w", err)
 	}
 	s.tokens = tokens
+
+	// 给了密码就还有第二段:另起一条会话跑「设密码」。
+	//
+	// 为什么不能在建号之后、在这条会话里直接调 password/add:
+	// 建号那一刻这条会话的 auth_page 就作废了,同一个 auth_page 调
+	// password/add 服务端回 409 invalid_state(实测,抓包报告 §12.2)。
+	// 浏览器那边的形状是「再发一次验证码 → 再校验一次 → 才设密码」,
+	// 等价于另起一条会话重新 authorize —— 那条会话的 auth_page 才是新的。
+	if s.password != "" {
+		next, err := s.startPasswordSetPhase()
+		if err != nil {
+			return s, err
+		}
+		// 账号已经建好、token 也拿到了 —— 即使设密码这一段出问题,
+		// 前面那一步的成果不能丢:把告警带过去。
+		next.warnings = append(next.warnings, s.warnings...)
+		return next, nil
+	}
+
 	s.stage = StageDone
 	return s, nil
+}
+
+// startPasswordSetPhase 进入第二段(设密码):另起一条会话重新 authorize。
+//
+// 为什么另起会话而不是复用注册那条:注册会话的 auth_page 在建号时就作废了,
+// 复用它调 password/add 会 409 invalid_state(抓包报告 §12.2)。
+//
+// 新会话是匿名的:authorize 带 post_login_add_password=true,
+// 服务端会把这条会话导向「验证邮箱码 → 设置新密码」那条路。
+func (s *State) startPasswordSetPhase() (*State, error) {
+	cfg := s.cfg
+	cfg.Password = s.password
+	next, err := StartPasswordSet(cfg)
+	if err != nil {
+		return s, fmt.Errorf("register: start password set: %w", err)
+	}
+	// 第一段拿到的 token 先留着:第二段万一失败,这些 token 还能用
+	// (账号已经建好了,能用验证码登录)。
+	next.tokens = s.tokens
+	return next, nil
 }
 
 // Login 走密码登录流程,成功返回处于 StageDone 的 State。

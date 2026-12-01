@@ -4,10 +4,14 @@
 //
 //	regtest -register -email user@hotmail.com -proxy http://127.0.0.1:7890 -code 123456
 //	regtest -register -email user@hotmail.com -mail-file outlook.txt -mail-index 2
+//	regtest -register -email user@hotmail.com -password 'openai-account-password' -mail-file outlook.txt
 //	regtest -login -email user@hotmail.com -password 'openai-account-password'
 //	regtest -login -email user@hotmail.com -mail-file outlook.txt
 //
 // 登录给了 -password 走密码登录,不给就走邮箱验证码登录(passwordless)。
+//
+// 注册给了 -password 时流程有**两段**:先注册,再设密码 —— 每段各发一次
+// 邮箱验证码,所以要等两次邮件(浏览器注册带密码时也是两封)。
 // 凭据只从命令行、邮箱清单或环境变量来;本工具不写任何凭据到磁盘。
 package main
 
@@ -37,6 +41,8 @@ const (
 	actionLogin
 	// actionRefresh 是用 refresh_token 换新 token(不发码、不重新登录)。
 	actionRefresh
+	// actionSetPassword 是给已有账号设/改密码(发一次邮箱验证码)。
+	actionSetPassword
 )
 
 // 注册/登录入口的包级间接层。
@@ -48,18 +54,25 @@ var (
 	registerStart         = register.Start
 	registerLogin         = register.Login
 	registerLoginWithCode = register.LoginWithCode
+	// registerStartPasswordSet 是「设/改密码」流程的入口(可被测试替换)。
+	registerStartPasswordSet = register.StartPasswordSet
 )
 
 // options 是 CLI 的全部输入。
 type options struct {
 	doRegister bool
 	doLogin    bool
-	email      string
-	password   string
+	// doSetPassword 为 true 时走「设/改密码」流程。
+	doSetPassword bool
+	email         string
+	password      string
 	// totpSecret 是账号绑定的身份验证器密钥(Base32),账号开了 MFA 时必需。
 	totpSecret string
 	// refreshToken 非空时走 refresh 授权:用它换一组新 token。
 	refreshToken string
+	// watchMinutes 大于 0 时不退出,按这个间隔轮询 refresh
+	// 做存活巡检(直到账号被停用为止)。
+	watchMinutes int
 	proxy        string
 	code         string
 	mailFile     string
@@ -84,6 +97,12 @@ func (o options) validate() error {
 	if o.refreshToken != "" && (o.doLogin || o.doRegister) {
 		return errors.New("-refresh-token and -login/-register are mutually exclusive")
 	}
+	if o.doSetPassword && (o.doLogin || o.doRegister) {
+		return errors.New("-set-password and -login/-register are mutually exclusive")
+	}
+	if o.doSetPassword && strings.TrimSpace(o.password) == "" {
+		return errors.New("-set-password requires -password")
+	}
 	if o.mailIndexSet && o.mailFile == "" {
 		return errors.New("-mail-index requires -mail-file")
 	}
@@ -99,6 +118,9 @@ func (o options) resolveAction() action {
 	}
 	if o.refreshToken != "" {
 		return actionRefresh
+	}
+	if o.doSetPassword {
+		return actionSetPassword
 	}
 	return actionRegister
 }
@@ -161,8 +183,10 @@ func parseFlags(args []string, out io.Writer) (*options, error) {
 	var o options
 	fs.BoolVar(&o.doRegister, "register", false, "注册(默认动作)")
 	fs.BoolVar(&o.doLogin, "login", false, "登录")
+	fs.BoolVar(&o.doSetPassword, "set-password", false, "给已有账号设/改密码(会发一次邮箱验证码)")
 	fs.StringVar(&o.email, "email", "", "邮箱")
-	fs.StringVar(&o.password, "password", "", "密码")
+	fs.StringVar(&o.password, "password", "", "密码(注册时给:注册+设密码两段,各发一次邮箱验证码)")
+	fs.IntVar(&o.watchMinutes, "watch", 0, "直接轮询 refresh 做存活巡检的间隔(分钟);0 = 只刷一次")
 	fs.StringVar(&o.refreshToken, "refresh-token", os.Getenv("OPENAI_REFRESH_TOKEN"), "现有的 refresh_token;给了就换新 token(不重新登录)")
 	fs.StringVar(&o.totpSecret, "totp-secret", os.Getenv("OPENAI_TOTP_SECRET"), "账号绑定的身份验证器密钥(Base32);账号开了 MFA 时必需")
 	fs.StringVar(&o.proxy, "proxy", os.Getenv("OPENAI_PROXY"), "HTTP 代理")
@@ -216,6 +240,10 @@ func run(o options) error {
 		return refreshTokens(o)
 	}
 
+	if o.resolveAction() == actionSetPassword {
+		return setPassword(o, cfg, provider, mailParams, start)
+	}
+
 	if o.resolveAction() == actionLogin {
 		if o.resolveLoginMode() == loginModePassword {
 			st, err := registerLogin(cfg)
@@ -241,7 +269,7 @@ func run(o options) error {
 			if st == nil {
 				return errors.New("no state returned")
 			}
-			fmt.Printf("[1/1] stage=%s, login done\n", st.Stage())
+			progress(o, "[1/1] stage=%s, login done\n", st.Stage())
 			return printTokens(st.Tokens(), o.asJSON)
 		}
 		return loginWithCode(o, cfg, provider, mailParams, start)
@@ -251,17 +279,37 @@ func run(o options) error {
 	if err != nil {
 		return fmt.Errorf("start failed: %w", err)
 	}
-	fmt.Printf("[1/2] stage=%s, waiting for OTP…\n", st.Stage())
+	// 注册可能不止一段:给了 -password 时是「注册 → 设密码」两段,
+	// 每段各发一次邮箱验证码,这里循环到 stage=done 为止。
+	//
+	// 每段只认**这一段发出之后**收到的验证码(第二段要按 st.OTPSince() 过滤),
+	// 否则会捡到上一段的旧码 —— 码是一次性的,拿错会拿到
+	// wrong_email_otp_code。
+	round := 0
+	for st.Stage() != register.StageDone {
+		round++
+		for _, w := range st.Warnings() {
+			fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+		}
+		since := start
+		if s := st.OTPSince(); !s.IsZero() {
+			since = s
+		}
+		progress(o, "[%d] stage=%s, waiting for OTP…\n", round, st.Stage())
 
-	otp, err := waitForOTP(o, provider, mailParams, start)
-	if err != nil {
-		return err
+		otp, err := waitForOTP(o, provider, mailParams, since)
+		if err != nil {
+			return err
+		}
+		progress(o, "[%d] otp=%s\n", round, otp)
+
+		st, err = st.SubmitOTP(otp)
+		if err != nil {
+			return fmt.Errorf("submit otp failed: %w", err)
+		}
 	}
-	fmt.Printf("[2/2] otp=%s\n", otp)
-
-	st, err = st.SubmitOTP(otp)
-	if err != nil {
-		return fmt.Errorf("submit otp failed: %w", err)
+	for _, w := range st.Warnings() {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
 	}
 	return printTokens(st.Tokens(), o.asJSON)
 }
@@ -300,13 +348,13 @@ func finishWithOTP(o options, st *register.State, provider mailbox.Provider, mai
 	for _, w := range st.Warnings() {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
 	}
-	fmt.Printf("[1/2] stage=%s, waiting for OTP…\n", st.Stage())
+	progress(o, "[1/2] stage=%s, waiting for OTP…\n", st.Stage())
 
 	otp, err := waitForOTP(o, provider, mailParams, start)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("[2/2] otp=%s\n", otp)
+	progress(o, "[2/2] otp=%s\n", otp)
 
 	st, err = st.SubmitOTP(otp)
 	if err != nil {
@@ -332,6 +380,49 @@ func waitForOTP(o options, provider mailbox.Provider, params mailbox.Params, sta
 	return otp, nil
 }
 
+// setPassword 走「给已有账号设/改密码」流程。
+//
+// 为什么需要这条流程:注册时用 user/register 设的密码不能直接登录
+// (服务端回 401 password_reset_required)，必须在账号建好之后设一次。
+// 流程里会发一次邮箱验证码（用 -mail-file 自动取，或 -code 手动给）。
+func setPassword(o options, cfg register.Config, provider mailbox.Provider, mailParams mailbox.Params, start time.Time) error {
+	st, err := registerStartPasswordSet(cfg)
+	if err != nil {
+		return fmt.Errorf("start password set: %w", err)
+	}
+	if st == nil {
+		return errors.New("no state returned")
+	}
+	for _, w := range st.Warnings() {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
+	progress(o, "[1/2] stage=%s, waiting for OTP…\n", st.Stage())
+
+	// 只等设/改密码这一次发码之后收到的码:
+	// 码是单次性的,拿到上一次流程的旧码会拿到 wrong_email_otp_code。
+	since := start
+	if s := st.OTPSince(); !s.IsZero() {
+		since = s
+	}
+	otp, err := waitForOTP(o, provider, mailParams, since)
+	if err != nil {
+		return err
+	}
+	progress(o, "[2/2] otp=%s\n", otp)
+
+	st, err = st.SubmitOTP(otp)
+	if err != nil {
+		return fmt.Errorf("submit otp failed: %w", err)
+	}
+	progress(o, "password set, stage=%s\n", st.Stage())
+	// password/add 的响应里带 OAuth code,换到 token 说明新密码已经生效
+	// (服务端不再要求 password_reset)。换不到也不影响「密码已设上」这个结论。
+	if tok := st.Tokens(); tok != nil {
+		return printTokens(tok, o.asJSON)
+	}
+	return nil
+}
+
 // refreshTokens 用 refresh_token 换一组新 token。
 //
 // 服务端会轮换 refresh_token:旧的立即失效,所以新值必须覆盖旧值。
@@ -350,6 +441,9 @@ func refreshTokens(o options) error {
 	if err != nil {
 		return fmt.Errorf("refresh failed: %w", err)
 	}
+	if o.watchMinutes > 0 {
+		return watchAccount(client, o, resp)
+	}
 	if o.asJSON {
 		out, err := json.MarshalIndent(resp, "", "  ")
 		if err != nil {
@@ -365,6 +459,47 @@ func refreshTokens(o options) error {
 		fmt.Printf("earliest_refresh_at: %d\n", resp.EarliestRefreshAt)
 	}
 	return nil
+}
+
+// watchAccount 按间隔轮询 refresh,做存活巡检。
+//
+// 为什么用 refresh 而不是「反复登录」:实测发现
+// **同一账号第二次登录会吊销上一次的 token**——
+// 反复登录会把好 token 搓坏。refresh 不会。
+//
+// 服务端会轮换 refresh_token,所以每一轮都把新值接下来。
+// 轮询到账号被停用时:
+//   - 403 account_deactivated      -> 账号被停用
+//   - 400 refresh_token_invalidated -> 这个 refresh token 被吊销(账号还在)
+func watchAccount(client *auth.Client, o options, first *auth.RefreshResponse) error {
+	rt := first.RefreshToken
+	fmt.Printf("[watch] %s alive\n", time.Now().UTC().Format(time.RFC3339))
+	for {
+		time.Sleep(time.Duration(o.watchMinutes) * time.Minute)
+		resp, err := client.Refresh(rt)
+		if err != nil {
+			fmt.Printf("[watch] %s DEAD: %v\n", time.Now().UTC().Format(time.RFC3339), err)
+			return fmt.Errorf("account is no longer usable: %w", err)
+		}
+		rt = resp.RefreshToken
+		// 把轮换后的 refresh_token 一并打出来:refresh 会作废旧值,
+		// 巡检进程一旦挂掉,只有这份输出能救回这个账号。
+		// (本工具不把凭据写盘 —— 要留档请自己重定向 stdout。)
+		fmt.Printf("[watch] %s alive (earliest_refresh_at=%d) refresh_token=%s\n",
+			time.Now().UTC().Format(time.RFC3339), resp.EarliestRefreshAt, rt)
+	}
+}
+
+// progress 打印进度信息。
+//
+// -json 时进度信息必须走 stderr:stdout 只留 JSON,
+// 不然调用方想把输出直接 pipe 给 jq 之类的工具会解析失败。
+func progress(o options, format string, args ...any) {
+	if o.asJSON {
+		fmt.Fprintf(os.Stderr, format, args...)
+		return
+	}
+	fmt.Printf(format, args...)
 }
 
 // printTokens 把 token 打到标准输出;-json 时输出 JSON。

@@ -190,6 +190,11 @@ func (c *Client) setDeviceCookie() {
 
 // AuthorizeURL 拼 authorize 请求的 URL。
 func (c *Client) AuthorizeURL() string {
+	return c.authorizeURL(nil)
+}
+
+// authorizeURL 拼 authorize 请求的 URL,extra 里的键值会附加到 query。
+func (c *Client) authorizeURL(extra map[string]string) string {
 	q := url.Values{}
 	q.Set("issuer", Base)
 	q.Set("client_id", ClientID)
@@ -206,7 +211,33 @@ func (c *Client) AuthorizeURL() string {
 	q.Set("code_challenge", c.PKCE.Challenge)
 	q.Set("code_challenge_method", c.PKCE.Method)
 	q.Set("auth0Client", Auth0Client)
+	for k, v := range extra {
+		q.Set(k, v)
+	}
 	return c.BaseURL + "/api/accounts/authorize?" + q.Encode()
+}
+
+// AuthorizeWith 发 authorize 请求,extra 里的键值会附加到 query。
+func (c *Client) AuthorizeWith(extra map[string]string) (string, error) {
+	return c.authorizeWith(extra)
+}
+
+// AuthorizeForPasswordSet 发一次“给已有账号设/改密码”用的 authorize。
+//
+// query 里多一个参数:
+//   - post_login_add_password=true : 验证邮箱验证码之后进「设置新密码」页,
+//     而不是直接给 OAuth code
+//
+// 捕包见拉抩报告 §12.1。
+//
+// 注意:浏览器里这个页面还带着 reauth=password 与 login_hint=<邮箱>,
+// 但那两个参数是给「已登录会话」用的(浏览器是从设置页进来的),
+// 纯协议一边是匿名会话 —— 带上它们服务端会回 409
+// `invalid_state`(「会话已失效」),它要的是一个**已认证**的会话。
+func (c *Client) AuthorizeForPasswordSet(email string) (string, error) {
+	return c.authorizeWith(map[string]string{
+		"post_login_add_password": "true",
+	})
 }
 
 // Authorize 发 authorize 请求,从 302 的 Location 里取 auth_page。
@@ -220,9 +251,14 @@ func (c *Client) AuthorizeURL() string {
 // 各测 3 次,全都带 auth_page —— 所以这是服务端偶发,不是请求头的问题。
 // 因此这里**重试**:第二次总是正常,不该因为一次偶发就把整个流程判死。
 func (c *Client) Authorize() (string, error) {
+	return c.authorizeWith(nil)
+}
+
+// authorizeWith 发 authorize 请求,extra 里的键值会附加到 query。
+func (c *Client) authorizeWith(extra map[string]string) (string, error) {
 	var lastLoc string
 	for attempt := 1; attempt <= authorizeAttempts; attempt++ {
-		page, loc, err := c.authorizeOnce()
+		page, loc, err := c.authorizeOnce(extra)
 		if err != nil {
 			return "", err
 		}
@@ -244,7 +280,7 @@ const authorizeAttempts = 3
 // authorizeOnce 发一次 authorize 请求,返回 auth_page 与 Location。
 //
 // auth_page 为空表示这次 302 没带 —— 调用方决定要不要重试。
-func (c *Client) authorizeOnce() (page string, location string, err error) {
+func (c *Client) authorizeOnce(extra map[string]string) (page string, location string, err error) {
 	c.HTTP.SetFollowRedirect(false)
 	defer c.HTTP.SetFollowRedirect(true)
 
@@ -252,7 +288,7 @@ func (c *Client) authorizeOnce() (page string, location string, err error) {
 		"user-agent": c.Cfg.UserAgent,
 		"accept":     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 	}
-	resp, err := c.HTTP.Request(httpclient.GET, c.AuthorizeURL(), headers, nil, nil)
+	resp, err := c.HTTP.Request(httpclient.GET, c.authorizeURL(extra), headers, nil, nil)
 	if err != nil {
 		return "", "", fmt.Errorf("auth: authorize: %w", err)
 	}

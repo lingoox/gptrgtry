@@ -996,3 +996,108 @@ index 9 第一次登录的 access_token 在第二次登录后打 `/v1/models` �
 本机 Clash 订阅里只有两个节点：`Misaka-Hysteria2`（香港，ChatGPT 不支持该地区）
 和 `Misaka-Hysteria2-US`（**一直在用的这台机房 IP**）——
 **没有第三个美国出口**，因此「换 IP 能不能救」这条实验在当前订阅下**做不了**。
+
+---
+
+## 12. 补抓（2026-12-01 下午）：**「账号 + 密码」这条路走通了** —— 密码到底是怎么生效的
+
+这一轮要解决的是 P1 的最后一环：**注册出来的账号，能不能有一个真正能用的密码**
+（之前 `user/register` 设的密码一律登不进去，回 401 `password_reset_required`）。
+
+### 12.1 浏览器侧的真相：`password/add`，而且是**注册流程的最后一步**
+
+浏览器注册（chatgpt.com，池 index 9）的请求序列（reqid 顺序）：
+
+| reqid | 请求 | 说明 |
+|---|---|---|
+| 4106 | `POST /api/accounts/passwordless/send-otp` | 发码 |
+| 4136 | `POST /api/accounts/email-otp/validate` | 校验码 → `page.type=about_you` |
+| 4164 | `POST /api/accounts/create_account` | 建号 → `continue_url` 带 OAuth code |
+| 4617 | `POST /api/accounts/passwordless/send-otp` | **又发了一次码** |
+| 4655 | `POST /api/accounts/email-otp/validate` | 又校验一次 |
+| 4676 | **`POST /api/accounts/password/add`** | **body = `{"password":"<注册表单里那个密码>"}`** ✅ 200 |
+
+⇒ **浏览器一次 user/register 都没调**（抓包窗口里搜不到这个端点）。
+密码是在 **`password/add`** 上设的，而且是在**又验了一遍邮箱之后**。
+
+`password/add` 的请求形状（reqid 4676 / 6522）：
+
+```
+POST https://auth.openai.com/api/accounts/password/add
+  {"password":"<新密码>"}
+  openai-auth-page: <当前 auth_page>
+  openai-sentinel-token: <sentinel>
+  origin: https://auth.openai.com
+  referer: https://auth.openai.com/
+```
+
+**sentinel 的 flow 是 `password_reset`**（抓包 reqid 6526 的 sentinel/req body：
+`"flow":"password_reset"`）—— 这是**第三个**密码相关的 flow：
+
+| flow | 端点 | 用途 |
+|---|---|---|
+| `username_password_create` | `POST /api/accounts/user/register` | 注册表单里「设密码」（**浏览器不用**） |
+| `password_verify` | `POST /api/accounts/password/verify` | 登录时校验密码 |
+| `password_reset` | `POST /api/accounts/password/add` | **真正把密码设成能用的那一步** |
+
+`password/add` 成功后的响应（实测 reqid 6522 / 纯协议实测一致）：
+
+```json
+{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.…",
+ "method":"GET","page":{"type":"external_url", …}}
+```
+
+⇒ 响应里**直接带 OAuth code**：设完密码就已经是登录态，可以直接换 token。
+
+### 12.2 纯协议实现：两段流程，各发一次验证码
+
+纯协议端照抄浏览器的形状，注册带密码就变成**两段**：
+
+```
+第一段(注册)  authorize → session dump → authorize/continue(发码)
+              → [验证码①] → email-otp/validate → create_account → oauth/token
+第二段(设密码) authorize(post_login_add_password=true) → session dump
+              → authorize/continue → passwordless/send-otp(发码)
+              → [验证码②] → email-otp/validate(page.type=reset_password_new_password)
+              → password/add → oauth/token
+```
+
+**第二段必须另起一条会话**（新的 cookie jar + 新的 authorize）。
+原因（实测）：在**注册那条会话**里，建号之后直接调 `password/add` 会回
+
+```
+409 {"code":"invalid_state","message":"Your sign-in session is no longer valid. Please start over to continue."}
+```
+
+—— 建号那一刻这条会话的 `auth_page` 就作废了。
+浏览器绕开这一点的方式就是「再发一次码、再校验一次」，
+等价于另起一条会话重新 authorize（那条会话的 `auth_page` 才是新的）。
+
+⚠️ 还有一个更早踩到的坑：**验证码只能校验一次**。
+同一个码提交两次，第二次就是上面那个 409 `invalid_state` ——
+代码里曾经把 `email-otp/validate` 调了两次，于是「设密码」永远走不到 `password/add`。
+
+### 12.3 实测（池 index 12 / 13 / 15）：**注册 → 密码登录，全通**
+
+| 池 index | 做了什么 | 结果 |
+|---|---|---|
+| 12 | 纯协议注册（带 `-password`，旧流程）→ 单独跑「设密码」流程 → 用新密码登录 | ✅ **密码登录成功**（拿到 token） |
+| 13 | 纯协议注册（旧流程）→ 单独跑「设密码」→ 密码登录 | ✅ 密码登录成功 |
+| 14 | 纯协议注册（带 `-password`，**注册会话里直接 password/add**） | ⚠️ 注册成功，但 `password/add` 409 `invalid_state` → 密码**没生效** |
+| 15 | 纯协议注册（**两段新流程** `-register -password`）→ 用注册时的密码登录 | ✅ **密码登录成功** |
+
+⇒ **结论：`user/register` 设的密码永远不生效；`password/add` 设的才生效。**
+⇒ `cmd/regtest -register -password <pwd>` 现在是**两段流程**（两封验证码），
+跑完直接拿到的就是一个「有可用密码」的账号；`-login -password <pwd>` 能登进去。
+
+### 12.4 `password/add` 的一个边界：账号已经有可用密码时
+
+对**已经有可用密码**的账号再调 `password/add`：
+
+```
+400 {"code":"password_already_set",
+     "message":"You already have a password. Please reset it instead."}
+```
+
+⇒ 「设密码」只对**还没设成可用密码**的账号有效；
+已经有可用密码的账号要改密码，得走另一条「重置」流程（**本轮没抓，留在 P2**）。

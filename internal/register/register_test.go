@@ -43,6 +43,13 @@ func (l *requestLog) joined() string {
 	return strings.Join(l.paths, ",")
 }
 
+// count 返回某个 path 被请求过多少次。
+func (l *requestLog) count(path string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.bodies[path])
+}
+
 // lastBody 返回某个 path 最后一次收到的请求体。
 func (l *requestLog) lastBody(path string) string {
 	l.mu.Lock()
@@ -66,6 +73,8 @@ type fakeOptions struct {
 	ValidatePageType string
 	// SendOTPFails 让 passwordless/send-otp 返回 500。
 	SendOTPFails bool
+	// PasswordAddFails 让 password/add 返回 500。
+	PasswordAddFails bool
 	// MFAFactorID 非空表示这个账号开了 MFA:password/verify 的响应里
 	// 会带上因子列表,后面还要走 issue_challenge 与 mfa/verify。
 	MFAFactorID string
@@ -86,10 +95,19 @@ func fakeServer(t *testing.T, log *requestLog, opts fakeOptions) *httptest.Serve
 	if validatePageType == "" {
 		validatePageType = "about_you"
 	}
+	// created 模拟「账号已经建好」:真实服务端在 create_account 之前
+	// 不认这个邮箱(authorize/continue 回 passwordless_signup),
+	// 之后才认(回 login_password / passwordless_login)。
+	// 「注册 → 设密码」两段流程要的就是这个转变。
+	var mu sync.Mutex
+	created := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		raw, _ := io.ReadAll(r.Body)
 		log.add(path, raw)
+		mu.Lock()
+		accountExists := created
+		mu.Unlock()
 		switch {
 		case path == "/api/accounts/authorize":
 			w.Header().Set("Location", "/log-in-or-create-account?auth_page=AP")
@@ -102,6 +120,11 @@ func fakeServer(t *testing.T, log *requestLog, opts fakeOptions) *httptest.Serve
 			io.WriteString(w, `{"session_id":"authsess_x","client_auth_session":{"session_id":"authsess_x"}}`)
 		case path == "/api/accounts/authorize/continue":
 			w.Header().Set("Content-Type", "application/json")
+			if accountExists {
+				// 账号已存在:服务端给「密码登录」这条路(实测就是 login_password)。
+				io.WriteString(w, `{"continue_url":"https://auth.openai.com/log-in/password?auth_page=BQ","method":"GET","page":{"type":"login_password","payload":{"passwordless_disabled":false}}}`)
+				return
+			}
 			io.WriteString(w, `{"continue_url":"https://auth.openai.com/email-verification?auth_page=BQ","method":"GET","page":{"type":"`+pageType+`","payload":{"email_verification_mode":"`+mode+`"}}}`)
 		case path == "/api/accounts/user/register":
 			w.Header().Set("Content-Type", "application/json")
@@ -119,13 +142,26 @@ func fakeServer(t *testing.T, log *requestLog, opts fakeOptions) *httptest.Serve
 			io.WriteString(w, `{"continue_url":"https://auth.openai.com/email-verification?auth_page=CS","method":"GET","page":{"type":"email_otp_verification","payload":{"email_verification_mode":"passwordless_login"}}}`)
 		case path == "/api/accounts/email-otp/validate":
 			w.Header().Set("Content-Type", "application/json")
+			if accountExists {
+				// 第二段(设密码):校验通过后页面推进到「设置新密码」。
+				io.WriteString(w, `{"continue_url":"https://auth.openai.com/reset-password/new-password?auth_page=CP","method":"GET","page":{"type":"reset_password_new_password"}}`)
+				return
+			}
 			if validatePageType == "external_url" {
 				// 验证码登录:校验通过后 continue_url 里直接带 OAuth code。
 				io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.LOGINCODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
 				return
 			}
+			if validatePageType == "reset_password_new_password" {
+				// 设/改密码:校验通过后页面推进到「设置新密码」页。
+				io.WriteString(w, `{"continue_url":"https://auth.openai.com/reset-password/new-password?auth_page=CP","method":"GET","page":{"type":"reset_password_new_password"}}`)
+				return
+			}
 			io.WriteString(w, `{"continue_url":"https://auth.openai.com/about-you?auth_page=CR","method":"GET","page":{"type":"`+validatePageType+`"}}`)
 		case path == "/api/accounts/create_account":
+			mu.Lock()
+			created = true
+			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.CODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
 		case path == "/api/accounts/password/verify":
@@ -136,6 +172,15 @@ func fakeServer(t *testing.T, log *requestLog, opts fakeOptions) *httptest.Serve
 				return
 			}
 			io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.LOGINCODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
+		case path == "/api/accounts/password/add":
+			if opts.PasswordAddFails {
+				w.WriteHeader(http.StatusInternalServerError)
+				io.WriteString(w, `{"error":{"message":"add password failed"}}`)
+				return
+			}
+			// 真实服务端在 password/add 之后带回 OAuth code(直接就是登录态)。
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.PWCODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
 		case path == "/api/accounts/mfa/issue_challenge":
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, `{"oai-client-auth-session":{"session_id":"mfa-sess"},"mfa_challenge_factors":[{"id":"`+opts.MFAFactorID+`","factor_type":"totp"}]}`)
@@ -228,11 +273,12 @@ func TestStart_ExistingAccountFails(t *testing.T) {
 	}
 }
 
-// TestStart_WithPasswordRegistersAndSendsOTP 设密码路径:
-// 先 user/register 设密码,再显式发码,最后停在等验证码这一步。
+// TestStart_WithPasswordDefersPasswordToPasswordAdd 设密码路径:
+// **不**在注册前调 user/register 设密码 —— 浏览器压根没调那个端点,
+// 只调 user/register 设出来的密码登不进去(401 password_reset_required)。
 //
-// 号池场景(邮箱+密码+2FA 密钥)走的就是这条路径(抓包报告 §6.2)。
-func TestStart_WithPasswordRegistersAndSendsOTP(t *testing.T) {
+// 密码留到账号建好(create_account)之后,用 password/add 设(抓包报告 §12.2)。
+func TestStart_WithPasswordDefersPasswordToPasswordAdd(t *testing.T) {
 	log := newRequestLog()
 	srv := fakeServer(t, log, fakeOptions{})
 	defer srv.Close()
@@ -251,14 +297,34 @@ func TestStart_WithPasswordRegistersAndSendsOTP(t *testing.T) {
 		t.Fatalf("stage = %v, want StageNeedOTP", st.Stage())
 	}
 	joined := log.joined()
-	for _, want := range []string{"/api/accounts/user/register", "/api/accounts/email-otp/send"} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("calls %q missing %q", joined, want)
-		}
+	if strings.Contains(joined, "/api/accounts/user/register") {
+		t.Fatalf("calls %q must not contain %q", joined, "/api/accounts/user/register")
 	}
-	body := log.lastBody("/api/accounts/user/register")
-	if body != `{"password":"pwd-123","username":"user@example.com"}` {
-		t.Fatalf("user/register body = %q", body)
+
+	// 第一段:注册(校验码 → 建号 → 换 token)。
+	st, err = st.SubmitOTP("123456")
+	if err != nil {
+		t.Fatalf("SubmitOTP() error = %v", err)
+	}
+	// 给了密码就还有第二段(设密码):状态仍然是「等验证码」。
+	if st.Stage() != StageNeedOTP {
+		t.Fatalf("stage = %v, want StageNeedOTP (the password phase)", st.Stage())
+	}
+
+	// 第二段:设密码(校验码 → password/add → 换 token)。
+	st, err = st.SubmitOTP("654321")
+	if err != nil {
+		t.Fatalf("SubmitOTP() error = %v", err)
+	}
+	if st.Stage() != StageDone {
+		t.Fatalf("stage = %v, want StageDone", st.Stage())
+	}
+	joined = log.joined()
+	if !strings.Contains(joined, "/api/accounts/password/add") {
+		t.Fatalf("calls %q missing %q", joined, "/api/accounts/password/add")
+	}
+	if body := log.lastBody("/api/accounts/password/add"); !strings.Contains(body, `"password":"pwd-123"`) {
+		t.Fatalf("password/add body = %q", body)
 	}
 }
 
@@ -615,8 +681,8 @@ func TestStart_UnknownModeWithPasswordProceedsToRegister(t *testing.T) {
 		t.Fatalf("stage = %v, want StageNeedOTP", st.Stage())
 	}
 	joined := log.joined()
-	if !strings.Contains(joined, "/api/accounts/user/register") {
-		t.Fatalf("calls %q missing %q", joined, "/api/accounts/user/register")
+	if !strings.Contains(joined, "/api/accounts/authorize/continue") {
+		t.Fatalf("calls %q missing %q", joined, "/api/accounts/authorize/continue")
 	}
 }
 
@@ -801,5 +867,129 @@ func TestLogin_MFAWithoutSecret(t *testing.T) {
 	}
 	if strings.Contains(log.joined(), "/api/accounts/mfa/verify") {
 		t.Fatalf("mfa/verify must not be called without a secret, paths = %q", log.joined())
+	}
+}
+
+// TestStartPasswordSet_AddsPassword 「设/改密码」流程:
+// authorize(带 post_login_add_password) → 发码 → 校验码 → password/add。
+// password/add 的请求体必须带新密码。
+func TestStartPasswordSet_AddsPassword(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinuePageType: "email_otp_verification",
+		ContinueMode:     "passwordless_login",
+		ValidatePageType: "reset_password_new_password",
+	})
+	defer srv.Close()
+
+	st, err := StartPasswordSet(Config{
+		Email:    "user@example.com",
+		Password: "new-password-123",
+		BaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("StartPasswordSet() error = %v", err)
+	}
+	if st.Stage() != StageNeedOTP {
+		t.Fatalf("stage = %v, want StageNeedOTP", st.Stage())
+	}
+
+	st, err = st.SubmitOTP("123456")
+	if err != nil {
+		t.Fatalf("SubmitOTP() error = %v", err)
+	}
+	if st.Stage() != StageDone {
+		t.Fatalf("stage = %v, want StageDone", st.Stage())
+	}
+	// password/add 之后服务端带回 OAuth code,换到 token 即证明密码真的生效了。
+	if tok := st.Tokens(); tok == nil || tok.AccessToken != "AT" {
+		t.Fatalf("tokens = %#v, want the token exchanged from password/add's code", tok)
+	}
+
+	paths := log.joined()
+	for _, want := range []string{"/api/accounts/authorize", "/api/accounts/authorize/continue", "/api/accounts/email-otp/validate", "/api/accounts/password/add", "/api/accounts/oauth/token"} {
+		if !strings.Contains(paths, want) {
+			t.Fatalf("paths = %q, want %q in it", paths, want)
+		}
+	}
+	if body := log.lastBody("/api/accounts/password/add"); !strings.Contains(body, `"password":"new-password-123"`) {
+		t.Fatalf("password/add body = %q", body)
+	}
+}
+
+// TestStartPasswordSet_ValidatesOTPCodeOnce 验证码**只能校验一次**。
+//
+// 码是一次性的:第二次提交同一个码,服务端回 409 invalid_state
+// (「登录会话已失效」)。早先的实现把 ValidateOTP 调了两次,
+// 于是「设密码」流程永远走不到 password/add —— 这个测试钉住它。
+func TestStartPasswordSet_ValidatesOTPCodeOnce(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinuePageType: "email_otp_verification",
+		ContinueMode:     "passwordless_login",
+		ValidatePageType: "reset_password_new_password",
+	})
+	defer srv.Close()
+
+	st, err := StartPasswordSet(Config{
+		Email:    "user@example.com",
+		Password: "new-password-123",
+		BaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("StartPasswordSet() error = %v", err)
+	}
+	if _, err := st.SubmitOTP("123456"); err != nil {
+		t.Fatalf("SubmitOTP() error = %v", err)
+	}
+	if n := log.count("/api/accounts/email-otp/validate"); n != 1 {
+		t.Fatalf("email-otp/validate called %d times, want exactly 1", n)
+	}
+}
+
+// TestStartPasswordSet_AccountMustExist 账号不存在时明确报错 ——
+// 「设密码」是给已有账号用的,顺手注册不是它的职责。
+func TestStartPasswordSet_AccountMustExist(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ContinueMode: "passwordless_signup"})
+	defer srv.Close()
+
+	_, err := StartPasswordSet(Config{
+		Email:    "user@example.com",
+		Password: "new-password-123",
+		BaseURL:  srv.URL,
+	})
+	if err == nil {
+		t.Fatal("StartPasswordSet() error = nil, want an error")
+	}
+	if !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("error = %v, want it to mention the missing account", err)
+	}
+}
+
+// TestStartPasswordSet_AddFails password/add 失败时流程要报错,
+// 不能假装成功(否则调用方会以为密码已经设上了)。
+func TestStartPasswordSet_AddFails(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinuePageType: "email_otp_verification",
+		ContinueMode:     "passwordless_login",
+		ValidatePageType: "reset_password_new_password",
+		PasswordAddFails: true,
+	})
+	defer srv.Close()
+
+	st, err := StartPasswordSet(Config{
+		Email:    "user@example.com",
+		Password: "new-password-123",
+		BaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("StartPasswordSet() error = %v", err)
+	}
+	if _, err := st.SubmitOTP("123456"); err == nil {
+		t.Fatal("SubmitOTP() error = nil, want an error")
+	} else if !strings.Contains(err.Error(), "add password") {
+		t.Fatalf("error = %v, want it to mention add password", err)
 	}
 }

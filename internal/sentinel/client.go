@@ -38,6 +38,12 @@ const (
 	// 2026-12-01 补抓(抓包报告 §11.3)确认:密码校验通过后如果账号开了 MFA,
 	// 下一步是 mfa/verify,它带的是**另一个** flow —— 不是 password_verify。
 	FlowVerifyMFA = "verify_mfa"
+	// FlowPasswordReset 对应 password/add(给已有账号设/改密码)。
+	//
+	// 2026-12-01 补抓(抓包报告 §12.1)确认:这是**第三个**密码相关的 flow ——
+	// 注册时设密码是 username_password_create,登录校验是 password_verify,
+	// 而「账号已存在时改密码」是 password_reset。
+	FlowPasswordReset = "password_reset"
 )
 
 // authPageSearchKeys 是 auth 域页面的 query key 列表,进 25 字段指纹的 [15]。
