@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-01 22:54:37",
+  "generated_at": "2026-12-01 23:13:29",
   "counts": {
     "done": 12,
-    "doing": 0,
-    "todo": 29,
+    "doing": 1,
+    "todo": 28,
     "blocked": 0,
     "human": 4
   },
   "next": "P3-1",
-  "next_todo": "P3-1",
-  "in_flight": [],
+  "next_todo": null,
+  "in_flight": [
+    "P3-1"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -258,16 +260,16 @@
       "title": "存储接口与 SQLite 实现",
       "phase": "P3",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P2-3"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "定义账号池存储接口（预留分布式租约的位置），并给出 SQLite 实现。",
       "result": "存储接口可替换实现，SQLite 版本通过单测；接口里留有租约原语。",
       "human_only": false,
-      "agent": "",
+      "agent": "impl=subagent(aef8292aacd3428a2)",
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P3-1.md"
