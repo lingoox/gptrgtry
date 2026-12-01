@@ -11,7 +11,9 @@
 
 **Tech Stack:** Go 1.25;`github.com/bogdanfinn/tls-client`(uTLS Chrome 指纹);标准库 `net/http`;测试用 `net/http/httptest`。
 
-**设计依据:** `docs/superpowers/specs/2026-12-01-gpt-img2-gateway-platform-design.md` §9(实测链路)与 §12(P2 实现设计)。协议形状已经用真实账号跑通过一次,本计划只做**产品化**,不再重新逆向。
+**协议依据:** `docs/superpowers/specs/2026-12-01-gpt-img2-gateway-platform-design.md` §9(实测链路)与 §12(P2 实现设计)。
+整条链已经用真实账号跑通过一次(登录 → sentinel → 会话 SSE → 两跳下载 → PNG 2.3MB),
+本计划**只做产品化**,不再重新逆向。请求头/请求体的字段名以已验证的探针实现为准。
 
 ---
 
@@ -21,12 +23,41 @@
 
 - **真实凭据只走环境变量 / 命令行参数。** 代码、测试、文档、提交里**不出现**真实邮箱、密码、token、TOTP 密钥、代理口令。测试一律用占位值(如 `test-access-token`)。
 - **测试全部离线。** 一律用 `net/http/httptest` 起假服务器。**任何 Task 都不允许在测试里访问 `chatgpt.com` 或其它真实域名。**
+  (已验证:`bogdanfinn.NewStdClient()` 能正常打普通 `httptest` HTTP 服务器,协议版本 HTTP/1.1。)
 - **不实现手机短信验证码。** 本计划不涉及。
-- **临时辅助工具用完即删、不提交。** 仓库里已有一个临时探针 `cmd/imgprobe/`(被 `.gitignore` 的 `/cmd/imgprobe/` 忽略),Task 7 负责删除它。
+- **临时辅助工具用完即删、不提交。** 仓库里已有一个临时探针 `cmd/imgprobe/`(被 `.gitignore` 的 `/cmd/imgprobe/` 忽略,不在 git 里),Task 6 负责在**主仓库**里删掉它。
 - **`core.autocrlf=true`**:工作区是 CRLF、索引是 LF,`gofmt -l` 会把所有 CRLF 文件都列出来。**只有当 `gofmt -d` 显示真实差异时才 `gofmt -w`**,不要对全仓库跑 `gofmt -w`(会把几十个无关文件的行尾改掉,污染 diff)。
 - **注释与文档用中文**,代码标识符用英文。
 - **错误信息里不回显凭据。** 上游返回的 token / cookie / 邮箱一律不进错误文本。
 - 每个 Task 结束前必须 `go build ./... && go vet ./... && go test ./... -count=1` 全绿再提交。
+
+### 已核实的现有代码事实(实现时直接用,不要再猜)
+
+| 事实 | 值 |
+|---|---|
+| `httpclient.AuroraHeaders` | `map[string]string`,有 `Set(key, value string)` 方法 |
+| `httpclient.AuroraHttpClient.Request` | `(method HttpMethod, url string, headers AuroraHeaders, cookies []*http.Cookie, body io.Reader) (*http.Response, error)` |
+| 方法常量 | `httpclient.GET` / `POST` / `PUT` / `HEAD` / `DELETE` / `OPTIONS`,类型是 `httpclient.HttpMethod` |
+| `bogdanfinn.NewStdClient()` | 返回 `*TlsClient`;`.Err() error`;`.SetProxy(url) error`;`.GetProxy() string` |
+| `prooftoken.PrefixRequirements` | `"gAAAAAC"`;`Suffix` = `"~S"` |
+| `prooftoken.Config` 已有字段 | `DeviceID UserAgent Language Languages Timezone ScreenWidth ScreenHeight HardwareConcurrency SentinelSV BuildID SessionID SearchKeys NullBuildID PageOpenedSeconds FixedRandom` |
+| `prooftoken.SolveProofToken` | `func SolveProofToken(seed, difficulty, userAgent string) string` |
+| `prooftoken.NewConfig(userAgent)` | **会调 `browserfp.Get()`**(全局没初始化时返回 nil → 解引用 panic);`DeviceID` 是随机 UUID;`Timezone` 硬编码 `"America/Los_Angeles"` |
+| `prooftoken.buildConfig` | 把 `Platform` 硬编码 `"Win32"`、`JSHeapSizeLimit` 硬编码 `4294967296` |
+| `fingerprint.Options` 字段 | `UserAgent Languages Platform ScreenWidth ScreenHeight HardwareConcurrency Timezone PageOpenedSeconds BuildID RandomDocKey RandomWindowKey JSHeapSizeLimit Rand SessionID SearchKeys NullBuildID` |
+| `browserfp.UserAgents` | 5 条:Win Chrome 147 / Win Chrome 148 / Win Chrome 146 / Mac Chrome 147 / Mac Chrome 148 |
+| `browserfp.Languages` | `{Code, JoinList}` 对,JoinList **不带 q 值**:`"en-US,en"` / `"zh-CN,zh"` / `"en-GB,en"` / `"ja,en"` / `"de,en"` / `"fr,en"` / `"es,en"` / `"ko,en"` |
+| `browserfp.LanguageJoin(code)` | 查 `Languages` 表返回 JoinList;查不到返回 `code + ",en"` |
+| `browserfp` 私有池(同包可用) | `webglUnmaskedVendors []string`(5 个 vendor)、`webglUnmaskedRenderersMap [][]string`(**按 vendor 下标对齐,不是 map**)、`screenResolutions [][2]int`、`devicePixelRatios []float64`、`networkDownlinks []float64`、`networkRTTs []int` |
+| `browserfp.DefaultBuildID` | `"prod-dbbd612ddb47498515c3eecf8579bcafa0066e07"` |
+| `util.NewUUID()` | 返回 UUID 字符串 |
+| `util.FixedUserAgent` | Chrome/148 Windows UA |
+| `turnstile` 读全局画像的**三处** | `SolveDX` 入口 `browserfp.EnsureInit()`(第 79 行)、`buildWindow` 里 `browserfp.Get()` 取 `DevicePixelRatio`(第 958 行)、`deriveBrowserHints` 里 `browserfp.Get()` 取 WebGL vendor/renderer(第 1021 行) |
+| `turnstile.turnstileSolver` | 有 `profile / regs / window / done / resolved / rejected / stepCount / maxSteps` 字段,**没有**画像字段 |
+| `turnstile.deriveBrowserHints` | 签名 `(ua, platform, vendor string) browserHints`;`browserHints` 有 `webGLVendor` / `webGLRenderer` 字段 |
+| `turnstile.parseTurnstileRequirementsProfile` | `(requirementsToken string) (turnstileRequirementsProfile, error)` |
+| `cmd/regtest` 已有 | `options` 结构体、`action` 常量(`actionRegister/actionLogin/actionRefresh/actionSetPassword`)、`resolveAction()`、`validate()`、`run(o options) error`、`refreshTokens(o options) error`、`resolveProxy(ctx, o, isRegister)`(返回带 `.URL`/`.ExitIP`/`.Country` 的 chosen) |
+| `auth.Client.Refresh(rt)` | 返回 `*auth.RefreshResponse`,内嵌 `TokenResponse{AccessToken, RefreshToken, ...}` |
 
 ---
 
@@ -36,18 +67,21 @@
 |---|---|
 | `internal/browserfp/templates.go` | **新** —— 指纹模板库:类型、模板表、查询函数 |
 | `internal/browserfp/templates_test.go` | **新** —— 模板自洽性断言 |
-| `internal/turnstile/turnstile.go` | **改** —— 加 `SolveDXWith`,solver 持有显式画像 |
-| `internal/prooftoken/prooftoken.go` | **改** —— 加 `NewConfigForTemplate`,让 DeviceID/Timezone 来自外部 |
+| `internal/prooftoken/prooftoken.go` | **改** —— `Config` 加 `Platform`/`JSHeapSizeLimit`;新增 `NewConfigForTemplate` |
+| `internal/prooftoken/prooftoken_test.go` | **新** —— |
+| `internal/turnstile/turnstile.go` | **改** —— 新增 `SolveDXWith`;`deriveBrowserHints` 吃显式画像 |
+| `internal/turnstile/turnstile_test.go` | **新** —— |
 | `internal/imgapi/imgapi.go` | **新** —— `Config` / `Client` / `New` / 请求头组装 |
+| `internal/imgapi/errors.go` | **新** —— 错误分类底座(5 个语义错误 + `Error` 类型) |
 | `internal/imgapi/sentinel.go` | **新** —— chat-requirements prepare → finalize |
+| `internal/imgapi/quota.go` | **新** —— `/conversation/init` 额度查询 |
 | `internal/imgapi/conversation.go` | **新** —— `/f/conversation/prepare` + `/f/conversation` 请求体 |
 | `internal/imgapi/sse.go` | **新** —— SSE 解析:资产指针、文本、事件类型 |
 | `internal/imgapi/assets.go` | **新** —— 资产定位 + estuary 取字节(两跳) |
-| `internal/imgapi/quota.go` | **新** —— `/conversation/init` 额度查询 |
-| `internal/imgapi/errors.go` | **新** —— 上游错误 → 语义化分类 |
 | `internal/imgapi/*_test.go` | **新** —— 全部离线测试 |
 | `cmd/regtest/image.go` | **新** —— `-image` 动作:端到端跑一次生图 |
-| `cmd/imgprobe/` | **删** —— 临时探针,Task 7 删除 |
+| `cmd/regtest/main.go` | **改** —— 加 flag、加动作 |
+| `cmd/imgprobe/` | **删** —— 临时探针,Task 6 在主仓库删除 |
 
 ---
 
@@ -58,19 +92,20 @@
 - Test: `internal/browserfp/templates_test.go`
 
 **Interfaces:**
-- Consumes: 现有 `browserfp.Profile`(16 字段)、`browserfp.UserAgents`、`browserfp.Languages`、`browserfp.DefaultBuildID`、`browserfp.WebGLUnmaskedVendors`/`webglUnmaskedRenderersMap`(包内私有,同包可用)
+- Consumes: 现有 `browserfp.Profile`(16 字段)、`browserfp.UserAgents`、`browserfp.Languages`、`browserfp.DefaultBuildID`、
+  同包私有的 `webglUnmaskedVendors` / `webglUnmaskedRenderersMap` / `screenResolutions` / `devicePixelRatios` / `networkDownlinks` / `networkRTTs`
 - Produces:
   ```go
   type Template struct {
-      ID      int     // 稳定 id,append-only
-      Name    string  // 人可读,例如 "win-chrome148-1920x1080-en-US"
-      UA      string
-      Timezone string // IANA 名,例如 "America/New_York"
-      Profile Profile
+      ID       int     // 稳定 id,append-only
+      Name     string  // 人可读,便于运营挑
+      UA       string
+      Timezone string  // IANA 名(如 "Asia/Shanghai")
+      Profile  Profile
   }
-  func Templates() []Template                  // 返回副本,调用方改不到内部状态
+  func Templates() []Template                    // 返回副本,调用方改不到内部状态
   func TemplateByID(id int) (*Template, bool)
-  func RandomTemplate(rng *rand.Rand) *Template // rng 为 nil 时用时间种子
+  func RandomTemplate(rng *rand.Rand) *Template   // rng 为 nil 时用时间种子
   ```
 
 **背景(为什么不是继续随机):**
@@ -92,7 +127,7 @@ import (
 	"time"
 )
 
-// 平台 ↔ UA 必须一致:UA 说 Windows,platform 就得是 Win32。
+// platformForUA 从 UA 推出 navigator.platform 应该是什么。
 func platformForUA(ua string) string {
 	switch {
 	case strings.Contains(ua, "Windows NT"):
@@ -105,13 +140,84 @@ func platformForUA(ua string) string {
 	return ""
 }
 
+// uaInPool 判断 UA 是否逐字取自 UserAgents 池。
+func uaInPool(ua string) bool {
+	for _, u := range UserAgents {
+		if u == ua {
+			return true
+		}
+	}
+	return false
+}
+
+// languageInPool 判断语言代码是否在 Languages 池里。
+func languageInPool(code string) bool {
+	for _, l := range Languages {
+		if l.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+// webglPairExists 判断 vendor/renderer 是不是池子里真实配对的一组。
+//
+// 注意:webglUnmaskedRenderersMap 是 [][]string(按 webglUnmaskedVendors 的
+// 下标对齐),不是 map —— 所以要按下标去找,不能直接用 vendor 当键。
+func webglPairExists(vendor, renderer string) bool {
+	for i, v := range webglUnmaskedVendors {
+		if v != vendor {
+			continue
+		}
+		for _, r := range webglUnmaskedRenderersMap[i] {
+			if r == renderer {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validTimezoneOffsets 返回该时区在一年里出现过的全部分钟偏移
+// (标准时 ± 夏令时)。模板里的 TimezoneOffset 是**标准时**偏移,
+// 夏令时季节浏览器会报另一个值 —— 所以断言要按「合法取值集合」判。
+func validTimezoneOffsets(loc *time.Location) []int {
+	var out []int
+	for _, m := range []time.Month{time.January, time.April, time.July, time.October} {
+		_, off := time.Date(2026, m, 15, 12, 0, 0, 0, loc).Zone()
+		out = append(out, off/60)
+	}
+	return out
+}
+
+func containsInt(xs []int, want int) bool {
+	for _, x := range xs {
+		if x == want {
+			return true
+		}
+	}
+	return false
+}
+
+// languageFitsTimezone 判断语言的主语言区是否和时区对得上。
+func languageFitsTimezone(lang, tz string) bool {
+	switch tz {
+	case "Asia/Shanghai":
+		return lang == "zh-CN"
+	case "America/New_York", "America/Chicago", "America/Denver",
+		"America/Los_Angeles", "Europe/London", "Europe/Berlin":
+		return lang == "en-US"
+	}
+	return false
+}
+
 func TestTemplates_NonEmpty(t *testing.T) {
 	if len(Templates()) == 0 {
 		t.Fatal("模板库是空的")
 	}
 }
 
-func TestTemplates_IDsUniqueAndStable(t *testing.T) {
+func TestTemplates_IDsUnique(t *testing.T) {
 	seen := map[int]bool{}
 	for _, tpl := range Templates() {
 		if tpl.ID <= 0 {
@@ -138,15 +244,14 @@ func TestTemplates_SelfConsistent(t *testing.T) {
 				t.Errorf("platform=%q,UA 暗示的是 %q", p.Platform, want)
 			}
 
-			// 2. Language ↔ Timezone ↔ TimezoneOffset 三者自洽
+			// 2. 时区合法,且偏移是该时区的合法取值
 			loc, err := time.LoadLocation(tpl.Timezone)
 			if err != nil {
 				t.Fatalf("时区 %q 非法:%v", tpl.Timezone, err)
 			}
-			_, offset := time.Now().In(loc).Zone()
-			if p.TimezoneOffset != offset/60 {
-				t.Errorf("TimezoneOffset=%d,时区 %q 实际是 %d 分钟",
-					p.TimezoneOffset, tpl.Timezone, offset/60)
+			if !containsInt(validTimezoneOffsets(loc), p.TimezoneOffset) {
+				t.Errorf("TimezoneOffset=%d 不是时区 %q 的合法偏移 %v",
+					p.TimezoneOffset, tpl.Timezone, validTimezoneOffsets(loc))
 			}
 
 			// 3. 语言必须落在该时区的常用语言里
@@ -154,26 +259,35 @@ func TestTemplates_SelfConsistent(t *testing.T) {
 				t.Errorf("语言 %q 与时区 %q 不匹配", p.Language, tpl.Timezone)
 			}
 
-			// 4. UA 必须是池子里的真实 Chrome UA
+			// 4. UA 必须逐字取自 UserAgents 池
 			if !uaInPool(tpl.UA) {
 				t.Errorf("UA 不在 UserAgents 池里:%q", tpl.UA)
 			}
 
-			// 5. WebGL vendor/renderer 必须成对
+			// 5. 语言必须在 Languages 池里
+			if !languageInPool(p.Language) {
+				t.Errorf("语言 %q 不在 Languages 池里", p.Language)
+			}
+
+			// 6. WebGL vendor/renderer 必须成对
 			if p.WebGLUnmaskedVendor == "" || p.WebGLUnmaskedRenderer == "" {
-				t.Errorf("WebGL vendor/renderer 不能为空")
+				t.Error("WebGL vendor/renderer 不能为空")
 			}
 			if !webglPairExists(p.WebGLUnmaskedVendor, p.WebGLUnmaskedRenderer) {
-				t.Errorf("WebGL vendor/renderer 不是配对的一组:%q / %q",
+				t.Errorf("WebGL vendor/renderer 不是池子里配对的一组:%q / %q",
 					p.WebGLUnmaskedVendor, p.WebGLUnmaskedRenderer)
 			}
 
-			// 6. 硬件档位必须合理
+			// 7. 硬件档位必须合理
 			if p.HardwareConcurrency < 2 || p.HardwareConcurrency > 64 {
 				t.Errorf("hardwareConcurrency=%d 不合理", p.HardwareConcurrency)
 			}
 			if p.DeviceMemory != 4 && p.DeviceMemory != 8 && p.DeviceMemory != 16 && p.DeviceMemory != 32 {
 				t.Errorf("deviceMemory=%d 不在 {4,8,16,32} 里", p.DeviceMemory)
+			}
+			if p.JSHeapSizeLimit != 2147483648 && p.JSHeapSizeLimit != 4294967296 &&
+				p.JSHeapSizeLimit != 8589934592 && p.JSHeapSizeLimit != 17179869184 {
+				t.Errorf("jsHeapSizeLimit=%d 不在池子里", p.JSHeapSizeLimit)
 			}
 			if p.ScreenWidth < 1024 || p.ScreenHeight < 600 {
 				t.Errorf("分辨率 %dx%d 太小", p.ScreenWidth, p.ScreenHeight)
@@ -182,14 +296,20 @@ func TestTemplates_SelfConsistent(t *testing.T) {
 				t.Errorf("screenAvailHeight=%d 与 screenHeight=%d 不自洽",
 					p.ScreenAvailHeight, p.ScreenHeight)
 			}
+			if p.ScreenColorDepth != 24 && p.ScreenColorDepth != 30 {
+				t.Errorf("screenColorDepth=%d 不合理", p.ScreenColorDepth)
+			}
 			if p.DevicePixelRatio <= 0 {
 				t.Errorf("devicePixelRatio=%v 不合理", p.DevicePixelRatio)
 			}
+			if p.NetworkDownlink <= 0 {
+				t.Errorf("networkDownlink=%v 不合理", p.NetworkDownlink)
+			}
+			if p.NetworkRTT <= 0 {
+				t.Errorf("networkRTT=%d 不合理", p.NetworkRTT)
+			}
 			if p.BuildID == "" {
 				t.Error("buildID 不能为空")
-			}
-			if p.Language == "" || p.Language != LanguageJoin(p.Language)[:len(p.Language)] {
-				t.Errorf("language=%q 不在 Languages 池里", p.Language)
 			}
 		})
 	}
@@ -230,44 +350,6 @@ func TestTemplates_ReturnsCopy(t *testing.T) {
 	if second[0].Name == "被改坏了" {
 		t.Error("Templates 返回的是内部切片,调用方能改坏库")
 	}
-}
-```
-
-同文件再加三个辅助函数(测试专用):
-
-```go
-func uaInPool(ua string) bool {
-	for _, u := range UserAgents {
-		if u == ua {
-			return true
-		}
-	}
-	return false
-}
-
-func webglPairExists(vendor, renderer string) bool {
-	renders, ok := webglUnmaskedRenderersMap[vendor]
-	if !ok {
-		return false
-	}
-	for _, r := range renders {
-		if r == renderer {
-			return true
-		}
-	}
-	return false
-}
-
-// languageFitsTimezone:语言的主语言区必须和时区对得上。
-func languageFitsTimezone(lang, tz string) bool {
-	switch tz {
-	case "Asia/Shanghai":
-		return lang == "zh-CN"
-	case "America/New_York", "America/Chicago", "America/Denver",
-		"America/Los_Angeles", "Europe/London", "Europe/Berlin":
-		return lang == "en-US"
-	}
-	return false
 }
 ```
 
@@ -317,6 +399,11 @@ type Template struct {
 //
 // 手工维护:每加一条都要跑 TestTemplates_SelfConsistent。
 // 新增只追加到末尾,不要重排 —— ID 是账号表里的外键。
+//
+// ⚠️ 表里的值必须逐字取自本包的数据池
+// (UserAgents / webglUnmaskedVendors / webglUnmaskedRenderersMap /
+//  screenResolutions / devicePixelRatios / networkDownlinks / networkRTTs),
+// 不要手写「看起来对」的字符串 —— 单测会挡住不配对的 GPU。
 var templates = []Template{
 	{
 		ID:   1,
@@ -339,7 +426,7 @@ var templates = []Template{
 			DevicePixelRatio:    1,
 			TimezoneOffset:      -300,
 			WebGLUnmaskedVendor: "Google Inc. (Intel)",
-			WebGLUnmaskedRenderer: "ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+			WebGLUnmaskedRenderer: "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E9B) Direct3D11 vs_5_0 ps_5_0, D3D11)",
 		},
 	},
 	{
@@ -357,13 +444,13 @@ var templates = []Template{
 			ScreenColorDepth:    24,
 			HardwareConcurrency: 12,
 			DeviceMemory:        16,
-			JSHeapSizeLimit:     4294967296,
-			NetworkDownlink:     10,
+			JSHeapSizeLimit:     8589934592,
+			NetworkDownlink:     9.75,
 			NetworkRTT:          50,
 			DevicePixelRatio:    1.25,
 			TimezoneOffset:      -480,
 			WebGLUnmaskedVendor: "Google Inc. (NVIDIA)",
-			WebGLUnmaskedRenderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+			WebGLUnmaskedRenderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)",
 		},
 	},
 	{
@@ -387,7 +474,7 @@ var templates = []Template{
 			DevicePixelRatio:    1,
 			TimezoneOffset:      480,
 			WebGLUnmaskedVendor: "Google Inc. (AMD)",
-			WebGLUnmaskedRenderer: "ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+			WebGLUnmaskedRenderer: "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
 		},
 	},
 	{
@@ -406,60 +493,60 @@ var templates = []Template{
 			HardwareConcurrency: 4,
 			DeviceMemory:        8,
 			JSHeapSizeLimit:     4294967296,
-			NetworkDownlink:     10,
+			NetworkDownlink:     9.35,
 			NetworkRTT:          100,
 			DevicePixelRatio:    1,
 			TimezoneOffset:      480,
 			WebGLUnmaskedVendor: "Google Inc. (Intel)",
-			WebGLUnmaskedRenderer: "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+			WebGLUnmaskedRenderer: "ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)",
 		},
 	},
 	{
 		ID:   5,
-		Name: "mac-chrome148-1728x1117-en-US",
+		Name: "mac-chrome148-2560x1600-en-US",
 		UA:   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
 		Timezone: "America/New_York",
 		Profile: Profile{
 			Language:            "en-US",
 			BuildID:             DefaultBuildID,
 			Platform:            "MacIntel",
-			ScreenWidth:         1728,
-			ScreenHeight:        1117,
-			ScreenAvailHeight:   1092,
+			ScreenWidth:         2560,
+			ScreenHeight:        1600,
+			ScreenAvailHeight:   1575,
 			ScreenColorDepth:    30,
 			HardwareConcurrency: 8,
-			DeviceMemory:        8,
-			JSHeapSizeLimit:     4294967296,
+			DeviceMemory:        16,
+			JSHeapSizeLimit:     8589934592,
 			NetworkDownlink:     10,
 			NetworkRTT:          50,
 			DevicePixelRatio:    2,
 			TimezoneOffset:      -300,
 			WebGLUnmaskedVendor: "Google Inc. (Apple)",
-			WebGLUnmaskedRenderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)",
+			WebGLUnmaskedRenderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)",
 		},
 	},
 	{
 		ID:   6,
-		Name: "mac-chrome147-1512x982-en-US",
+		Name: "mac-chrome147-2880x1800-en-US",
 		UA:   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
 		Timezone: "America/Los_Angeles",
 		Profile: Profile{
 			Language:            "en-US",
 			BuildID:             DefaultBuildID,
 			Platform:            "MacIntel",
-			ScreenWidth:         1512,
-			ScreenHeight:        982,
-			ScreenAvailHeight:   957,
+			ScreenWidth:         2880,
+			ScreenHeight:        1800,
+			ScreenAvailHeight:   1775,
 			ScreenColorDepth:    30,
-			HardwareConcurrency: 10,
+			HardwareConcurrency: 12,
 			DeviceMemory:        16,
 			JSHeapSizeLimit:     8589934592,
-			NetworkDownlink:     10,
+			NetworkDownlink:     9.75,
 			NetworkRTT:          50,
 			DevicePixelRatio:    2,
 			TimezoneOffset:      -480,
 			WebGLUnmaskedVendor: "Google Inc. (Apple)",
-			WebGLUnmaskedRenderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)",
+			WebGLUnmaskedRenderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)",
 		},
 	},
 }
@@ -492,19 +579,16 @@ func RandomTemplate(rng *rand.Rand) *Template {
 }
 ```
 
-> ⚠️ 模板里的 `WebGLUnmaskedVendor` / `WebGLUnmaskedRenderer` **必须取自现有的
-> `webglUnmaskedVendors` / `webglUnmaskedRenderersMap`**(同包私有)。
-> 上面写的字面量是占位,**实施时必须从池子里挑真实的配对值**,
-> 否则 `TestTemplates_SelfConsistent` 的第 5 条会失败(这是故意的 ——
-> 它逼着模板从池子里取,而不是手写一个不存在的 GPU)。
-> 同理 `ScreenColorDepth`、`NetworkDownlink`、`NetworkRTT`、`DevicePixelRatio`
-> 也应从 `browserfp` 现有的池子(`screenResolutions`、`networkDownlinks`、
-> `networkRTTs`、`devicePixelRatios`)里取。
+> **若 `TestTemplates_SelfConsistent` 报「WebGL 不是配对的一组」**:
+> 说明上面抄的 renderer 字符串与 vendor 池子对不上(下标没对齐)。
+> 用这个命令核对,把报错的 vendor 换成池子里真实存在的那个:
+> `grep -n "ANGLE (" internal/browserfp/data.go`
+> **不要**为了让测试过而改测试 —— 那正是这条测试要拦的东西。
 
 - [ ] **Step 4: 跑测试,确认通过**
 
 Run: `go test ./internal/browserfp/ -v`
-Expected: PASS。若第 5 条(WebGL 配对)失败,按上一条的说明从池子里换真实配对值。
+Expected: PASS。
 
 - [ ] **Step 5: 提交**
 
@@ -518,8 +602,8 @@ git commit -m "feat(browserfp): 指纹模板库 —— 账号绑定模板 id 而
 ## Task 2: 指纹「同一份」喂两处(prooftoken + turnstile)
 
 **Files:**
-- Modify: `internal/prooftoken/prooftoken.go`(加 `NewConfigForTemplate`)
-- Modify: `internal/turnstile/turnstile.go`(加 `SolveDXWith`,solver 持有显式画像)
+- Modify: `internal/prooftoken/prooftoken.go`(加 `Platform`/`JSHeapSizeLimit` 字段、加 `NewConfigForTemplate`)
+- Modify: `internal/turnstile/turnstile.go`(加 `SolveDXWith`、solver 持有显式画像、`deriveBrowserHints` 吃显式画像)
 - Test: `internal/prooftoken/prooftoken_test.go`(新建)、`internal/turnstile/turnstile_test.go`(新建)
 
 **Interfaces:**
@@ -530,7 +614,7 @@ git commit -m "feat(browserfp): 指纹模板库 —— 账号绑定模板 id 而
   func NewConfigForTemplate(tpl browserfp.Template, deviceID string) *Config
 
   // internal/turnstile
-  func SolveDX(requirementsToken, dx string) (string, error)                     // 保持:用全局画像
+  func SolveDX(requirementsToken, dx string) (string, error)                       // 保持:用全局画像
   func SolveDXWith(requirementsToken, dx string, p *browserfp.Profile) (string, error) // p 为 nil 时用全局
   ```
 
@@ -539,7 +623,8 @@ git commit -m "feat(browserfp): 指纹模板库 —— 账号绑定模板 id 而
 (`prooftoken` → `fingerprint.Build25` vs `turnstile.SolveDX` 内部 `browserfp.Get()`)。
 单账号没事,**多账号并发必崩** —— 两个号共用画像,或请求中途画像被换掉。
 而且 `prooftoken.NewConfig` 内部是 `DeviceID: randomUUID()`,`Timezone` 硬编码
-`America/Los_Angeles` —— 都得改成来自模板。
+`America/Los_Angeles`,`buildConfig` 还把 `Platform` 硬编码 `"Win32"`、
+`JSHeapSizeLimit` 硬编码 —— Mac 模板会算出 Win32 指纹。都得改成来自模板。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -566,6 +651,9 @@ func TestNewConfigForTemplate_UsesTemplateValues(t *testing.T) {
 	if c.DeviceID != device {
 		t.Errorf("DeviceID=%q,想要 %q", c.DeviceID, device)
 	}
+	if c.UserAgent != tpl.UA {
+		t.Errorf("UserAgent=%q,想要 %q", c.UserAgent, tpl.UA)
+	}
 	if c.Timezone != tpl.Timezone {
 		t.Errorf("Timezone=%q,想要 %q", c.Timezone, tpl.Timezone)
 	}
@@ -582,9 +670,20 @@ func TestNewConfigForTemplate_UsesTemplateValues(t *testing.T) {
 	if c.Language != tpl.Profile.Language {
 		t.Errorf("Language=%q,想要 %q", c.Language, tpl.Profile.Language)
 	}
+	if c.Languages != browserfp.LanguageJoin(tpl.Profile.Language) {
+		t.Errorf("Languages=%q,想要 %q", c.Languages, browserfp.LanguageJoin(tpl.Profile.Language))
+	}
 	if c.BuildID != tpl.Profile.BuildID {
 		t.Errorf("BuildID=%q,想要 %q", c.BuildID, tpl.Profile.BuildID)
 	}
+	if c.Platform != tpl.Profile.Platform {
+		t.Errorf("Platform=%q,想要 %q", c.Platform, tpl.Profile.Platform)
+	}
+	if c.JSHeapSizeLimit != tpl.Profile.JSHeapSizeLimit {
+		t.Errorf("JSHeapSizeLimit=%d,想要 %d", c.JSHeapSizeLimit, tpl.Profile.JSHeapSizeLimit)
+	}
+	// chatgpt.com 域的约定:SessionID 留空(留空时 25 字段 [14] 退回 DeviceID)、
+	// SearchKeys 留空、BuildID 不置 null。
 	if c.SessionID != "" {
 		t.Errorf("chatgpt.com 域 SessionID 应为空,拿到 %q", c.SessionID)
 	}
@@ -608,14 +707,43 @@ func TestNewConfigForTemplate_TokenCarriesDeviceID(t *testing.T) {
 	if !strings.HasPrefix(tok, PrefixRequirements) {
 		t.Fatalf("requirements token 前缀不对:%.20q", tok)
 	}
+	if !strings.HasSuffix(tok, Suffix) {
+		t.Fatalf("requirements token 后缀不对:%.20q", tok)
+	}
 	if !strings.Contains(tok, device) {
 		t.Error("requirements token 里没有 device id —— [14] 没写进去")
 	}
 }
+
+// Mac 模板不能算出 Win32 指纹 —— buildConfig 之前把 Platform 写死成 "Win32"。
+func TestNewConfigForTemplate_MacTemplateKeepsItsPlatform(t *testing.T) {
+	tpl, ok := browserfp.TemplateByID(5)
+	if !ok {
+		t.Skip("模板 5 不存在")
+	}
+	if tpl.Profile.Platform != "MacIntel" {
+		t.Fatalf("模板 5 的 platform 不是 MacIntel:%q", tpl.Profile.Platform)
+	}
+	c := NewConfigForTemplate(*tpl, "device-under-test")
+	tok := c.GenerateRequirementsToken()
+	// 解 base64 段,断言里面能看到 MacIntel。
+	body := strings.TrimSuffix(strings.TrimPrefix(tok, PrefixRequirements), Suffix)
+	decoded, err := base64.StdEncoding.DecodeString(body)
+	if err != nil {
+		t.Fatalf("解 base64: %v", err)
+	}
+	if !strings.Contains(string(decoded), "MacIntel") {
+		t.Errorf("指纹里没有 MacIntel:%s", decoded)
+	}
+	if strings.Contains(string(decoded), "Win32") {
+		t.Errorf("指纹里出现了 Win32:%s", decoded)
+	}
+}
 ```
 
-> `PrefixRequirements` 是 `prooftoken` 包里已有的常量。
-> 如果包内没有,改用字面量 `"gAAAAAC"` 做前缀断言。
+> `prooftoken_test.go` 需要 `import "encoding/base64"`。
+> 25 字段的 platform 落在哪个下标由 `fingerprint.Build25` 决定 ——
+> 上面的断言只查「解出来的 JSON 里有 MacIntel、没有 Win32」,不依赖具体下标。
 
 创建 `internal/turnstile/turnstile_test.go`:
 
@@ -626,129 +754,227 @@ import (
 	"testing"
 
 	"gptrgtry/internal/browserfp"
+	"gptrgtry/internal/prooftoken"
 )
 
-// SolveDXWith 传了 nil 时行为要和 SolveDX 一样(用全局画像)。
-func TestSolveDXWith_NilFallsBackToGlobal(t *testing.T) {
-	// 这里只验证「不会 panic 且返回错误而不是崩溃」——
-	// 挑战串是假的,必然解不出 token。
-	_, err := SolveDXWith("not-a-requirements-token", "not-a-dx", nil)
-	if err == nil {
-		t.Log("假挑战居然解出来了(不意外,但不该发生)")
+// deriveBrowserHints 必须用**传入的**画像,而不是全局单例。
+//
+// 这条断言是 Task 2 的核心:多账号并发时,turnstile 的 window mock
+// 描述的浏览器必须和 25 字段描述的是同一台设备。
+// 用哨兵值(SENTINEL-*)保证「用错画像」一定测得出来 ——
+// 如果只是拿全局画像碰巧也相等,这个测试就白写了。
+func TestDeriveBrowserHints_UsesGivenProfile(t *testing.T) {
+	fake := &browserfp.Profile{
+		WebGLUnmaskedVendor:   "SENTINEL-VENDOR",
+		WebGLUnmaskedRenderer: "SENTINEL-RENDERER",
+	}
+	const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+		"(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+
+	hints := deriveBrowserHints(ua, "Win32", "Google Inc.", fake)
+
+	if hints.webGLVendor != "SENTINEL-VENDOR" {
+		t.Errorf("webGLVendor=%q,想要 SENTINEL-VENDOR", hints.webGLVendor)
+	}
+	if hints.webGLRenderer != "SENTINEL-RENDERER" {
+		t.Errorf("webGLRenderer=%q,想要 SENTINEL-RENDERER", hints.webGLRenderer)
 	}
 }
 
-// 传入的画像必须被 solver 用上,而不是退回全局。
-func TestSolveDXWith_UsesGivenProfile(t *testing.T) {
+// 画像为 nil 时不能 panic(降级成空画像)。
+func TestDeriveBrowserHints_NilProfileDoesNotPanic(t *testing.T) {
+	const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+		"(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+	hints := deriveBrowserHints(ua, "Win32", "Google Inc.", nil)
+	if hints.webGLVendor == "" {
+		t.Error("降级时 webGLVendor 不该是空串")
+	}
+}
+
+// SolveDXWith 传了显式画像时,solver 必须持有它 —— 靠 newSolver 暴露出来断言。
+func TestNewSolver_KeepsGivenProfile(t *testing.T) {
+	tok := fakeRequirementsToken(t)
+	fake := &browserfp.Profile{
+		WebGLUnmaskedVendor:   "SENTINEL-VENDOR",
+		WebGLUnmaskedRenderer: "SENTINEL-RENDERER",
+	}
+	solver, err := newSolver(tok, "not-a-dx", fake)
+	if err != nil {
+		t.Fatalf("newSolver: %v", err)
+	}
+	if solver.fp != fake {
+		t.Error("solver 没拿到传入的画像")
+	}
+}
+
+// fakeRequirementsToken 造一个形状合法的 requirements token。
+func fakeRequirementsToken(t *testing.T) string {
+	t.Helper()
 	tpl, ok := browserfp.TemplateByID(1)
 	if !ok {
 		t.Skip("模板 1 不存在")
 	}
-	// 造一个结构上像样的 requirements token,让 parse 不至于先失败。
-	tok := fakeRequirementsToken(t, tpl.Profile.ScreenWidth, tpl.Profile.ScreenHeight,
-		tpl.Profile.HardwareConcurrency, tpl.Profile.Language, tpl.Profile.BuildID)
-	_, err := SolveDXWith(tok, "not-a-dx", &tpl.Profile)
-	if err == nil {
-		t.Skip("假挑战居然解出来了")
-	}
-	// 关键断言:错误信息里不能出现全局画像的痕迹 ——
-	// 具体做法:这里只保证调用没有 panic。真正的「用的是哪份画像」
-	// 由 Task 2 的 Step 4 的专项测试覆盖。
+	return prooftoken.NewConfigForTemplate(*tpl, "device-under-test").GenerateRequirementsToken()
 }
 ```
 
-> `fakeRequirementsToken` 需要按 `prooftoken.EncodeConfig` 的格式造一个
-> `gAAAAAC<base64>~S` 的串,数组里填 25 个元素([0]=w+h、[4]=UA、[6]=BuildID、
-> [7]=Language、[14]=device id、[16]=hardwareConcurrency)。
-> 造法:直接调用 `prooftoken.NewConfigForTemplate(tpl, "device-under-test").GenerateRequirementsToken()`。
-
-把上面 `TestSolveDXWith_UsesGivenProfile` 的 helper 改成:
-
-```go
-func fakeRequirementsToken(t *testing.T, w, h, cores int, lang, buildID string) string {
-	t.Helper()
-	tpl := browserfp.Profile{
-		ScreenWidth: w, ScreenHeight: h, HardwareConcurrency: cores,
-		Language: lang, BuildID: buildID, Platform: "Win32",
-	}
-	_ = tpl
-	// 直接用 prooftoken 造一个合法形状的 token
-	return prooftoken.NewConfigForTemplate(browserfp.Template{
-		ID: 999, Name: "test", UA: browserfp.UserAgents[0],
-		Timezone: "America/New_York",
-		Profile: browserfp.Profile{
-			ScreenWidth: w, ScreenHeight: h, HardwareConcurrency: cores,
-			Language: lang, BuildID: buildID, Platform: "Win32",
-			ScreenAvailHeight: h - 40, ScreenColorDepth: 24,
-			DeviceMemory: 8, JSHeapSizeLimit: 4294967296,
-			NetworkDownlink: 10, NetworkRTT: 50, DevicePixelRatio: 1,
-			TimezoneOffset: -300,
-		},
-	}, "device-under-test").GenerateRequirementsToken()
-}
-```
-
-并在文件头补 import `"gptrgtry/internal/prooftoken"`。
-
-> ⚠️ `turnstile` → `prooftoken` 的 import 会不会成环?
-> `prooftoken` import `browserfp`、`fingerprint`;`turnstile` import `browserfp`。
-> `prooftoken` **不** import `turnstile`(检查过:`prooftoken.go` 的 import 里没有)。
-> 所以 `turnstile` → `prooftoken` 不成环。**实施前先确认这一点**:
-> `grep -n "turnstile" internal/prooftoken/*.go` 应该没有输出。
+> `turnstile` → `prooftoken` 的 import **不成环**:
+> `prooftoken` 只 import `browserfp` / `fingerprint` / `util`,不 import `turnstile`。
+> 实施前用 `grep -n "turnstile" internal/prooftoken/*.go` 确认没有输出。
 
 - [ ] **Step 2: 跑测试,确认失败**
 
 Run: `go test ./internal/prooftoken/ ./internal/turnstile/ -v`
-Expected: FAIL —— `undefined: NewConfigForTemplate`、`undefined: SolveDXWith`。
+Expected: FAIL —— `undefined: NewConfigForTemplate`、`undefined: SolveDXWith`、
+`undefined: newSolver`、`deriveBrowserHints` 参数不够。
 
-- [ ] **Step 3: 实现 `prooftoken.NewConfigForTemplate`**
+- [ ] **Step 3: 实现 `prooftoken` 的改动**
 
-在 `internal/prooftoken/prooftoken.go` 的 `NewConfig` 之后加:
+① `internal/prooftoken/prooftoken.go` 的 `Config` 结构体里,在 `BuildID` 后面加两个字段:
+
+```go
+	// Platform 对应 navigator.platform(如 "Win32" / "MacIntel")。
+	//
+	// 之前 buildConfig 里写死 "Win32" —— Mac 模板会算出 Win32 指纹,
+	// 和 UA 声称的 Mac 对不上。
+	Platform string
+	// JSHeapSizeLimit 对应 25 字段 [2] 的 jsHeapSizeLimit。
+	// 之前 buildConfig 里写死 4294967296。
+	JSHeapSizeLimit int64
+```
+
+② 把 `SentinelSV` 的字面量提成常量,并在 `NewConfig` 里显式填 `Platform`/`JSHeapSizeLimit`
+(**保持现有行为不变**:注册流程一直是 Win32 + 4GB):
+
+```go
+// defaultSentinelSV 是 SDK 版本号。
+const defaultSentinelSV = "20260423af3c"
+
+// defaultPlatform / defaultJSHeapSizeLimit 是注册流程沿用的固定值。
+//
+// 为什么固定:注册流程用的 UA 是 util.FixedUserAgent(Windows Chrome),
+// 之前 buildConfig 一直写死 "Win32" / 4GB —— 改了它等于改了注册流的指纹,
+// 那属于另一个任务的范围。这里只是把「写死」从 buildConfig 挪到 Config,
+// 好让按模板构造时能覆盖它。
+const (
+	defaultPlatform        = "Win32"
+	defaultJSHeapSizeLimit = int64(4294967296)
+)
+```
+
+`NewConfig` 改成:
+
+```go
+func NewConfig(userAgent string) *Config {
+	if userAgent == "" {
+		userAgent = util.FixedUserAgent
+	}
+	fp := browserfp.Get()
+	if fp == nil {
+		// 全局画像没初始化时 Get() 返回 nil,直接解引用会 panic。
+		// EnsureInit 只在「还没有」的时候补一次,不会换掉已有画像。
+		browserfp.EnsureInit()
+		fp = browserfp.Get()
+	}
+	return &Config{
+		DeviceID:            randomUUID(),
+		UserAgent:           userAgent,
+		Language:            fp.Language,
+		Languages:           browserfp.LanguageJoin(fp.Language),
+		Timezone:            "America/Los_Angeles",
+		ScreenWidth:         fp.ScreenWidth,
+		ScreenHeight:        fp.ScreenHeight,
+		HardwareConcurrency: fp.HardwareConcurrency,
+		SentinelSV:          defaultSentinelSV,
+		BuildID:             fp.BuildID,
+		Platform:            defaultPlatform,
+		JSHeapSizeLimit:     defaultJSHeapSizeLimit,
+	}
+}
+```
+
+③ 新增 `NewConfigForTemplate`:
 
 ```go
 // NewConfigForTemplate 用一条指纹模板和账号级唯一的 device id 构造配置。
 //
-// 与 NewConfig 的区别有两处,都是多账号场景必须的:
+// 与 NewConfig 的区别有四处,都是多账号场景必须的:
 //
 //  1. DeviceID 由调用方给 —— NewConfig 内部是 randomUUID(),
 //     每次都变的话同一个账号每次请求都像换了一台设备。
 //  2. Timezone 来自模板 —— NewConfig 硬编码 "America/Los_Angeles",
 //     会和模板里的时区对不上(25 字段 [1] 的 Date.toString 会露馅)。
+//  3. Platform / JSHeapSizeLimit 来自模板 —— NewConfig 固定 Win32 + 4GB,
+//     Mac 模板用它会自相矛盾。
+//  4. **不读全局画像** —— 多账号并发时全局单例是共享状态。
 //
 // chatgpt.com 域的约定:SessionID 留空(留空时 25 字段 [14] 退回 DeviceID)、
 // SearchKeys 留空、BuildID 不置 null。
 func NewConfigForTemplate(tpl browserfp.Template, deviceID string) *Config {
-	c := NewConfig(tpl.UA)
-	c.DeviceID = deviceID
-	c.Language = tpl.Profile.Language
-	c.Languages = browserfp.LanguageJoin(tpl.Profile.Language)
-	c.Timezone = tpl.Timezone
-	c.ScreenWidth = tpl.Profile.ScreenWidth
-	c.ScreenHeight = tpl.Profile.ScreenHeight
-	c.HardwareConcurrency = tpl.Profile.HardwareConcurrency
-	c.BuildID = tpl.Profile.BuildID
-	c.SessionID = ""
-	c.SearchKeys = ""
-	c.NullBuildID = false
-	return c
+	return &Config{
+		DeviceID:            deviceID,
+		UserAgent:           tpl.UA,
+		Language:            tpl.Profile.Language,
+		Languages:           browserfp.LanguageJoin(tpl.Profile.Language),
+		Timezone:            tpl.Timezone,
+		ScreenWidth:         tpl.Profile.ScreenWidth,
+		ScreenHeight:        tpl.Profile.ScreenHeight,
+		HardwareConcurrency: tpl.Profile.HardwareConcurrency,
+		SentinelSV:          defaultSentinelSV,
+		BuildID:             tpl.Profile.BuildID,
+		Platform:            tpl.Profile.Platform,
+		JSHeapSizeLimit:     tpl.Profile.JSHeapSizeLimit,
+		SessionID:           "",
+		SearchKeys:          "",
+		NullBuildID:         false,
+	}
 }
 ```
 
-> `NewConfig` 里 `UserAgent` 用的是传入的 ua,`NewConfigForTemplate` 传的是 `tpl.UA`。
-> `NewConfig` 会读 `browserfp.Get()` 填 Language 等字段,这里**全部覆盖掉**,
-> 不留全局画像的残留。
+④ `buildConfig` 里改成读 `c.Platform` / `c.JSHeapSizeLimit`:
 
-- [ ] **Step 4: 实现 `turnstile.SolveDXWith`**
+```go
+	opts := fingerprint.Options{
+		UserAgent:           c.UserAgent,
+		Platform:            c.Platform,
+		ScreenWidth:         c.ScreenWidth,
+		ScreenHeight:        c.ScreenHeight,
+		HardwareConcurrency: c.HardwareConcurrency,
+		JSHeapSizeLimit:     c.JSHeapSizeLimit,
+		BuildID:             c.BuildID,
+		NullBuildID:         c.NullBuildID,
+		Timezone:            c.Timezone,
+		SessionID:           c.SessionID,
+		SearchKeys:          c.SearchKeys,
+		PageOpenedSeconds:   c.PageOpenedSeconds,
+		Rand:                rng,
+	}
+```
 
-在 `internal/turnstile/turnstile.go` 里:
+并在 `buildConfig` 开头兜底(防止有人手搓一个 `&Config{}`):
 
-① `turnstileSolver` 结构体加一个字段:
+```go
+	// Config 是零值时这两项是 0 —— Build25 会写出和浏览器对不上的指纹。
+	// 兜底成注册流程一直用的固定值。
+	if c.Platform == "" {
+		c.Platform = defaultPlatform
+	}
+	if c.JSHeapSizeLimit == 0 {
+		c.JSHeapSizeLimit = defaultJSHeapSizeLimit
+	}
+```
+
+- [ ] **Step 4: 实现 `turnstile` 的改动**
+
+① `turnstileSolver` 结构体加字段:
 
 ```go
 type turnstileSolver struct {
-	profile   turnstileRequirementsProfile
+	profile turnstileRequirementsProfile
 	// fp 是显式传入的浏览器画像。nil 表示「用全局画像」。
-	// 多账号并发时必须显式传 —— 否则两个账号会共用一份全局画像,
+	//
+	// 为什么必须有这个字段:window mock 里描述的浏览器必须和 25 字段
+	// 描述的是同一台设备。多账号并发时读全局单例 —— 两个号会共用一份画像,
 	// 或者请求中途全局画像被换掉,同一请求里两处指纹对不上。
 	fp        *browserfp.Profile
 	regs      map[string]any
@@ -761,7 +987,7 @@ type turnstileSolver struct {
 }
 ```
 
-② `SolveDX` 改成薄封装:
+② `SolveDX` 改成薄封装,并新增 `SolveDXWith` + `newSolver`:
 
 ```go
 // SolveDX 给定 requirementsToken (gAAAAAC<base64>~S) 和 dx 挑战,返回 turnstile response token。
@@ -774,52 +1000,77 @@ func SolveDX(requirementsToken, dx string) (string, error) {
 // SolveDXWith 是 SolveDX 的显式画像版本。
 // p 为 nil 时退回全局画像(等价于 SolveDX)。
 func SolveDXWith(requirementsToken, dx string, p *browserfp.Profile) (string, error) {
+	solver, err := newSolver(requirementsToken, dx, p)
+	if err != nil {
+		return "", err
+	}
+	return solver.solve(requirementsToken, dx)
+}
+
+// newSolver 造一个 solver。p 为 nil 时用全局画像。
+func newSolver(requirementsToken, dx string, p *browserfp.Profile) (*turnstileSolver, error) {
 	// 画像没初始化时 deriveBrowserHints 会解引用 nil。
-	// EnsureInit 只在"还没有"的时候补一次,不会换掉已有画像。
+	// EnsureInit 只在「还没有」的时候补一次,不会换掉已有画像。
 	browserfp.EnsureInit()
 	if p == nil {
 		p = browserfp.Get()
 	}
-
+	if p == nil {
+		p = &browserfp.Profile{}
+	}
 	profile, err := parseTurnstileRequirementsProfile(requirementsToken)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	solver := &turnstileSolver{
+	return &turnstileSolver{
 		profile:  profile,
 		fp:       p,
 		maxSteps: 50000,
-	}
-	return solver.solve(requirementsToken, dx)
+	}, nil
 }
 ```
 
-③ 把 `buildWindow` 里那处 `if fp := browserfp.Get(); fp != nil && fp.DevicePixelRatio > 0` 改成用 solver 的画像。
-先在该文件里定位这一行(约 958 行),改成:
+③ `buildWindow` 里那一行(约 958 行)改成用 solver 的画像:
 
 ```go
+	dpr := 1.0
 	if fp := s.fp; fp != nil && fp.DevicePixelRatio > 0 {
+		dpr = fp.DevicePixelRatio
+	}
 ```
 
-> 如果这一行所在的函数**不是** `turnstileSolver` 的方法(拿不到 `s`),
-> 就把 `fp` 作为参数传进去 —— 用 `grep -n "browserfp.Get()" internal/turnstile/turnstile.go`
-> 确认这三处上下文,逐个改成用显式画像。
-
-④ `deriveBrowserHints` 加画像参数:
+④ `deriveBrowserHints` 改成吃显式画像:
 
 ```go
+// deriveBrowserHints 推导 client hints。
+//
+// fp 是显式传入的画像;nil 时降级成空画像(不能解引用 nil ——
+// 崩在这里会把调用方一起带走)。
 func deriveBrowserHints(ua, platform, vendor string, fp *browserfp.Profile) browserHints {
 	if fp == nil {
-		// 理论上到不了这里:SolveDXWith 入口已经兜过底了。
-		// 但这里是解引用,空指针会一路崩到调用方,宁可直接降级。
 		fp = &browserfp.Profile{}
 	}
-	// ...原来的函数体,把 fp.WebGLUnmaskedVendor / fp.WebGLUnmaskedRenderer
-	//     改成用参数 fp(而不是重新 browserfp.Get())
+	hints := browserHints{
+		sendClientHints: true,
+		versionMajor:    "148",
+		versionFull:     "148.0.0.0",
+		platformName:    "Windows",
+		platformVersion: "10.0.0",
+		architecture:    "x86_64",
+		vendor:          vendor,
+		webGLVendor:     fp.WebGLUnmaskedVendor,
+		webGLRenderer:   fp.WebGLUnmaskedRenderer,
+	}
+	// ...后面的逻辑不变,只是把里面原有的 browserfp.Get() 去掉
+	// (函数体里现在只有上面这一处读 fp)。
 }
 ```
 
-⑤ 把 `deriveBrowserHints` 的所有调用点改成传 `solver.fp`。
+⑤ `buildWindow` 里对 `deriveBrowserHints` 的调用(约 615 行)改成传画像:
+
+```go
+	browserHints := deriveBrowserHints(ua, platform, vendor, s.fp)
+```
 
 - [ ] **Step 5: 跑测试,确认通过**
 
@@ -840,29 +1091,38 @@ git commit -m "feat(fingerprint): prooftoken/turnstile 支持显式指纹模板 
 
 ---
 
-## Task 3: `internal/imgapi` 骨架 —— Config / Client / sentinel / 额度
+## Task 3: `internal/imgapi` 骨架 —— Config / Client / 头 / sentinel / 额度
 
 **Files:**
 - Create: `internal/imgapi/imgapi.go`
+- Create: `internal/imgapi/errors.go`
 - Create: `internal/imgapi/sentinel.go`
 - Create: `internal/imgapi/quota.go`
 - Test: `internal/imgapi/imgapi_test.go`、`internal/imgapi/sentinel_test.go`、`internal/imgapi/quota_test.go`
 
 **Interfaces:**
-- Consumes: Task 1 的 `browserfp.Template`;Task 2 的 `prooftoken.NewConfigForTemplate`、`turnstile.SolveDXWith`;现有 `httpclient.AuroraHttpClient`、`httpclient/bogdanfinn`、`util.FixedUserAgent`、`util.NewUUID`
+- Consumes: Task 1 的 `browserfp.Template`;Task 2 的 `prooftoken.NewConfigForTemplate`、`turnstile.SolveDXWith`;
+  现有 `httpclient.AuroraHttpClient`、`httpclient/bogdanfinn`、`util.NewUUID`
 - Produces:
   ```go
   package imgapi
+
+  const DefaultBaseURL = "https://chatgpt.com"
 
   type Config struct {
       AccessToken string
       Proxy       string
       Fingerprint browserfp.Template
       DeviceID    string
+      SessionID   string // 空则复用 DeviceID
       UserAgent   string // 空则用 Fingerprint.UA
   }
 
-  type Client struct { /* unexported */ }
+  type Client struct {
+      HTTP    httpclient.AuroraHttpClient
+      BaseURL string
+      // ...unexported
+  }
   func New(cfg Config) (*Client, error)
 
   type Quota struct {
@@ -871,22 +1131,44 @@ git commit -m "feat(fingerprint): prooftoken/turnstile 支持显式指纹模板 
       HasLimit  bool
   }
   func (c *Client) Quota(ctx context.Context) (Quota, error)
+
+  // errors.go
+  var (
+      ErrUnauthorized   = errors.New("imgapi: token 无效")
+      ErrRateLimited    = errors.New("imgapi: 被限流")
+      ErrForbidden      = errors.New("imgapi: 账号被封")
+      ErrQuotaExhausted = errors.New("imgapi: 生图额度用完")
+      ErrContentPolicy  = errors.New("imgapi: 内容策略拒绝")
+  )
+  type Error struct {
+      Kind       error
+      Status     int
+      RetryAfter time.Duration
+      ResetAt    time.Time
+      Message    string
+  }
+  func (e *Error) Error() string
+  func (e *Error) Unwrap() error
+  func isKind(err error, kind error) bool
+  func kindForStatus(status int) error
+  func snippet(b []byte, n int) string
   ```
 
 **Interfaces for later tasks:**
 ```go
   // sentinel.go
   type chatRequirements struct {
-      Persona      string
-      PrepareToken string
-      ProofRequired bool
-      ProofSeed    string
-      ProofDifficulty string
+      Persona          string
+      PrepareToken     string
+      ProofRequired    bool
+      ProofSeed        string
+      ProofDifficulty  string
+      ProofToken       string
       TurnstileRequired bool
-      TurnstileDX  string
+      TurnstileDX      string
+      TurnstileToken   string
   }
   func (c *Client) chatRequirementsToken(ctx context.Context) (*chatRequirements, string, error)
-      // 返回 (chatRequirements, chat-requirements token, error)
   ```
 
 - [ ] **Step 1: 写失败测试**
@@ -902,7 +1184,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"gptrgtry/internal/browserfp"
 	"gptrgtry/internal/httpclient"
@@ -951,14 +1232,32 @@ func TestNew_RequiresTokenAndDeviceID(t *testing.T) {
 	}
 }
 
+func TestNew_RequiresValidTemplate(t *testing.T) {
+	if _, err := New(Config{AccessToken: "t", DeviceID: "d"}); err == nil {
+		t.Error("缺 Fingerprint 模板应该报错")
+	}
+}
+
 func TestNew_DefaultsUserAgentToTemplate(t *testing.T) {
 	tpl := testTemplate(t)
 	c, err := New(Config{AccessToken: "t", Fingerprint: tpl, DeviceID: "d"})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if c.UserAgent != tpl.UA {
-		t.Errorf("UserAgent=%q,想要模板的 %q", c.UserAgent, tpl.UA)
+	if c.userAgent != tpl.UA {
+		t.Errorf("UserAgent=%q,想要模板的 %q", c.userAgent, tpl.UA)
+	}
+}
+
+// SessionID 留空时复用 DeviceID —— 头不能是空串。
+func TestNew_SessionIDFallsBackToDeviceID(t *testing.T) {
+	tpl := testTemplate(t)
+	c, err := New(Config{AccessToken: "t", Fingerprint: tpl, DeviceID: "device-under-test"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if c.sessionID != "device-under-test" {
+		t.Errorf("sessionID=%q,想要复用 device id", c.sessionID)
 	}
 }
 
@@ -979,6 +1278,9 @@ func TestRequestHeaders(t *testing.T) {
 	if h["Oai-Device-Id"] != "device-under-test" {
 		t.Errorf("Oai-Device-Id=%q", h["Oai-Device-Id"])
 	}
+	if h["Oai-Session-Id"] != "device-under-test" {
+		t.Errorf("Oai-Session-Id=%q", h["Oai-Session-Id"])
+	}
 	if h["Oai-Client-Version"] != tpl.Profile.BuildID {
 		t.Errorf("Oai-Client-Version=%q,想要 %q", h["Oai-Client-Version"], tpl.Profile.BuildID)
 	}
@@ -987,6 +1289,51 @@ func TestRequestHeaders(t *testing.T) {
 	}
 	if h["Origin"] != "https://chatgpt.com" {
 		t.Errorf("Origin=%q", h["Origin"])
+	}
+	if h["Accept-Language"] != "en-US,en;q=0.9" {
+		t.Errorf("Accept-Language=%q", h["Accept-Language"])
+	}
+	if h["Oai-Language"] != "en-US" {
+		t.Errorf("Oai-Language=%q", h["Oai-Language"])
+	}
+}
+
+// 每个客户端的请求头是独立的一份 —— 改一个不能影响另一个。
+func TestHeaders_AreNotShared(t *testing.T) {
+	tpl := testTemplate(t)
+	c1, _ := New(Config{AccessToken: "t", Fingerprint: tpl, DeviceID: "d1"})
+	c2, _ := New(Config{AccessToken: "t", Fingerprint: tpl, DeviceID: "d2"})
+	h1 := c1.headers("application/json")
+	h2 := c2.headers("application/json")
+	if h1["Oai-Device-Id"] == h2["Oai-Device-Id"] {
+		t.Error("两个客户端的头串了")
+	}
+	h1.Set("X-Test", "1")
+	if _, ok := h2["X-Test"]; ok {
+		t.Error("headers 复用了同一张 map")
+	}
+}
+
+// 代理没生效必须报错,不能静默直连。
+func TestNew_RejectsBadProxy(t *testing.T) {
+	tpl := testTemplate(t)
+	if _, err := New(Config{
+		AccessToken: "t", Fingerprint: tpl, DeviceID: "d",
+		Proxy: "://not-a-url",
+	}); err == nil {
+		t.Error("非法代理地址应该报错")
+	}
+}
+
+// 上下文取消后不能继续发请求。
+func TestPostJSON_RespectsContext(t *testing.T) {
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("ctx 已取消,不该真的发请求")
+	}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := c.postJSON(ctx, "/backend-api/conversation/init", c.headers("application/json"), map[string]any{}); err == nil {
+		t.Error("ctx 取消后应该报错")
 	}
 }
 ```
@@ -1062,19 +1409,6 @@ func TestQuota_HTTPError(t *testing.T) {
 }
 ```
 
-> `isKind` 在 Task 6 的 `errors.go` 里定义。**本 Task 先在 `imgapi_test.go`
-> 里放一个最小实现**,Task 6 再把它移到 `errors.go`:
-> ```go
-> func isKind(err error, kind error) bool {
-> 	var e *Error
-> 	if errors.As(err, &e) {
-> 		return e.Kind == kind
-> 	}
-> 	return false
-> }
-> ```
-> 并在 `imgapi_test.go` 里 `import "errors"`。
-
 创建 `internal/imgapi/sentinel_test.go`:
 
 ```go
@@ -1084,6 +1418,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -1133,6 +1468,7 @@ func TestChatRequirementsToken_FullFlow(t *testing.T) {
 	}
 }
 
+// prepare 报 403 → 语义化成 ErrForbidden。
 func TestChatRequirementsToken_PrepareFails(t *testing.T) {
 	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -1142,10 +1478,11 @@ func TestChatRequirementsToken_PrepareFails(t *testing.T) {
 	if err == nil {
 		t.Fatal("prepare 403 应该报错")
 	}
+	if !isKind(err, ErrForbidden) {
+		t.Errorf("错误类型不对:%v", err)
+	}
 }
 ```
-
-> `sentinel_test.go` 需要 `import "strings"`。
 
 - [ ] **Step 2: 跑测试,确认失败**
 
@@ -1167,13 +1504,16 @@ Expected: FAIL —— 包不存在(`no Go files` / `undefined: New`)。
 package imgapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"strconv"
+	"net/url"
+	"regexp"
 	"strings"
-	"time"
 
 	"gptrgtry/internal/browserfp"
 	"gptrgtry/internal/httpclient"
@@ -1183,6 +1523,10 @@ import (
 
 // DefaultBaseURL 是 chatgpt.com 的后端根。
 const DefaultBaseURL = "https://chatgpt.com"
+
+// chatgptBuildNumber 是 chatgpt.com 前端的构建号。
+// 抓包对齐:浏览器发的是这个值,服务端会拿它做版本校验。
+const chatgptBuildNumber = "7823760"
 
 // Config 是一个账号的会话身份。
 //
@@ -1197,22 +1541,34 @@ type Config struct {
 	// Fingerprint 是这个账号绑定的指纹模板。
 	Fingerprint browserfp.Template
 	// DeviceID 是每号唯一的设备标识:
-	// 进 25 字段 [14]、oai-device-id 请求头、oai-did cookie。
+	// 进 25 字段 [14]、oai-device-id 请求头。
 	// 同一账号必须一直用同一个 —— 变了就像换了一台设备登这个号。
 	DeviceID string
+	// SessionID 是会话 id,进 oai-session-id 请求头。
+	// 留空则复用 DeviceID(上游对这个头没有强要求,
+	// 但不能是空串 —— 空串会被当成没有会话)。
+	//
+	// 注意:它**不进** 25 字段 [14] —— chatgpt.com 域的 [14] 是 DeviceID,
+	// 所以 prooftoken 那边 SessionID 必须留空。
+	SessionID string
 	// UserAgent 覆盖模板的 UA,一般不填。
 	UserAgent string
 }
 
 // Client 是生图客户端。
+//
+// 每个账号一个 Client:HTTP 客户端带 cookie jar,绑定一个出口 IP。
 type Client struct {
-	HTTP    httpclient.AuroraHttpClient
+	// HTTP 是实际发请求的客户端(可替换,测试用)。
+	HTTP httpclient.AuroraHttpClient
+	// BaseURL 是后端根(可替换,测试用)。
 	BaseURL string
 
 	accessToken string
 	proxy       string
 	fingerprint browserfp.Template
 	deviceID    string
+	sessionID   string
 	userAgent   string
 }
 
@@ -1233,6 +1589,10 @@ func New(cfg Config) (*Client, error) {
 	}
 	if ua == "" {
 		ua = util.FixedUserAgent
+	}
+	sessionID := cfg.SessionID
+	if sessionID == "" {
+		sessionID = cfg.DeviceID
 	}
 
 	httpClient := bogdanfinn.NewStdClient()
@@ -1258,6 +1618,7 @@ func New(cfg Config) (*Client, error) {
 		proxy:       cfg.Proxy,
 		fingerprint: cfg.Fingerprint,
 		deviceID:    cfg.DeviceID,
+		sessionID:   sessionID,
 		userAgent:   ua,
 	}, nil
 }
@@ -1265,42 +1626,39 @@ func New(cfg Config) (*Client, error) {
 // headers 组装 chatgpt.com 侧的请求头。
 func (c *Client) headers(accept string) httpclient.AuroraHeaders {
 	return httpclient.AuroraHeaders{
-		"Accept":                   accept,
-		"Accept-Language":          browserfp.LanguageJoin(c.fingerprint.Profile.Language),
-		"Oai-Language":             c.fingerprint.Profile.Language,
-		"Origin":                   "https://chatgpt.com",
-		"Referer":                  "https://chatgpt.com/",
-		"Sec-Ch-Ua":                secCHUA(c.userAgent),
-		"Sec-Ch-Ua-Mobile":         "?0",
-		"Sec-Ch-Ua-Platform":       secCHUAPlatform(c.fingerprint.Profile.Platform),
-		"Priority":                 "u=1, i",
-		"Sec-Fetch-Dest":           "empty",
-		"Sec-Fetch-Mode":           "cors",
-		"Sec-Fetch-Site":           "same-origin",
-		"User-Agent":               c.userAgent,
-		"Oai-Client-Build-Number":  chatgptBuildNumber,
-		"Oai-Client-Version":       c.fingerprint.Profile.BuildID,
-		"Oai-Device-Id":            c.deviceID,
-		"Oai-Session-Id":           c.deviceID,
-		"Authorization":            "Bearer " + c.accessToken,
+		"Accept":                  accept,
+		"Accept-Language":         acceptLanguage(c.fingerprint.Profile.Language),
+		"Oai-Language":            c.fingerprint.Profile.Language,
+		"Origin":                  "https://chatgpt.com",
+		"Referer":                 "https://chatgpt.com/",
+		"Sec-Ch-Ua":               secCHUA(c.userAgent),
+		"Sec-Ch-Ua-Mobile":        "?0",
+		"Sec-Ch-Ua-Platform":      secCHUAPlatform(c.fingerprint.Profile.Platform),
+		"Priority":                "u=1, i",
+		"Sec-Fetch-Dest":          "empty",
+		"Sec-Fetch-Mode":          "cors",
+		"Sec-Fetch-Site":          "same-origin",
+		"User-Agent":              c.userAgent,
+		"Oai-Client-Build-Number": chatgptBuildNumber,
+		"Oai-Client-Version":      c.fingerprint.Profile.BuildID,
+		"Oai-Device-Id":           c.deviceID,
+		"Oai-Session-Id":          c.sessionID,
+		"Authorization":           "Bearer " + c.accessToken,
 	}
 }
-
-// chatgptBuildNumber 是 chatgpt.com 前端的构建号。
-// 抓包对齐:浏览器发的是这个值,服务端会拿它做版本校验。
-const chatgptBuildNumber = "7823760"
 
 // chromeVersionRe 从 UA 里取 Chrome 主版本。
 var chromeVersionRe = regexp.MustCompile(`Chrome/(\d+)`)
 
 // secCHUA 按 UA 里的 Chrome 版本拼 sec-ch-ua 头。
+//
+// GREASE 品牌位固定用抓包看到的那个值 —— 换个写法服务端会当成别的浏览器。
 func secCHUA(ua string) string {
-	m := chromeVersionRe.FindStringSubmatch(ua)
-	if m == nil {
-		return ""
+	v := "148"
+	if m := chromeVersionRe.FindStringSubmatch(ua); m != nil {
+		v = m[1]
 	}
-	v := m[1]
-	return `"Chromium";v="` + v + `", "Not-A.Brand";v="24", "Google Chrome";v="` + v + `"`
+	return `"Chromium";v="` + v + `", "Google Chrome";v="` + v + `", "Not/A)Brand";v="99"`
 }
 
 // secCHUAPlatform 按 navigator.platform 拼 sec-ch-ua-platform。
@@ -1313,6 +1671,19 @@ func secCHUAPlatform(platform string) string {
 	default:
 		return `"Windows"`
 	}
+}
+
+// acceptLanguage 拼 Accept-Language 头:"en-US,en;q=0.9"。
+//
+// 注意区分两个东西:
+//   - navigator.languages = ["en-US","en"] —— 池子里的 JoinList("en-US,en")
+//   - Accept-Language 头 = "en-US,en;q=0.9" —— 带 q 值
+func acceptLanguage(code string) string {
+	parts := strings.Split(browserfp.LanguageJoin(code), ",")
+	if len(parts) < 2 {
+		return browserfp.LanguageJoin(code)
+	}
+	return parts[0] + "," + parts[1] + ";q=0.9"
 }
 
 // redactProxy 把代理地址里的账号密码脱敏。
@@ -1339,6 +1710,7 @@ func (c *Client) postJSON(ctx context.Context, path string, h httpclient.AuroraH
 	if err != nil {
 		return 0, nil, fmt.Errorf("imgapi: marshal: %w", err)
 	}
+	h = cloneHeaders(h)
 	h.Set("Content-Type", "application/json")
 	resp, err := c.HTTP.Request(httpclient.POST, c.BaseURL+path, h, nil, bytes.NewReader(buf))
 	if err != nil {
@@ -1351,13 +1723,131 @@ func (c *Client) postJSON(ctx context.Context, path string, h httpclient.AuroraH
 	}
 	return resp.StatusCode, raw, nil
 }
+
+// cloneHeaders 复制一份头,避免改到调用方那份。
+func cloneHeaders(h httpclient.AuroraHeaders) httpclient.AuroraHeaders {
+	out := make(httpclient.AuroraHeaders, len(h))
+	for k, v := range h {
+		out[k] = v
+	}
+	return out
+}
 ```
 
-> `imgapi.go` 的 import 需要补上 `bytes`、`encoding/json`、`io`、`net/url`、`regexp`。
-> `strconv`、`time`、`context`、`errors`、`fmt`、`net/http` 按实际用到的情况保留 ——
-> `strconv`/`time` 在 quota.go 里用不到就删掉。
+- [ ] **Step 4: 实现 `errors.go`**
 
-- [ ] **Step 4: 实现 `sentinel.go`**
+创建 `internal/imgapi/errors.go`:
+
+```go
+package imgapi
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// 上游错误的五种语义分类。
+//
+// 账号池靠这些分类决定:换号、冷却、续期、还是打标签。
+var (
+	// ErrUnauthorized token 失效 —— 走 refresh 续期。
+	ErrUnauthorized = errors.New("imgapi: token 无效")
+	// ErrRateLimited 被速率限制 —— 短冷却后重试。
+	ErrRateLimited = errors.New("imgapi: 被限流")
+	// ErrForbidden 账号侧被拒(封禁/风控) —— 换号并累计次数。
+	ErrForbidden = errors.New("imgapi: 账号被封")
+	// ErrQuotaExhausted 生图额度用完 —— 等 reset_at。
+	ErrQuotaExhausted = errors.New("imgapi: 生图额度用完")
+	// ErrContentPolicy 内容策略拒绝 —— 调用方的锅,不该换号。
+	ErrContentPolicy = errors.New("imgapi: 内容策略拒绝")
+)
+
+// Error 是带语义分类的上游错误。
+type Error struct {
+	// Kind 是上面五个之一。
+	Kind error
+	// Status 是上游的 HTTP 状态码(0 表示不是 HTTP 错误)。
+	Status int
+	// RetryAfter 是上游建议的等待时长(429 用)。
+	RetryAfter time.Duration
+	// ResetAt 是额度重置时刻(额度用完用)。
+	ResetAt time.Time
+	// Message 是上游原文(已截断)。
+	Message string
+}
+
+func (e *Error) Error() string {
+	var b strings.Builder
+	b.WriteString("imgapi: ")
+	if e.Kind != nil {
+		b.WriteString(e.Kind.Error())
+	} else {
+		b.WriteString("上游错误")
+	}
+	if e.Status != 0 {
+		fmt.Fprintf(&b, " (HTTP %d)", e.Status)
+	}
+	if e.RetryAfter > 0 {
+		fmt.Fprintf(&b, " retry_after=%s", e.RetryAfter)
+	}
+	if !e.ResetAt.IsZero() {
+		fmt.Fprintf(&b, " reset_at=%s", e.ResetAt.UTC().Format(time.RFC3339))
+	}
+	if e.Message != "" {
+		fmt.Fprintf(&b, ": %s", e.Message)
+	}
+	return b.String()
+}
+
+// Unwrap 让 errors.Is(err, ErrRateLimited) 能用。
+func (e *Error) Unwrap() error { return e.Kind }
+
+// isKind 判断 err 是不是某一类。
+func isKind(err error, kind error) bool {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Kind == kind
+	}
+	return false
+}
+
+// kindForStatus 把 HTTP 状态码映射成语义分类。
+func kindForStatus(status int) error {
+	switch status {
+	case http.StatusUnauthorized:
+		return ErrUnauthorized
+	case http.StatusForbidden:
+		return ErrForbidden
+	case http.StatusTooManyRequests:
+		return ErrRateLimited
+	}
+	return nil
+}
+
+// httpError 把非 2xx 响应变成带分类的错误。
+func (c *Client) httpError(path string, status int, raw []byte) error {
+	return &Error{
+		Kind:    kindForStatus(status),
+		Status:  status,
+		Message: fmt.Sprintf("%s: %s", path, snippet(raw, 300)),
+	}
+}
+
+// snippet 截断响应体,按 rune 切(不劈 UTF-8)。
+func snippet(b []byte, n int) string {
+	s := strings.TrimSpace(string(b))
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
+}
+```
+
+- [ ] **Step 5: 实现 `sentinel.go`**
 
 创建 `internal/imgapi/sentinel.go`:
 
@@ -1373,17 +1863,23 @@ import (
 	"gptrgtry/internal/turnstile"
 )
 
-// chatRequirements 是 chat-requirements/prepare 的响应里我们要的字段。
+// chatRequirements 是 chat-requirements/prepare + finalize 的结果。
 type chatRequirements struct {
 	Persona      string
 	PrepareToken string
+
 	// ProofRequired / ProofSeed / ProofDifficulty 来自 proofofwork 段。
-	ProofRequired    bool
-	ProofSeed        string
-	ProofDifficulty  string
+	ProofRequired   bool
+	ProofSeed       string
+	ProofDifficulty string
+	// ProofToken 是解出来的 PoW 结果(finalize 时带上去)。
+	ProofToken string
+
 	// TurnstileRequired / TurnstileDX 来自 turnstile 段。
 	TurnstileRequired bool
 	TurnstileDX       string
+	// TurnstileToken 是解出来的 turnstile 结果。
+	TurnstileToken string
 }
 
 // chatRequirementsToken 跑完整的 sentinel 流程:
@@ -1392,6 +1888,8 @@ type chatRequirements struct {
 // 这个 token 只有 540 秒有效期(expire_after),长任务要能重跑,
 // 不能把过期的 token 缓存起来用。
 func (c *Client) chatRequirementsToken(ctx context.Context) (*chatRequirements, string, error) {
+	// ⚠️ 必须用账号自己的画像:DeviceID 和模板都是账号级的。
+	// prooftoken.NewConfig 会随机 DeviceID、硬编码时区 —— 不能用。
 	proofCfg := prooftoken.NewConfigForTemplate(c.fingerprint, c.deviceID)
 	requirements := proofCfg.GenerateRequirementsToken()
 
@@ -1435,13 +1933,12 @@ func (c *Client) chatRequirementsToken(ctx context.Context) (*chatRequirements, 
 	}
 
 	payload := map[string]string{"prepare_token": ch.PrepareToken}
-	var proofToken, turnstileToken string
 	if ch.ProofRequired {
-		proofToken = prooftoken.SolveProofToken(ch.ProofSeed, ch.ProofDifficulty, c.userAgent)
-		if proofToken == "" {
+		ch.ProofToken = prooftoken.SolveProofToken(ch.ProofSeed, ch.ProofDifficulty, c.userAgent)
+		if ch.ProofToken == "" {
 			return nil, "", fmt.Errorf("imgapi: proof token 解不出来")
 		}
-		payload["proofofwork"] = proofToken
+		payload["proofofwork"] = ch.ProofToken
 	}
 	if ch.TurnstileRequired && ch.TurnstileDX != "" {
 		// ⚠️ 必须传显式画像:window mock 要和 25 字段说的是同一台设备。
@@ -1452,7 +1949,7 @@ func (c *Client) chatRequirementsToken(ctx context.Context) (*chatRequirements, 
 		if ts == "" {
 			return nil, "", fmt.Errorf("imgapi: turnstile token 解不出来")
 		}
-		turnstileToken = ts
+		ch.TurnstileToken = ts
 		payload["turnstile"] = ts
 	}
 
@@ -1473,19 +1970,11 @@ func (c *Client) chatRequirementsToken(ctx context.Context) (*chatRequirements, 
 	if fin.Token == "" {
 		return nil, "", fmt.Errorf("imgapi: finalize 没返回 token")
 	}
-	_ = proofToken
-	_ = turnstileToken
 	return ch, fin.Token, nil
 }
 ```
 
-> `proofToken` / `turnstileToken` 在 Task 4 要作为请求头发出去,
-> 所以这里先把它们记在 `chatRequirements` 结构体上更方便。
-> **改成这样更省事**:`chatRequirements` 加两个字段
-> `ProofToken string` / `TurnstileToken string`,在 finalize 前填好,
-> Task 4 直接读。相应地删掉上面的 `_ = proofToken` / `_ = turnstileToken`。
-
-- [ ] **Step 5: 实现 `quota.go`**
+- [ ] **Step 6: 实现 `quota.go`**
 
 创建 `internal/imgapi/quota.go`:
 
@@ -1561,49 +2050,30 @@ func (c *Client) tzOffsetMin() int {
 }
 ```
 
-- [ ] **Step 6: 跑测试,确认通过**
+- [ ] **Step 7: 跑测试,确认通过**
 
 Run: `go test ./internal/imgapi/ -v`
-Expected: `sentinel_test.go` 的两个测试 PASS;`quota_test.go` 的 `TestQuota_ParsesImageGenLimit` PASS。
-`TestQuota_HTTPError` 会失败(还没有 `httpError` / `ErrUnauthorized`)—— **那是 Task 6 的内容**,
-本 Task 先把 `httpError` 写成一个最小实现(在 `errors.go` 里,Task 6 再完善):
+Expected: 全 PASS。
 
-```go
-// internal/imgapi/errors.go(Task 6 会扩展它)
-package imgapi
-
-import "fmt"
-
-// httpError 把非 2xx 响应变成带上下文的错误。
-func (c *Client) httpError(path string, status int, raw []byte) error {
-	return &Error{
-		Kind:    kindForStatus(status),
-		Status:  status,
-		Message: fmt.Sprintf("%s: HTTP %d: %s", path, status, snippet(raw, 300)),
-	}
-}
-```
-
-同时在 `imgapi_test.go` 里加 `isKind` 的最小实现(见 Step 1 的说明)。
-
-- [ ] **Step 7: 提交**
+- [ ] **Step 8: 提交**
 
 ```bash
 git add internal/imgapi
-git commit -m "feat(imgapi): 生图客户端骨架 —— 账号身份、chat-requirements sentinel、额度查询"
+git commit -m "feat(imgapi): 生图客户端骨架 —— 账号身份、chat-requirements sentinel、额度查询、错误分类底座"
 ```
 
 ---
 
-## Task 4: `internal/imgapi` 的 conversation + SSE
+## Task 4: `internal/imgapi` 的会话 + SSE + 资产两跳下载
 
 **Files:**
 - Create: `internal/imgapi/conversation.go`
 - Create: `internal/imgapi/sse.go`
-- Test: `internal/imgapi/conversation_test.go`、`internal/imgapi/sse_test.go`
+- Create: `internal/imgapi/assets.go`
+- Test: `internal/imgapi/conversation_test.go`、`internal/imgapi/sse_test.go`、`internal/imgapi/assets_test.go`
 
 **Interfaces:**
-- Consumes: Task 3 的 `Client`、`chatRequirementsToken`
+- Consumes: Task 3 的 `Client`、`chatRequirementsToken`、`httpError`
 - Produces:
   ```go
   // conversation.go
@@ -1626,18 +2096,27 @@ git commit -m "feat(imgapi): 生图客户端骨架 —— 账号身份、chat-re
 
   // sse.go
   type streamEvent struct {
-      Type         string
-      MessageType  string
+      Type           string
+      MessageType    string
       ConversationID string
-      Assets       []assetPointer
-      Text         string
+      Assets         []assetPointer
+      Text           string
   }
   type assetPointer struct {
       Scheme string // "file-service" 或 "sediment"
       ID     string
   }
   func parseSSE(r io.Reader) ([]streamEvent, error)
+
+  // assets.go
+  func (c *Client) downloadAsset(ctx context.Context, conversationID string, a assetPointer) (Image, error)
   ```
+
+**背景(两跳,踩过的坑):**
+1. 第一个端点返回 **JSON**,里面有 `download_url` —— 它**不是**图片字节。
+2. 再拿 `download_url` 去 estuary 取字节才是图。
+3. **estuary 不能带 `Origin` / `Sec-Fetch-*` 头** —— 带了返回 404(magpie 踩过)。
+   谁「顺手补全 header」谁就把它弄坏,所以这里必须单独组装一份只带 UA 的头。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -1737,33 +2216,39 @@ package imgapi
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
-	"strings"
 	"testing"
 )
 
-// 端到端(假服务器):prepare → conversation → SSE → 拿到资产。
+// 端到端(假服务器):prepare → conversation → SSE → 两跳下载 → 图片字节。
 func TestGenerate_EndToEnd(t *testing.T) {
 	var convBody map[string]any
-	var convHeaders http.Header
+	pngBytes := []byte("\x89PNG\r\n\x1a\nfake-image-bytes")
 
 	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/backend-api/sentinel/chat-requirements/prepare":
+		switch r.URL.Path {
+		case "/backend-api/sentinel/chat-requirements/prepare":
 			_, _ = w.Write([]byte(`{"persona":"chatgpt-freeaccount","prepare_token":"pt","proofofwork":{"required":false},"turnstile":{"required":false}}`))
-		case r.URL.Path == "/backend-api/sentinel/chat-requirements/finalize":
+		case "/backend-api/sentinel/chat-requirements/finalize":
 			_, _ = w.Write([]byte(`{"token":"crt","expire_after":540}`))
-		case r.URL.Path == "/backend-api/f/conversation/prepare":
+		case "/backend-api/f/conversation/prepare":
 			_, _ = w.Write([]byte(`{"conduit_token":"conduit-abc"}`))
-		case r.URL.Path == "/backend-api/f/conversation":
-			convHeaders = r.Header.Clone()
-			body := make([]byte, r.ContentLength)
-			_, _ = r.Body.Read(body)
-			_ = body
+		case "/backend-api/f/conversation":
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &convBody)
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = w.Write([]byte(
 				"data: {\"conversation_id\":\"conv-9\",\"message\":{\"content\":{\"content_type\":\"image_asset_pointer\",\"asset_pointer\":\"sediment://file_1\"}}}\n\n" +
 					"data: [DONE]\n\n"))
+		case "/backend-api/conversation/conv-9/attachment/file_1/download":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"download_url":"` + "http://" + r.Host +
+				`/backend-api/estuary/content?id=file_1&sig=s"}`))
+		case "/backend-api/estuary/content":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
 		default:
 			t.Errorf("打错了端点:%s", r.URL.Path)
 		}
@@ -1776,37 +2261,20 @@ func TestGenerate_EndToEnd(t *testing.T) {
 	if res.ConversationID != "conv-9" {
 		t.Errorf("ConversationID=%q", res.ConversationID)
 	}
-	// 资产还没下载(下载在 Task 5),这里只断言「认出了这个资产」。
-	if len(res.Images) != 0 {
-		t.Log("这个任务里图片应该还没下载,Images 非空说明下载逻辑提前跑了")
+	if len(res.Images) != 1 {
+		t.Fatalf("拿到 %d 张图,想要 1", len(res.Images))
 	}
-	_ = convBody
-	_ = convHeaders
-}
-
-// 请求体必须带 picture_v2 的 system_hints —— 不带就不走生图。
-func TestGenerate_SendsPictureV2Hints(t *testing.T) {
-	var convBody map[string]any
-	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/backend-api/sentinel/chat-requirements/prepare":
-			_, _ = w.Write([]byte(`{"prepare_token":"pt","proofofwork":{"required":false},"turnstile":{"required":false}}`))
-		case "/backend-api/sentinel/chat-requirements/finalize":
-			_, _ = w.Write([]byte(`{"token":"crt"}`))
-		case r.URL.Path == "/backend-api/f/conversation/prepare":
-			_, _ = w.Write([]byte(`{"conduit_token":"conduit-abc"}`))
-		case r.URL.Path == "/backend-api/f/conversation":
-			dec := json.NewDecoder(r.Body)
-			_ = dec.Decode(&convBody)
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte("data: [DONE]\n\n"))
-		}
-	}))
-
-	_, err := c.Generate(context.Background(), GenerateOptions{Prompt: "a cat"})
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
+	if string(res.Images[0].Data) != string(pngBytes) {
+		t.Errorf("图片字节不对:%q", res.Images[0].Data)
 	}
+	if res.Images[0].FileID != "file_1" {
+		t.Errorf("FileID=%q", res.Images[0].FileID)
+	}
+	if res.Images[0].MIME != "image/png" {
+		t.Errorf("MIME=%q", res.Images[0].MIME)
+	}
+
+	// 请求体必须带 picture_v2 的 system_hints —— 不带就不走生图。
 	hints, _ := convBody["system_hints"].([]any)
 	found := false
 	for _, h := range hints {
@@ -1818,16 +2286,177 @@ func TestGenerate_SendsPictureV2Hints(t *testing.T) {
 		t.Errorf("system_hints 里没有 picture_v2:%v", convBody["system_hints"])
 	}
 }
+
+// 请求体里 model 必须是 "auto"(上游只认这个 slug)。
+func TestGenerate_UsesAutoModel(t *testing.T) {
+	var convBody map[string]any
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/sentinel/chat-requirements/prepare":
+			_, _ = w.Write([]byte(`{"prepare_token":"pt","proofofwork":{"required":false},"turnstile":{"required":false}}`))
+		case "/backend-api/sentinel/chat-requirements/finalize":
+			_, _ = w.Write([]byte(`{"token":"crt"}`))
+		case "/backend-api/f/conversation/prepare":
+			_, _ = w.Write([]byte(`{"conduit_token":"conduit-abc"}`))
+		case "/backend-api/f/conversation":
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &convBody)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		}
+	}))
+
+	_, err := c.Generate(context.Background(), GenerateOptions{Prompt: "a cat"})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if convBody["model"] != "auto" {
+		t.Errorf("model=%v,想要 auto", convBody["model"])
+	}
+}
+
+// 空提示词直接报错,不该打上游。
+func TestGenerate_RejectsEmptyPrompt(t *testing.T) {
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("空提示词不该打上游")
+	}))
+	if _, err := c.Generate(context.Background(), GenerateOptions{}); err == nil {
+		t.Error("空提示词应该报错")
+	}
+}
 ```
 
-> `conversation_test.go` 需要 `import "encoding/json"`。
-> `TestGenerate_EndToEnd` 里读 body 的写法有问题(`r.Body.Read` 一次不一定读全),
-> 改成用 `io.ReadAll(r.Body)`。
+创建 `internal/imgapi/assets_test.go`:
+
+```go
+package imgapi
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func TestDownloadAsset_TwoHops(t *testing.T) {
+	var estuaryHeaders http.Header
+	pngBytes := []byte("\x89PNG\r\n\x1a\nfake")
+
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/files/file_abc/download":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"success","download_url":"` +
+				`http://` + r.Host + `/backend-api/estuary/content?id=file_abc&sig=xyz","file_name":"cat.png","mime_type":"image/png"}`))
+		case "/backend-api/estuary/content":
+			estuaryHeaders = r.Header.Clone()
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		default:
+			t.Errorf("打错了端点:%s", r.URL.Path)
+		}
+	}))
+
+	img, err := c.downloadAsset(context.Background(), "conv-1", assetPointer{Scheme: "file-service", ID: "file_abc"})
+	if err != nil {
+		t.Fatalf("downloadAsset: %v", err)
+	}
+	if string(img.Data) != string(pngBytes) {
+		t.Errorf("图片字节不对:%q", img.Data)
+	}
+	if img.Filename != "cat.png" {
+		t.Errorf("Filename=%q", img.Filename)
+	}
+	if img.MIME != "image/png" {
+		t.Errorf("MIME=%q", img.MIME)
+	}
+	if img.FileID != "file_abc" {
+		t.Errorf("FileID=%q", img.FileID)
+	}
+
+	// ⚠️ estuary 不能带 Origin / Sec-Fetch-* —— 带了上游会 404。
+	if estuaryHeaders.Get("Origin") != "" {
+		t.Error("estuary 请求带了 Origin 头 —— 上游会返回 404")
+	}
+	if estuaryHeaders.Get("Sec-Fetch-Mode") != "" {
+		t.Error("estuary 请求带了 Sec-Fetch-Mode 头 —— 上游会返回 404")
+	}
+	if estuaryHeaders.Get("User-Agent") == "" {
+		t.Error("estuary 请求必须带 User-Agent")
+	}
+}
+
+// sediment:// 的资产要用 conversation_id 拼路径。
+func TestDownloadAsset_SedimentUsesConversationPath(t *testing.T) {
+	var gotPath string
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/conversation/conv-42/attachment/file_s/download":
+			gotPath = r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"download_url":"http://` + r.Host +
+				`/backend-api/estuary/content?id=x&sig=y"}`))
+		case "/backend-api/estuary/content":
+			_, _ = w.Write([]byte("\x89PNG fake"))
+		default:
+			t.Errorf("打错了端点:%s", r.URL.Path)
+		}
+	}))
+
+	_, err := c.downloadAsset(context.Background(), "conv-42", assetPointer{Scheme: "sediment", ID: "file_s"})
+	if err != nil {
+		t.Fatalf("downloadAsset: %v", err)
+	}
+	want := "/backend-api/conversation/conv-42/attachment/file_s/download"
+	if gotPath != want {
+		t.Errorf("路径=%q,想要 %q", gotPath, want)
+	}
+}
+
+// 上游没给 file_name 时,文件名留空、内容类型回退到 Content-Type。
+func TestDownloadAsset_FallsBackToContentType(t *testing.T) {
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/files/file_x/download":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"download_url":"http://` + r.Host +
+				`/backend-api/estuary/content?id=x&sig=y"}`))
+		case "/backend-api/estuary/content":
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte("fake"))
+		}
+	}))
+	img, err := c.downloadAsset(context.Background(), "conv-1", assetPointer{Scheme: "file-service", ID: "file_x"})
+	if err != nil {
+		t.Fatalf("downloadAsset: %v", err)
+	}
+	if img.Filename != "" {
+		t.Errorf("Filename=%q,上游没给就该是空", img.Filename)
+	}
+	if img.MIME != "image/jpeg" {
+		t.Errorf("MIME=%q,想要 image/jpeg", img.MIME)
+	}
+}
+
+func TestDownloadAsset_URLError(t *testing.T) {
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"detail":"not found"}`))
+	}))
+	_, err := c.downloadAsset(context.Background(), "conv-1", assetPointer{Scheme: "file-service", ID: "file_x"})
+	if err == nil {
+		t.Fatal("404 应该报错")
+	}
+	if strings.Contains(err.Error(), "Bearer") {
+		t.Error("错误信息里不能出现凭据")
+	}
+}
+```
 
 - [ ] **Step 2: 跑测试,确认失败**
 
 Run: `go test ./internal/imgapi/ -v`
-Expected: FAIL —— `undefined: parseSSE`、`undefined: Generate`。
+Expected: FAIL —— `undefined: parseSSE`、`undefined: Generate`、`undefined: downloadAsset`。
 
 - [ ] **Step 3: 实现 `sse.go`**
 
@@ -1950,7 +2579,7 @@ func collectText(v any) string {
 			return
 		}
 		for _, p := range parts {
-			if s, ok := p.(string); ok {
+			if s, ok := p.(string); ok && s != "" {
 				b.WriteString(s)
 			}
 		}
@@ -1998,6 +2627,7 @@ type GenerateOptions struct {
 	// Prompt 是提示词。
 	Prompt string
 	// Model 是模型 slug,空表示 "auto"。
+	//
 	// ⚠️ 上游只认 "auto"(gpt-image-2 这类名字会被换算成 auto)。
 	Model string
 }
@@ -2014,10 +2644,14 @@ type Result struct {
 
 // Image 是一张生成好的图片。
 type Image struct {
-	FileID   string
+	// FileID 是上游的资产 id。
+	FileID string
+	// Filename 上游给了就有,没给就是空串。
 	Filename string
-	MIME     string
-	Data     []byte
+	// MIME 是图片类型。上游没给就从 Content-Type 推。
+	MIME string
+	// Data 是图片字节。
+	Data []byte
 }
 
 // Generate 生成一张图片。
@@ -2077,15 +2711,11 @@ func (c *Client) Generate(ctx context.Context, opts GenerateOptions) (*Result, e
 
 // prepareConversation 调 /f/conversation/prepare 拿 conduit_token。
 func (c *Client) prepareConversation(ctx context.Context, h httpclient.AuroraHeaders, opts GenerateOptions) (string, error) {
-	model := opts.Model
-	if model == "" {
-		model = "auto"
-	}
 	payload := map[string]any{
 		"action":                "next",
 		"fork_from_shared_post": false,
 		"parent_message_id":     util.NewUUID(),
-		"model":                 model,
+		"model":                 c.model(opts),
 		"client_prepare_state":  "success",
 		"timezone_offset_min":   c.tzOffsetMin(),
 		"timezone":              c.fingerprint.Timezone,
@@ -2121,10 +2751,6 @@ func (c *Client) prepareConversation(ctx context.Context, h httpclient.AuroraHea
 
 // runConversation 调 /f/conversation,读 SSE。
 func (c *Client) runConversation(ctx context.Context, h httpclient.AuroraHeaders, conduit string, opts GenerateOptions) ([]streamEvent, error) {
-	model := opts.Model
-	if model == "" {
-		model = "auto"
-	}
 	h = cloneHeaders(h)
 	h.Set("Accept", "text/event-stream")
 	h.Set("X-Conduit-Token", conduit)
@@ -2146,7 +2772,7 @@ func (c *Client) runConversation(ctx context.Context, h httpclient.AuroraHeaders
 			},
 		}},
 		"parent_message_id":         util.NewUUID(),
-		"model":                     model,
+		"model":                     c.model(opts),
 		"client_prepare_state":      "sent",
 		"timezone_offset_min":       c.tzOffsetMin(),
 		"timezone":                  c.fingerprint.Timezone,
@@ -2175,183 +2801,26 @@ func (c *Client) runConversation(ctx context.Context, h httpclient.AuroraHeaders
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		raw, _ := readAll(resp.Body)
+		raw, _ := io.ReadAll(resp.Body)
 		return nil, c.httpError("/backend-api/f/conversation", resp.StatusCode, raw)
 	}
 	return parseSSE(resp.Body)
 }
 
-// cloneHeaders 复制一份头,避免改到调用方那份。
-func cloneHeaders(h httpclient.AuroraHeaders) httpclient.AuroraHeaders {
-	out := make(httpclient.AuroraHeaders, len(h))
-	for k, v := range h {
-		out[k] = v
+// model 返回上游认的模型 slug。
+func (c *Client) model(opts GenerateOptions) string {
+	if opts.Model == "" {
+		return "auto"
 	}
-	return out
+	return opts.Model
 }
 ```
 
-> `readAll` 在 `errors.go` 里定义(和 `snippet` 一起)。
-> `chatRequirements` 结构体要按 Task 3 Step 4 的说明加上 `ProofToken` / `TurnstileToken` 字段,
-> 并在 finalize 前填好。
+> `conversation.go` 的 import 需要补 `"io"`。
 
-- [ ] **Step 5: 跑测试**
+- [ ] **Step 5: 实现 `assets.go`**
 
-Run: `go test ./internal/imgapi/ -v`
-Expected: `sse_test.go` 全 PASS;`conversation_test.go` 里 `TestGenerate_EndToEnd` 会因为
-`downloadAsset` 还没实现而失败 —— **那是 Task 5 的内容**。
-本 Task 先在 `assets.go` 里放一个返回错误的桩:
-
-```go
-// internal/imgapi/assets.go(Task 5 会替换成真实现)
-package imgapi
-
-import "fmt"
-
-func (c *Client) downloadAsset(ctx context.Context, conversationID string, a assetPointer) (Image, error) {
-	return Image{}, fmt.Errorf("imgapi: 资产下载还没实现")
-}
-```
-
-`TestGenerate_SendsPictureV2Hints` 应该 PASS(它不产生资产,不会走到下载)。
-
-- [ ] **Step 6: 提交**
-
-```bash
-git add internal/imgapi
-git commit -m "feat(imgapi): 生图会话 —— f/conversation 请求体与 SSE 解析"
-```
-
----
-
-## Task 5: 资产下载(两跳)
-
-**Files:**
-- Create: `internal/imgapi/assets.go`(替换 Task 4 的桩)
-- Test: `internal/imgapi/assets_test.go`
-
-**Interfaces:**
-- Consumes: Task 4 的 `assetPointer`、`Image`、`Client`
-- Produces:
-  ```go
-  func (c *Client) downloadAsset(ctx context.Context, conversationID string, a assetPointer) (Image, error)
-  ```
-  `Image.Filename` / `Image.MIME` / `Image.Data` 都要填上。
-
-**背景(两跳,踩过的坑):**
-1. 第一个端点返回 **JSON**,里面有 `download_url` —— 它**不是**图片字节。
-2. 再拿 `download_url` 去 estuary 取字节才是图。
-3. **estuary 不能带 `Origin` / `Sec-Fetch-*` 头** —— 带了返回 404(magpie 踩过)。
-   谁「顺手补全 header」谁就把它弄坏,所以这里必须单独组装一份只带 UA 的头。
-
-- [ ] **Step 1: 写失败测试**
-
-创建 `internal/imgapi/assets_test.go`:
-
-```go
-package imgapi
-
-import (
-	"context"
-	"net/http"
-	"strings"
-	"testing"
-)
-
-func TestDownloadAsset_TwoHops(t *testing.T) {
-	var estuaryHeaders http.Header
-	pngBytes := []byte("\x89PNG\r\n\x1a\nfake")
-
-	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/backend-api/files/file_abc/download":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"success","download_url":"` +
-				`http://` + r.Host + `/backend-api/estuary/content?id=file_abc&sig=xyz","file_name":"cat.png","mime_type":"image/png"}`))
-		case "/backend-api/estuary/content":
-			estuaryHeaders = r.Header.Clone()
-			w.Header().Set("Content-Type", "image/png")
-			_, _ = w.Write(pngBytes)
-		default:
-			t.Errorf("打错了端点:%s", r.URL.Path)
-		}
-	}))
-
-	img, err := c.downloadAsset(context.Background(), "conv-1", assetPointer{Scheme: "file-service", ID: "file_abc"})
-	if err != nil {
-		t.Fatalf("downloadAsset: %v", err)
-	}
-	if string(img.Data) != string(pngBytes) {
-		t.Errorf("图片字节不对:%q", img.Data)
-	}
-	if img.Filename != "cat.png" {
-		t.Errorf("Filename=%q", img.Filename)
-	}
-	if img.MIME != "image/png" {
-		t.Errorf("MIME=%q", img.MIME)
-	}
-	if img.FileID != "file_abc" {
-		t.Errorf("FileID=%q", img.FileID)
-	}
-
-	// ⚠️ estuary 不能带 Origin / Sec-Fetch-* —— 带了上游会 404。
-	if estuaryHeaders.Get("Origin") != "" {
-		t.Error("estuary 请求带了 Origin 头 —— 上游会返回 404")
-	}
-	if estuaryHeaders.Get("Sec-Fetch-Mode") != "" {
-		t.Error("estuary 请求带了 Sec-Fetch-Mode 头 —— 上游会返回 404")
-	}
-	if estuaryHeaders.Get("User-Agent") == "" {
-		t.Error("estuary 请求必须带 User-Agent")
-	}
-}
-
-// sediment:// 的资产要用 conversation_id 拼路径。
-func TestDownloadAsset_SedimentUsesConversationPath(t *testing.T) {
-	var gotPath string
-	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"download_url":"http://` + r.Host + `/backend-api/estuary/content?id=x&sig=y"}`))
-	}))
-
-	_, err := c.downloadAsset(context.Background(), "conv-42", assetPointer{Scheme: "sediment", ID: "file_s"})
-	if err != nil {
-		t.Fatalf("downloadAsset: %v", err)
-	}
-	want := "/backend-api/conversation/conv-42/attachment/file_s/download"
-	if gotPath != want {
-		t.Errorf("路径=%q,想要 %q", gotPath, want)
-	}
-}
-
-func TestDownloadAsset_URLError(t *testing.T) {
-	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"detail":"not found"}`))
-	}))
-	_, err := c.downloadAsset(context.Background(), "conv-1", assetPointer{Scheme: "file-service", ID: "file_x"})
-	if err == nil {
-		t.Fatal("404 应该报错")
-	}
-	if strings.Contains(err.Error(), "Bearer") {
-		t.Error("错误信息里不能出现凭据")
-	}
-}
-```
-
-> `TestDownloadAsset_SedimentUsesConversationPath` 里 estuary 请求也会打到假服务器,
-> 所以 handler 需要对两个路径都能返回 JSON(上面那个 handler 是按 path 分支的,
-> 改成:只要 path 以 `/backend-api/estuary/content` 开头就返回一段 PNG)。
-
-- [ ] **Step 2: 跑测试,确认失败**
-
-Run: `go test ./internal/imgapi/ -run TestDownloadAsset -v`
-Expected: FAIL —— 返回「资产下载还没实现」。
-
-- [ ] **Step 3: 实现 `assets.go`**
-
-把 `internal/imgapi/assets.go` 整个替换成:
+创建 `internal/imgapi/assets.go`:
 
 ```go
 package imgapi
@@ -2460,51 +2929,50 @@ func (c *Client) getJSON(ctx context.Context, path string, h httpclient.AuroraHe
 }
 ```
 
-- [ ] **Step 4: 跑测试,确认通过**
+- [ ] **Step 6: 补 `classifyText` 的最小实现(错误分类本体在 Task 5 展开)**
+
+Task 4 的 `conversation.go` 调了 `classifyText`。在 `internal/imgapi/errors.go` 里追加:
+
+```go
+// classifyText 把「HTTP 200 但正文是拒绝文案」的情况分类。
+//
+// Task 5 会把完整的关键词表和顺序规则补齐;这里先给一个
+// 保守实现 —— 认不出就返回 nil(别把正常文本误判成错误)。
+func classifyText(text string) error {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	return nil
+}
+```
+
+- [ ] **Step 7: 跑测试,确认通过**
 
 Run: `go test ./internal/imgapi/ -v`
-Expected: 全 PASS,包括 Task 4 留下的 `TestGenerate_EndToEnd`。
+Expected: 全 PASS,包括 `TestGenerate_EndToEnd`(真的走完了两跳下载拿到字节)。
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 8: 提交**
 
 ```bash
 git add internal/imgapi
-git commit -m "feat(imgapi): 资产两跳下载 —— 定位 download_url 再取 estuary 字节"
+git commit -m "feat(imgapi): 生图会话 + SSE 解析 + 资产两跳下载"
 ```
 
 ---
 
-## Task 6: 错误分类
+## Task 5: 错误分类 —— 正文文案与重试时间
 
 **Files:**
-- Modify: `internal/imgapi/errors.go`
+- Modify: `internal/imgapi/errors.go`(把 Task 4 的 `classifyText` 桩换成完整实现,加 `retryAfterFromBody`、文案关键词表)
 - Test: `internal/imgapi/errors_test.go`
 
 **Interfaces:**
-- Consumes: Task 3 的 `Client.httpError`(桩)、Task 4 的 `res.Text`
+- Consumes: Task 3 的 `Error` / `kindForStatus`;Task 4 的 `res.Text`
 - Produces:
   ```go
-  var (
-      ErrUnauthorized   = errors.New("imgapi: token 无效")
-      ErrRateLimited    = errors.New("imgapi: 被限流")
-      ErrForbidden      = errors.New("imgapi: 账号被封")
-      ErrQuotaExhausted = errors.New("imgapi: 生图额度用完")
-      ErrContentPolicy  = errors.New("imgapi: 内容策略拒绝")
-  )
-
-  type Error struct {
-      Kind       error
-      Status     int
-      RetryAfter time.Duration
-      ResetAt    time.Time
-      Message    string
-  }
-  func (e *Error) Error() string
-  func (e *Error) Unwrap() error   // 返回 e.Kind
-
-  func classifyText(text string) error   // 把「HTTP 200 但正文是拒绝文案」分类
-  func kindForStatus(status int) error
-  func isKind(err error, kind error) bool // 测试辅助,放在 errors.go 里也行
+  func classifyText(text string) error          // 把「HTTP 200 但正文是拒绝文案」分类
+  func retryAfterFromBody(raw []byte) time.Duration
+  func resetAfterDuration(text string) time.Duration
   ```
 
 **背景(顺序不能反):**
@@ -2529,7 +2997,6 @@ import (
 
 // 额度用完的文案必须判成额度用完,**不能**判成策略拒绝。
 func TestClassifyText_QuotaBeforePolicy(t *testing.T) {
-	// magpie 记录的真实文案样式:含「图像生成请求上限」和重置时间。
 	msg := "图像生成请求上限已达到,你的额度将在 3 小时后重置。"
 	err := classifyText(msg)
 	if err == nil {
@@ -2538,10 +3005,16 @@ func TestClassifyText_QuotaBeforePolicy(t *testing.T) {
 	if !isKind(err, ErrQuotaExhausted) {
 		t.Errorf("判成了 %v,想要额度用完", err)
 	}
-	// 重置时间要被解析出来
+	// 重置时长要被解析出来
 	var e *Error
-	if errors.As(err, &e) && e.ResetAt.IsZero() {
+	if !errors.As(err, &e) {
+		t.Fatalf("错误类型不对:%T", err)
+	}
+	if e.ResetAt.IsZero() {
 		t.Error("ResetAt 没解析出来")
+	}
+	if d := resetAfterDuration(msg); d != 3*time.Hour {
+		t.Errorf("resetAfterDuration=%v,想要 3h", d)
 	}
 }
 
@@ -2570,6 +3043,17 @@ func TestClassifyText_Empty(t *testing.T) {
 	}
 }
 
+// 英文文案也要认。
+func TestClassifyText_EnglishQuota(t *testing.T) {
+	err := classifyText("You have reached your image generation limit for today.")
+	if err == nil {
+		t.Fatal("应该识别出额度用完")
+	}
+	if !isKind(err, ErrQuotaExhausted) {
+		t.Errorf("判成了 %v,想要额度用完", err)
+	}
+}
+
 func TestKindForStatus(t *testing.T) {
 	cases := map[int]error{
 		401: ErrUnauthorized,
@@ -2588,138 +3072,60 @@ func TestError_Unwrap(t *testing.T) {
 	if !errors.Is(err, ErrRateLimited) {
 		t.Error("errors.Is 认不出来")
 	}
-	if !strings.Contains(err.Error(), "限流") && !strings.Contains(err.Error(), "rate") {
+	if !strings.Contains(err.Error(), "限流") {
 		t.Errorf("错误文本=%q", err.Error())
 	}
 }
 
-func TestError_RetryAfterFromBody(t *testing.T) {
-	// Retry-After 头优先
-	e := &Error{Kind: ErrRateLimited, Status: 429, RetryAfter: 30 * time.Second}
+// 429 的重试时间可能放在 body 的几个不同字段里。
+func TestRetryAfterFromBody(t *testing.T) {
+	cases := []struct {
+		body string
+		want time.Duration
+	}{
+		{`{"retry_after": 30}`, 30 * time.Second},
+		{`{"resets_in_seconds": 12}`, 12 * time.Second},
+		{`{"clears_in": "45"}`, 45 * time.Second},
+		{`{"detail": {"retry_after": 7}}`, 7 * time.Second},
+		{`{"error": {"resets_in_seconds": 9}}`, 9 * time.Second},
+		{`{"detail": "something else"}`, 0},
+		{`not json`, 0},
+	}
+	for _, tc := range cases {
+		got := retryAfterFromBody([]byte(tc.body))
+		if got != tc.want {
+			t.Errorf("retryAfterFromBody(%s)=%v,想要 %v", tc.body, got, tc.want)
+		}
+	}
+}
+
+// 429 的错误里要带上 RetryAfter。
+func TestHTTPError_CarriesRetryAfter(t *testing.T) {
+	c := &Client{}
+	err := c.httpError("/x", 429, []byte(`{"retry_after": 30}`))
+	var e *Error
+	if !errors.As(err, &e) {
+		t.Fatalf("错误类型不对:%T", err)
+	}
 	if e.RetryAfter != 30*time.Second {
-		t.Errorf("RetryAfter=%v", e.RetryAfter)
+		t.Errorf("RetryAfter=%v,想要 30s", e.RetryAfter)
+	}
+	if e.Status != 429 {
+		t.Errorf("Status=%d", e.Status)
 	}
 }
 ```
 
-> `errors.go` 里要实现从响应体里提取重试时间的逻辑:
-> `retry_after` / `resets_in_seconds` / `clears_in`(body 里)
-> 以及 `Retry-After` 头。这些在 `httpError` 里做。
-
 - [ ] **Step 2: 跑测试,确认失败**
 
-Run: `go test ./internal/imgapi/ -run "TestClassify|TestKindFor|TestError" -v`
-Expected: FAIL —— `undefined: classifyText` / `undefined: kindForStatus` / `ErrRateLimited` 未定义。
+Run: `go test ./internal/imgapi/ -run "TestClassify|TestKindFor|TestError|TestRetryAfter|TestHTTPError" -v`
+Expected: FAIL —— `classifyText` 还是桩、`retryAfterFromBody` 未定义。
 
-- [ ] **Step 3: 实现 `errors.go`**
+- [ ] **Step 3: 实现完整的错误分类**
 
-把 `internal/imgapi/errors.go` 整个替换成:
+把 `internal/imgapi/errors.go` 里的 `classifyText` 桩替换成完整实现,并追加新代码:
 
 ```go
-package imgapi
-
-import (
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"regexp"
-	"strconv"
-	"strings"
-	"time"
-)
-
-// 上游错误的五种语义分类。
-//
-// 账号池靠这些分类决定:换号、冷却、续期、还是打标签。
-var (
-	// ErrUnauthorized token 失效 —— 走 refresh 续期。
-	ErrUnauthorized = errors.New("imgapi: token 无效")
-	// ErrRateLimited 被速率限制 —— 短冷却后重试。
-	ErrRateLimited = errors.New("imgapi: 被限流")
-	// ErrForbidden 账号侧被拒(封禁/风控) —— 换号并累计次数。
-	ErrForbidden = errors.New("imgapi: 账号被封")
-	// ErrQuotaExhausted 生图额度用完 —— 等 reset_at。
-	ErrQuotaExhausted = errors.New("imgapi: 生图额度用完")
-	// ErrContentPolicy 内容策略拒绝 —— 调用方的锅,不该换号。
-	ErrContentPolicy = errors.New("imgapi: 内容策略拒绝")
-)
-
-// Error 是带语义分类的上游错误。
-type Error struct {
-	// Kind 是上面五个之一。
-	Kind error
-	// Status 是上游的 HTTP 状态码(0 表示不是 HTTP 错误)。
-	Status int
-	// RetryAfter 是上游建议的等待时长(429 用)。
-	RetryAfter time.Duration
-	// ResetAt 是额度重置时刻(额度用完用)。
-	ResetAt time.Time
-	// Message 是上游原文(已截断)。
-	Message string
-}
-
-func (e *Error) Error() string {
-	var b strings.Builder
-	b.WriteString("imgapi: ")
-	if e.Kind != nil {
-		b.WriteString(e.Kind.Error())
-	} else {
-		b.WriteString("上游错误")
-	}
-	if e.Status != 0 {
-		fmt.Fprintf(&b, " (HTTP %d)", e.Status)
-	}
-	if e.RetryAfter > 0 {
-		fmt.Fprintf(&b, " retry_after=%s", e.RetryAfter)
-	}
-	if !e.ResetAt.IsZero() {
-		fmt.Fprintf(&b, " reset_at=%s", e.ResetAt.UTC().Format(time.RFC3339))
-	}
-	if e.Message != "" {
-		fmt.Fprintf(&b, ": %s", e.Message)
-	}
-	return b.String()
-}
-
-// Unwrap 让 errors.Is(err, ErrRateLimited) 能用。
-func (e *Error) Unwrap() error { return e.Kind }
-
-// isKind 判断 err 是不是某一类。
-func isKind(err error, kind error) bool {
-	var e *Error
-	if errors.As(err, &e) {
-		return e.Kind == kind
-	}
-	return false
-}
-
-// kindForStatus 把 HTTP 状态码映射成语义分类。
-func kindForStatus(status int) error {
-	switch status {
-	case http.StatusUnauthorized:
-		return ErrUnauthorized
-	case http.StatusForbidden:
-		return ErrForbidden
-	case http.StatusTooManyRequests:
-		return ErrRateLimited
-	}
-	return nil
-}
-
-// httpError 把非 2xx 响应变成带分类和重试时间的错误。
-func (c *Client) httpError(path string, status int, raw []byte) error {
-	e := &Error{
-		Kind:    kindForStatus(status),
-		Status:  status,
-		Message: fmt.Sprintf("%s: %s", path, snippet(raw, 300)),
-	}
-	if e.Kind == ErrRateLimited {
-		e.RetryAfter = retryAfterFromBody(raw)
-	}
-	return e
-}
-
 // ─── 正文文案分类 ─────────────────────────────────────────────
 
 // quotaMarkers 是「额度用完」的文案标记。
@@ -2731,8 +3137,7 @@ var quotaMarkers = []string{
 	"图像生成请求上限",
 	"图像生成上限",
 	"图片生成请求上限",
-	"已达到 free 套餐",
-	"已达到 free",
+	"图片生成上限",
 	"用量上限",
 	"额度已用完",
 	"额度用完",
@@ -2845,27 +3250,26 @@ func retryAfterFromBody(raw []byte) time.Duration {
 	}
 	return 0
 }
+```
 
-// snippet 截断响应体,按 rune 切(不劈 UTF-8)。
-func snippet(b []byte, n int) string {
-	s := strings.TrimSpace(string(b))
-	r := []rune(s)
-	if len(r) > n {
-		return string(r[:n]) + "…"
+同时把 `httpError` 改成带 `RetryAfter`:
+
+```go
+// httpError 把非 2xx 响应变成带分类和重试时间的错误。
+func (c *Client) httpError(path string, status int, raw []byte) error {
+	e := &Error{
+		Kind:    kindForStatus(status),
+		Status:  status,
+		Message: fmt.Sprintf("%s: %s", path, snippet(raw, 300)),
 	}
-	return s
-}
-
-// readAll 读干.Body,出错返回空。
-func readAll(r io.Reader) []byte {
-	b, _ := io.ReadAll(r)
-	return b
+	if e.Kind == ErrRateLimited {
+		e.RetryAfter = retryAfterFromBody(raw)
+	}
+	return e
 }
 ```
 
-> `errors.go` 的 import 需要 `net/http`(用 `http.StatusUnauthorized` 等)。
-> `readAll` 也可以直接用 `io.ReadAll`,但 `httpError` 里要的是「出错也别炸」的语义,
-> 保留这个小helper更省心。
+`errors.go` 的 import 需要补上 `"encoding/json"`、`"regexp"`、`"strconv"`。
 
 - [ ] **Step 4: 跑测试,确认通过**
 
@@ -2881,20 +3285,21 @@ git commit -m "feat(imgapi): 错误分类 —— 额度用完排在策略拒绝�
 
 ---
 
-## Task 7: `-image` 动作 + 端到端 + 删临时探针
+## Task 6: `-image` 动作 + 端到端 + 删临时探针
 
 **Files:**
 - Create: `cmd/regtest/image.go`
-- Modify: `cmd/regtest/main.go`(加 flag、加动作分发)
-- Delete: `cmd/imgprobe/`(整个目录)
-- Test: `cmd/regtest/image_test.go`(可选,只测纯函数)
+- Modify: `cmd/regtest/main.go`(加 flag、加动作、加 `actionImage`)
+- Delete: `cmd/imgprobe/`(**在主仓库 `D:/lingoox_workspace/gptrgtry` 里删** —— 它被 gitignore,不在 worktree 里)
+- Test: `cmd/regtest/image_test.go`
 
 **Interfaces:**
-- Consumes: Task 1~6 的 `imgapi` 包
-- Produces: CLI 动作 `-image`,用法:
+- Consumes: Task 1~5 的 `imgapi` 包;已有的 `auth.Client.Refresh`、`resolveProxy`
+- Produces: CLI 动作 `-image`:
   ```bash
-  regtest -image -refresh-token "$RT" -prompt "a cat" -proxy http://127.0.0.1:7890 \
-           -fingerprint-id 1 -device-id "$DEVICE_ID" -out ./out.png
+  regtest -image -refresh-token "$RT" -device-id "$DEVICE_ID" \
+           -fingerprint-id 1 -proxy http://127.0.0.1:7890 \
+           -prompt "a red apple on a wooden table" -out ./out
   ```
 
 **为什么要有这个动作:**
@@ -2925,13 +3330,37 @@ func TestBuildImageConfig(t *testing.T) {
 	if _, err := buildImageConfig("1", "d", "", ""); err == nil {
 		t.Error("空 token 应该报错")
 	}
+	if _, err := buildImageConfig("abc", "d", "t", ""); err == nil {
+		t.Error("非数字模板 id 应该报错")
+	}
+}
+```
+
+再加一个动作选择的断言(挂到已有 `main_test.go` 的风格上):
+
+```go
+// -image 必须优先于 -refresh-token 被选中 ——
+// 命令行同时给两个时,跑的是生图而不是换 token。
+func TestResolveAction_ImageWins(t *testing.T) {
+	o := options{doImage: true, refreshToken: "rt"}
+	if got := o.resolveAction(); got != actionImage {
+		t.Errorf("resolveAction() = %v, want actionImage", got)
+	}
+}
+
+// -image 不需要邮箱。
+func TestValidate_ImageNeedsNoEmail(t *testing.T) {
+	o := options{doImage: true, deviceID: "d", imageToken: "t"}
+	if err := o.validate(); err != nil {
+		t.Errorf("validate: %v", err)
+	}
 }
 ```
 
 - [ ] **Step 2: 跑测试,确认失败**
 
-Run: `go test ./cmd/regtest/ -run TestBuildImageConfig -v`
-Expected: FAIL —— `undefined: buildImageConfig`。
+Run: `go test ./cmd/regtest/ -run "TestBuildImageConfig|TestResolveAction_ImageWins|TestValidate_Image" -v`
+Expected: FAIL —— `undefined: buildImageConfig`、`undefined: actionImage`、`options` 没有 `doImage` 字段。
 
 - [ ] **Step 3: 实现 `cmd/regtest/image.go`**
 
@@ -2978,11 +3407,53 @@ func buildImageConfig(fingerprintID, deviceID, accessToken, proxy string) (imgap
 	}, nil
 }
 
+// resolveImageAccessToken 拿到生图用的 access token。
+//
+// 优先用 -image-token;没有就用 -refresh-token 换 ——
+// **不重新登录**:重新登录会吊销该账号其它会话的 token。
+func resolveImageAccessToken(ctx context.Context, o options) (string, error) {
+	if o.imageToken != "" {
+		return o.imageToken, nil
+	}
+	if o.refreshToken == "" {
+		return "", fmt.Errorf("缺 access token:用 -image-token 或 -refresh-token")
+	}
+
+	chosen, err := resolveProxy(ctx, o, false)
+	if err != nil {
+		return "", fmt.Errorf("resolve proxy: %w", err)
+	}
+	proxyURL := ""
+	if chosen != nil {
+		proxyURL = chosen.URL
+		fmt.Fprintf(os.Stderr, "notice: using proxy %s\n", proxy.Redact(proxyURL))
+		if chosen.ExitIP != "" {
+			fmt.Fprintf(os.Stderr, "exit_ip=%s %s\n", chosen.ExitIP, chosen.Country)
+		}
+	}
+
+	client, err := auth.NewClient(auth.Config{
+		Proxy:     proxyURL,
+		UserAgent: auth.Chrome146UserAgent,
+	})
+	if err != nil {
+		return "", fmt.Errorf("new client: %w", err)
+	}
+	resp, err := client.Refresh(o.refreshToken)
+	if err != nil {
+		return "", fmt.Errorf("refresh failed: %w", err)
+	}
+	if resp.AccessToken == "" {
+		return "", fmt.Errorf("refresh 没返回 access_token")
+	}
+	return resp.AccessToken, nil
+}
+
 // runImage 跑一次生图。
-func runImage(ctx context.Context, o *options) error {
-	accessToken := o.imageToken
-	if accessToken == "" {
-		return fmt.Errorf("缺 access token:用 -refresh-token 或环境变量")
+func runImage(ctx context.Context, o options) error {
+	accessToken, err := resolveImageAccessToken(ctx, o)
+	if err != nil {
+		return err
 	}
 	cfg, err := buildImageConfig(o.fingerprintID, o.deviceID, accessToken, o.proxy)
 	if err != nil {
@@ -3025,12 +3496,15 @@ func runImage(ctx context.Context, o *options) error {
 }
 ```
 
+> `image.go` 的 import 需要 `"gptrgtry/internal/auth"` 和 `"gptrgtry/internal/proxy"`。
+
 - [ ] **Step 4: 在 `main.go` 里挂上 flag 和动作**
 
-在 `cmd/regtest/main.go` 的 `options` 结构体里加字段:
+① `options` 结构体里加字段:
 
 ```go
 	// -image 的参数
+	doImage       bool
 	imageToken    string
 	fingerprintID string
 	deviceID      string
@@ -3038,9 +3512,59 @@ func runImage(ctx context.Context, o *options) error {
 	outDir        string
 ```
 
-在 `parseFlags` 里加:
+② `action` 常量里加一个:
 
 ```go
+	// actionImage 是纯协议生图(跑一次)。
+	actionImage
+```
+
+③ `resolveAction()` 改成:
+
+```go
+func (o options) resolveAction() action {
+	// -image 优先于 -refresh-token:命令行同时给了两个时,
+	// 用户要的是「拿 token 然后生图」,不是「只换 token」。
+	if o.doImage {
+		return actionImage
+	}
+	if o.doLogin {
+		return actionLogin
+	}
+	if o.refreshToken != "" {
+		return actionRefresh
+	}
+	if o.doSetPassword {
+		return actionSetPassword
+	}
+	return actionRegister
+}
+```
+
+④ `validate()` 里改两处:
+
+```go
+	if strings.TrimSpace(o.email) == "" && o.refreshToken == "" && !o.listProxies && !o.doImage {
+		return errors.New("-email is required")
+	}
+```
+
+并加一条互斥检查(放在 `-watch` 那段之前):
+
+```go
+	// -image 只做生图,不建号不登录。
+	if o.doImage && (o.doLogin || o.doRegister || o.doSetPassword) {
+		return errors.New("-image and -login/-register/-set-password are mutually exclusive")
+	}
+	if o.doImage && strings.TrimSpace(o.deviceID) == "" {
+		return errors.New("-image requires -device-id")
+	}
+```
+
+⑤ `parseFlags` 里加 flag:
+
+```go
+	fs.BoolVar(&o.doImage, "image", false, "纯协议生图(跑一次);配合 -device-id 与 -refresh-token 或 -image-token")
 	fs.StringVar(&o.imageToken, "image-token", os.Getenv("OPENAI_ACCESS_TOKEN"), "生图用的 access_token")
 	fs.StringVar(&o.fingerprintID, "fingerprint-id", "1", "指纹模板 id(见 internal/browserfp 模板库)")
 	fs.StringVar(&o.deviceID, "device-id", os.Getenv("OPENAI_DEVICE_ID"), "账号级唯一的设备 id(每号一个,不要复用)")
@@ -3048,54 +3572,40 @@ func runImage(ctx context.Context, o *options) error {
 	fs.StringVar(&o.outDir, "out", "", "图片输出目录;留空只打印信息")
 ```
 
-加一个 `doImage bool` flag:
+⑥ `run(o options)` 里,在 `-list-proxies` 之后、refresh 分支之前加:
 
 ```go
-	fs.BoolVar(&o.doImage, "image", false, "跑一次生图(用 -refresh-token 或 -image-token 拿 token)")
-```
-
-在动作分发处(和 `actionRegister` / `actionLogin` / `actionRefresh` 并列的地方)加:
-
-```go
-	if o.doImage {
-		// 有 refresh token 就先换 access token(不重新登录 ——
-		// 重新登录会吊销该账号其它会话的 token)。
-		if o.imageToken == "" && o.refreshToken != "" {
-			tok, err := refreshTokens(o.refreshToken, o.proxy)
-			if err != nil {
-				return fmt.Errorf("refresh token 换 token 失败: %w", err)
-			}
-			o.imageToken = tok.AccessToken
-		}
-		return runImage(context.Background(), &o)
+	// -image 动作:纯协议生图。它也要用 refresh token 换 access token,
+	// 但**不重新登录**(重新登录会吊销该账号其它会话的 token)。
+	if o.resolveAction() == actionImage {
+		return runImage(context.Background(), o)
 	}
 ```
-
-> `refreshTokens` 是 `main.go` 里已有的函数(签名以实际代码为准 ——
-> 用 `grep -n "func refreshTokens" cmd/regtest/main.go` 确认),
-> 返回的 token 结构体里取 `AccessToken` 字段。
 
 - [ ] **Step 5: 跑测试**
 
 Run: `go test ./cmd/regtest/ -v`
-Expected: `TestBuildImageConfig` PASS。
+Expected: 全 PASS(含已有的 `main_test.go` 里的用例)。
 
-- [ ] **Step 6: 删掉临时探针**
+- [ ] **Step 6: 删掉临时探针(在主仓库里)**
+
+探针不在 worktree 里(它被 gitignore),要在**主仓库**删:
 
 ```bash
-rm -rf cmd/imgprobe
+rm -rf D:/lingoox_workspace/gptrgtry/cmd/imgprobe
 ```
 
 > 探针的使命完成了(它验证了协议链)。它的能力现在在 `internal/imgapi` 里,
 > 而且是**库**、有测试、能被 CLI 调用 —— 比探针强。
 > `.gitignore` 里的 `/cmd/imgprobe/` 规则可以一并删掉(留着无害,但会误导)。
+> **注意:** 删主仓库的目录不是 git 操作,不会影响 worktree 的分支。
 
 - [ ] **Step 7: 端到端跑一次(真实网络,人工确认)**
 
 这一步**会消耗账号的一次生图额度**,并且**需要真实凭据**,所以由人手动执行:
 
 ```bash
-# 先用 refresh token 换 token 并跑一次
+# 用 refresh token 换 token 并跑一次
 go run ./cmd/regtest -image \
   -refresh-token "$OPENAI_REFRESH_TOKEN" \
   -device-id "$OPENAI_DEVICE_ID" \
@@ -3130,8 +3640,8 @@ git commit -m "feat(regtest): -image 动作 —— 用 refresh token 跑一次�
 | §12.2 窄账号表 | **不在本计划范围**(属于 P3 账号池);本计划只保证 `Template.ID` 能当外键用 |
 | §12.3 `imgapi` 包接口 | Task 3~5 |
 | §12.4 指纹「同一份」喂两处 | Task 2 |
-| §12.5 错误分类 | Task 6 |
-| §12.6 三个坑(estuary 头 / message_type / 540 秒) | Task 4(注释)、Task 5(estuary 头)、Task 6 |
+| §12.5 错误分类(额度排在策略前) | Task 5 |
+| §12.6 三个坑(estuary 头 / message_type / 540 秒) | Task 4(注释)、Task 5 |
 | §12.7 测试策略 | 每个 Task 的测试步骤 |
 
 **已知缺口(不在本计划):**
