@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-01 16:50:35",
+  "generated_at": "2026-12-01 16:52:53",
   "counts": {
-    "done": 6,
-    "doing": 1,
+    "done": 7,
+    "doing": 0,
     "todo": 32,
     "blocked": 0,
     "human": 3
   },
-  "next": "P2-1",
-  "next_todo": null,
-  "in_flight": [
-    "P2-1"
-  ],
+  "next": "P2-2",
+  "next_todo": "P2-2",
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -114,16 +112,16 @@
       "title": "指纹模板库（append-only，账号绑模板 id）",
       "phase": "P2",
       "tier": "now",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P0-6"
       ],
       "goal": "建立指纹模板库：账号只存模板下标，不存画像大串；模板库 append-only，id 不复用、内容不修改。",
       "result": "12 条模板覆盖 Win/Mac/Linux × Chrome 146/147/148 × 多分辨率 × en-US/zh-CN，每条自洽且池内取值合法。",
       "human_only": false,
-      "agent": "",
+      "agent": "subagent(实现) + subagent(scoped re-review)",
       "updated": "2026-12-01",
-      "commit": "66376af",
+      "commit": "d2806fd",
       "file": "docs/orchestration/tasks/P2-1.md"
     },
     {
