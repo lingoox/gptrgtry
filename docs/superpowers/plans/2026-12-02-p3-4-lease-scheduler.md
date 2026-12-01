@@ -46,6 +46,15 @@ P3-1 存储接口 + SQLite  →  P3-2 身份模型  →  P3-3 状态机(已 done
 ⇒ **接口一个字都不改**（延续 P3-2 的决定 D8）。这是 P3-1 当时就留好的位置 ——
 「租约原语在**接口里就要有位置**：分布式阶段要解决『两节点同时拿到同一账号』」。
 
+⚠️ **但 `AcquireLease` 的契约有个坑（Task 2 实施者实测出来的）**：
+`AcquireRequest.Candidates` 的语义只是「**从这些候选里原子地领用一个**」，
+**没有承诺保留候选的传入顺序** —— 存储层的 `candidateIDs` 带 `ORDER BY id`，
+会把候选**重新按 id 排序**。
+⇒ 调度器**不能**把排好序的候选整串丢进去指望它照序领：**领到的永远是 id 最小的那个**，
+L2（最少使用轮换）直接失效，M4 变异也会变成**假证据**。
+⇒ 修法：按调度器排好的顺序**逐个**试领（`acquireFrom`），每个候选一次 `AcquireLease` 调用，
+全程在**同一个事务**里 ⇒ 对外仍是原子的。（代价：最坏 N 次调用，见 **L21**。）
+
 ---
 
 ## 一、关键决定（本卡已拍板，实施者照做）
@@ -72,6 +81,7 @@ P3-1 存储接口 + SQLite  →  P3-2 身份模型  →  P3-3 状态机(已 done
 | **L18** | 调度层**不 import `internal/imgapi`** | 延续 P3-3 的决定 D5：imgapi 是协议客户端，是账号池的消费者不是依赖 |
 | **L19** | **阈值与嫌疑窗口由调度器补齐**：`params.ForbiddenThreshold <= 0` ⇒ 用 `SchedulerOptions.ForbiddenThreshold`；`params.SuspectWindow <= 0` ⇒ 用 `SchedulerOptions.SuspectWindow` | 阈值是**策略**（归调度器），不是**信号**（归调用方）。调用方通常只管「这次是 403」，阈值由部署时配置决定。调用方显式给了值 ⇒ **调用方优先**（允许单次请求覆盖） |
 | **L20** | `SchedulerOptions.ForbiddenThreshold <= 0` ⇒ **不封号，只累计**（`suspect` 一直挂着，到期回 `fresh`） | 与 `pool.Params.ForbiddenThreshold` 的既有语义保持一致（P3-3 的定义） |
+| **L21** | 候选**按调度器排好的顺序逐个领**（私有 `acquireFrom`），**不**把整串丢给 `Store.AcquireLease` | `pool.Store.AcquireLease` 的契约只承诺「从候选里原子地领用一个」，**没承诺保留候选顺序**；存储层的 `candidateIDs` 带 `ORDER BY id` ⇒ 整串丢进去会被重排 ⇒ **L2 失效**且 **M4 变成假证据**。代价：最坏 N 次 `AcquireLease` 调用（都在同一事务里 ⇒ 对外仍原子；候选数由 `MaxCandidates` 限住） |
 
 ---
 
@@ -296,7 +306,7 @@ func (s *Scheduler) acquireOnce(ctx context.Context, candidates []int64) (Lease,
 		if len(ids) == 0 {
 			return ErrNoAvailableAccount
 		}
-		l, err := tx.AcquireLease(ctx, AcquireRequest{Candidates: ids, Now: s.now(), TTL: s.ttl})
+		l, err := s.acquireFrom(ctx, tx, ids)
 		if err != nil {
 			return err
 		}
@@ -312,6 +322,34 @@ func (s *Scheduler) acquireOnce(ctx context.Context, candidates []int64) (Lease,
 		return Lease{}, err
 	}
 	return lease, nil
+}
+
+// acquireFrom 按 ids 的**顺序**逐个尝试领用,领到第一个就返回。
+//
+// ⚠️ **为什么一个一个领,而不是把整串候选丢给 Store.AcquireLease**:
+// 存储层的 candidateIDs 会对候选**重新按 id 排序**(SQL 里的 ORDER BY id),
+// 于是调度器辛苦排出来的「被用得最少」这个顺序会被抹掉 ——
+// 领到的永远是 id 最小的那个,最少使用轮换(L2)直接失效。
+// pool.Store 的契约只承诺「从候选里原子地领用一个」,**没有承诺保留候选顺序**
+// ⇒ 调度层不能依赖存储层替它排序,只能自己一个一个试。
+//
+// ⚠️ 每个候选一次 AcquireLease 调用,都在**同一个事务**里 ⇒ 对外仍是原子的。
+func (s *Scheduler) acquireFrom(ctx context.Context, tx Store, ids []int64) (Lease, error) {
+	for _, id := range ids {
+		l, err := tx.AcquireLease(ctx, AcquireRequest{
+			Candidates: []int64{id},
+			Now:        s.now(),
+			TTL:        s.ttl,
+		})
+		if err == nil {
+			return l, nil
+		}
+		if !errors.Is(err, ErrNoAvailableAccount) {
+			return Lease{}, err
+		}
+		// 这个候选已经过时(已经被别人领走)⇒ 试下一个。
+	}
+	return Lease{}, ErrNoAvailableAccount
 }
 
 // pickCandidates 挑出「该被领走」的候选账号 id。
@@ -392,14 +430,15 @@ func (s *Scheduler) Release(ctx context.Context, lease Lease, trigger Trigger, p
 		if err := tx.ReleaseLease(ctx, lease.Token, t.Next, t.Until); err != nil {
 			return err
 		}
-		if t.CountForbidden {
-			if _, err := tx.IncrementForbidden(ctx, lease.Account.ID); err != nil {
-				return err
-			}
-		}
 		// 只有「号被隔离/冷却/待续期」才记 last_error —— 那是「最近一次错误」这一列。
 		if t.Next != StatusFresh {
 			if err := tx.SetStatus(ctx, lease.Account.ID, t.Next, t.Until, t.Reason); err != nil {
+				return err
+			}
+		}
+		// 最后才记 403 计数 —— 计数挂在「号已被隔离」这个结果上。
+		if t.CountForbidden {
+			if _, err := tx.IncrementForbidden(ctx, lease.Account.ID); err != nil {
 				return err
 			}
 		}
@@ -497,7 +536,7 @@ WHERE lease_token = ? AND status = 'in_use'`,
 | A1 | `TestScheduler_AcquireEmptyPoolReturnsNoAvailable` | 空池 | `ErrNoAvailableAccount` |
 | A2 | `TestScheduler_AcquireSetsInUseAndLease` | 1 个 fresh | 账号 `status=in_use`；`Token` 非空；`ExpiresAt = base + TTL` |
 | A3 | `TestScheduler_AcquireIncrementsUsedCount` | 领用后 | `used_count == 1` |
-| A4 | `TestScheduler_AcquirePrefersLeastUsed` | 三个号：id1 `used_count=1`、id2 `used_count=0`、id3 `used_count=2` | 领到 **id2**（被用得最少）。⚠️ **夹具必须让「按 id 排第一的那个不是被用得最少的」** —— 上面的数据里按 id 排第一是 id1，两种排序给出的答案不同 ⇒ 才测得出差异 |
+| A4 | `TestScheduler_AcquirePrefersLeastUsed` | 三个号：id1 `used_count=1`、id2 `used_count=0`、id3 `used_count=2` | 领到 **id2**（被用得最少）。⚠️ **夹具必须让「按 id 排第一的那个不是被用得最少的」** —— 上面的数据里按 id 排第一是 id1，两种排序给出的答案不同 ⇒ 才测得出差异。⚠️ **这条测的是「调度器排的顺序被真的用上了」** —— 实现必须**逐个候选领**（L21），否则存储层按 id 重排 ⇒ 领到 id1 ⇒ 假绿 |
 | A5 | `TestScheduler_AcquireBreaksTieByID` | 两个号 `used_count` 相同 | 领到 **id 小** 的那个 |
 | A6 | `TestScheduler_AcquireSkipsNonFresh` | 一个 `cooldown` + 一个 `fresh` | 领到 `fresh` 的那个（`cooldown` 的号状态不变） |
 | A7 | `TestScheduler_AcquireRespectsRestriction` | 调用方把候选限定为一个 `cooldown` 的号 | `ErrNoAvailableAccount`（限定到不可领的号 ⇒ 领不到，**不能**偷偷去领别的号） |
@@ -559,7 +598,7 @@ WHERE lease_token = ? AND status = 'in_use'`,
 | **M1** | `SetStatus` 的 `lease_token` 那行改成 `CASE WHEN ? <> 'in_use' THEN lease_token ELSE lease_token END`（**不清**租约字段；⚠️ **必须保留 `?` 占位符个数**，见下面「为什么占位符个数要紧」） | **S1** |
 | **M2** | `SetStatus` 的 `lease_token` 那行改成 `CASE WHEN ? IS NOT NULL THEN NULL ELSE lease_token END`（**总是**清租约字段，连 `in_use` 也清；⚠️ **必须保留 `?` 占位符个数**） | **S2** |
 | **M3** | `ReleaseLease` 的 WHERE 去掉 `AND status = 'in_use'`（M94 的修法） | **S3** |
-| **M4** | `pickCandidates` 的排序去掉 `used_count`（只按 id 排） | **A4**（⚠️ 靠 A4 的夹具「按 id 排第一的那个不是被用得最少的」才测得出） |
+| **M4** | `pickCandidates` 的排序去掉 `used_count`（只按 id 排） | **A4**（⚠️ 靠 A4 的夹具「按 id 排第一的那个不是被用得最少的」才测得出；⚠️ **前提是候选按调度器排好的顺序逐个领**（L21）—— 若把整串候选丢给 `AcquireLease`，存储层会按 id 重排，这个变异就**测不出东西**） |
 | **M5** | `Acquire` 里去掉「回收后重试」（撞空就直接返回） | **A8** |
 | **M6** | `Release` 里把 `ReleaseLease` 与 `SetStatus` 的**顺序调换**（先 `SetStatus` 后 `ReleaseLease`） | **B3**（归还会因令牌被清而失败；同一变异会连带 B4/B5/B6/B7 一起变红） |
 | **M7** | `Release` 里去掉 `if t.CountForbidden { … }` 那一段 | **B5** |
