@@ -29,14 +29,18 @@ const (
 	prototypeMeta        = "__prototype__"
 )
 
-// defaultWebGLVendor / defaultWebGLRenderer 是画像缺失时的兜底 GPU 信息。
+// defaultPlatform 是窗口 mock 的默认 navigator.platform。
 //
-// 取值和 browserfp 模板库里的 Windows 模板一致 —— 真实 Chrome 一定报得出
-// WebGL vendor,空串反而像「伪造的自动化」。
-const (
-	defaultWebGLVendor   = "Google Inc. (Intel)"
-	defaultWebGLRenderer = "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E9B) Direct3D11 vs_5_0 ps_5_0, D3D11)"
-)
+// 全局回退路径固定用它:注册流用的 UA 是 util.FixedUserAgent(Windows Chrome),
+// 拿随机的全局平台去配它反而制造新的矛盾。
+const defaultPlatform = "Win32"
+
+// chromeVendor 是 Chrome 的 navigator.vendor —— 全平台都是这个值。
+//
+// ⚠️ 不要用 browserfp.VendorForPlatform:它在 MacIntel 上返回
+// "Apple Computer, Inc.",那是 **Safari** 的 vendor。Chrome 在 macOS 上
+// 仍然是 "Google Inc." —— 用 Safari 的值会给 Mac 模板引入一个新矛盾。
+const chromeVendor = "Google Inc."
 
 type vmFunc func(args ...any) (any, error)
 
@@ -51,7 +55,13 @@ type turnstileSolver struct {
 	// 为什么必须有这个字段:window mock 里描述的浏览器必须和 25 字段
 	// 描述的是同一台设备。多账号并发时读全局单例 —— 两个号会共用一份画像,
 	// 或者请求中途全局画像被换掉,同一请求里两处指纹对不上。
-	fp        *browserfp.Profile
+	fp *browserfp.Profile
+	// platform 是窗口 mock 上报的 navigator.platform。
+	//
+	// 显式画像时来自画像(模板),全局回退时固定 "Win32"。
+	// 为什么要单独存:嵌套挑战要用**同一个**平台,而嵌套求解走的是
+	// 「已知的画像」——不能再从画像反推(全局画像的平台是随机的)。
+	platform  string
 	regs      map[string]any
 	window    map[string]any
 	done      bool
@@ -112,25 +122,60 @@ func SolveDXWith(requirementsToken, dx string, p *browserfp.Profile) (string, er
 //
 // 画像在**构造时**定格:之后全局画像怎么变都不影响这个 solver,
 // 保证同一请求里的 window mock 与 25 字段描述同一台设备。
+//
+// 平台(p == nil 的全局回退 vs 显式画像)也在这里定下来:
+//   - 显式画像:平台跟画像走(Mac 模板就是 MacIntel),否则 UA 说 Mac 而
+//     navigator.platform 报 Win32,同一台设备自相矛盾。
+//   - 全局回退:固定 Win32 —— 全局画像的平台是**随机**的,配 Windows UA
+//     会自相矛盾,而且会让真实抓包的 golden 断言随随机值漂移。
 func newSolver(requirementsToken, dx string, p *browserfp.Profile) (*turnstileSolver, error) {
-	// 画像没初始化时 deriveBrowserHints 会解引用 nil。
-	// EnsureInit 只在「还没有」的时候补一次,不会换掉已有画像。
-	browserfp.EnsureInit()
+	explicit := p != nil
 	if p == nil {
+		// 全局回退:画像没初始化时补一次(EnsureInit 只在「还没有」时补,
+		// 不会换掉已有画像)。显式画像路径不碰全局单例。
+		browserfp.EnsureInit()
 		p = browserfp.Get()
 	}
 	if p == nil {
 		p = &browserfp.Profile{}
 	}
+	platform := defaultPlatform
+	if explicit && strings.TrimSpace(p.Platform) != "" {
+		platform = p.Platform
+	}
+	return newSolverWith(requirementsToken, dx, p, platform)
+}
+
+// newSolverWith 造一个 solver,平台由调用方给定。
+//
+// 单独拆出来是为了嵌套挑战:它必须继承父 solver 的画像**和**平台,
+// 而不能再从画像反推平台(全局回退时画像的平台是随机的)。
+func newSolverWith(requirementsToken, dx string, p *browserfp.Profile, platform string) (*turnstileSolver, error) {
 	profile, err := parseTurnstileRequirementsProfile(requirementsToken)
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(platform) == "" {
+		platform = defaultPlatform
+	}
 	return &turnstileSolver{
 		profile:  profile,
 		fp:       p,
+		platform: platform,
 		maxSteps: 50000,
 	}, nil
+}
+
+// solveNested 解嵌套挑战(VM 里 register 0 的出口)。
+//
+// 嵌套挑战是同一次求解里的第二层 window mock:必须用**同一个**画像和平台,
+// 否则同一次请求就描述了两个浏览器。
+func (s *turnstileSolver) solveNested(requirementsToken, dx string) (string, error) {
+	solver, err := newSolverWith(requirementsToken, dx, s.fp, s.platform)
+	if err != nil {
+		return "", err
+	}
+	return solver.solve(requirementsToken, dx)
 }
 
 var authWindowKeyOrder = []string{
@@ -323,9 +368,9 @@ func (s *turnstileSolver) initRuntime() {
 		if len(args) == 0 {
 			return nil, nil
 		}
-		// 嵌套挑战(register 0)也必须用**同一个**画像:它是同一次求解里
+		// 嵌套挑战(register 0)也必须用**同一个**画像和平台:它是同一次求解里
 		// 的第二层 window mock,用了别的画像就等于同一次请求描述了两个浏览器。
-		value, err := SolveDXWith(s.jsToString(s.getReg(turnstileKeyReg)), s.jsToString(args[0]), s.fp)
+		value, err := s.solveNested(s.jsToString(s.getReg(turnstileKeyReg)), s.jsToString(args[0]))
 		if err != nil {
 			return nil, err
 		}
@@ -625,8 +670,11 @@ func (s *turnstileSolver) buildWindow() map[string]any {
 	deviceID := "9e5f94bc-e8a4-4e73-b8be-63364c29d753"
 	timeOrigin := float64(time.Now().Add(-10 * time.Second).UnixMilli())
 	performanceNow := 9270.4
-	vendor := "Google Inc."
-	platform := "Win32"
+	vendor := chromeVendor
+	platform := s.platform
+	if strings.TrimSpace(platform) == "" {
+		platform = defaultPlatform
+	}
 	documentProbe := "__reactContainer$b63yiita51i"
 	windowProbe := "__oai_cached_session"
 	if s.profile.ScreenSum > 0 {
@@ -1047,9 +1095,22 @@ func (s *turnstileSolver) buildWindow() map[string]any {
 	window["__sentinel_init_pending"] = withOrderedKeys(map[string]any{}, []string{})
 	window["SentinelSDK"] = withOrderedKeys(map[string]any{}, []string{})
 	window["rwha4gh7no"] = vmFunc(func(args ...any) (any, error) { return nil, nil })
-	window[windowProbe] = nil
+	// windowProbe / documentProbe 是 requirements token 里带出来的
+	// 「随机 window/document 属性名」(browserfp 的属性名池里既有
+	// "btoa" 这种普通成员,也有 "navigator" / "body" 这种**核心对象**)。
+	//
+	// 语义是「这个键存在,但读出来是 nil」(SDK 探测的就是它)。
+	// ⚠️ 但核心对象不能抹:window mock 自己的 navigator / document /
+	// screen 被写成 nil 的话,VM 采集到的就是一堆 undefined,
+	// 挑战必然失败(约 1/60 的概率踩中)。所以核心对象只登记键顺序,
+	// 不覆盖它的值。
+	if !isCoreWindowObject(windowProbe) {
+		window[windowProbe] = nil
+	}
 	appendOrderedKey(window, windowProbe)
-	document[documentProbe] = nil
+	if !isCoreDocumentObject(documentProbe) {
+		document[documentProbe] = nil
+	}
 	document["_reactListeningj3rmi50kcy"] = true
 	document["closure_lm_184788"] = nil
 	window["window"] = window
@@ -1061,6 +1122,28 @@ func (s *turnstileSolver) buildWindow() map[string]any {
 		}
 	}
 	return window
+}
+
+// isCoreWindowObject 判断这个 window 键是不是窗口 mock 自己提供的核心对象。
+//
+// 核心对象被探测键抹成 nil 的话,VM 读到的就是 undefined ——
+// 采集到的指纹是残缺的,挑战必败。
+func isCoreWindowObject(key string) bool {
+	switch key {
+	case "window", "self", "globalThis", "navigator", "document", "screen",
+		"location", "history", "localStorage", "performance":
+		return true
+	}
+	return false
+}
+
+// isCoreDocumentObject 判断这个 document 键是不是 document mock 自己的核心对象。
+func isCoreDocumentObject(key string) bool {
+	switch key {
+	case "document", "body", "documentElement", "location", "defaultView":
+		return true
+	}
+	return false
 }
 
 // deriveBrowserHints 推导 client hints。
@@ -1086,13 +1169,27 @@ func deriveBrowserHints(ua, platform, vendor string, fp *browserfp.Profile) brow
 		webGLRenderer:   fp.WebGLUnmaskedRenderer,
 	}
 	if strings.TrimSpace(hints.vendor) == "" {
-		hints.vendor = "Google Inc."
+		hints.vendor = chromeVendor
 	}
-	if strings.EqualFold(strings.TrimSpace(platform), "Win32") {
+	// client hints 必须跟 navigator.platform 对得上:UA 说 Mac 而
+	// userAgentData 报 Windows,是同一台设备上的两个矛盾答案。
+	switch {
+	case strings.EqualFold(strings.TrimSpace(platform), "MacIntel"):
+		hints.platformName = "macOS"
+		hints.platformVersion = macOSVersionFromUA(ua)
+		// Chrome 的 UA 出于兼容性在 Apple Silicon 上也写 "Intel Mac OS X",
+		// 从 UA 判断不出真实架构 —— 这里取 x86_64(与 UA 一致)。
+		hints.architecture = "x86_64"
+	case strings.HasPrefix(strings.TrimSpace(platform), "Linux"):
+		hints.platformName = "Linux"
+		// 真实 Chrome 在 Linux 上报空 platformVersion。
+		hints.platformVersion = ""
+		hints.architecture = "x86_64"
+	default:
+		// Win32(以及任何未知平台):保持 Windows。
 		hints.platformName = "Windows"
 		hints.platformVersion = "10.0.0"
-		hints.webGLVendor = fp.WebGLUnmaskedVendor
-		hints.webGLRenderer = fp.WebGLUnmaskedRenderer
+		hints.architecture = "x86_64"
 	}
 	if version := findUserAgentVersion(ua, `Chrome/([0-9]+(?:\.[0-9]+)*)`); version != "" {
 		hints.versionFull = version
@@ -1109,14 +1206,51 @@ func deriveBrowserHints(ua, platform, vendor string, fp *browserfp.Profile) brow
 		hints.webGLRenderer = "Apple GPU"
 	}
 	// 画像缺失时 GPU 信息会退化成空串。真实浏览器一定报得出 WebGL vendor,
-	// 空串反而更像「伪造的自动化」—— 所以给一个常见值兜底。
-	if strings.TrimSpace(hints.webGLVendor) == "" {
-		hints.webGLVendor = defaultWebGLVendor
-	}
-	if strings.TrimSpace(hints.webGLRenderer) == "" {
-		hints.webGLRenderer = defaultWebGLRenderer
+	// 空串反而更像「伪造的自动化」—— 所以按平台给一个常见值兜底
+	// (Windows 兜底成 Intel,Mac 兜底成 Apple,Linux 兜底成 Mesa)。
+	if strings.TrimSpace(hints.webGLVendor) == "" || strings.TrimSpace(hints.webGLRenderer) == "" {
+		defVendor, defRenderer := defaultWebGLForPlatform(platform)
+		if strings.TrimSpace(hints.webGLVendor) == "" {
+			hints.webGLVendor = defVendor
+		}
+		if strings.TrimSpace(hints.webGLRenderer) == "" {
+			hints.webGLRenderer = defRenderer
+		}
 	}
 	return hints
+}
+
+// defaultWebGLForPlatform 返回该平台缺 WebGL 信息时的兜底 GPU。
+//
+// 取值都来自 browserfp 的真实 GPU 池(Windows/Intel、Mac/Apple、Linux/Mesa),
+// 别手写「看起来对」的字符串。
+func defaultWebGLForPlatform(platform string) (vendor, renderer string) {
+	switch {
+	case strings.EqualFold(strings.TrimSpace(platform), "MacIntel"):
+		return "Google Inc. (Apple)", "ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)"
+	case strings.HasPrefix(strings.TrimSpace(platform), "Linux"):
+		return "Google Inc. (Intel)", "ANGLE (Intel, Mesa Intel(R) HD Graphics 630 (KBL GT2), OpenGL 4.6)"
+	default:
+		return "Google Inc. (Intel)", "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E9B) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+	}
+}
+
+// macOSVersionFromUA 从 UA 里取 "Mac OS X 10_15_7" 的版本,转成 "10.15.7"。
+//
+// 为什么用 UA 的版本而不是别的:UA 是这一层唯一能拿到的 OS 版本来源,
+// 而 client hints 的 platformVersion 必须和 UA 对得上。
+func macOSVersionFromUA(ua string) string {
+	const marker = "Mac OS X "
+	idx := strings.Index(ua, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := ua[idx+len(marker):]
+	end := strings.IndexAny(rest, " )")
+	if end < 0 {
+		end = len(rest)
+	}
+	return strings.ReplaceAll(rest[:end], "_", ".")
 }
 
 func findUserAgentVersion(ua, pattern string) string {

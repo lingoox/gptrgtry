@@ -7,6 +7,7 @@ import (
 	"fmt"
 	mathrand "math/rand"
 	"strconv"
+	"strings"
 	"time"
 
 	"gptrgtry/internal/browserfp"
@@ -129,6 +130,26 @@ func NewConfig(userAgent string) *Config {
 	}
 }
 
+// effectivePlatform 返回该配置应该用的 platform。
+//
+// Config 是零值时它是空串 —— 直接传给 fingerprint 会写出和浏览器对不上的
+// 指纹,所以兜底成注册流程一直用的固定值。
+func (c *Config) effectivePlatform() string {
+	if strings.TrimSpace(c.Platform) == "" {
+		return defaultPlatform
+	}
+	return c.Platform
+}
+
+// effectiveJSHeapSizeLimit 返回该配置应该用的 jsHeapSizeLimit。
+// 零值同样是兜底成注册流程的固定值(见 effectivePlatform)。
+func (c *Config) effectiveJSHeapSizeLimit() int64 {
+	if c.JSHeapSizeLimit == 0 {
+		return defaultJSHeapSizeLimit
+	}
+	return c.JSHeapSizeLimit
+}
+
 // NewConfigForTemplate 用一条指纹模板和账号级唯一的 device id 构造配置。
 //
 // 与 NewConfig 的区别有四处,都是多账号场景必须的:
@@ -144,6 +165,13 @@ func NewConfig(userAgent string) *Config {
 // chatgpt.com 域的约定:SessionID 留空(留空时 25 字段 [14] 退回 DeviceID)、
 // SearchKeys 留空、BuildID 不置 null。
 func NewConfigForTemplate(tpl browserfp.Template, deviceID string) *Config {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		// 空 device id 会让 25 字段 [14] 是空的 —— 服务端会把设备判成
+		// 空设备(直接进 mini 池)。这里兜底成一个随机 UUID:
+		// 调用方应该传账号级唯一的值,否则同一个账号每次还是像换设备。
+		deviceID = randomUUID()
+	}
 	return &Config{
 		DeviceID:            deviceID,
 		UserAgent:           tpl.UA,
@@ -240,22 +268,15 @@ func (c *Config) envFlags() [4]int {
 // 走 internal/fingerprint.Build25 拿到真实浏览器形态(对齐 2026-06-24 chatgpt.com 抓包),
 // 然后覆盖 PoW 的 [3] nonce、[9] elapsed, 以及 [14] device_id。
 func (c *Config) buildConfig(rng *mathRand, attempt *int, elapsedMs *int64) []any {
-	// Config 是零值时这两项是 0 —— Build25 会写出和浏览器对不上的指纹。
-	// 兜底成注册流程一直用的固定值。
-	if c.Platform == "" {
-		c.Platform = defaultPlatform
-	}
-	if c.JSHeapSizeLimit == 0 {
-		c.JSHeapSizeLimit = defaultJSHeapSizeLimit
-	}
-	// 把 c 的字段映射成 fingerprint.Options;rng 注入保持 deterministic
+	// 把 c 的字段映射成 fingerprint.Options;rng 注入保持 deterministic。
+	// 注意:这里**不改** c —— 纯函数不该改调用方持有的状态。
 	opts := fingerprint.Options{
 		UserAgent:           c.UserAgent,
-		Platform:            c.Platform,
+		Platform:            c.effectivePlatform(),
 		ScreenWidth:         c.ScreenWidth,
 		ScreenHeight:        c.ScreenHeight,
 		HardwareConcurrency: c.HardwareConcurrency,
-		JSHeapSizeLimit:     c.JSHeapSizeLimit,
+		JSHeapSizeLimit:     c.effectiveJSHeapSizeLimit(),
 		BuildID:             c.BuildID,
 		NullBuildID:         c.NullBuildID,
 		Timezone:            c.Timezone,

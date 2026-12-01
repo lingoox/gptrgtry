@@ -6,16 +6,15 @@
 //   - 纯函数辅助(latin1/base64、XOR、寄存器键名归一化、JSON 序列化等)。
 //
 // 未覆盖的部分(以及原因):
-//   - VM 里 opcode 0 会递归调用 SolveDX 处理嵌套挑战,真实抓包的字节码里没有
-//     触发这一分支的指令,所以嵌套求解路径没有被覆盖;
 //   - window mock 里的 performance.now()/Math.random() 依赖真实时钟与随机源,
 //     所以产物 token 的**长度**会在 920/924 之间抖动(尾部编码了时间/随机数),
 //     测试只断言稳定的前缀与结构,不比对完整 token;
 //   - 整个包**不联网**:dx 是服务端下发的字节码,求解过程纯本地计算。
 //
-// 注意:SolveDX 会解引用 browserfp 的全局画像(deriveBrowserHints 直接读
-// fp.WebGLUnmaskedVendor),画像没初始化时会 nil panic。生产路径由 sentinel
-// 客户端的 browserfp.EnsureInit() 保证,测试里用 TestMain 统一初始化。
+// 画像:窗口 mock 的画像由 solver 显式持有(solver.fp)—— 显式画像走
+// SolveDXWith,全局回退走 SolveDX(nil)。deriveBrowserHints 不再自己读全局
+// 画像,nil 画像会降级成空画像而不是 panic。测试里用 TestMain 统一初始化
+// 全局画像,是为了覆盖「全局回退」那条路径。
 package turnstile
 
 import (
@@ -823,9 +822,253 @@ func TestNewSolver_NilProfileFallsBackToGlobal(t *testing.T) {
 // fakeRequirementsToken 造一个形状合法的 requirements token。
 func fakeRequirementsToken(t *testing.T) string {
 	t.Helper()
+	return fakeRequirementsTokenFor(t, 1)
+}
+
+// fakeRequirementsTokenFor 用指定模板造 requirements token。
+//
+// 窗口 mock 的 UA / 语言 / 屏幕都来自 requirements token,所以要测
+// 「某个平台的模板」时,token 和画像必须来自**同一条**模板。
+func fakeRequirementsTokenFor(t *testing.T, templateID int) string {
+	t.Helper()
+	tpl, ok := browserfp.TemplateByID(templateID)
+	if !ok {
+		t.Skipf("模板 %d 不存在", templateID)
+	}
+	return prooftoken.NewConfigForTemplate(*tpl, "device-under-test").GenerateRequirementsToken()
+}
+
+// ─── 显式画像 → 窗口 mock (P2-2 修复轮) ───────────────────────────────────
+
+// 窗口 mock 的 devicePixelRatio 必须取自**显式画像**,不是全局画像。
+//
+// 用 3.5 这个全局池里没有的值(browserfp 的 devicePixelRatios 只有
+// 1.0/1.25/1.5/2.0/2.5/3.0),保证「读错画像」一定测得出来。
+func TestBuildWindow_DevicePixelRatioFromExplicitProfile(t *testing.T) {
 	tpl, ok := browserfp.TemplateByID(1)
 	if !ok {
 		t.Skip("模板 1 不存在")
 	}
-	return prooftoken.NewConfigForTemplate(*tpl, "device-under-test").GenerateRequirementsToken()
+	profile := tpl.Profile
+	profile.DevicePixelRatio = 3.5
+
+	solver, err := newSolver(fakeRequirementsToken(t), "not-a-dx", &profile)
+	if err != nil {
+		t.Fatalf("newSolver: %v", err)
+	}
+	window := solver.buildWindow()
+	if got := window["devicePixelRatio"]; got != 3.5 {
+		t.Errorf("devicePixelRatio = %v(%T),想要 3.5", got, got)
+	}
+}
+
+// 显式画像是 Mac 模板时:窗口 mock 的 navigator.platform 必须是 MacIntel,
+// client hints 的 platform 必须是 macOS。
+//
+// UA 说 Mac 而 navigator.platform / client hints 报 Windows ——
+// 同一台设备上的三个矛盾答案,服务端一眼就能看出是拼凑的。
+func TestBuildWindow_ExplicitMacProfileReportsMac(t *testing.T) {
+	tpl, ok := browserfp.TemplateByID(5)
+	if !ok {
+		t.Skip("模板 5 不存在")
+	}
+	if tpl.Profile.Platform != "MacIntel" {
+		t.Fatalf("模板 5 的 platform 不是 MacIntel:%q", tpl.Profile.Platform)
+	}
+	// token 和画像必须来自同一条模板:窗口 mock 的 UA 来自 token。
+	requirements := fakeRequirementsTokenFor(t, 5)
+
+	solver, err := newSolver(requirements, "not-a-dx", &tpl.Profile)
+	if err != nil {
+		t.Fatalf("newSolver: %v", err)
+	}
+	window := solver.buildWindow()
+
+	navigator, ok := window["navigator"].(map[string]any)
+	if !ok {
+		t.Fatalf("window.navigator is %T, want map[string]any", window["navigator"])
+	}
+	if got := navigator["platform"]; got != "MacIntel" {
+		t.Errorf("navigator.platform = %v,想要 MacIntel", got)
+	}
+	if got := navigator["userAgent"]; got != tpl.UA {
+		t.Errorf("navigator.userAgent = %v,想要 %q", got, tpl.UA)
+	}
+	uaData, ok := navigator["userAgentData"].(map[string]any)
+	if !ok {
+		t.Fatalf("navigator.userAgentData is %T, want map[string]any", navigator["userAgentData"])
+	}
+	if got := uaData["platform"]; got != "macOS" {
+		t.Errorf("userAgentData.platform = %v,想要 macOS", got)
+	}
+	// 高熵值里的 platformVersion 要跟 UA 的 "Mac OS X 10_15_7" 对上(10.15.7),
+	// 架构固定 x86_64 —— Chrome 的 UA 在 Apple Silicon 上也写 "Intel Mac OS X",
+	// 从 UA 判断不出真实架构(见 deriveBrowserHints 的注释)。
+	highEntropy, ok := uaData["getHighEntropyValues"].(vmFunc)
+	if !ok {
+		t.Fatalf("userAgentData.getHighEntropyValues is %T, want vmFunc", uaData["getHighEntropyValues"])
+	}
+	entropy, err := highEntropy(nil)
+	if err != nil {
+		t.Fatalf("getHighEntropyValues: %v", err)
+	}
+	entropyMap, ok := entropy.(map[string]any)
+	if !ok {
+		t.Fatalf("getHighEntropyValues 返回 %T, want map[string]any", entropy)
+	}
+	if got := entropyMap["platform"]; got != "macOS" {
+		t.Errorf("high entropy platform = %v,想要 macOS", got)
+	}
+	if got := entropyMap["platformVersion"]; got != "10.15.7" {
+		t.Errorf("high entropy platformVersion = %v,想要 10.15.7", got)
+	}
+	if got := entropyMap["architecture"]; got != "x86_64" {
+		t.Errorf("high entropy architecture = %v,想要 x86_64", got)
+	}
+	// vendor 固定 "Google Inc." —— Chrome 全平台都是这个值。
+	// (不能用 browserfp.VendorForPlatform:它给的是 Safari 的 "Apple Computer, Inc.")
+	if got := navigator["vendor"]; got != "Google Inc." {
+		t.Errorf("navigator.vendor = %v,想要 Google Inc.", got)
+	}
+}
+
+// 全局回退路径必须仍然是 Win32 / Windows。
+//
+// 全局画像的 platform 是**随机**的(可能是 MacIntel/Linux),
+// 而注册流用的是 Windows Chrome 的 UA —— 随机平台配 Windows UA
+// 只会制造矛盾,还会让真实抓包的 golden 断言随随机值漂移。
+func TestBuildWindow_GlobalFallbackStaysWindows(t *testing.T) {
+	solver, err := newSolver(fakeRequirementsToken(t), "not-a-dx", nil)
+	if err != nil {
+		t.Fatalf("newSolver: %v", err)
+	}
+	if solver.platform != "Win32" {
+		t.Errorf("solver.platform = %q,想要 Win32", solver.platform)
+	}
+	window := solver.buildWindow()
+	navigator, ok := window["navigator"].(map[string]any)
+	if !ok {
+		t.Fatalf("window.navigator is %T, want map[string]any", window["navigator"])
+	}
+	if got := navigator["platform"]; got != "Win32" {
+		t.Errorf("navigator.platform = %v,想要 Win32", got)
+	}
+	uaData, ok := navigator["userAgentData"].(map[string]any)
+	if !ok {
+		t.Fatalf("navigator.userAgentData is %T, want map[string]any", navigator["userAgentData"])
+	}
+	if got := uaData["platform"]; got != "Windows" {
+		t.Errorf("userAgentData.platform = %v,想要 Windows", got)
+	}
+}
+
+// 探测键(window probe / document probe)是 requirements token 里带出来的
+// 随机属性名,它有可能正好是 "navigator" / "body" 这种**核心对象**的名字。
+//
+// 那些核心对象是窗口 mock 自己提供的:被抹成 nil 的话,VM 采集到的
+// navigator 属性全是 undefined,挑战必然失败。
+//
+// 这里把探测键改写成核心对象名,验证核心对象不会被抹掉。
+func TestBuildWindow_ProbeKeyDoesNotNukeCoreObjects(t *testing.T) {
+	requirements := craftRequirementsTokenWithProbes(t, 1, "navigator", "body")
+
+	solver, err := newSolver(requirements, "not-a-dx", nil)
+	if err != nil {
+		t.Fatalf("newSolver: %v", err)
+	}
+	window := solver.buildWindow()
+
+	if _, ok := window["navigator"].(map[string]any); !ok {
+		t.Errorf("window.navigator = %v(%T),想要 map[string]any", window["navigator"], window["navigator"])
+	}
+	document, ok := window["document"].(map[string]any)
+	if !ok {
+		t.Fatalf("window.document is %T, want map[string]any", window["document"])
+	}
+	if _, ok := document["body"].(map[string]any); !ok {
+		t.Errorf("document.body = %v(%T),想要 map[string]any", document["body"], document["body"])
+	}
+}
+
+// craftRequirementsTokenWithProbes 造一个指定了 window/document 探测键的
+// requirements token(改写 25 字段里的 [12] 和 [11])。
+func craftRequirementsTokenWithProbes(t *testing.T, templateID int, windowProbe, documentProbe string) string {
+	t.Helper()
+	token := fakeRequirementsTokenFor(t, templateID)
+	body := strings.TrimSuffix(strings.TrimPrefix(token, "gAAAAAC"), "~S")
+	decoded, err := base64.StdEncoding.DecodeString(body)
+	if err != nil {
+		t.Fatalf("解 base64: %v", err)
+	}
+	var fields []any
+	if err := json.Unmarshal(decoded, &fields); err != nil {
+		t.Fatalf("解 JSON: %v", err)
+	}
+	if len(fields) != 25 {
+		t.Fatalf("字段数 = %d,想要 25", len(fields))
+	}
+	fields[12] = windowProbe
+	fields[11] = documentProbe
+	patched, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatalf("序列化: %v", err)
+	}
+	return "gAAAAAC" + base64.StdEncoding.EncodeToString(patched) + "~S"
+}
+
+// 嵌套挑战(VM 里 register 0 的出口)必须用**同一个**画像。
+//
+// 这条测试用 VM 字节码真的走一遍嵌套路径:
+// 嵌套挑战的字节码去读嵌套 window mock 的 devicePixelRatio,
+// 只有嵌套求解器用了同一份画像,才会等于我们给的哨兵值 3.5。
+//
+// 嵌套字节码(寄存器号是 VM 的语义,见 initRuntime):
+//
+//	[2, 21, "devicePixelRatio"]  reg21 = "devicePixelRatio"
+//	[6, 40, 10, 21]              reg40 = window.devicePixelRatio
+//	[2, 42, 3.5]                 reg42 = 3.5
+//	[20, 40, 42, 3, "MATCH"]     相等 → 调成功寄存器("MATCH")
+//
+// 外层字节码:
+//
+//	[2, 50, <嵌套 dx>]   reg50 = 嵌套 dx
+//	[17, 51, 0, 50]      reg51 = 嵌套解出来的 token
+//	[2, 52, <期望>]      reg52 = base64("MATCH")
+//	[20, 51, 52, 3]      相等 → 调成功寄存器
+//
+// 注意别占用 0..30 这些内置寄存器号 —— 那里放的是 VM 的 opcode 函数。
+func TestNestedChallenge_UsesSameProfile(t *testing.T) {
+	f := loadFixture(t)
+
+	nestedQueue := []any{
+		[]any{2, 21, "devicePixelRatio"},
+		[]any{6, 40, 10, 21},
+		[]any{2, 42, 3.5},
+		[]any{20, 40, 42, 3, "MATCH"},
+	}
+	// 嵌套挑战的密钥和外层是同一个 requirements token
+	// (VM 里 register 16 存的就是它)。
+	nestedDx := craftDX(t, f.Requirements, nestedQueue)
+
+	expectedNestedToken := base64.StdEncoding.EncodeToString([]byte("MATCH"))
+	outerQueue := []any{
+		[]any{2, 50, nestedDx},
+		[]any{17, 51, 0, 50},
+		[]any{2, 52, expectedNestedToken},
+		[]any{20, 51, 52, 3},
+	}
+	outerDx := craftDX(t, f.Requirements, outerQueue)
+
+	profile := &browserfp.Profile{DevicePixelRatio: 3.5}
+	solver, err := newSolver(f.Requirements, outerDx, profile)
+	if err != nil {
+		t.Fatalf("newSolver: %v", err)
+	}
+	tok, err := solver.solve(f.Requirements, outerDx)
+	if err != nil {
+		t.Fatalf("嵌套挑战没能用同一份画像解开:%v", err)
+	}
+	if tok == "" {
+		t.Fatal("solve 返回空 token")
+	}
 }

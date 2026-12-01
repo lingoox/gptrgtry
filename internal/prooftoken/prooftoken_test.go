@@ -3,6 +3,7 @@ package prooftoken
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -366,6 +367,8 @@ func TestNewConfig_NoGlobalProfileDoesNotPanic(t *testing.T) {
 
 // 零值 Config 走 buildConfig 时,platform / heap 必须兜底成注册流程的固定值,
 // 而不是 0(0 会写出和浏览器对不上的指纹)。
+//
+// buildConfig 是纯函数:它**不能**改调用方持有的 Config。
 func TestBuildConfig_ZeroValueFallsBackToDefaults(t *testing.T) {
 	c := &Config{DeviceID: "device-under-test"}
 	rng := mathRandNew(1)
@@ -376,10 +379,86 @@ func TestBuildConfig_ZeroValueFallsBackToDefaults(t *testing.T) {
 	if got := cfg[2]; got != any(defaultJSHeapSizeLimit) {
 		t.Errorf("[2] jsHeapSizeLimit = %v(%T),想要 %d", got, got, defaultJSHeapSizeLimit)
 	}
-	if c.Platform != defaultPlatform {
-		t.Errorf("Platform=%q,想要 %q", c.Platform, defaultPlatform)
+	if got := c.effectivePlatform(); got != defaultPlatform {
+		t.Errorf("effectivePlatform() = %q,想要 %q", got, defaultPlatform)
 	}
-	if c.JSHeapSizeLimit != defaultJSHeapSizeLimit {
-		t.Errorf("JSHeapSizeLimit=%d,想要 %d", c.JSHeapSizeLimit, defaultJSHeapSizeLimit)
+	if got := c.effectiveJSHeapSizeLimit(); got != defaultJSHeapSizeLimit {
+		t.Errorf("effectiveJSHeapSizeLimit() = %d,想要 %d", got, defaultJSHeapSizeLimit)
+	}
+	// buildConfig 不能顺手改调用方的 Config。
+	if c.Platform != "" {
+		t.Errorf("buildConfig 改了调用方的 Platform:%q", c.Platform)
+	}
+	if c.JSHeapSizeLimit != 0 {
+		t.Errorf("buildConfig 改了调用方的 JSHeapSizeLimit:%d", c.JSHeapSizeLimit)
+	}
+}
+
+// 空 device id 会让 25 字段 [14] 是空的(服务端会把设备判成空设备)。
+// NewConfigForTemplate 必须兜底成非空值。
+func TestNewConfigForTemplate_EmptyDeviceIDFallsBackToNonEmpty(t *testing.T) {
+	tpl, ok := browserfp.TemplateByID(1)
+	if !ok {
+		t.Skip("模板 1 不存在")
+	}
+	c := NewConfigForTemplate(*tpl, "   ")
+	if strings.TrimSpace(c.DeviceID) == "" {
+		t.Fatal("device id 为空 —— 25 字段 [14] 会是空的")
+	}
+	tok := c.GenerateRequirementsToken()
+	body := strings.TrimSuffix(strings.TrimPrefix(tok, PrefixRequirements), Suffix)
+	decoded, err := base64.StdEncoding.DecodeString(body)
+	if err != nil {
+		t.Fatalf("解 base64: %v", err)
+	}
+	var fields []any
+	if err := json.Unmarshal(decoded, &fields); err != nil {
+		t.Fatalf("解 JSON: %v", err)
+	}
+	if got := fields[14]; got == nil || strings.TrimSpace(fmt.Sprint(got)) == "" {
+		t.Errorf("[14] = %v,想要非空", got)
+	}
+}
+
+// 卡片「结果」的直接断言:同一账号(同模板 + 同 device id)两次产出的 token,
+// **身份字段**必须完全一样。
+//
+// 不比的字段:时间(Math.random / performance.now / Date.toString)和
+// 随机探测键(script URL / navigator 探测 / document 键 / window 键)——
+// 它们本来就每次都变,不是「设备身份」。
+func TestNewConfigForTemplate_TokenIdentityStableAcrossRuns(t *testing.T) {
+	tpl, ok := browserfp.TemplateByID(1)
+	if !ok {
+		t.Skip("模板 1 不存在")
+	}
+	const device = "device-under-test"
+
+	decode := func(t *testing.T) []any {
+		t.Helper()
+		tok := NewConfigForTemplate(*tpl, device).GenerateRequirementsToken()
+		body := strings.TrimSuffix(strings.TrimPrefix(tok, PrefixRequirements), Suffix)
+		decoded, err := base64.StdEncoding.DecodeString(body)
+		if err != nil {
+			t.Fatalf("解 base64: %v", err)
+		}
+		var fields []any
+		if err := json.Unmarshal(decoded, &fields); err != nil {
+			t.Fatalf("解 JSON: %v", err)
+		}
+		if len(fields) != 25 {
+			t.Fatalf("字段数 = %d,想要 25", len(fields))
+		}
+		return fields
+	}
+
+	first := decode(t)
+	second := decode(t)
+
+	// 身份字段:屏幕和、堆上限、UA、buildID、语言、语言表、device id、并发数。
+	identity := []int{0, 2, 4, 6, 7, 8, 14, 16}
+	for _, idx := range identity {
+		if fmt.Sprint(first[idx]) != fmt.Sprint(second[idx]) {
+			t.Errorf("[%d] 两次不一样:%v vs %v", idx, first[idx], second[idx])
+		}
 	}
 }
