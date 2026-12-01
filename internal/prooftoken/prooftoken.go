@@ -43,6 +43,20 @@ const DefaultFlow = "chatgpt"
 // fingerprintSize 25 元素 config, 对齐新版 SDK 算法 (conversation.txt 2026-06 样本)。
 const fingerprintSize = 25
 
+// defaultSentinelSV 是 SDK 版本号。
+const defaultSentinelSV = "20260423af3c"
+
+// defaultPlatform / defaultJSHeapSizeLimit 是注册流程沿用的固定值。
+//
+// 为什么固定:注册流程用的 UA 是 util.FixedUserAgent(Windows Chrome),
+// 之前 buildConfig 一直写死 "Win32" / 4GB —— 改了它等于改了注册流的指纹,
+// 那属于另一个任务的范围。这里只是把「写死」从 buildConfig 挪到 Config,
+// 好让按模板构造时能覆盖它。
+const (
+	defaultPlatform        = "Win32"
+	defaultJSHeapSizeLimit = int64(4294967296)
+)
+
 // windowKeys 候选 [13] (Object.getOwnPropertyNames(window) 随机键)
 var windowKeys = []string{
 	"requestIdleCallback", "webkitRequestAnimationFrame", "onfocus", "onblur",
@@ -65,6 +79,14 @@ type Config struct {
 	HardwareConcurrency int
 	SentinelSV          string // SDK 版本, e.g. "20260423af3c"
 	BuildID             string // 来自 chatgpt.com 页面的 data-build
+	// Platform 对应 navigator.platform(如 "Win32" / "MacIntel")。
+	//
+	// 之前 buildConfig 里写死 "Win32" —— Mac 模板会算出 Win32 指纹,
+	// 和 UA 声称的 Mac 对不上。
+	Platform string
+	// JSHeapSizeLimit 对应 25 字段 [2] 的 jsHeapSizeLimit。
+	// 之前 buildConfig 里写死 4294967296。
+	JSHeapSizeLimit int64
 	// SessionID 对应 25 字段的 [14]:SDK 会话 id (this.sid)。
 	// 非空时优先于 DeviceID 写入 [14];为空时退回 DeviceID(chatgpt.com 既有行为)。
 	SessionID string
@@ -85,6 +107,12 @@ func NewConfig(userAgent string) *Config {
 		userAgent = util.FixedUserAgent
 	}
 	fp := browserfp.Get()
+	if fp == nil {
+		// 全局画像没初始化时 Get() 返回 nil,直接解引用会 panic。
+		// EnsureInit 只在「还没有」的时候补一次,不会换掉已有画像。
+		browserfp.EnsureInit()
+		fp = browserfp.Get()
+	}
 	return &Config{
 		DeviceID:            randomUUID(),
 		UserAgent:           userAgent,
@@ -94,8 +122,44 @@ func NewConfig(userAgent string) *Config {
 		ScreenWidth:         fp.ScreenWidth,
 		ScreenHeight:        fp.ScreenHeight,
 		HardwareConcurrency: fp.HardwareConcurrency,
-		SentinelSV:          "20260423af3c",
+		SentinelSV:          defaultSentinelSV,
 		BuildID:             fp.BuildID,
+		Platform:            defaultPlatform,
+		JSHeapSizeLimit:     defaultJSHeapSizeLimit,
+	}
+}
+
+// NewConfigForTemplate 用一条指纹模板和账号级唯一的 device id 构造配置。
+//
+// 与 NewConfig 的区别有四处,都是多账号场景必须的:
+//
+//  1. DeviceID 由调用方给 —— NewConfig 内部是 randomUUID(),
+//     每次都变的话同一个账号每次请求都像换了一台设备。
+//  2. Timezone 来自模板 —— NewConfig 硬编码 "America/Los_Angeles",
+//     会和模板里的时区对不上(25 字段 [1] 的 Date.toString 会露馅)。
+//  3. Platform / JSHeapSizeLimit 来自模板 —— NewConfig 固定 Win32 + 4GB,
+//     Mac 模板用它会自相矛盾。
+//  4. **不读全局画像** —— 多账号并发时全局单例是共享状态。
+//
+// chatgpt.com 域的约定:SessionID 留空(留空时 25 字段 [14] 退回 DeviceID)、
+// SearchKeys 留空、BuildID 不置 null。
+func NewConfigForTemplate(tpl browserfp.Template, deviceID string) *Config {
+	return &Config{
+		DeviceID:            deviceID,
+		UserAgent:           tpl.UA,
+		Language:            tpl.Profile.Language,
+		Languages:           browserfp.LanguageJoin(tpl.Profile.Language),
+		Timezone:            tpl.Timezone,
+		ScreenWidth:         tpl.Profile.ScreenWidth,
+		ScreenHeight:        tpl.Profile.ScreenHeight,
+		HardwareConcurrency: tpl.Profile.HardwareConcurrency,
+		SentinelSV:          defaultSentinelSV,
+		BuildID:             tpl.Profile.BuildID,
+		Platform:            tpl.Profile.Platform,
+		JSHeapSizeLimit:     tpl.Profile.JSHeapSizeLimit,
+		SessionID:           "",
+		SearchKeys:          "",
+		NullBuildID:         false,
 	}
 }
 
@@ -176,14 +240,22 @@ func (c *Config) envFlags() [4]int {
 // 走 internal/fingerprint.Build25 拿到真实浏览器形态(对齐 2026-06-24 chatgpt.com 抓包),
 // 然后覆盖 PoW 的 [3] nonce、[9] elapsed, 以及 [14] device_id。
 func (c *Config) buildConfig(rng *mathRand, attempt *int, elapsedMs *int64) []any {
+	// Config 是零值时这两项是 0 —— Build25 会写出和浏览器对不上的指纹。
+	// 兜底成注册流程一直用的固定值。
+	if c.Platform == "" {
+		c.Platform = defaultPlatform
+	}
+	if c.JSHeapSizeLimit == 0 {
+		c.JSHeapSizeLimit = defaultJSHeapSizeLimit
+	}
 	// 把 c 的字段映射成 fingerprint.Options;rng 注入保持 deterministic
 	opts := fingerprint.Options{
 		UserAgent:           c.UserAgent,
-		Platform:            "Win32",
+		Platform:            c.Platform,
 		ScreenWidth:         c.ScreenWidth,
 		ScreenHeight:        c.ScreenHeight,
 		HardwareConcurrency: c.HardwareConcurrency,
-		JSHeapSizeLimit:     4294967296,
+		JSHeapSizeLimit:     c.JSHeapSizeLimit,
 		BuildID:             c.BuildID,
 		NullBuildID:         c.NullBuildID,
 		Timezone:            c.Timezone,

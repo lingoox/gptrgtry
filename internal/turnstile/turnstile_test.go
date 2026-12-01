@@ -26,6 +26,7 @@ import (
 	"testing"
 
 	"gptrgtry/internal/browserfp"
+	"gptrgtry/internal/prooftoken"
 )
 
 // fixturePath 指向 sentinel 包里抓到的真实 sentinel 响应样本;
@@ -753,4 +754,78 @@ func TestXorString(t *testing.T) {
 	if got := xorString(plain, ""); got != plain {
 		t.Fatalf("xorString(plain, \"\") = %q, want %q", got, plain)
 	}
+}
+
+// ─── 显式指纹画像 (P2-2) ─────────────────────────────────────────────────
+
+// deriveBrowserHints 必须用**传入的**画像,而不是全局单例。
+//
+// 这条断言是 P2-2 的核心:多账号并发时,turnstile 的 window mock
+// 描述的浏览器必须和 25 字段描述的是同一台设备。
+// 用哨兵值(SENTINEL-*)保证「用错画像」一定测得出来 ——
+// 如果只是拿全局画像碰巧也相等,这个测试就白写了。
+func TestDeriveBrowserHints_UsesGivenProfile(t *testing.T) {
+	fake := &browserfp.Profile{
+		WebGLUnmaskedVendor:   "SENTINEL-VENDOR",
+		WebGLUnmaskedRenderer: "SENTINEL-RENDERER",
+	}
+	const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+		"(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+
+	hints := deriveBrowserHints(ua, "Win32", "Google Inc.", fake)
+
+	if hints.webGLVendor != "SENTINEL-VENDOR" {
+		t.Errorf("webGLVendor=%q,想要 SENTINEL-VENDOR", hints.webGLVendor)
+	}
+	if hints.webGLRenderer != "SENTINEL-RENDERER" {
+		t.Errorf("webGLRenderer=%q,想要 SENTINEL-RENDERER", hints.webGLRenderer)
+	}
+}
+
+// 画像为 nil 时不能 panic(降级成空画像)。
+func TestDeriveBrowserHints_NilProfileDoesNotPanic(t *testing.T) {
+	const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+		"(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+	hints := deriveBrowserHints(ua, "Win32", "Google Inc.", nil)
+	if hints.webGLVendor == "" {
+		t.Error("降级时 webGLVendor 不该是空串")
+	}
+}
+
+// SolveDXWith 传了显式画像时,solver 必须持有它 —— 靠 newSolver 暴露出来断言。
+func TestNewSolver_KeepsGivenProfile(t *testing.T) {
+	tok := fakeRequirementsToken(t)
+	fake := &browserfp.Profile{
+		WebGLUnmaskedVendor:   "SENTINEL-VENDOR",
+		WebGLUnmaskedRenderer: "SENTINEL-RENDERER",
+	}
+	solver, err := newSolver(tok, "not-a-dx", fake)
+	if err != nil {
+		t.Fatalf("newSolver: %v", err)
+	}
+	if solver.fp != fake {
+		t.Error("solver 没拿到传入的画像")
+	}
+}
+
+// newSolver 不传画像时退回全局画像,而不是留 nil。
+func TestNewSolver_NilProfileFallsBackToGlobal(t *testing.T) {
+	tok := fakeRequirementsToken(t)
+	solver, err := newSolver(tok, "not-a-dx", nil)
+	if err != nil {
+		t.Fatalf("newSolver: %v", err)
+	}
+	if solver.fp == nil {
+		t.Fatal("solver.fp 是 nil —— 后面 buildWindow 会解引用它")
+	}
+}
+
+// fakeRequirementsToken 造一个形状合法的 requirements token。
+func fakeRequirementsToken(t *testing.T) string {
+	t.Helper()
+	tpl, ok := browserfp.TemplateByID(1)
+	if !ok {
+		t.Skip("模板 1 不存在")
+	}
+	return prooftoken.NewConfigForTemplate(*tpl, "device-under-test").GenerateRequirementsToken()
 }

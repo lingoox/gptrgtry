@@ -29,6 +29,15 @@ const (
 	prototypeMeta        = "__prototype__"
 )
 
+// defaultWebGLVendor / defaultWebGLRenderer 是画像缺失时的兜底 GPU 信息。
+//
+// 取值和 browserfp 模板库里的 Windows 模板一致 —— 真实 Chrome 一定报得出
+// WebGL vendor,空串反而像「伪造的自动化」。
+const (
+	defaultWebGLVendor   = "Google Inc. (Intel)"
+	defaultWebGLRenderer = "ANGLE (Intel, Intel(R) UHD Graphics 630 (0x00003E9B) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+)
+
 type vmFunc func(args ...any) (any, error)
 
 type regMapRef struct {
@@ -36,7 +45,13 @@ type regMapRef struct {
 }
 
 type turnstileSolver struct {
-	profile   turnstileRequirementsProfile
+	profile turnstileRequirementsProfile
+	// fp 是显式传入的浏览器画像。nil 表示「用全局画像」。
+	//
+	// 为什么必须有这个字段:window mock 里描述的浏览器必须和 25 字段
+	// 描述的是同一台设备。多账号并发时读全局单例 —— 两个号会共用一份画像,
+	// 或者请求中途全局画像被换掉,同一请求里两处指纹对不上。
+	fp        *browserfp.Profile
 	regs      map[string]any
 	window    map[string]any
 	done      bool
@@ -73,20 +88,49 @@ type browserHints struct {
 }
 
 // SolveDX 给定 requirementsToken (gAAAAAC<base64>~S) 和 dx 挑战,返回 turnstile response token。
+// 画像取全局单例 —— 单账号场景的快捷方式。
+// 多账号并发请用 SolveDXWith 显式传画像。
 func SolveDX(requirementsToken, dx string) (string, error) {
-	// 画像没初始化时 deriveBrowserHints 会解引用 nil。
-	// EnsureInit 只在"还没有"的时候补一次,不会换掉已有画像。
-	browserfp.EnsureInit()
+	return SolveDXWith(requirementsToken, dx, nil)
+}
 
-	profile, err := parseTurnstileRequirementsProfile(requirementsToken)
+// SolveDXWith 是 SolveDX 的显式画像版本。
+// p 为 nil 时退回全局画像(等价于 SolveDX)。
+//
+// 为什么要有它:window mock 描述的浏览器必须和同一请求里 25 字段描述的
+// 是同一台设备。全局画像是**进程级共享**的,多账号并发时两个号会拿到
+// 同一份画像,或者请求中途画像被换掉 —— 两处指纹对不上。
+func SolveDXWith(requirementsToken, dx string, p *browserfp.Profile) (string, error) {
+	solver, err := newSolver(requirementsToken, dx, p)
 	if err != nil {
 		return "", err
 	}
-	solver := &turnstileSolver{
-		profile:  profile,
-		maxSteps: 50000,
-	}
 	return solver.solve(requirementsToken, dx)
+}
+
+// newSolver 造一个 solver。p 为 nil 时用全局画像。
+//
+// 画像在**构造时**定格:之后全局画像怎么变都不影响这个 solver,
+// 保证同一请求里的 window mock 与 25 字段描述同一台设备。
+func newSolver(requirementsToken, dx string, p *browserfp.Profile) (*turnstileSolver, error) {
+	// 画像没初始化时 deriveBrowserHints 会解引用 nil。
+	// EnsureInit 只在「还没有」的时候补一次,不会换掉已有画像。
+	browserfp.EnsureInit()
+	if p == nil {
+		p = browserfp.Get()
+	}
+	if p == nil {
+		p = &browserfp.Profile{}
+	}
+	profile, err := parseTurnstileRequirementsProfile(requirementsToken)
+	if err != nil {
+		return nil, err
+	}
+	return &turnstileSolver{
+		profile:  profile,
+		fp:       p,
+		maxSteps: 50000,
+	}, nil
 }
 
 var authWindowKeyOrder = []string{
@@ -279,7 +323,9 @@ func (s *turnstileSolver) initRuntime() {
 		if len(args) == 0 {
 			return nil, nil
 		}
-		value, err := SolveDX(s.jsToString(s.getReg(turnstileKeyReg)), s.jsToString(args[0]))
+		// 嵌套挑战(register 0)也必须用**同一个**画像:它是同一次求解里
+		// 的第二层 window mock,用了别的画像就等于同一次请求描述了两个浏览器。
+		value, err := SolveDXWith(s.jsToString(s.getReg(turnstileKeyReg)), s.jsToString(args[0]), s.fp)
 		if err != nil {
 			return nil, err
 		}
@@ -612,7 +658,7 @@ func (s *turnstileSolver) buildWindow() map[string]any {
 	if strings.TrimSpace(s.profile.WindowProbe) != "" {
 		windowProbe = strings.TrimSpace(s.profile.WindowProbe)
 	}
-	browserHints := deriveBrowserHints(ua, platform, vendor)
+	browserHints := deriveBrowserHints(ua, platform, vendor, s.fp)
 	statsigSessionID := strings.TrimSpace(s.profile.SessionID)
 	if statsigSessionID == "" {
 		statsigSessionID = "session-" + strings.ReplaceAll(deviceID, "-", "")
@@ -955,7 +1001,7 @@ func (s *turnstileSolver) buildWindow() map[string]any {
 	window["scrollY"] = float64(0)
 	window["pageYOffset"] = float64(0)
 	dpr := 1.0
-	if fp := browserfp.Get(); fp != nil && fp.DevicePixelRatio > 0 {
+	if fp := s.fp; fp != nil && fp.DevicePixelRatio > 0 {
 		dpr = fp.DevicePixelRatio
 	}
 	window["devicePixelRatio"] = dpr
@@ -1017,11 +1063,15 @@ func (s *turnstileSolver) buildWindow() map[string]any {
 	return window
 }
 
-func deriveBrowserHints(ua, platform, vendor string) browserHints {
-	fp := browserfp.Get()
+// deriveBrowserHints 推导 client hints。
+//
+// fp 是显式传入的画像;nil 时降级成空画像(不能解引用 nil ——
+// 崩在这里会把调用方一起带走)。
+//
+// 为什么不再自己读全局画像:window mock 必须和同一请求里的 25 字段
+// 描述同一台设备,而全局画像是进程级共享的。
+func deriveBrowserHints(ua, platform, vendor string, fp *browserfp.Profile) browserHints {
 	if fp == nil {
-		// 理论上到不了这里:SolveDX 入口已经 EnsureInit 过了。
-		// 但这里是解引用,空指针会一路崩到调用方,宁可直接降级。
 		fp = &browserfp.Profile{}
 	}
 	hints := browserHints{
@@ -1057,6 +1107,14 @@ func deriveBrowserHints(ua, platform, vendor string) browserHints {
 		}
 		hints.webGLVendor = "Apple Inc."
 		hints.webGLRenderer = "Apple GPU"
+	}
+	// 画像缺失时 GPU 信息会退化成空串。真实浏览器一定报得出 WebGL vendor,
+	// 空串反而更像「伪造的自动化」—— 所以给一个常见值兜底。
+	if strings.TrimSpace(hints.webGLVendor) == "" {
+		hints.webGLVendor = defaultWebGLVendor
+	}
+	if strings.TrimSpace(hints.webGLRenderer) == "" {
+		hints.webGLRenderer = defaultWebGLRenderer
 	}
 	return hints
 }

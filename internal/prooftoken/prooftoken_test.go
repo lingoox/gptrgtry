@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"gptrgtry/internal/browserfp"
 )
 
 // TestSolveProofOfWork_FallbackFormat 验证 fallback 格式对齐 SDK:
@@ -198,5 +200,186 @@ func TestBuildFailToken_DefaultAndMessage(t *testing.T) {
 	}
 	if want := EncodeString("boom"); mid != want {
 		t.Fatalf("BuildFailToken(\"boom\") body = %q, want EncodeString(\"boom\") = %q", mid, want)
+	}
+}
+
+// ─── 指纹模板 (P2-2) ──────────────────────────────────────────────────────
+
+// TestNewConfigForTemplate_UsesTemplateValues 按模板构造的配置必须**逐字段**
+// 来自那条模板 —— 模板是账号的「设备身份」,混进全局随机值等于换设备。
+func TestNewConfigForTemplate_UsesTemplateValues(t *testing.T) {
+	tpl, ok := browserfp.TemplateByID(1)
+	if !ok {
+		t.Skip("模板 1 不存在")
+	}
+	const device = "device-under-test"
+	c := NewConfigForTemplate(*tpl, device)
+
+	if c.DeviceID != device {
+		t.Errorf("DeviceID=%q,想要 %q", c.DeviceID, device)
+	}
+	if c.UserAgent != tpl.UA {
+		t.Errorf("UserAgent=%q,想要 %q", c.UserAgent, tpl.UA)
+	}
+	if c.Timezone != tpl.Timezone {
+		t.Errorf("Timezone=%q,想要 %q", c.Timezone, tpl.Timezone)
+	}
+	if c.ScreenWidth != tpl.Profile.ScreenWidth {
+		t.Errorf("ScreenWidth=%d,想要 %d", c.ScreenWidth, tpl.Profile.ScreenWidth)
+	}
+	if c.ScreenHeight != tpl.Profile.ScreenHeight {
+		t.Errorf("ScreenHeight=%d,想要 %d", c.ScreenHeight, tpl.Profile.ScreenHeight)
+	}
+	if c.HardwareConcurrency != tpl.Profile.HardwareConcurrency {
+		t.Errorf("HardwareConcurrency=%d,想要 %d",
+			c.HardwareConcurrency, tpl.Profile.HardwareConcurrency)
+	}
+	if c.Language != tpl.Profile.Language {
+		t.Errorf("Language=%q,想要 %q", c.Language, tpl.Profile.Language)
+	}
+	if c.Languages != browserfp.LanguageJoin(tpl.Profile.Language) {
+		t.Errorf("Languages=%q,想要 %q", c.Languages, browserfp.LanguageJoin(tpl.Profile.Language))
+	}
+	if c.BuildID != tpl.Profile.BuildID {
+		t.Errorf("BuildID=%q,想要 %q", c.BuildID, tpl.Profile.BuildID)
+	}
+	if c.Platform != tpl.Profile.Platform {
+		t.Errorf("Platform=%q,想要 %q", c.Platform, tpl.Profile.Platform)
+	}
+	if c.JSHeapSizeLimit != tpl.Profile.JSHeapSizeLimit {
+		t.Errorf("JSHeapSizeLimit=%d,想要 %d", c.JSHeapSizeLimit, tpl.Profile.JSHeapSizeLimit)
+	}
+	// chatgpt.com 域的约定:SessionID 留空(留空时 25 字段 [14] 退回 DeviceID)、
+	// SearchKeys 留空、BuildID 不置 null。
+	if c.SessionID != "" {
+		t.Errorf("chatgpt.com 域 SessionID 应为空,拿到 %q", c.SessionID)
+	}
+	if c.NullBuildID {
+		t.Error("chatgpt.com 域 BuildID 不应置 null")
+	}
+	if c.SearchKeys != "" {
+		t.Errorf("chatgpt.com 域 SearchKeys 应为空,拿到 %q", c.SearchKeys)
+	}
+}
+
+// requirements token 的 [14] 必须是传入的 device id。
+//
+// 注意:25 字段整体是 JSON 序列化后再 base64 的,所以 device id **不会**以
+// 明文出现在 token 串里 —— 必须先解 base64 再看 [14]。
+func TestNewConfigForTemplate_TokenCarriesDeviceID(t *testing.T) {
+	tpl, ok := browserfp.TemplateByID(1)
+	if !ok {
+		t.Skip("模板 1 不存在")
+	}
+	const device = "device-under-test"
+	c := NewConfigForTemplate(*tpl, device)
+	tok := c.GenerateRequirementsToken()
+	if !strings.HasPrefix(tok, PrefixRequirements) {
+		t.Fatalf("requirements token 前缀不对:%.20q", tok)
+	}
+	if !strings.HasSuffix(tok, Suffix) {
+		t.Fatalf("requirements token 后缀不对:%.20q", tok)
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(tok, PrefixRequirements), Suffix)
+	decoded, err := base64.StdEncoding.DecodeString(body)
+	if err != nil {
+		t.Fatalf("解 base64: %v", err)
+	}
+	var fields []any
+	if err := json.Unmarshal(decoded, &fields); err != nil {
+		t.Fatalf("解 JSON: %v", err)
+	}
+	if len(fields) != 25 {
+		t.Fatalf("字段数 = %d,想要 25", len(fields))
+	}
+	if got := fields[14]; got != any(device) {
+		t.Errorf("[14] = %v(%T),想要 %q", got, got, device)
+	}
+}
+
+// Mac 模板不能算出 Win32 指纹 —— buildConfig 之前把 Platform 写死成 "Win32"。
+//
+// 注意:25 字段里**没有** platform 这一项(fingerprint.Build25 目前直接丢弃
+// Options.Platform),所以这条断言只能落在 Config 上;token 层面能查的只有
+// UA —— 它必须是模板的 Mac UA,不能出现 "Win32"。
+func TestNewConfigForTemplate_MacTemplateKeepsItsPlatform(t *testing.T) {
+	tpl, ok := browserfp.TemplateByID(5)
+	if !ok {
+		t.Skip("模板 5 不存在")
+	}
+	if tpl.Profile.Platform != "MacIntel" {
+		t.Fatalf("模板 5 的 platform 不是 MacIntel:%q", tpl.Profile.Platform)
+	}
+	c := NewConfigForTemplate(*tpl, "device-under-test")
+	if c.Platform != "MacIntel" {
+		t.Errorf("Platform=%q,想要 MacIntel", c.Platform)
+	}
+	tok := c.GenerateRequirementsToken()
+	// 解 base64 段,断言里面用的是模板的 UA 而不是 Win32 那套。
+	body := strings.TrimSuffix(strings.TrimPrefix(tok, PrefixRequirements), Suffix)
+	decoded, err := base64.StdEncoding.DecodeString(body)
+	if err != nil {
+		t.Fatalf("解 base64: %v", err)
+	}
+	if !strings.Contains(string(decoded), "Macintosh") {
+		t.Errorf("指纹里没有模板的 Mac UA:%s", decoded)
+	}
+	if strings.Contains(string(decoded), "Win32") {
+		t.Errorf("指纹里出现了 Win32:%s", decoded)
+	}
+}
+
+// 同一账号多次运行,画像必须一模一样 —— 模板 + 固定 device id 决定一切。
+func TestNewConfigForTemplate_SameTemplateSameIdentity(t *testing.T) {
+	tpl, ok := browserfp.TemplateByID(1)
+	if !ok {
+		t.Skip("模板 1 不存在")
+	}
+	const device = "device-under-test"
+	a := NewConfigForTemplate(*tpl, device)
+	b := NewConfigForTemplate(*tpl, device)
+
+	if a.DeviceID != b.DeviceID || a.UserAgent != b.UserAgent ||
+		a.Timezone != b.Timezone || a.Platform != b.Platform ||
+		a.JSHeapSizeLimit != b.JSHeapSizeLimit ||
+		a.ScreenWidth != b.ScreenWidth || a.ScreenHeight != b.ScreenHeight {
+		t.Fatalf("同一模板两次构造的画像不一致:\n%+v\n%+v", a, b)
+	}
+}
+
+// NewConfig 在全局画像还没初始化时不能 panic —— 之前它直接解引用 nil。
+func TestNewConfig_NoGlobalProfileDoesNotPanic(t *testing.T) {
+	c := NewConfig("")
+	if c.DeviceID == "" {
+		t.Error("DeviceID 不该为空")
+	}
+	if c.Platform != defaultPlatform {
+		t.Errorf("Platform=%q,想要 %q", c.Platform, defaultPlatform)
+	}
+	if c.JSHeapSizeLimit != defaultJSHeapSizeLimit {
+		t.Errorf("JSHeapSizeLimit=%d,想要 %d", c.JSHeapSizeLimit, defaultJSHeapSizeLimit)
+	}
+	if c.Timezone != "America/Los_Angeles" {
+		t.Errorf("Timezone=%q,想要 America/Los_Angeles(注册流程的既有行为)", c.Timezone)
+	}
+}
+
+// 零值 Config 走 buildConfig 时,platform / heap 必须兜底成注册流程的固定值,
+// 而不是 0(0 会写出和浏览器对不上的指纹)。
+func TestBuildConfig_ZeroValueFallsBackToDefaults(t *testing.T) {
+	c := &Config{DeviceID: "device-under-test"}
+	rng := mathRandNew(1)
+	attempt := 0
+	elapsed := int64(0)
+	cfg := c.buildConfig(rng, &attempt, &elapsed)
+
+	if got := cfg[2]; got != any(defaultJSHeapSizeLimit) {
+		t.Errorf("[2] jsHeapSizeLimit = %v(%T),想要 %d", got, got, defaultJSHeapSizeLimit)
+	}
+	if c.Platform != defaultPlatform {
+		t.Errorf("Platform=%q,想要 %q", c.Platform, defaultPlatform)
+	}
+	if c.JSHeapSizeLimit != defaultJSHeapSizeLimit {
+		t.Errorf("JSHeapSizeLimit=%d,想要 %d", c.JSHeapSizeLimit, defaultJSHeapSizeLimit)
 	}
 }
