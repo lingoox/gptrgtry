@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-01 18:44:27",
+  "generated_at": "2026-12-01 18:58:51",
   "counts": {
     "done": 8,
     "doing": 1,
@@ -168,12 +168,12 @@
       "deps": [
         "P2-2"
       ],
-      "stage": "review",
+      "stage": "impl",
       "fix_round": "1/5",
       "goal": "搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel 求解、额度查询。",
       "result": "能拿到账号的 image_gen 剩余额度（remaining / reset_after），不消耗额度。",
       "human_only": false,
-      "agent": "impl=subagent(ace8407e2a810715e); review=subagent(ad7a4b82db784b839)",
+      "agent": "subagent(a3affb9d6da70085d)",
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P2-3.md"

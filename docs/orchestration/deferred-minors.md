@@ -92,3 +92,64 @@
   与「上游没报数」。
 - **待定**：是否需要在 `Quota` 上加一个显式的「未知」标志，取决于 P3 账号池的额度巡检怎么用。
 - **状态**：todo（P3-6 用到时回看）
+
+---
+
+## M8 · `internal/proxy.Redact` 对「无协议」写法同样失效（与 P2-3 的 I-1 同源）
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 期间，协调方独立复核时发现
+- **位置**：`internal/proxy/normalize.go:184-190` —— `Redact` 就是 `url.Parse` + `u.Redacted()`
+- **问题**：
+  - 对 `user:pass@host:port`（**不带协议**），`url.Parse` 得到 `Scheme="user"` /
+    `Opaque="pass@host:port"` → `u.User == nil` → `u.Redacted()` **原样返回**，口令泄漏；
+  - 对 `host:port`，`url.Parse` 报「first path segment in URL cannot contain colon」
+    → 返回 `<invalid proxy url>` —— 不泄漏，但把一种**合法写法**当成非法。
+- **当前可达性：不可达。** `Redact` 的调用方（`internal/auth/auth.go:155`、
+  `internal/proxy/proxy.go:57`、`internal/proxy/probe.go:82,101`、
+  `cmd/regtest/main.go:460,733`、`cmd/regtest/proxy.go:300`）传进来的**都是 `Normalize`
+  规范化过的 URL**（`Proxy.URL` 的文档明写「规范化后的代理地址」），
+  所以线上暂时漏不出来 —— 按 SDD 规则算 **Minor**，不进修复循环。
+- **为什么仍然要记**：它是项目里「打印代理就一定安全」的 canonical helper，
+  注释还写着「日志和 CLI 输出里一律用这个」。P2-3 的 I-1 正是**照着它抄了一份**
+  放进 `internal/imgapi` 才出的事。哪天有人拿它去打印**原始行**，就会漏。
+- **建议**（二选一）：
+  1. 让 `Redact` 对无协议写法也成立 —— 与 P2-3 修好的 `internal/imgapi.redactProxy`
+     用同一套判据（协议形式 / `user:pass@host:port` / `host:port:user:pass` / `host:port`）；
+  2. 或者至少在注释里写明「**只对已规范化的 URL 有效**」，并在 `Normalize` 的
+     文档里把这条依赖关系点明。
+- **状态**：todo
+
+---
+
+## M9 · `internal/imgapi` 的 `snippet` 与 `Error.Error()` 分支缺直接测试
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 任务评审的 Minor
+- **位置**：`internal/imgapi/errors.go` 的 `snippet()`（按 rune 截断）与 `Error.Error()`
+  的各格式化分支
+- **问题**：
+  - `snippet()` 的边界没被断言：恰好等于 n、超过 n、多字节字符被截在中间时不该劈开 UTF-8；
+  - `Error.Error()` 的 `Status` / `RetryAfter` / `ResetAt` / `Message` 四个可选字段
+    各自出现时输出长什么样，没有直接断言（评审指出这块覆盖不足）。
+- **部分已被修复轮 1 覆盖**：M-10（`imgapi: ` 前缀重复）的修复必然给 `Error.Error()`
+  补了断言，`Kind != nil` / `Kind == nil` 两条主分支此后有测试咬住。
+  `snippet()` 的边界仍然没有断言。
+- **状态**：todo（`snippet()` 的边界断言仍缺）
+
+---
+
+## M10 · P2-3 任务评审的其余 Minor 原文措辞丢失，需要重列
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 任务评审
+- **问题**：那次评审一共给了 11 条 Minor，但**评审者只落了 diff 包**
+  （`.superpowers/sdd/p2-3/review-p2-3.md`），**结论只在回传里，没有落盘**。
+  协调方只独立复核并复述了其中 3 条（模板自洽性覆盖、`Profile.Language` 校验、
+  `Error.Error()` 前缀重复 —— 前两条搭车进了修复轮 1，第三条也进了）。
+  **其余编号的原文措辞在会话上下文压缩后丢失。**
+- **风险**：这些 Minor 可能被**静默丢弃** —— 谁都不知道它们说了什么，也就没人能修。
+- **处置（阻塞项）**：
+  1. P2-3 修复轮 1 之后的 **scoped re-review** 必须在当前 diff 上**重新列一遍**
+     仍然开放的 Minor，把措辞落盘；
+  2. **最终整枝评审**也要独立重推一遍，不能只信这份清单。
+- **状态**：todo（**整枝评审前必须重列**）
+
+---
