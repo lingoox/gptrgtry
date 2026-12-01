@@ -111,6 +111,8 @@ type Transition struct {
 	// Next 是迁移后的状态。
 	Next Status
 	// Until 是新状态的解除时间(零值 = 不限时)。
+	//
+	// ⚠️ 零值 ⇒ 调用方把 status_until 写成 NULL(见 P3-4 卡片)。
 	Until time.Time
 	// CountForbidden 表示这次迁移要顺带把 forbidden_count +1。
 	//

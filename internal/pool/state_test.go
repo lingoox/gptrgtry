@@ -109,7 +109,9 @@ func TestStep_RateLimitedFallsBackToDefault(t *testing.T) {
 	if tr.Next != StatusCooldown {
 		t.Errorf("Next = %q,期望 %q", tr.Next, StatusCooldown)
 	}
-	if want := base.Add(DefaultCooldown); !tr.Until.Equal(want) {
+	// ⚠️ 断**字面值**不断常量 —— 断常量等于恒真(把常量改掉测试照样绿)。
+	// 60 秒是**规格值**(卡片 S11),要改它先改规格。
+	if want := base.Add(60 * time.Second); !tr.Until.Equal(want) {
 		t.Errorf("Until = %v,期望 %v", tr.Until, want)
 	}
 }
@@ -159,16 +161,21 @@ func TestStep_ForbiddenOverThresholdBans(t *testing.T) {
 	}
 }
 
-// T11 阈值为 0 ⇒ 只累计不封号。
+// T11 阈值为 0 ⇒ 只累计不封号;SuspectWindow=0 ⇒ 走 30 分钟兜底窗口。
 func TestStep_ForbiddenWithoutThresholdOnlyCounts(t *testing.T) {
 	a := acc(StatusInUse)
 	a.ForbiddenCount = 7
-	tr := mustStep(t, a, TriggerForbidden, Params{Now: base, ForbiddenThreshold: 0})
+	tr := mustStep(t, a, TriggerForbidden, Params{Now: base, ForbiddenThreshold: 0, SuspectWindow: 0})
 	if tr.Next != StatusSuspect {
 		t.Errorf("Next = %q,期望 %q", tr.Next, StatusSuspect)
 	}
 	if !tr.CountForbidden {
 		t.Error("403 必须顺带 forbidden_count +1(CountForbidden 应为 true)")
+	}
+	// ⚠️ 断**字面值**不断常量 —— 断常量等于恒真(把常量改掉测试照样绿)。
+	// 30 分钟是**规格值**(卡片 §二),要改它先改规格。
+	if want := base.Add(30 * time.Minute); !tr.Until.Equal(want) {
+		t.Errorf("Until = %v,期望 %v", tr.Until, want)
 	}
 }
 
@@ -190,7 +197,9 @@ func TestStep_QuotaExhaustedFallsBackToSixHours(t *testing.T) {
 	if tr.Next != StatusQuotaExhausted {
 		t.Errorf("Next = %q,期望 %q", tr.Next, StatusQuotaExhausted)
 	}
-	if want := base.Add(DefaultQuotaCooldown); !tr.Until.Equal(want) {
+	// ⚠️ 断**字面值**不断常量 —— 断常量等于恒真(把常量改掉测试照样绿)。
+	// 6 小时是**规格值**(卡片 S12 / 规格 §5.2 第 3 条),要改它先改规格。
+	if want := base.Add(6 * time.Hour); !tr.Until.Equal(want) {
 		t.Errorf("Until = %v,期望 %v", tr.Until, want)
 	}
 }
@@ -533,4 +542,103 @@ func TestStep_ManualDisableFromInUseReleasesLease(t *testing.T) {
 // T39 in_use 不能被人工启用 —— 持有租约的号必须先归还。
 func TestStep_ManualEnableFromInUseIsIllegal(t *testing.T) {
 	mustIllegal(t, acc(StatusInUse), TriggerManualEnable, Params{Now: base})
+}
+
+// ---- 零值 status_until:一律视为「已经到期」⇒ 立刻回池 ----
+//
+// ⚠️ 为什么要钉死这一格:零值只可能来自撕裂写 / 历史脏数据 / 调用方把「不限时」
+// 写成了零时间。若按另一种读法(零值 ⇒ 未到期),一个 status='cooldown' 但
+// status_until 为 NULL 的号**永远不会被自动恢复路径捞回池** ⇒ 容量永久损失。
+// ⇒ 宁可多失败一次请求,不要永久少一个号。
+
+// T40 cooldown 的 status_until 为零值 ⇒ 视为已到期。
+func TestStep_CooldownWithZeroUntilIsTreatedAsElapsed(t *testing.T) {
+	a := acc(StatusCooldown)
+	a.StatusUntil = time.Time{}
+	tr := mustStep(t, a, TriggerTimeElapsed, Params{Now: base})
+	if tr.Next != StatusFresh {
+		t.Errorf("Next = %q,期望 %q", tr.Next, StatusFresh)
+	}
+	if tr.Reason != "cooldown_done" {
+		t.Errorf("Reason = %q,期望 %q", tr.Reason, "cooldown_done")
+	}
+}
+
+// T41 quota_exhausted 的 status_until 为零值 ⇒ 视为已到期。
+func TestStep_QuotaWithZeroUntilIsTreatedAsElapsed(t *testing.T) {
+	a := acc(StatusQuotaExhausted)
+	a.StatusUntil = time.Time{}
+	tr := mustStep(t, a, TriggerTimeElapsed, Params{Now: base})
+	if tr.Next != StatusFresh {
+		t.Errorf("Next = %q,期望 %q", tr.Next, StatusFresh)
+	}
+	if tr.Reason != "quota_ready" {
+		t.Errorf("Reason = %q,期望 %q", tr.Reason, "quota_ready")
+	}
+}
+
+// T42 suspect 的 status_until 为零值 ⇒ 视为已到期(403 次数保留)。
+func TestStep_SuspectWithZeroUntilIsTreatedAsElapsed(t *testing.T) {
+	a := acc(StatusSuspect)
+	a.StatusUntil = time.Time{}
+	a.ForbiddenCount = 2
+	tr := mustStep(t, a, TriggerTimeElapsed, Params{Now: base})
+	if tr.Next != StatusFresh {
+		t.Errorf("Next = %q,期望 %q", tr.Next, StatusFresh)
+	}
+	if tr.Reason != "suspect_expired" {
+		t.Errorf("Reason = %q,期望 %q", tr.Reason, "suspect_expired")
+	}
+	if tr.CountForbidden {
+		t.Error("回 fresh 时不 +1 计数(CountForbidden 应为 false)")
+	}
+}
+
+// ---- 非法迁移的其余格子(逐状态穷举,漏一格就是漏洞) ----
+
+// T43 持有租约的号不该收到 refresh 成功信号。
+func TestStep_RefreshSucceededOnInUseIsIllegal(t *testing.T) {
+	mustIllegal(t, acc(StatusInUse), TriggerRefreshSucceeded, Params{Now: base})
+}
+
+// T44 持有租约的号不该收到 refresh 失败信号。
+func TestStep_RefreshFailedOnInUseIsIllegal(t *testing.T) {
+	mustIllegal(t, acc(StatusInUse), TriggerRefreshFailed, Params{Now: base})
+}
+
+// T45 in_use 没有到期语义(它靠租约超时回收,不是靠 status_until)。
+func TestStep_TimeElapsedOnInUseIsIllegal(t *testing.T) {
+	mustIllegal(t, acc(StatusInUse), TriggerTimeElapsed, Params{Now: base})
+}
+
+// T46 need_refresh 没有到期语义。
+func TestStep_TimeElapsedOnNeedRefreshIsIllegal(t *testing.T) {
+	mustIllegal(t, acc(StatusNeedRefresh), TriggerTimeElapsed, Params{Now: base})
+}
+
+// T47 给一个「等续期」的号发人工启用没有意义。
+func TestStep_ManualEnableOnNeedRefreshIsIllegal(t *testing.T) {
+	mustIllegal(t, acc(StatusNeedRefresh), TriggerManualEnable, Params{Now: base})
+}
+
+// T48 已经被封禁,没得再禁。
+func TestStep_ManualDisableOnBannedIsIllegal(t *testing.T) {
+	mustIllegal(t, acc(StatusBanned), TriggerManualDisable, Params{Now: base})
+}
+
+// T49 已经死了,没得再禁。
+func TestStep_ManualDisableOnDeadIsIllegal(t *testing.T) {
+	mustIllegal(t, acc(StatusDead), TriggerManualDisable, Params{Now: base})
+}
+
+// T50 终态没有到期语义(三种终态各测一遍)。
+func TestStep_TimeElapsedOnTerminalIsIllegal(t *testing.T) {
+	for _, s := range []Status{StatusBanned, StatusDead, StatusDisabled} {
+		mustIllegal(t, acc(s), TriggerTimeElapsed, Params{Now: base})
+	}
+}
+
+// T51 词表以外的触发一律非法(不能因为 switch 漏了 case 就悄悄放行)。
+func TestStep_UnknownTriggerIsIllegal(t *testing.T) {
+	mustIllegal(t, acc(StatusFresh), Trigger(999), Params{Now: base})
 }
