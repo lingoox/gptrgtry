@@ -30,6 +30,26 @@ type Template struct {
 	Profile  Profile
 }
 
+// templateUserAgents 是模板库专用的真实 Chrome UA 池。
+//
+// 为什么不直接用 browserfp.UserAgents:那个池是**注册流程**用的,
+// 而注册流程把 navigator.platform 固定成 "Win32"
+// (见 internal/prooftoken 的 buildConfig)。往那个池里加 Linux UA,
+// 会让注册流程产出「UA 说 Linux、platform 说 Win32」的自相矛盾画像 ——
+// 正是这个模板库要消灭的那类缺陷。
+//
+// 所以模板库自带一个池:注册流程的 5 条 + 3 条 Linux。
+func templateUserAgents() []string {
+	out := make([]string, 0, len(UserAgents)+3)
+	out = append(out, UserAgents...)
+	out = append(out,
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+	)
+	return out
+}
+
 // templates 是模板库本体。
 //
 // 手工维护:每加一条都要跑 TestTemplates_SelfConsistent。
@@ -140,6 +160,54 @@ var templates = []Template{
 	},
 	{
 		ID:       5,
+		Name:     "win-chrome148-2560x1440-en-US",
+		UA:       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+		Timezone: "America/New_York",
+		Profile: Profile{
+			Language:              "en-US",
+			BuildID:               DefaultBuildID,
+			Platform:              "Win32",
+			ScreenWidth:           2560,
+			ScreenHeight:          1440,
+			ScreenAvailHeight:     1400,
+			ScreenColorDepth:      24,
+			HardwareConcurrency:   12,
+			DeviceMemory:          8,
+			JSHeapSizeLimit:       4294967296,
+			NetworkDownlink:       9.75,
+			NetworkRTT:            50,
+			DevicePixelRatio:      1,
+			TimezoneOffset:        -300,
+			WebGLUnmaskedVendor:   "Google Inc. (NVIDIA)",
+			WebGLUnmaskedRenderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+		},
+	},
+	{
+		ID:       6,
+		Name:     "win-chrome147-1366x768-zh-CN",
+		UA:       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+		Timezone: "Asia/Shanghai",
+		Profile: Profile{
+			Language:              "zh-CN",
+			BuildID:               DefaultBuildID,
+			Platform:              "Win32",
+			ScreenWidth:           1366,
+			ScreenHeight:          768,
+			ScreenAvailHeight:     728,
+			ScreenColorDepth:      24,
+			HardwareConcurrency:   8,
+			DeviceMemory:          8,
+			JSHeapSizeLimit:       4294967296,
+			NetworkDownlink:       9.35,
+			NetworkRTT:            100,
+			DevicePixelRatio:      1,
+			TimezoneOffset:        480,
+			WebGLUnmaskedVendor:   "Google Inc. (Intel)",
+			WebGLUnmaskedRenderer: "ANGLE (Intel, Intel(R) Arc(TM) A750 Graphics (0x000056A1) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+		},
+	},
+	{
+		ID:       7,
 		Name:     "mac-chrome148-2560x1600-en-US",
 		UA:       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
 		Timezone: "America/New_York",
@@ -163,7 +231,7 @@ var templates = []Template{
 		},
 	},
 	{
-		ID:       6,
+		ID:       8,
 		Name:     "mac-chrome147-2880x1800-en-US",
 		UA:       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
 		Timezone: "America/Los_Angeles",
@@ -184,6 +252,102 @@ var templates = []Template{
 			TimezoneOffset:        -480,
 			WebGLUnmaskedVendor:   "Google Inc. (Apple)",
 			WebGLUnmaskedRenderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)",
+		},
+	},
+	{
+		ID:       9,
+		Name:     "mac-chrome148-1440x900-en-US",
+		UA:       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+		Timezone: "America/Chicago",
+		Profile: Profile{
+			Language:              "en-US",
+			BuildID:               DefaultBuildID,
+			Platform:              "MacIntel",
+			ScreenWidth:           1440,
+			ScreenHeight:          900,
+			ScreenAvailHeight:     875,
+			ScreenColorDepth:      30,
+			HardwareConcurrency:   8,
+			DeviceMemory:          8,
+			JSHeapSizeLimit:       4294967296,
+			NetworkDownlink:       8.45,
+			NetworkRTT:            50,
+			DevicePixelRatio:      2,
+			TimezoneOffset:        -360,
+			WebGLUnmaskedVendor:   "Google Inc. (Apple)",
+			WebGLUnmaskedRenderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)",
+		},
+	},
+	{
+		ID:       10,
+		Name:     "linux-chrome148-1920x1080-en-US",
+		UA:       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+		Timezone: "America/Los_Angeles",
+		Profile: Profile{
+			Language:              "en-US",
+			BuildID:               DefaultBuildID,
+			Platform:              "Linux x86_64",
+			ScreenWidth:           1920,
+			ScreenHeight:          1080,
+			ScreenAvailHeight:     1040,
+			ScreenColorDepth:      24,
+			HardwareConcurrency:   8,
+			DeviceMemory:          8,
+			JSHeapSizeLimit:       4294967296,
+			NetworkDownlink:       9.75,
+			NetworkRTT:            50,
+			DevicePixelRatio:      1,
+			TimezoneOffset:        -480,
+			WebGLUnmaskedVendor:   "Google Inc. (Intel)",
+			WebGLUnmaskedRenderer: "ANGLE (Intel, Mesa Intel(R) HD Graphics 630 (KBL GT2), OpenGL 4.6)",
+		},
+	},
+	{
+		ID:       11,
+		Name:     "linux-chrome147-1920x1080-zh-CN",
+		UA:       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+		Timezone: "Asia/Shanghai",
+		Profile: Profile{
+			Language:              "zh-CN",
+			BuildID:               DefaultBuildID,
+			Platform:              "Linux x86_64",
+			ScreenWidth:           1920,
+			ScreenHeight:          1080,
+			ScreenAvailHeight:     1032,
+			ScreenColorDepth:      24,
+			HardwareConcurrency:   16,
+			DeviceMemory:          16,
+			JSHeapSizeLimit:       8589934592,
+			NetworkDownlink:       10,
+			NetworkRTT:            50,
+			DevicePixelRatio:      1,
+			TimezoneOffset:        480,
+			WebGLUnmaskedVendor:   "Google Inc. (AMD)",
+			WebGLUnmaskedRenderer: "ANGLE (AMD, AMD Radeon RX 6700 XT (radeonsi, navi22, LLVM 16.0.0, DRM 3.49, 6.5.0-15-generic), OpenGL 4.6)",
+		},
+	},
+	{
+		ID:       12,
+		Name:     "linux-chrome146-1536x864-en-US",
+		UA:       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+		Timezone: "America/New_York",
+		Profile: Profile{
+			Language:              "en-US",
+			BuildID:               DefaultBuildID,
+			Platform:              "Linux x86_64",
+			ScreenWidth:           1536,
+			ScreenHeight:          864,
+			ScreenAvailHeight:     824,
+			ScreenColorDepth:      24,
+			HardwareConcurrency:   12,
+			DeviceMemory:          8,
+			JSHeapSizeLimit:       4294967296,
+			NetworkDownlink:       8.45,
+			NetworkRTT:            100,
+			DevicePixelRatio:      1.25,
+			TimezoneOffset:        -300,
+			WebGLUnmaskedVendor:   "Google Inc. (NVIDIA)",
+			WebGLUnmaskedRenderer: "ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 3060/PCIe/SSE2, OpenGL 4.6.0 NVIDIA 535.146.02)",
 		},
 	},
 }
@@ -213,4 +377,22 @@ func RandomTemplate(rng *rand.Rand) *Template {
 	}
 	t := templates[rng.Intn(len(templates))]
 	return &t
+}
+
+// CurrentTimezoneOffset 返回该模板**当前生效**的时区偏移(分钟)。
+//
+// 为什么不能直接用 Profile.TimezoneOffset:那里存的是**标准时**偏移
+// (纽约 -300 / 洛杉矶 -480),而浏览器上报的是**当前生效**的偏移 ——
+// 夏令时期间两者差 60 分钟。真实浏览器就是这样,所以要现算。
+//
+// 这不破坏「账号指纹固定」:夏令时切换对所有真实用户同时发生,
+// 是时间的函数,不是账号个体的区分信号。
+func (t Template) CurrentTimezoneOffset() int {
+	loc, err := time.LoadLocation(t.Timezone)
+	if err != nil {
+		// 时区名非法 —— 退回模板里存的标准时偏移。
+		return t.Profile.TimezoneOffset
+	}
+	_, off := time.Now().In(loc).Zone()
+	return off / 60
 }

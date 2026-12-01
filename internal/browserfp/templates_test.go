@@ -13,15 +13,22 @@ func platformForUA(ua string) string {
 		return "Win32"
 	case strings.Contains(ua, "Macintosh"):
 		return "MacIntel"
+	case strings.Contains(ua, "Linux armv8l"):
+		return "Linux armv8l"
+	case strings.Contains(ua, "Linux i686"):
+		return "Linux i686"
 	case strings.Contains(ua, "Linux"):
 		return "Linux x86_64"
 	}
 	return ""
 }
 
-// uaInPool 判断 UA 是否逐字取自 UserAgents 池。
+// uaInPool 判断 UA 是否逐字取自模板库的 UA 池。
+//
+// ⚠️ 用的是 templateUserAgents() 而不是 browserfp.UserAgents:
+// 模板库自带一个池(注册流程的 5 条 + 3 条 Linux),理由见 templates.go。
 func uaInPool(ua string) bool {
-	for _, u := range UserAgents {
+	for _, u := range templateUserAgents() {
 		if u == ua {
 			return true
 		}
@@ -52,6 +59,46 @@ func webglPairExists(vendor, renderer string) bool {
 			if r == renderer {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// screenInPool 判断分辨率是否在池子里。
+func screenInPool(w, h int) bool {
+	for _, r := range screenResolutions {
+		if r[0] == w && r[1] == h {
+			return true
+		}
+	}
+	return false
+}
+
+// dprInPool 判断 devicePixelRatio 是否在池子里。
+func dprInPool(v float64) bool {
+	for _, d := range devicePixelRatios {
+		if d == v {
+			return true
+		}
+	}
+	return false
+}
+
+// downlinkInPool 判断 networkDownlink 是否在池子里。
+func downlinkInPool(v float64) bool {
+	for _, d := range networkDownlinks {
+		if d == v {
+			return true
+		}
+	}
+	return false
+}
+
+// rttInPool 判断 networkRTT 是否在池子里。
+func rttInPool(v int) bool {
+	for _, r := range networkRTTs {
+		if r == v {
+			return true
 		}
 	}
 	return false
@@ -109,6 +156,19 @@ func TestTemplates_IDsUnique(t *testing.T) {
 	}
 }
 
+// spec §12.1 要求模板库覆盖 Win/Mac/Linux —— 别退回成只有 Windows。
+func TestTemplates_CoverAllPlatforms(t *testing.T) {
+	seen := map[string]bool{}
+	for _, tpl := range Templates() {
+		seen[tpl.Profile.Platform] = true
+	}
+	for _, want := range []string{"Win32", "MacIntel", "Linux x86_64"} {
+		if !seen[want] {
+			t.Errorf("模板库没有 %s 的模板", want)
+		}
+	}
+}
+
 func TestTemplates_SelfConsistent(t *testing.T) {
 	for _, tpl := range Templates() {
 		t.Run(tpl.Name, func(t *testing.T) {
@@ -138,9 +198,9 @@ func TestTemplates_SelfConsistent(t *testing.T) {
 				t.Errorf("语言 %q 与时区 %q 不匹配", p.Language, tpl.Timezone)
 			}
 
-			// 4. UA 必须逐字取自 UserAgents 池
+			// 4. UA 必须逐字取自模板库的 UA 池
 			if !uaInPool(tpl.UA) {
-				t.Errorf("UA 不在 UserAgents 池里:%q", tpl.UA)
+				t.Errorf("UA 不在模板库的 UA 池里:%q", tpl.UA)
 			}
 
 			// 5. 语言必须在 Languages 池里
@@ -187,10 +247,40 @@ func TestTemplates_SelfConsistent(t *testing.T) {
 			if p.NetworkRTT <= 0 {
 				t.Errorf("networkRTT=%d 不合理", p.NetworkRTT)
 			}
+
+			// 8. 分辨率 / DPR / 网络值必须逐字取自池子
+			if !screenInPool(p.ScreenWidth, p.ScreenHeight) {
+				t.Errorf("分辨率 %dx%d 不在 screenResolutions 池里", p.ScreenWidth, p.ScreenHeight)
+			}
+			if !dprInPool(p.DevicePixelRatio) {
+				t.Errorf("devicePixelRatio=%v 不在 devicePixelRatios 池里", p.DevicePixelRatio)
+			}
+			if !downlinkInPool(p.NetworkDownlink) {
+				t.Errorf("networkDownlink=%v 不在 networkDownlinks 池里", p.NetworkDownlink)
+			}
+			if !rttInPool(p.NetworkRTT) {
+				t.Errorf("networkRTT=%d 不在 networkRTTs 池里", p.NetworkRTT)
+			}
 			if p.BuildID == "" {
 				t.Error("buildID 不能为空")
 			}
 		})
+	}
+}
+
+// CurrentTimezoneOffset 必须给**当前生效**的偏移(夏令时要跟着变),
+// 不能直接吐 Profile.TimezoneOffset 里的标准时值。
+func TestTemplate_CurrentTimezoneOffset(t *testing.T) {
+	for _, tpl := range Templates() {
+		loc, err := time.LoadLocation(tpl.Timezone)
+		if err != nil {
+			t.Fatalf("%s: 时区非法:%v", tpl.Name, err)
+		}
+		_, want := time.Now().In(loc).Zone()
+		want /= 60
+		if got := tpl.CurrentTimezoneOffset(); got != want {
+			t.Errorf("%s: CurrentTimezoneOffset()=%d,想要 %d", tpl.Name, got, want)
+		}
 	}
 }
 
