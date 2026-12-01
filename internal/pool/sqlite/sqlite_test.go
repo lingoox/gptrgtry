@@ -1,0 +1,908 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"gptrgtry/internal/pool"
+)
+
+// baseTime 是测试里固定「现在」的基准时刻。
+//
+// ⚠️ 所有测试都用它,**不用 time.Sleep** —— sleep 是 flaky 的根源。
+var baseTime = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+// testDSN 给测试用一份**完整**的 DSN ——
+// 参数要和 DefaultDSN 一致(尤其 _txlock=immediate),
+// 否则测试里的事务行为和生产不一样,会漏掉锁相关的问题。
+func testDSN(t *testing.T) string {
+	t.Helper()
+	return "file:" + filepath.Join(t.TempDir(), "t.db") +
+		"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate"
+}
+
+// newStore 开一个时钟固定在 baseTime 的库。
+func newStore(t *testing.T) *Store {
+	t.Helper()
+	st, err := Open(testDSN(t), WithClock(func() time.Time { return baseTime }))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+// insertFresh 插一个 fresh 账号,返回它的 id。
+func insertFresh(t *testing.T, st *Store, email string) int64 {
+	t.Helper()
+	id, err := st.InsertAccount(context.Background(), pool.Account{
+		Email:         email,
+		AccessToken:   "test-access-token",
+		RefreshToken:  "test-refresh-token",
+		Status:        pool.StatusFresh,
+		FingerprintID: 1,
+		DeviceID:      "test-device-" + email,
+	})
+	if err != nil {
+		t.Fatalf("插入账号: %v", err)
+	}
+	return id
+}
+
+// Open 必须把 schema 建好 —— 库文件是**新建**的,
+// 没有这一步,后面每一条 SQL 都会报 "no such table: accounts"。
+func TestOpen_CreatesSchema(t *testing.T) {
+	st, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	var n int
+	err = st.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='accounts'`).Scan(&n)
+	if err != nil {
+		t.Fatalf("查 sqlite_master: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("accounts 表的数量 = %d,想要 1", n)
+	}
+}
+
+// TestInsertGet_RoundTrip 插入一个**字段全满**的账号,读回来逐字段相等。
+func TestInsertGet_RoundTrip(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	remaining := 7
+	want := pool.Account{
+		Email:          "test@example.com",
+		AccessToken:    "test-access-token",
+		RefreshToken:   "test-refresh-token",
+		Status:         pool.StatusCooldown,
+		StatusUntil:    baseTime.Add(time.Hour),
+		FingerprintID:  42,
+		DeviceID:       "test-device-id",
+		ImageRemaining: &remaining,
+		ImageResetAt:   baseTime.Add(2 * time.Hour),
+		QuotaCheckedAt: baseTime.Add(time.Minute),
+		ForbiddenCount: 3,
+		UsedCount:      5,
+		LastError:      "upstream 429",
+		ProxyURL:       "http://127.0.0.1:1080",
+		ProxyIdentity:  "test-proxy-identity",
+	}
+
+	id, err := st.InsertAccount(ctx, want)
+	if err != nil {
+		t.Fatalf("InsertAccount: %v", err)
+	}
+	got, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+
+	if got.ID != id {
+		t.Errorf("id = %d,想要 %d", got.ID, id)
+	}
+	if got.Email != want.Email {
+		t.Errorf("email = %q,想要 %q", got.Email, want.Email)
+	}
+	if got.AccessToken != want.AccessToken || got.RefreshToken != want.RefreshToken {
+		t.Errorf("token 往返不对: %q / %q", got.AccessToken, got.RefreshToken)
+	}
+	if got.Status != want.Status {
+		t.Errorf("status = %q,想要 %q", got.Status, want.Status)
+	}
+	if !got.StatusUntil.Equal(want.StatusUntil) {
+		t.Errorf("status_until = %v,想要 %v", got.StatusUntil, want.StatusUntil)
+	}
+	if got.FingerprintID != want.FingerprintID || got.DeviceID != want.DeviceID {
+		t.Errorf("指纹/设备往返不对: %d / %q", got.FingerprintID, got.DeviceID)
+	}
+	if got.ImageRemaining == nil {
+		t.Fatal("image_remaining 是 nil,想要非 nil")
+	}
+	if *got.ImageRemaining != 7 {
+		t.Errorf("image_remaining = %d,想要 7", *got.ImageRemaining)
+	}
+	if !got.ImageResetAt.Equal(want.ImageResetAt) {
+		t.Errorf("image_reset_at = %v,想要 %v", got.ImageResetAt, want.ImageResetAt)
+	}
+	if !got.QuotaCheckedAt.Equal(want.QuotaCheckedAt) {
+		t.Errorf("quota_checked_at = %v,想要 %v", got.QuotaCheckedAt, want.QuotaCheckedAt)
+	}
+	if got.ForbiddenCount != 3 || got.UsedCount != 5 {
+		t.Errorf("计数往返不对: %d / %d", got.ForbiddenCount, got.UsedCount)
+	}
+	if got.LastError != want.LastError {
+		t.Errorf("last_error = %q,想要 %q", got.LastError, want.LastError)
+	}
+	if got.ProxyURL != want.ProxyURL || got.ProxyIdentity != want.ProxyIdentity {
+		t.Errorf("代理往返不对: %q / %q", got.ProxyURL, got.ProxyIdentity)
+	}
+	if !got.CreatedAt.Equal(baseTime) || !got.UpdatedAt.Equal(baseTime) {
+		t.Errorf("时间戳不对: created=%v updated=%v", got.CreatedAt, got.UpdatedAt)
+	}
+}
+
+// TestImageRemaining_NilAndZeroDistinct 「额度未知」与「额度用完」必须能分开。
+//
+// ⚠️ 把「还没查过」当成「用完了」会把好号下架 —— 所以这两个值必须各自往返。
+func TestImageRemaining_NilAndZeroDistinct(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	idNil := insertFresh(t, st, "nil@example.com")
+	got, err := st.GetAccount(ctx, idNil)
+	if err != nil {
+		t.Fatalf("GetAccount(nil): %v", err)
+	}
+	if got.ImageRemaining != nil {
+		t.Errorf("image_remaining = %v,想要 nil", *got.ImageRemaining)
+	}
+
+	zero := 0
+	idZero, err := st.InsertAccount(ctx, pool.Account{
+		Email:          "zero@example.com",
+		Status:         pool.StatusFresh,
+		FingerprintID:  1,
+		DeviceID:       "test-device-zero",
+		ImageRemaining: &zero,
+	})
+	if err != nil {
+		t.Fatalf("InsertAccount(zero): %v", err)
+	}
+	got, err = st.GetAccount(ctx, idZero)
+	if err != nil {
+		t.Fatalf("GetAccount(zero): %v", err)
+	}
+	if got.ImageRemaining == nil {
+		t.Fatal("image_remaining 是 nil,想要非 nil 的 0")
+	}
+	if *got.ImageRemaining != 0 {
+		t.Errorf("image_remaining = %d,想要 0", *got.ImageRemaining)
+	}
+}
+
+func TestGetAccount_NotFound(t *testing.T) {
+	st := newStore(t)
+	_, err := st.GetAccount(context.Background(), 999)
+	if !errors.Is(err, pool.ErrNotFound) {
+		t.Fatalf("错误 = %v,想要 ErrNotFound", err)
+	}
+	if strings.Contains(err.Error(), "test@example.com") {
+		t.Errorf("错误里出现了邮箱: %v", err)
+	}
+}
+
+func TestGetAccountByEmail_NotFound(t *testing.T) {
+	st := newStore(t)
+	_, err := st.GetAccountByEmail(context.Background(), "test@example.com")
+	if !errors.Is(err, pool.ErrNotFound) {
+		t.Fatalf("错误 = %v,想要 ErrNotFound", err)
+	}
+	// ⚠️ 邮箱是凭据的一半 —— 错误文本里绝不能出现它。
+	if strings.Contains(err.Error(), "test@example.com") {
+		t.Errorf("错误里出现了邮箱: %v", err)
+	}
+}
+
+func TestInsertAccount_DuplicateEmail(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	insertFresh(t, st, "test@example.com")
+	_, err := st.InsertAccount(ctx, pool.Account{
+		Email:         "test@example.com",
+		Status:        pool.StatusFresh,
+		FingerprintID: 1,
+		DeviceID:      "test-device-other",
+	})
+	if !errors.Is(err, pool.ErrEmailExists) {
+		t.Fatalf("错误 = %v,想要 ErrEmailExists", err)
+	}
+}
+
+// TestInsertAccount_EmailCaseInsensitive 邮箱不区分大小写 ——
+// 归一化之后 "Test@Example.com" 与 "test@example.com" 必须是同一个号。
+func TestInsertAccount_EmailCaseInsensitive(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	insertFresh(t, st, "test@example.com")
+	_, err := st.InsertAccount(ctx, pool.Account{
+		Email:         "Test@Example.com",
+		Status:        pool.StatusFresh,
+		FingerprintID: 1,
+		DeviceID:      "test-device-caps",
+	})
+	if !errors.Is(err, pool.ErrEmailExists) {
+		t.Fatalf("错误 = %v,想要 ErrEmailExists", err)
+	}
+	got, err := st.GetAccountByEmail(ctx, "TEST@example.com")
+	if err != nil {
+		t.Fatalf("GetAccountByEmail: %v", err)
+	}
+	if got.Email != "test@example.com" {
+		t.Errorf("email = %q,想要归一化后的 %q", got.Email, "test@example.com")
+	}
+}
+
+// TestUpdateAccount_KeepsStatus UpdateAccount 只能改资料字段 ——
+// status 与租约字段(lease_token)必须原封不动。
+func TestUpdateAccount_KeepsStatus(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	a.AccessToken = "test-access-token-2"
+	a.ProxyURL = "http://127.0.0.1:1081"
+	a.ProxyIdentity = "test-proxy-identity-2"
+	if err := st.UpdateAccount(ctx, a); err != nil {
+		t.Fatalf("UpdateAccount: %v", err)
+	}
+
+	got, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount(改后): %v", err)
+	}
+	if got.Status != pool.StatusInUse {
+		t.Errorf("status = %q,想要 %q", got.Status, pool.StatusInUse)
+	}
+	if got.AccessToken != "test-access-token-2" {
+		t.Errorf("access_token = %q,想要改后的值", got.AccessToken)
+	}
+	if got.ProxyURL != "http://127.0.0.1:1081" {
+		t.Errorf("proxy_url = %q,想要改后的值", got.ProxyURL)
+	}
+
+	var leaseToken sql.NullString
+	if err := st.db.QueryRow(`SELECT lease_token FROM accounts WHERE id = ?`, id).Scan(&leaseToken); err != nil {
+		t.Fatalf("查 lease_token: %v", err)
+	}
+	if leaseToken.String != lease.Token {
+		t.Errorf("lease_token = %q,想要 %q", leaseToken.String, lease.Token)
+	}
+}
+
+func TestListAccounts_OrderedByID(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id1 := insertFresh(t, st, "a@example.com")
+	id2 := insertFresh(t, st, "b@example.com")
+	id3 := insertFresh(t, st, "c@example.com")
+
+	list, err := st.ListAccounts(ctx)
+	if err != nil {
+		t.Fatalf("ListAccounts: %v", err)
+	}
+	if len(list) != 3 {
+		t.Fatalf("账号数 = %d,想要 3", len(list))
+	}
+	want := []int64{id1, id2, id3}
+	for i, a := range list {
+		if a.ID != want[i] {
+			t.Errorf("第 %d 个账号 id = %d,想要 %d", i, a.ID, want[i])
+		}
+	}
+}
+
+// TestTimestamps_TruncatedToSecond 时间戳一律秒精度。
+func TestTimestamps_TruncatedToSecond(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	nanotime := baseTime.Add(123456789 * time.Nanosecond)
+	id, err := st.InsertAccount(ctx, pool.Account{
+		Email:          "test@example.com",
+		Status:         pool.StatusCooldown,
+		StatusUntil:    nanotime,
+		ImageResetAt:   nanotime,
+		QuotaCheckedAt: nanotime,
+		FingerprintID:  1,
+		DeviceID:       "test-device-id",
+	})
+	if err != nil {
+		t.Fatalf("InsertAccount: %v", err)
+	}
+	got, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	want := nanotime.Truncate(time.Second)
+	if !got.StatusUntil.Equal(want) {
+		t.Errorf("status_until = %v,想要 %v", got.StatusUntil, want)
+	}
+	if !got.ImageResetAt.Equal(want) {
+		t.Errorf("image_reset_at = %v,想要 %v", got.ImageResetAt, want)
+	}
+	if !got.QuotaCheckedAt.Equal(want) {
+		t.Errorf("quota_checked_at = %v,想要 %v", got.QuotaCheckedAt, want)
+	}
+}
+
+// ---- 租约 ----
+
+func TestAcquireLease_SetsInUse(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if lease.Token == "" {
+		t.Error("租约令牌是空的")
+	}
+	if lease.ExpiresAt.IsZero() {
+		t.Error("租约到期时间是零值")
+	}
+	if !lease.ExpiresAt.Equal(baseTime.Add(time.Minute)) {
+		t.Errorf("expires_at = %v,想要 %v", lease.ExpiresAt, baseTime.Add(time.Minute))
+	}
+	if lease.Account.ID != id {
+		t.Errorf("领到的账号 id = %d,想要 %d", lease.Account.ID, id)
+	}
+	if lease.Account.Status != pool.StatusInUse {
+		t.Errorf("status = %q,想要 %q", lease.Account.Status, pool.StatusInUse)
+	}
+	if !lease.Account.StatusUntil.Equal(lease.ExpiresAt) {
+		t.Errorf("status_until = %v,想要 %v", lease.Account.StatusUntil, lease.ExpiresAt)
+	}
+}
+
+func TestAcquireLease_SecondCallTakesAnother(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id1 := insertFresh(t, st, "a@example.com")
+	id2 := insertFresh(t, st, "b@example.com")
+
+	first, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("第一次 AcquireLease: %v", err)
+	}
+	second, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("第二次 AcquireLease: %v", err)
+	}
+	if first.Account.ID == second.Account.ID {
+		t.Fatalf("两次领到了同一个账号 id=%d", first.Account.ID)
+	}
+	if first.Account.ID != id1 || second.Account.ID != id2 {
+		t.Errorf("领到的账号 = %d / %d,想要 %d / %d", first.Account.ID, second.Account.ID, id1, id2)
+	}
+
+	// 第三个号没有了 —— 已被领走的两个都是 in_use,取不到。
+	if _, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute}); !errors.Is(err, pool.ErrNoAvailableAccount) {
+		t.Fatalf("错误 = %v,想要 ErrNoAvailableAccount", err)
+	}
+
+	// ⚠️ 端到端这一段看不出 UPDATE 里的 status='fresh' 守卫在不在
+	// (候选的 SELECT 本来就只取 fresh),所以这里再白盒地验一次:
+	// 守卫没了,同一个号就能被两个租约同时领走。
+	staleCandidateIsRejected(t, st)
+}
+
+// staleCandidateIsRejected 验「过时的候选必须被 UPDATE 里的 status='fresh' 挡下来」。
+//
+// ⚠️ 候选列表是 SELECT 出来的,可能已经过时 ——
+// 两个事务抢同一个号时,后来者手里的候选里已经有号不是 fresh 了。
+// 去掉那道守卫,同一个号会被两个租约同时领走。
+func staleCandidateIsRejected(t *testing.T, st *Store) {
+	t.Helper()
+	ctx := context.Background()
+	id := insertFresh(t, st, "stale@example.com")
+
+	err := st.runInTx(ctx, func(q querier) error {
+		ids, err := candidateIDs(ctx, q, nil)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, cand := range ids {
+			if cand == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("候选里没有 id=%d,候选 = %v", id, ids)
+		}
+		// 模拟「候选列表出来之后,这个号被改成了 cooldown」。
+		if _, err := q.ExecContext(ctx, `UPDATE accounts SET status = 'cooldown' WHERE id = ?`, id); err != nil {
+			return err
+		}
+		claimed, err := claimAccount(ctx, q, id, "test-lease-token", baseTime.Add(time.Minute), baseTime)
+		if err != nil {
+			return err
+		}
+		if claimed {
+			t.Error("候选已经过时(不是 fresh),claimAccount 却把它领走了")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runInTx: %v", err)
+	}
+}
+
+func TestAcquireLease_RespectsCandidates(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	insertFresh(t, st, "a@example.com")
+	id2 := insertFresh(t, st, "b@example.com")
+
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{
+		Candidates: []int64{id2},
+		Now:        baseTime,
+		TTL:        time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if lease.Account.ID != id2 {
+		t.Errorf("领到的账号 id = %d,想要 %d", lease.Account.ID, id2)
+	}
+}
+
+func TestAcquireLease_SkipsNonFresh(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id, err := st.InsertAccount(ctx, pool.Account{
+		Email:         "test@example.com",
+		Status:        pool.StatusCooldown,
+		FingerprintID: 1,
+		DeviceID:      "test-device-id",
+	})
+	if err != nil {
+		t.Fatalf("InsertAccount: %v", err)
+	}
+	if _, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute}); !errors.Is(err, pool.ErrNoAvailableAccount) {
+		t.Fatalf("错误 = %v,想要 ErrNoAvailableAccount", err)
+	}
+	// 冷却中的号不该被动过。
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusCooldown {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusCooldown)
+	}
+}
+
+func TestRenewLease_Extends(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	insertFresh(t, st, "test@example.com")
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	renewed, err := st.RenewLease(ctx, lease.Token, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("RenewLease: %v", err)
+	}
+	if !renewed.ExpiresAt.After(lease.ExpiresAt) {
+		t.Errorf("续租后 expires_at = %v,想要大于 %v", renewed.ExpiresAt, lease.ExpiresAt)
+	}
+	if !renewed.ExpiresAt.Equal(baseTime.Add(10 * time.Minute)) {
+		t.Errorf("expires_at = %v,想要 %v", renewed.ExpiresAt, baseTime.Add(10*time.Minute))
+	}
+	if renewed.Account.ID != lease.Account.ID {
+		t.Errorf("续租后账号 id = %d,想要 %d", renewed.Account.ID, lease.Account.ID)
+	}
+}
+
+func TestRenewLease_StaleToken(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	if _, err := st.RenewLease(ctx, "not-a-real-token", time.Minute); !errors.Is(err, pool.ErrLeaseLost) {
+		t.Fatalf("错误 = %v,想要 ErrLeaseLost", err)
+	}
+}
+
+func TestReleaseLease_BackToFresh(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if err := st.ReleaseLease(ctx, lease.Token, pool.StatusFresh, time.Time{}); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusFresh {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusFresh)
+	}
+	if a.LastError != "" {
+		t.Errorf("last_error = %q,想要空", a.LastError)
+	}
+
+	var token sql.NullString
+	var expires sql.NullInt64
+	if err := st.db.QueryRow(`SELECT lease_token, lease_expires_at FROM accounts WHERE id = ?`, id).Scan(&token, &expires); err != nil {
+		t.Fatalf("查租约字段: %v", err)
+	}
+	if token.Valid {
+		t.Errorf("lease_token = %q,想要 NULL", token.String)
+	}
+	if expires.Valid {
+		t.Errorf("lease_expires_at = %d,想要 NULL", expires.Int64)
+	}
+}
+
+func TestReleaseLease_WithNextStatus(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	until := baseTime.Add(30 * time.Minute)
+	if err := st.ReleaseLease(ctx, lease.Token, pool.StatusCooldown, until); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusCooldown {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusCooldown)
+	}
+	if !a.StatusUntil.Equal(until) {
+		t.Errorf("status_until = %v,想要 %v", a.StatusUntil, until)
+	}
+}
+
+// TestReleaseLease_StaleToken ABA 防护 —— 用旧令牌归还必须失败。
+func TestReleaseLease_StaleToken(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	if err := st.ReleaseLease(ctx, lease.Token, pool.StatusFresh, time.Time{}); err != nil {
+		t.Fatalf("第一次 ReleaseLease: %v", err)
+	}
+	// 同一个令牌再来一次 —— 必须被拒。
+	if err := st.ReleaseLease(ctx, lease.Token, pool.StatusFresh, time.Time{}); !errors.Is(err, pool.ErrLeaseLost) {
+		t.Fatalf("错误 = %v,想要 ErrLeaseLost", err)
+	}
+	// 账号状态不该被第二次归还改坏。
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusFresh {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusFresh)
+	}
+}
+
+func TestReclaimExpiredLeases(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	idExpired := insertFresh(t, st, "expired@example.com")
+	idAlive := insertFresh(t, st, "alive@example.com")
+
+	if _, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute}); err != nil {
+		t.Fatalf("AcquireLease(短租约): %v", err)
+	}
+	if _, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Hour}); err != nil {
+		t.Fatalf("AcquireLease(长租约): %v", err)
+	}
+
+	n, err := st.ReclaimExpiredLeases(ctx, baseTime.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("ReclaimExpiredLeases: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("回收条数 = %d,想要 1", n)
+	}
+
+	a, err := st.GetAccount(ctx, idExpired)
+	if err != nil {
+		t.Fatalf("GetAccount(过期号): %v", err)
+	}
+	if a.Status != pool.StatusFresh {
+		t.Errorf("过期号 status = %q,想要 %q", a.Status, pool.StatusFresh)
+	}
+	var token sql.NullString
+	if err := st.db.QueryRow(`SELECT lease_token FROM accounts WHERE id = ?`, idExpired).Scan(&token); err != nil {
+		t.Fatalf("查 lease_token: %v", err)
+	}
+	if token.Valid {
+		t.Errorf("lease_token = %q,想要 NULL", token.String)
+	}
+
+	b, err := st.GetAccount(ctx, idAlive)
+	if err != nil {
+		t.Fatalf("GetAccount(未过期号): %v", err)
+	}
+	if b.Status != pool.StatusInUse {
+		t.Errorf("未过期号 status = %q,想要 %q", b.Status, pool.StatusInUse)
+	}
+}
+
+// TestAcquireLease_ClaimGuardRejectsStaleCandidate 候选列表可能过时 ——
+// 两个事务抢同一个号时,后来者手里的候选列表里已经有号不是 fresh 了。
+//
+// ⚠️ UPDATE 里的 `AND status='fresh'` 就是最后那道闸:
+// 去掉它,同一个号会被两个租约同时领走(这正是 brief Step 9 要求变异自证的点)。
+// 单线程的端到端测试看不出来(候选 SELECT 本身只取 fresh),
+// 所以这里白盒地构造「候选过时」的场景,直接验这道闸。
+func TestAcquireLease_ClaimGuardRejectsStaleCandidate(t *testing.T) {
+	st := newStore(t)
+	staleCandidateIsRejected(t, st)
+}
+
+// ---- 状态与计数 ----
+
+func TestSetStatus(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	until := baseTime.Add(10 * time.Minute)
+	if err := st.SetStatus(ctx, id, pool.StatusCooldown, until, "upstream 429"); err != nil {
+		t.Fatalf("SetStatus: %v", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusCooldown {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusCooldown)
+	}
+	if !a.StatusUntil.Equal(until) {
+		t.Errorf("status_until = %v,想要 %v", a.StatusUntil, until)
+	}
+	if a.LastError != "upstream 429" {
+		t.Errorf("last_error = %q,想要 %q", a.LastError, "upstream 429")
+	}
+}
+
+// TestSetStatus_RejectsUnknownStatus 词表外的状态不许进库。
+func TestSetStatus_RejectsUnknownStatus(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	if err := st.SetStatus(ctx, id, pool.Status("bogus"), time.Time{}, ""); err == nil {
+		t.Fatal("词表外的状态居然被接受了")
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusFresh {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusFresh)
+	}
+}
+
+func TestIncrementForbidden_ReturnsNewCount(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	for i := 1; i <= 3; i++ {
+		n, err := st.IncrementForbidden(ctx, id)
+		if err != nil {
+			t.Fatalf("第 %d 次 IncrementForbidden: %v", i, err)
+		}
+		if n != i {
+			t.Errorf("第 %d 次返回 %d,想要 %d", i, n, i)
+		}
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.ForbiddenCount != 3 {
+		t.Errorf("forbidden_count = %d,想要 3", a.ForbiddenCount)
+	}
+}
+
+func TestIncrementUsed(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	if err := st.IncrementUsed(ctx, id); err != nil {
+		t.Fatalf("IncrementUsed: %v", err)
+	}
+	if err := st.IncrementUsed(ctx, id); err != nil {
+		t.Fatalf("IncrementUsed: %v", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.UsedCount != 2 {
+		t.Errorf("used_count = %d,想要 2", a.UsedCount)
+	}
+}
+
+func TestSetQuota(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	resetAt := baseTime.Add(time.Hour)
+	if err := st.SetQuota(ctx, id, 42, resetAt); err != nil {
+		t.Fatalf("SetQuota: %v", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.ImageRemaining == nil || *a.ImageRemaining != 42 {
+		t.Errorf("image_remaining = %v,想要 42", a.ImageRemaining)
+	}
+	if !a.ImageResetAt.Equal(resetAt) {
+		t.Errorf("image_reset_at = %v,想要 %v", a.ImageResetAt, resetAt)
+	}
+	if !a.QuotaCheckedAt.Equal(baseTime) {
+		t.Errorf("quota_checked_at = %v,想要 %v", a.QuotaCheckedAt, baseTime)
+	}
+}
+
+// ---- 事务 ----
+
+func TestWithTx_Commit(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	err := st.WithTx(ctx, func(tx pool.Store) error {
+		_, err := tx.InsertAccount(ctx, pool.Account{
+			Email:         "test@example.com",
+			Status:        pool.StatusFresh,
+			FingerprintID: 1,
+			DeviceID:      "test-device-id",
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("WithTx: %v", err)
+	}
+	list, err := st.ListAccounts(ctx)
+	if err != nil {
+		t.Fatalf("ListAccounts: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("账号数 = %d,想要 1(改动应留下)", len(list))
+	}
+}
+
+func TestWithTx_Rollback(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	boom := errors.New("boom")
+	err := st.WithTx(ctx, func(tx pool.Store) error {
+		if _, err := tx.InsertAccount(ctx, pool.Account{
+			Email:         "test@example.com",
+			Status:        pool.StatusFresh,
+			FingerprintID: 1,
+			DeviceID:      "test-device-id",
+		}); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("错误 = %v,想要 boom", err)
+	}
+	list, err := st.ListAccounts(ctx)
+	if err != nil {
+		t.Fatalf("ListAccounts: %v", err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("账号数 = %d,想要 0(改动应回滚)", len(list))
+	}
+}
+
+// TestWithTx_NestedStoreIsBound fn 拿到的 Store 是**绑定在事务上的**那个,
+// 但它能看到事务内的未提交改动。
+func TestWithTx_NestedStoreIsBound(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	err := st.WithTx(ctx, func(tx pool.Store) error {
+		if tx == pool.Store(st) {
+			t.Error("fn 拿到的 Store 与外层是同一个")
+		}
+		id, err := tx.InsertAccount(ctx, pool.Account{
+			Email:         "test@example.com",
+			Status:        pool.StatusFresh,
+			FingerprintID: 1,
+			DeviceID:      "test-device-id",
+		})
+		if err != nil {
+			return err
+		}
+		// 事务内应当能读到自己刚写的(还没提交)的东西。
+		got, err := tx.GetAccount(ctx, id)
+		if err != nil {
+			return err
+		}
+		if got.Email != "test@example.com" {
+			t.Errorf("事务内读到的 email = %q", got.Email)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithTx: %v", err)
+	}
+}
+
+// TestWithTx_NestedRejected 事务里再开事务必须**报错**,不能死等。
+//
+// ⚠️ 连接池上限是 1,内层 BeginTx 会一直等外层事务放连接 —— 那不是报错,是挂起。
+func TestWithTx_NestedRejected(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	err := st.WithTx(ctx, func(tx pool.Store) error {
+		return tx.WithTx(ctx, func(pool.Store) error {
+			t.Error("嵌套 WithTx 居然执行了")
+			return nil
+		})
+	})
+	if err == nil {
+		t.Fatal("嵌套 WithTx 没有报错")
+	}
+}
