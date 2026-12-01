@@ -1214,3 +1214,58 @@
 - **状态**：todo（最终整枝评审 triage）
 
 ---
+
+---
+## M66 · `-image -json` 的 JSON 形状与 `-refresh-token -json` 不一致
+
+- **来源卡**：[P2-6](tasks/P2-6.md) 修复轮 1 的 scoped re-review（N7）
+- **位置**：`cmd/regtest/image.go` 的 `emitRefreshedTokens` → `emitTokens(o, &resp.TokenResponse)`
+  对比 `cmd/regtest/main.go` 的 `refreshTokens` → `json.MarshalIndent(resp, ...)`（整个 `RefreshResponse`）
+- **问题**：`-refresh-token -json` 的 stdout 含 `earliest_refresh_at`
+  （服务端说的「最早能再刷的时刻」），而 `-image -json` 只有 `TokenResponse` 的三个 token
+  ⇒ **这条信息在 `-image` 路径上丢了**。
+- **为什么记**：修复轮的 brief 明确指定用 `emitTokens`，实现**按 brief 做对了**；
+  这是 brief 的取舍，不是实现的缺陷。而 `earliest_refresh_at` 对「什么时候能再刷」有参考价值。
+- **可能的修法**（留给最终整枝评审 triage）：
+  `-image` 也用 `json.MarshalIndent(resp, ...)` 打整个 `RefreshResponse`，
+  非 `-json` 时仍走 `printTokensTo`（三个 token）。
+- **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M67 · `-image` 时 `-email` 与 refresh token 之间没有绑定校验
+
+- **来源卡**：[P2-6](tasks/P2-6.md) 修复轮 1 的 scoped re-review（N8）
+- **位置**：`cmd/regtest/image.go` 的 `runImage`（`-email` 只用于派生粘性身份）
+- **问题**：`regtest -image -email a@b.com -refresh-token <另一个号的 rt>` 时，
+  粘性网关的身份按 `a@b.com` 派生（出口 A），token 却是另一个号的（该号注册时在出口 B）
+  ⇒ **出口与号不匹配**，正是「一号一出口」要防的事。
+- **为什么记**：CLI 侧**没有账号表**，做不到真校验 ——
+  「这个 rt 属于哪个邮箱 / 哪个 device-id / 哪个出口」要到 P3 的账号表里才查得到。
+  现在的 notice 只说「`-email` 只用于派生粘性身份」，**没说派生出来是什么**。
+- **可能的修法**（留给最终整枝评审 triage）：
+  - stderr 打出**派生出来的身份串**（`proxy` 包已有 `Identity()` 方法），让人能肉眼核对；
+  - P3 之后由账号表做真校验（rt → device-id → 指纹模板 → 出口）。
+- **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M68 · `Config.BaseURL` 是导出字段，将来接到 env/flag 上就是一个「base URL 覆盖」后门
+
+- **来源卡**：[P2-6](tasks/P2-6.md) 修复轮 1 的 scoped re-review（N9）
+- **位置**：`internal/imgapi/imgapi.go` 的 `Config.BaseURL`、`internal/auth/auth.go` 的 `Config.BaseURL`
+- **问题**：任何调用方都能把一个**带着 Bearer token** 的客户端指向任意主机
+  ⇒ 凭据会发给那个主机。**当前不构成风险**：两个字段只被
+  `cmd/regtest` 的**未导出** `options.authBaseURL` / `imgBaseURL` 设过，
+  而这两个字段**没有注册 flag、也不能从配置文件设入**
+  （`config.go` 把配置行变成 `-key=value`，未注册的 flag 名会直接报错）。
+  `internal/mailbox` 已有同样的先例。
+- **为什么记**：风险**只在将来有人把它接到 env/flag 上**时才会变成真的 ——
+  而那时不会有任何测试拦住它。
+- **可能的修法**（留给最终整枝评审 triage）：
+  给这两个字段加一条注释，明确「**测试专用，不得接到 env/flag**」；
+  或在 `internal/imgapi` / `internal/auth` 里加一道校验：
+  `BaseURL` 非空且 scheme 不是 `http` 时报错（生产路径只允许 https）。
+- **状态**：todo（最终整枝评审 triage）
+
+---
