@@ -226,6 +226,13 @@ type options struct {
 	deviceID      string
 	prompt        string
 	outDir        string
+
+	// authBaseURL / imgBaseURL 是**只在测试里用**的注入点:
+	// 把 auth 域与 chatgpt 域的根指向 httptest 假服务器,
+	// 好让 -image 的全链路(换 token → 额度 → 生图 → 落盘)能离线测。
+	// 生产路径留空 = 走各自的默认域名。
+	authBaseURL string
+	imgBaseURL  string
 }
 
 // validate 校验参数组合。
@@ -242,6 +249,29 @@ func (o options) validate() error {
 	}
 	if o.doImage && strings.TrimSpace(o.deviceID) == "" {
 		return errors.New("-image requires -device-id")
+	}
+	// 指纹模板是**按账号绑定**的(spec §12.2:模板 id 是账号表的外键),
+	// 而 CLI 侧没有「账号 → 模板」的映射,只能由操作者手填。
+	// 给个静默的默认值(比如 1)意味着:号注册时用的不是模板 1、
+	// 操作者又忘了改 ⇒ 该号带着另一套画像去生图,上游看到「同一账号换了画像」。
+	// ⇒ 与 -device-id 同级,必填。
+	if o.doImage && strings.TrimSpace(o.fingerprintID) == "" {
+		return errors.New("-image requires -fingerprint-id:指纹模板是按账号绑定的,不能默认")
+	}
+	// 池子的出口是**轮着取**的,跟账号没有任何绑定关系
+	// (internal/proxy/state.go 只记出口 IP,不记账号)。
+	// 用它发带账号身份的生图请求,上游会看到「同一账号换了出口」——
+	// 而「一个账号一个出口 IP」正是本项目最核心的那条假设。
+	// 「账号 → 出口」的映射要到 P3 的账号表里才查得到,那时再放开。
+	if o.doImage && (o.proxyFile != "" || o.proxyAPI != "") {
+		return errors.New("-image 不能用 -proxy-file/-proxy-api:池子的出口不与账号绑定;" +
+			"请用 -proxy 指定该号的出口,或用 -proxy-sticky + -proxy-account")
+	}
+	// 粘性网关的身份可以由邮箱派生,但**空邮箱派生出来的是常量身份**
+	// (AccountForEmail("") 对所有账号算出同一个 sha256)
+	// ⇒ 所有账号共用一个出口,与「一号一出口」正好相反。
+	if o.doImage && o.proxySticky != "" && o.proxyAccount == "" && strings.TrimSpace(o.email) == "" {
+		return errors.New("-image 用 -proxy-sticky 时必须给 -proxy-account(或 -email)")
 	}
 	if o.doLogin && o.doRegister {
 		return errors.New("-login and -register are mutually exclusive")
@@ -402,7 +432,7 @@ func parseFlags(args []string, out io.Writer) (*options, error) {
 	fs.BoolVar(&o.asJSON, "json", false, "以 JSON 输出 token")
 	fs.BoolVar(&o.doImage, "image", false, "纯协议生图(跑一次);配合 -device-id 与 -refresh-token 或 -image-token")
 	fs.StringVar(&o.imageToken, "image-token", os.Getenv("OPENAI_ACCESS_TOKEN"), "生图用的 access_token")
-	fs.StringVar(&o.fingerprintID, "fingerprint-id", "1", "指纹模板 id(见 internal/browserfp 模板库)")
+	fs.StringVar(&o.fingerprintID, "fingerprint-id", "", "指纹模板 id(见 internal/browserfp 模板库);-image 时必填(指纹按账号绑定)")
 	fs.StringVar(&o.deviceID, "device-id", os.Getenv("OPENAI_DEVICE_ID"), "账号级唯一的设备 id(每号一个,不要复用)")
 	fs.StringVar(&o.prompt, "prompt", "a red apple on a wooden table", "生图提示词")
 	fs.StringVar(&o.outDir, "out", "", "图片输出目录;留空只打印信息")
