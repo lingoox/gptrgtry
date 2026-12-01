@@ -40,11 +40,12 @@ type Error struct {
 
 func (e *Error) Error() string {
 	var b strings.Builder
-	b.WriteString("imgapi: ")
 	if e.Kind != nil {
+		// Kind 的文本**已经带 "imgapi: " 前缀**(规格钉死的 sentinel 字面量),
+		// 再加一遍就成了 "imgapi: imgapi: 被限流"。
 		b.WriteString(e.Kind.Error())
 	} else {
-		b.WriteString("上游错误")
+		b.WriteString("imgapi: 上游错误")
 	}
 	if e.Status != 0 {
 		fmt.Fprintf(&b, " (HTTP %d)", e.Status)
@@ -87,11 +88,16 @@ func kindForStatus(status int) error {
 }
 
 // httpError 把非 2xx 响应变成带分类的错误。
-func (c *Client) httpError(path string, status int, raw []byte) error {
+//
+// 响应头和 body 一起给:429 的重试时长就藏在这两处,
+// 不带进来 Error.RetryAfter 就永远是 0(账号池拿不到冷却时长)。
+// 解析不出重试时长**不影响分类** —— 429 仍然是 ErrRateLimited。
+func (c *Client) httpError(path string, status int, header http.Header, raw []byte) error {
 	return &Error{
-		Kind:    kindForStatus(status),
-		Status:  status,
-		Message: fmt.Sprintf("%s: %s", path, snippet(raw, 300)),
+		Kind:       kindForStatus(status),
+		Status:     status,
+		RetryAfter: retryAfter(header, raw),
+		Message:    fmt.Sprintf("%s: %s", path, snippet(raw, 300)),
 	}
 }
 

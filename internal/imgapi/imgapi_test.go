@@ -155,7 +155,26 @@ func TestPostJSON_RespectsContext(t *testing.T) {
 	}))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, err := c.postJSON(ctx, "/backend-api/conversation/init", c.headers("application/json"), map[string]any{}); err == nil {
+	if _, _, _, err := c.postJSON(ctx, "/backend-api/conversation/init", c.headers("application/json"), map[string]any{}); err == nil {
 		t.Error("ctx 取消后应该报错")
+	}
+}
+
+// 模板语言为空必须报错 ——
+// acceptLanguage("") 会给出空的 Accept-Language 头,
+// 一个自称 en-US 的模板配上空语言头是自相矛盾的。
+func TestNew_RequiresLanguage(t *testing.T) {
+	tpl := testTemplate(t)
+	tpl.Profile.Language = "   "
+	_, err := New(Config{AccessToken: "test-access-token", Fingerprint: tpl, DeviceID: "device-under-test"})
+	if err == nil {
+		t.Fatal("Profile.Language 为空应该报错")
+	}
+	// 错误文本里不能回显凭据,也不该把整个模板倒出来。
+	if strings.Contains(err.Error(), "test-access-token") || strings.Contains(err.Error(), "device-under-test") {
+		t.Fatalf("错误文本回显了凭据:%q", err.Error())
+	}
+	if strings.Contains(err.Error(), tpl.UA) {
+		t.Fatalf("错误文本回显了整个模板:%q", err.Error())
 	}
 }

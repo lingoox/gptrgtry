@@ -40,13 +40,13 @@ func (c *Client) chatRequirementsToken(ctx context.Context) (*chatRequirements, 
 	requirements := proofCfg.GenerateRequirementsToken()
 
 	h := c.headers("application/json")
-	status, raw, err := c.postJSON(ctx, "/backend-api/sentinel/chat-requirements/prepare", h,
+	status, header, raw, err := c.postJSON(ctx, "/backend-api/sentinel/chat-requirements/prepare", h,
 		map[string]string{"p": requirements})
 	if err != nil {
 		return nil, "", err
 	}
 	if status != 200 {
-		return nil, "", c.httpError("/backend-api/sentinel/chat-requirements/prepare", status, raw)
+		return nil, "", c.httpError("/backend-api/sentinel/chat-requirements/prepare", status, header, raw)
 	}
 
 	var resp struct {
@@ -99,12 +99,12 @@ func (c *Client) chatRequirementsToken(ctx context.Context) (*chatRequirements, 
 		payload["turnstile"] = ts
 	}
 
-	status, raw, err = c.postJSON(ctx, "/backend-api/sentinel/chat-requirements/finalize", h, payload)
+	status, header, raw, err = c.postJSON(ctx, "/backend-api/sentinel/chat-requirements/finalize", h, payload)
 	if err != nil {
 		return nil, "", err
 	}
 	if status != 200 {
-		return nil, "", c.httpError("/backend-api/sentinel/chat-requirements/finalize", status, raw)
+		return nil, "", c.httpError("/backend-api/sentinel/chat-requirements/finalize", status, header, raw)
 	}
 	var fin struct {
 		Token       string `json:"token"`

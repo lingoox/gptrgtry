@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -89,6 +90,11 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.Fingerprint.ID <= 0 {
 		return nil, errors.New("imgapi: Fingerprint 必须是有效的模板")
+	}
+	// 模板语言必须给 —— acceptLanguage("") 会给出空的 Accept-Language 头,
+	// 一个自称 en-US 的模板配上空语言头是自相矛盾的,上游一眼能看出来。
+	if strings.TrimSpace(cfg.Fingerprint.Profile.Language) == "" {
+		return nil, errors.New("imgapi: Fingerprint.Profile.Language 不能为空")
 	}
 	ua := cfg.UserAgent
 	if ua == "" {
@@ -193,42 +199,109 @@ func acceptLanguage(code string) string {
 	return parts[0] + "," + parts[1] + ";q=0.9"
 }
 
-// redactProxy 把代理地址里的账号密码脱敏。
+// redactProxy 把代理地址里的账号密码脱敏,用于拼进错误文本。
+//
+// 为什么不能只用 url.Parse:项目支持的代理写法里有一半**不带协议**
+// (user:pass@host:port、host:port:user:pass),
+// url.Parse 会把 "user:pass@1.2.3.4:8080" 解析成
+// Scheme="user" / Opaque="pass@1.2.3.4:8080" —— u.User 是 nil,
+// 口令被原样返回。而这条路径是真实可达的:
+// 上游 SetProxy 解析失败会静默回退直连并返回 nil,于是 New 的核对分支
+// 把带口令的原文拼进了错误文本。
+//
+// 这里按 internal/proxy.Normalize 支持的写法逐个认,但**不引入那个包**
+// (它是代理池子系统:文件源/API 源/出口探活;imgapi 是纯协议库)。
+// 认不出来的写法一律返回 "***" —— 宁可少说,不能把口令说出去。
 func redactProxy(raw string) string {
-	if raw == "" {
+	s := strings.TrimSpace(raw)
+	if s == "" {
 		return ""
 	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "***"
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return "***"
+		}
+		// 只遮口令,用户名保留(与 url.URL.Redacted() 一致)。
+		if u.User != nil {
+			if _, hasPass := u.User.Password(); hasPass {
+				u.User = url.UserPassword(u.User.Username(), "xxxxx")
+			}
+		}
+		return u.String()
 	}
-	if u.User != nil {
-		u.User = url.UserPassword(u.User.Username(), "xxxxx")
+
+	// 裸写法。IPv6([::1]:8080)里面全是冒号,不能按四段式切。
+	if strings.HasPrefix(s, "[") {
+		return s
 	}
-	return u.String()
+	parts := strings.SplitN(s, ":", 4)
+	// 四段式 host:port:user:pass —— 口令里可以带 ':'(只切前三个冒号)。
+	if len(parts) == 4 && isDigits(parts[1]) {
+		host, port, user, pass := parts[0], parts[1], parts[2], parts[3]
+		if pass != "" {
+			return host + ":" + port + ":" + user + ":xxxxx"
+		}
+		if user != "" {
+			return host + ":" + port + ":" + user
+		}
+		return host + ":" + port
+	}
+	// user:pass@host:port —— 按**最后一个** @ 切,口令里可以带 @。
+	if idx := strings.LastIndex(s, "@"); idx >= 0 {
+		userinfo, rest := s[:idx], s[idx+1:]
+		user, pass, hasColon := strings.Cut(userinfo, ":")
+		if hasColon && pass != "" {
+			return user + ":xxxxx@" + rest
+		}
+		// 只有用户名 —— 用户名不是秘密,保留。
+		return userinfo + "@" + rest
+	}
+	// host:port(没有凭据)。
+	if len(parts) == 2 && isDigits(parts[1]) {
+		return s
+	}
+	// 认不出来的写法:可能藏着口令,不说。
+	return "***"
 }
 
-// postJSON 发一个 JSON POST,返回状态码和原始响应体。
-func (c *Client) postJSON(ctx context.Context, path string, h httpclient.AuroraHeaders, payload any) (int, []byte, error) {
+// isDigits 判断字符串是不是全数字(端口)。
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// postJSON 发一个 JSON POST,返回状态码、响应头和原始响应体。
+//
+// 响应头要一起带出来:429 的 Retry-After 只在头里,
+// 丢了它 Error.RetryAfter 就永远是 0(账号池拿不到冷却时长)。
+func (c *Client) postJSON(ctx context.Context, path string, h httpclient.AuroraHeaders, payload any) (int, http.Header, []byte, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	buf, err := json.Marshal(payload)
 	if err != nil {
-		return 0, nil, fmt.Errorf("imgapi: marshal: %w", err)
+		return 0, nil, nil, fmt.Errorf("imgapi: marshal: %w", err)
 	}
 	h = cloneHeaders(h)
 	h.Set("Content-Type", "application/json")
 	resp, err := c.HTTP.Request(httpclient.POST, c.BaseURL+path, h, nil, bytes.NewReader(buf))
 	if err != nil {
-		return 0, nil, fmt.Errorf("imgapi: post %s: %w", path, err)
+		return 0, nil, nil, fmt.Errorf("imgapi: post %s: %w", path, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return 0, nil, fmt.Errorf("imgapi: read %s: %w", path, err)
+		return 0, nil, nil, fmt.Errorf("imgapi: read %s: %w", path, err)
 	}
-	return resp.StatusCode, raw, nil
+	return resp.StatusCode, resp.Header, raw, nil
 }
 
 // cloneHeaders 复制一份头,避免改到调用方那份。

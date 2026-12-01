@@ -22,7 +22,7 @@ type Quota struct {
 // 只是返回当前额度和重置时间,所以可以放心用来做配额调度。
 func (c *Client) Quota(ctx context.Context) (Quota, error) {
 	h := c.headers("application/json")
-	status, raw, err := c.postJSON(ctx, "/backend-api/conversation/init", h, map[string]any{
+	status, header, raw, err := c.postJSON(ctx, "/backend-api/conversation/init", h, map[string]any{
 		"gizmo_id":                nil,
 		"requested_default_model": nil,
 		"conversation_id":         nil,
@@ -32,7 +32,7 @@ func (c *Client) Quota(ctx context.Context) (Quota, error) {
 		return Quota{}, err
 	}
 	if status != 200 {
-		return Quota{}, c.httpError("/backend-api/conversation/init", status, raw)
+		return Quota{}, c.httpError("/backend-api/conversation/init", status, header, raw)
 	}
 
 	var resp struct {
