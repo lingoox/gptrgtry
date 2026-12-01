@@ -342,6 +342,11 @@ cmd/regtest -login
 - 账号存在与否由服务端 `page.type` 判定，客户端不用自己猜
 - token 交换需**同源**（`Origin: https://auth.openai.com`）+ 带会话 cookie；code **一次性**
 - OpenAI 有出口 IP 风控：同 IP 连续注册后账号会被 `account_deactivated`
+  ⚠️ **P1 收尾实测（§9.9）**：停用是**回溯**发生的 —— 号建好时是好的、能拿到可用 token，
+  **之后**才被停用（index 5：建好时 refresh 200，6 小时后重新登录即 403）；
+  在同一个美国机房出口上，各号存活时长为 **2 分钟 ~ 6 小时**（index 1/3/4/5），
+  **拉长间隔不解决问题** ⇒ 硬需求是**出口 IP 池（住宅/移动段）+ 一号一出口**，
+  并用 **refresh 探针做存活巡检**（200 = 活着；`refresh_token_invalidated` = 已被停用）
 - **refresh 授权端点与载荷** —— ✅ **P1 收尾实测（对照组：刚注册的新号）**：
   `POST https://auth.openai.com/api/accounts/oauth/token`，
   载荷 `{"client_id":"app_2SKx67EdpoN0G6j64rFvigXD","grant_type":"refresh_token",
