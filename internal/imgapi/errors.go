@@ -107,7 +107,15 @@ func (c *Client) httpError(path string, status int, header http.Header, raw []by
 		// 脱敏规则认不出来,半截凭据就以「裸片段」的形式留在错误文本里。
 		//
 		// ⚠️ 脱敏**只作用于 Message**:`raw` 本身不能动 ——
-		// retryAfter(header, raw) 要用**原始 body** 算冷却时长。
+		// `retryAfter(header, raw)` 要用**原始 body** 算冷却时长。
+		//
+		// 而且原始 body **必须是合法 JSON** —— `parseRetryAfterBody`
+		// 靠 `json.Unmarshal` 解析它,**脱敏后的文本不是合法 JSON**
+		// (`{"token":"x"}` → `{"token=***"}`)⇒ unmarshal 失败 ⇒
+		// **冷却时长静默变成 0**(不报错、不 panic,只是冷却没了 ——
+		//  额度耗尽的号 0 秒后又被拉起来,正是卡片「坑」段点名的最坏误判)。
+		//
+		// **所以:脱敏只能发生在「要塞进 `Message` 的那一刻」,不能提前。**
 		//
 		// 跟 classifyText 保持同一个形状,别搞出第二种风格。
 		Message: fmt.Sprintf("%s: %s", path, snippet([]byte(redactSecrets(string(raw))), 300)),
@@ -318,13 +326,19 @@ var bearerSecretRe = regexp.MustCompile(`(?i)\b(bearer|basic|digest)\s+([A-Za-z0
 //     **下划线或连字符**(都是单词字符)⇒ `\btoken\b` **压根匹配不到**。
 //     所以标签允许「若干个 `词 + 分隔符`」的前缀。
 //
-// 关键词:authorization / token / secret / password / passwd / key / id / bearer。
+// 关键词:authorization / token / secret / password / passwd / key / id / bearer /
+// signature / sig。
+//
+// ⚠️ 「sig」是 estuary 的**资产级一次性下载签名** ——
+// `internal/imgapi/assets.go` 自己写着它「等同资产级 bearer capability」,
+// 按项目自己的描述它就是凭据,不许留在错误文本里。
+//
 // ⚠️ 「cookie」**不在**这里 —— cookie 有自己的规则(cookieSecretRe),
 // 它要抹的是**整串** cookie 值("k=v; k2=v2"),不是第一段。
 //
 // ⚠️ 扩表会**多抹一点散文**(比如 {"id":"file_x"} 里的 id 也会被抹)——
 // 这是**已知且可接受**的取舍:宁可丢一点诊断信息,也不能漏凭据。
-const secretLabelPattern = `(?:[a-z0-9]+[_\-])*(?:authorization|token|secret|password|passwd|key|id|bearer)`
+const secretLabelPattern = `(?:[a-z0-9]+[_\-])*(?:authorization|token|secret|password|passwd|key|id|bearer|signature|sig)`
 
 // labelledSecretRe 认「带标签的凭据」:token=xxx / secret: xxx / authorization: xxx。
 //

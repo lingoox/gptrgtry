@@ -604,6 +604,33 @@ func TestHTTPError_RetryAfterNotAffectedByRedaction(t *testing.T) {
 	if strings.Contains(e.Message, "s3cr3tvalue123") {
 		t.Errorf("错误文本里带出了凭据:%s", e.Message)
 	}
+
+	// ③ ★ 凭据在**顶层字段**时,脱敏会把 body 弄成**非法 JSON**:
+	//    `{"token":"sk-abcdef123456","retry_after":30}` 脱敏后是
+	//    `{"token=***,"retry_after":30}` —— unmarshal 失败 ⇒ 冷却时长
+	//    **静默变成 0** ⇒ 额度耗尽的号 0 秒后又被拉起来。
+	//    这条用例同时守住两件事:脱敏生效 **且** 脱敏没伤到 JSON 解析。
+	err = c.httpError("/backend-api/f/conversation", http.StatusTooManyRequests, http.Header{},
+		[]byte(`{"token":"sk-abcdef123456","retry_after":30}`))
+	if !errors.As(err, &e) {
+		t.Fatalf("错误类型不对:%T", err)
+	}
+	if e.RetryAfter != 30*time.Second {
+		t.Errorf("RetryAfter=%v,想要 30s(脱敏后的 body 不是合法 JSON,解析会失败)", e.RetryAfter)
+	}
+	if strings.Contains(e.Error(), "sk-abcdef123456") {
+		t.Errorf("错误文本里带出了凭据:%s", e.Error())
+	}
+
+	// ④ 纯 JSON、顶层没有任何凭据字段 —— 解析路径本身没被改坏。
+	err = c.httpError("/backend-api/f/conversation", http.StatusTooManyRequests, http.Header{},
+		[]byte(`{"detail":"quota exceeded","retry_after":30}`))
+	if !errors.As(err, &e) {
+		t.Fatalf("错误类型不对:%T", err)
+	}
+	if e.RetryAfter != 30*time.Second {
+		t.Errorf("RetryAfter=%v,想要 30s", e.RetryAfter)
+	}
 }
 
 // JSON 形态的错误体 —— 上游 /backend-api/* 的错误体**最可能就是 JSON**。
@@ -627,6 +654,10 @@ func TestHTTPError_RedactsJSONBodies(t *testing.T) {
 		{"set-cookie", `{"set-cookie":"sid=abc123; path=/"}`, "sid=abc123"},
 		{"secret", `{"secret":"shhh-9f8e7d"}`, "shhh-9f8e7d"},
 		{"api_key", `{"api_key":"AKIAIOSFODNN7EXAMPLE"}`, "AKIAIOSFODNN7EXAMPLE"},
+		// ⚠️ 「session_cookie」:cookie 前面带前缀(下划线是单词字符)
+		// ⇒ `\bcookie\b` 没有词边界,靠的是 cookieSecretRe 的**前缀组**。
+		// 去掉前缀组这条就会漏,所以这里必须有断言守着。
+		{"session_cookie", `{"session_cookie":"abc123def456"}`, "abc123def456"},
 		{"error 里的 Bearer", `{"error":"Authorization: Bearer s3cr3tvalue123"}`, "s3cr3tvalue123"},
 		{"message 里的邮箱", `{"message":"contact user@example.com"}`, "user@example.com"},
 		// 嵌 JSON:标签在里层。
@@ -695,6 +726,95 @@ func TestHTTPError_NoHalfCredentialAtBoundary(t *testing.T) {
 				t.Errorf("%s:错误文本里带出了凭据的前缀残片 %q:%s", tc.name, tc.secret[:n], out)
 				break
 			}
+		}
+	}
+}
+
+// ─── 修复轮 3 新增 ───────────────────────────────────────────
+
+// 脱敏值的字符集必须覆盖 base64 的 `/` `+` `=`。
+//
+// 为什么:标准 base64 的字母表里有 `+` 和 `/`(base64url 是 `-` 和 `_`),
+// 结尾还常有 `=` 填充 —— **含 `/ + =` 是常态**,不是边缘情况。
+// 字符集一旦少收这三个,脱敏就只抹掉值的前半截,后半截原样留在错误文本里。
+//
+// ⚠️ 断言查的是**后缀**而不只是整个值 ——
+// 整个值被抹掉时后缀当然也不在,但字符集被改坏时是「前半截没了、后半截还在」,
+// 只查整个值会漏掉这种情况。
+func TestHTTPError_RedactsBase64ValueCharset(t *testing.T) {
+	// 纯 base64 串(含 `/`、`+`、`=`),刻意把 `/` `+` 放在靠前的位置 ——
+	// 字符集一坏,后面那一大截就会残留。
+	const value = "aB3d+/Ef9hIjKlMnOpQrStUvWxYz0="
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"带标签", `{"token":"` + value + `"}`},
+		{"cookie 标签", `{"session_cookie":"` + value + `"}`},
+	}
+	c := &Client{}
+	for _, tc := range cases {
+		err := c.httpError("/backend-api/f/conversation", http.StatusBadRequest, nil, []byte(tc.body))
+		out := err.Error()
+		if strings.Contains(out, value) {
+			t.Errorf("%s:错误文本里带出了完整的 base64 值 %q:%s", tc.name, value, out)
+			continue
+		}
+		// 后缀残片也不许在 —— 长度 4 起查(太短的片段容易与
+		// 路径里的 `/`、JSON 里的 `=` 撞上)。
+		for n := 4; n <= len(value); n++ {
+			if strings.Contains(out, value[len(value)-n:]) {
+				t.Errorf("%s:错误文本里带出了 base64 值的残片 %q:%s",
+					tc.name, value[len(value)-n:], out)
+				break
+			}
+		}
+	}
+}
+
+// `sig` / `signature` 是**凭据标签** —— estuary 的资产级一次性下载签名。
+//
+// `internal/imgapi/assets.go` 自己写着它「等同资产级 bearer capability」,
+// 按项目自己的描述它就是凭据,不许留在错误文本里。
+func TestHTTPError_RedactsSignatureLabels(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		secret string
+	}{
+		{"sig= 形态", `sig=ABCDEF123456`, "ABCDEF123456"},
+		{"JSON 里的 sig", `{"sig":"abc123def"}`, "abc123def"},
+		{"estuary URL 里的 sig", `https://x/estuary/content?id=file_x&sig=ABCDEF123456`, "ABCDEF123456"},
+		{"signature= 形态", `signature=ABCDEF123456`, "ABCDEF123456"},
+		{"JSON 里的 signature", `{"signature":"abc123def"}`, "abc123def"},
+	}
+	c := &Client{}
+	for _, tc := range cases {
+		err := c.httpError("/backend-api/f/conversation", http.StatusBadRequest, nil, []byte(tc.body))
+		out := err.Error()
+		if strings.Contains(out, tc.secret) {
+			t.Errorf("%s:错误文本里带出了签名 %q:%s", tc.name, tc.secret, out)
+		}
+	}
+}
+
+// 加了 `sig` 之后**不许误伤**含 "sig" 但不是 "sig" 的词。
+//
+// `\b` 词边界要起作用:「design」「signal」「assigned」里的 "sig" 前后
+// 都是单词字符 ⇒ 没有词边界 ⇒ 不许被当成标签。
+//
+// ⚠️ 「signature」本身是**标签**(见上面的用例),但**散文里**的
+// 「signature」后面没跟 `:`/`=` ⇒ 不该被当成「标签:值」的形状。
+func TestRedactSecrets_SigSubstringsAreNotLabels(t *testing.T) {
+	cases := []string{
+		"the design of the signal is fine, signature mismatch",
+		"design=abc123 signal=def456 assigned=ghi789",
+	}
+	for _, text := range cases {
+		out := redactSecrets(text)
+		if out != text {
+			t.Errorf("含 sig 的普通词被当成标签抹掉了:\n输入:%s\n输出:%s", text, out)
 		}
 	}
 }
