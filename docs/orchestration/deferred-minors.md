@@ -153,3 +153,26 @@
 - **状态**：todo（**整枝评审前必须重列**）
 
 ---
+
+## M11 · `imgapi.redactProxy` 与 `internal/proxy.Normalize` 是两份手工对齐的代码
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 —— 实现者的顾虑，协调方判定为**真实但当前无害**
+- **背景**：P2-3 的 I-1 要求 `internal/imgapi` 保持纯库、**不引入 `internal/proxy`**
+  （那是代理池子系统：文件源 / API 源 / 出口探活）。于是 `redactProxy` 自己按
+  `internal/proxy.Normalize` 文档里列的写法（协议形式 / `user:pass@host:port` /
+  `host:port:user:pass` / `host:port`）**手工对齐**了一遍。
+- **问题**：`Normalize` 以后**加新写法**时，`redactProxy` **不会跟着变**。
+  漏掉的写法会退化成 `"***"` —— **安全**（不会泄口令），但错误信息里看不到地址，
+  排查时少了「到底哪个地址不合法」这条线索。
+- **为什么现在不修**：要消掉这份重复，就得让 `internal/imgapi` 依赖 `internal/proxy`，
+  或者把脱敏函数下沉成一个两边都引用的叶子包（比如 `internal/util`）——
+  两者都是**跨卡的结构性决定**，不该在 P2-3 的修复轮里顺手做。
+- **建议**（二选一，留给最终整枝评审 triage）：
+  1. 把脱敏下沉到 `internal/util`（那里是 stdlib-only 的叶子包），
+     `internal/proxy.Redact` 与 `internal/imgapi.redactProxy` 都调它 —— 顺带把
+     M8 那个同源漏洞一起解决；
+  2. 或者在 `internal/proxy.Normalize` 的文档里写明「新增写法时要同步 `redactProxy`」，
+     并在两处各留一条互相指认的注释。
+- **状态**：todo
+
+---
