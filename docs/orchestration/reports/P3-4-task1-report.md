@@ -6,6 +6,8 @@
 - **状态**：DONE_WITH_CONCERNS（功能全部完成且全绿；顾虑见 §六，都是**brief 与实现现状的偏差**，不影响交付物）
 - **实现 commit**：`3eb7d9e2ce4afb5ab7d6803e8cd9f7b007bc6b76`
   （`fix(pool): SetStatus 离开 in_use 清租约字段,ReleaseLease 只认 in_use`）
+- **修复轮 1 commit**：`4979e8c33dfd6a8d7731eb12ac76f49055c5a2ed`
+  （`test(pool): 补 M94 的 fresh+真令牌边界与 M82 的残留令牌边界` —— 评审 Important-2 + Minor-1，详见 **§七**）
 
 ---
 
@@ -365,8 +367,9 @@ git show :internal/pool/sqlite/sqlite_test.go | gofmt -d   # 无输出
 
 | SHA | 说明 |
 |---|---|
-| `3eb7d9e2ce4afb5ab7d6803e8cd9f7b007bc6b76` | `fix(pool): SetStatus 离开 in_use 清租约字段,ReleaseLease 只认 in_use` —— 实现 + 五条测试 |
-| （本报告单独一个 commit，紧随实现 commit 之后） | `docs(p3-4): Task 1 报告` |
+| `3eb7d9e2ce4afb5ab7d6803e8cd9f7b007bc6b76` | `fix(pool): SetStatus 离开 in_use 清租约字段,ReleaseLease 只认 in_use` —— 实现 + 五条测试（S1~S5） |
+| `974239e` | `docs(p3-4): Task 1 报告(存储层 M82/M94,含三条变异 RED 证据)` —— **本报告主体** |
+| `4979e8c33dfd6a8d7731eb12ac76f49055c5a2ed` | `test(pool): 补 M94 的 fresh+真令牌边界与 M82 的残留令牌边界` —— **修复轮 1**（S6/S7，详见 §七） |
 
 提交用**显式路径**（`git commit ... internal/pool/sqlite/sqlite.go internal/pool/sqlite/sqlite_test.go`），
 没有 `git add -A` / `git add .`。临时辅助脚本（`.tmp_mutate.py` 等）**用完即删**，未进仓库。
@@ -406,3 +409,257 @@ git show :internal/pool/sqlite/sqlite_test.go | gofmt -d   # 无输出
 6. **工作区 CRLF / 索引 LF**
    按 `core.autocrlf=true` 的既有口径处理：改动通过脚本写入以保持工作区 CRLF，
    判断格式一律用 `git show :<file> | gofmt -d`。提交内容在索引里是 LF（干净）。
+
+---
+
+# 修复轮 1 —— 评审 Important-2 与 Minor-1
+
+> 评审结论：规格符合度 ✅、无 Critical；**1 条 Important 必须修**（M94 边界没测试钉住），
+> **1 条 Minor 经协调方授权一并修**（M82 判别力的盲区）。
+>
+> 协调方同时确认：**上一轮的顾虑 1/2 是 brief 的措辞缺陷，不是实现缺陷** ——
+> 已在 `2b64d9e` 订正方案（Step 2 预期改成「S1/S3 失败，S2/S4/S5 通过」；
+> M1/M2 改成保留 SQL 占位符个数的写法，并新增 §2.2 写死这条约定）。
+
+- **本轮范围**：**只加测试**（S6 / S7）。**生产代码一个字节未改**。
+- **本轮 commit**：`4979e8c33dfd6a8d7731eb12ac76f49055c5a2ed`
+  — `test(pool): 补 M94 的 fresh+真令牌边界与 M82 的残留令牌边界`
+- **改动文件**：`internal/pool/sqlite/sqlite_test.go`（**+77 行，0 删除**，纯增量）
+
+## 七.1 两条新用例
+
+### S6 · `TestReleaseLease_FreshAccountWithRealTokenIsRejected`（Important-2）
+
+**钉住的语义**：M94 的边界 —— **一个 fresh 的号，即使手里握着真令牌，也不许归还**。
+
+评审指出的缺口（成立）：S4 传的是 `"no-such-token"` ——
+这个令牌**在库里根本不存在**，`WHERE lease_token = ?` 无论加不加 `AND status='in_use'`
+都匹配不到行 ⇒ **S4 在改动前后都是绿的**，这条 M94 语义**一条测试都没钉住**。
+
+做法（与评审给的形状一致）：
+
+```go
+	id := insertFresh(t, st, "test@example.com")
+	const token = "tok-x"
+	if _, err := st.db.Exec(
+		`UPDATE accounts SET lease_token = ?, lease_expires_at = ? WHERE id = ?`,
+		token, baseTime.Add(time.Minute).Unix(), id,
+	); err != nil {
+		t.Fatalf("裸 SQL 写残留令牌: %v", err)
+	}
+	// 前置条件:令牌确实在库里(否则这条又变成 S4 那种「令牌不存在」的情形)。
+	got, _ := leaseFields(t, st, id)
+	if !got.Valid || got.String != token {
+		t.Fatalf("前置条件不成立:lease_token = %v,想要 %q", got, token)
+	}
+
+	if err := st.ReleaseLease(ctx, token, pool.StatusFresh, time.Time{}); !errors.Is(err, pool.ErrLeaseLost) {
+		t.Fatalf("错误 = %v,想要 ErrLeaseLost", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	...
+	if a.Status != pool.StatusFresh {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusFresh)
+	}
+```
+
+- **必须用裸 SQL 写令牌** —— 用 `AcquireLease` 会把 `status` 一起改成 `in_use`，那就退化成 S3 了。
+- 加了**前置条件断言**（令牌确实在库里），确保这条测的确实是「真令牌」而不是「不存在的令牌」。
+- 断言两件事：`ErrLeaseLost` + **`status` 仍是 `fresh`**（没被洗成别的状态）。
+
+### S7 · `TestSetStatus_NonInUseWithResidualTokenClearsLease`（Minor-1）
+
+**钉住的语义**：M82 的判别力 —— **状态不是 `in_use` 的号，不许留残留令牌**。
+
+评审指出的盲区（成立）：把 CASE 改成「**只有离开 `in_use` 才清**」
+（`CASE WHEN ? <> 'in_use' AND status = 'in_use'`）时，**五条测试全绿**。
+
+做法：
+
+```go
+	id := insertFresh(t, st, "test@example.com")
+	const token = "tok-y"
+	if _, err := st.db.Exec(
+		`UPDATE accounts SET status = 'suspect', lease_token = ?, lease_expires_at = ? WHERE id = ?`,
+		token, baseTime.Add(time.Minute).Unix(), id,
+	); err != nil {
+		t.Fatalf("裸 SQL 造撕裂写: %v", err)
+	}
+	// 前置条件:令牌确实残留(否则下面断言是空的)。
+	before, _ := leaseFields(t, st, id)
+	if !before.Valid || before.String != token {
+		t.Fatalf("前置条件不成立:lease_token = %v,想要 %q", before, token)
+	}
+
+	if err := st.SetStatus(ctx, id, pool.StatusCooldown, baseTime.Add(10*time.Minute), "upstream 429"); err != nil {
+		t.Fatalf("SetStatus: %v", err)
+	}
+
+	leaseToken, expires := leaseFields(t, st, id)
+	if leaseToken.Valid {
+		t.Errorf("lease_token = %q,想要 NULL", leaseToken.String)
+	}
+	if expires.Valid {
+		t.Errorf("lease_expires_at = %d,想要 NULL", expires.Int64)
+	}
+```
+
+- **裸 SQL** 造撕裂写形态：`status='suspect'` **且**留着一个残留令牌。
+- 再 `SetStatus` 成**另一个非 `in_use` 状态**（`cooldown`）。
+- **两列都断言**（`lease_token` 与 `lease_expires_at`）—— 只清一列骗不过这条测试。
+
+## 七.2 七条测试的真实运行输出（正确实现 ⇒ 全绿）
+
+```bash
+go test ./internal/pool/sqlite/ -run 'TestSetStatus_LeavingInUseClearsLease|TestSetStatus_ToInUseKeepsLease|TestSetStatus_NonInUseWithResidualTokenClearsLease|TestReleaseLease_FromNonInUseStatusIsRejected|TestReleaseLease_FromFreshAccountIsRejected|TestReleaseLease_FreshAccountWithRealTokenIsRejected|TestSetStatus_ReasonStillRecorded' -count=1 -v
+```
+
+```text
+=== RUN   TestSetStatus_LeavingInUseClearsLease
+--- PASS: TestSetStatus_LeavingInUseClearsLease (0.04s)
+=== RUN   TestSetStatus_ToInUseKeepsLease
+--- PASS: TestSetStatus_ToInUseKeepsLease (0.06s)
+=== RUN   TestReleaseLease_FromNonInUseStatusIsRejected
+--- PASS: TestReleaseLease_FromNonInUseStatusIsRejected (0.06s)
+=== RUN   TestReleaseLease_FromFreshAccountIsRejected
+--- PASS: TestReleaseLease_FromFreshAccountIsRejected (0.06s)
+=== RUN   TestReleaseLease_FreshAccountWithRealTokenIsRejected
+--- PASS: TestReleaseLease_FreshAccountWithRealTokenIsRejected (0.06s)
+=== RUN   TestSetStatus_ReasonStillRecorded
+--- PASS: TestSetStatus_ReasonStillRecorded (0.06s)
+=== RUN   TestSetStatus_NonInUseWithResidualTokenClearsLease
+--- PASS: TestSetStatus_NonInUseWithResidualTokenClearsLease (0.06s)
+PASS
+ok  	gptrgtry/internal/pool/sqlite	1.580s
+```
+
+## 七.3 变异自证（修复轮 1 的两条）
+
+⚠️ **两条变异都保持 SQL 占位符个数不变**（方案 §2.2 写死的约定）：
+删掉 `?` 会让 modernc 驱动**静默忽略多余参数**，红因会变成「影响行数为 0」而不是被测缺陷。
+
+### M4 · `ReleaseLease` 去掉 `AND status = 'in_use'` → **S6 红**（红因正确）
+
+```bash
+python .tmp_mutate2.py M4   # WHERE lease_token = ? AND status = 'in_use'  ->  WHERE lease_token = ?
+go test ./internal/pool/sqlite/ -count=1 -v
+```
+
+```text
+mutated M4: 1 occurrence(s)
+    sqlite_test.go:942: 错误 = <nil>,想要 ErrLeaseLost
+--- FAIL: TestReleaseLease_FromNonInUseStatusIsRejected (0.07s)
+    sqlite_test.go:998: 错误 = <nil>,想要 ErrLeaseLost
+--- FAIL: TestReleaseLease_FreshAccountWithRealTokenIsRejected (0.07s)
+FAIL
+FAIL	gptrgtry/internal/pool/sqlite	4.228s
+FAIL
+```
+
+- **S6 红，红因正是目标缺陷**：「归还成功了（err = nil），想要 ErrLeaseLost」。
+- S3 也红 —— M4 就是 M3 那个变异，S3 本来就该红（**新增测试不影响既有判别力**）。
+- 全包只有这 **2** 条红（`grep -c '^--- FAIL'` = 2）。
+
+### M5 · `SetStatus` 改成「只有离开 `in_use` 才清」 → **S7 红**（红因正确）
+
+```bash
+python .tmp_mutate2.py M5   # CASE WHEN ? <> 'in_use'  ->  CASE WHEN ? <> 'in_use' AND status = 'in_use'
+go test ./internal/pool/sqlite/ -count=1 -v
+```
+
+```text
+mutated M5: 2 occurrence(s)
+    sqlite_test.go:1060: lease_token = "tok-y",想要 NULL
+    sqlite_test.go:1063: lease_expires_at = 1796126460,想要 NULL
+--- FAIL: TestSetStatus_NonInUseWithResidualTokenClearsLease (0.07s)
+FAIL
+FAIL	gptrgtry/internal/pool/sqlite	4.249s
+FAIL
+```
+
+- **S7 红，红因正是目标缺陷**：残留令牌**没被清掉**（两列都有值）。
+- 全包**只有这 1 条**红（`grep -c '^--- FAIL'` = 1）——
+  **S1~S6 在这个变异下依然全绿**，正好印证评审说的「盲区」：S7 补上之前没人管这条语义。
+
+### 还原
+
+两条变异跑完都用 **`git checkout -- internal/pool/sqlite/sqlite.go`** 还原，
+还原后 `git diff HEAD -- internal/pool/sqlite/sqlite.go` **为空**（生产代码与 HEAD 逐字节一致）：
+
+```bash
+go test ./internal/pool/... -count=1
+```
+
+```text
+ok  	gptrgtry/internal/pool	0.711s
+ok  	gptrgtry/internal/pool/sqlite	4.163s
+```
+
+**故意改坏的代码没有进仓库**：本轮 commit 的 diff 只有 `internal/pool/sqlite/sqlite_test.go`（+77/-0）。
+
+## 七.4 构建 / 测试输出摘要
+
+```bash
+go build ./...               # BUILD_OK
+go vet ./...                 # VET_OK
+CGO_ENABLED=0 go build ./... # CGO0_BUILD_OK
+go test ./... -count=1
+```
+
+```text
+ok  	gptrgtry/cmd/regtest	0.485s
+ok  	gptrgtry/internal/auth	0.224s
+ok  	gptrgtry/internal/browserfp	0.617s
+ok  	gptrgtry/internal/fingerprint	0.599s
+ok  	gptrgtry/internal/httpclient	0.884s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.468s
+ok  	gptrgtry/internal/mailbox	1.677s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.570s
+ok  	gptrgtry/internal/pool	0.577s
+ok  	gptrgtry/internal/pool/sqlite	4.227s
+ok  	gptrgtry/internal/prooftoken	0.843s
+ok  	gptrgtry/internal/proxy	0.219s
+ok  	gptrgtry/internal/register	0.305s
+ok  	gptrgtry/internal/sentinel	0.368s
+ok  	gptrgtry/internal/so	0.589s
+ok  	gptrgtry/internal/totp	0.578s
+ok  	gptrgtry/internal/turnstile	0.952s
+ok  	gptrgtry/internal/util	0.680s
+```
+
+sqlite 包逐条统计（`go test ./internal/pool/sqlite/ -count=1 -v`）：
+
+- `--- PASS`：**48** 条（既有 41 + 第一轮 5 + 本轮 2）
+- `--- FAIL`：**0** 条
+
+格式检查（索引口径）：`git show :internal/pool/sqlite/sqlite_test.go | gofmt -d` → **无输出**（干净）。
+
+## 七.5 本轮 commit SHA
+
+| SHA | 说明 |
+|---|---|
+| `4979e8c33dfd6a8d7731eb12ac76f49055c5a2ed` | `test(pool): 补 M94 的 fresh+真令牌边界与 M82 的残留令牌边界` |
+
+改动范围：`internal/pool/sqlite/sqlite_test.go`，**+77 / -0**（纯增量）。
+**生产代码（`sqlite.go`）未改**，`store.go` / `state.go` / schema / `pool.Store` 接口 / 卡片 **全部未改**。
+
+## 七.6 本轮顾虑 / 说明
+
+1. **本轮无新增顾虑**。S6/S7 两条用例在正确实现下绿、在各自变异下红（红因正确），
+   变异写法**保留了 SQL 占位符个数**（方案 §2.2 的约定）。
+
+2. **上一轮 §六 的顾虑 1/2/3 仍然有效，但已被协调方订正/立项**：
+   - 顾虑 1（Step 2 预期写成「S1/S2/S3 失败」）→ 协调方已在 `2b64d9e` 订正为「S1/S3 失败，S2/S4/S5 通过」；
+   - 顾虑 2（M1/M2 的写法删占位符 → 红因错位）→ 协调方已在 `2b64d9e` 改成保留占位符个数的写法，
+     本轮 M4/M5 **严格按新写法**执行；
+   - 顾虑 3（modernc 不校验参数个数）→ 已立项为账本 **M116**，状态 todo（最终整枝评审 triage），
+     本轮**不做处置**。
+
+3. **评审提到的 Important-1（`store.go` 的接口契约注释与 M82 之后的实现漂移）**
+   —— 协调方裁定**另开一张小卡**修，**不在本轮**，本轮**没有改 `store.go` 的任何字节**（含注释）。
+
+4. **工作区里 `docs/orchestration/deferred-minors.md` 曾出现一处非本轮的未提交改动**
+   （M117~M125 记录），是协调方会话并发写入的，随后由协调方以 `960b3a5` 提交。
+   本轮**没有碰它**，也没有把它带进任何 commit（提交一律用显式路径）。
