@@ -57,8 +57,10 @@ func templateUserAgents() []string {
 //
 // ⚠️ 表里的值必须逐字取自本包的数据池,不要手写「看起来对」的字符串 ——
 // UA 取 templateUserAgents(),GPU 取 webglUnmaskedVendors 与
-// webglUnmaskedRenderersMap,分辨率取 screenResolutions,DPR 取 devicePixelRatios,
-// 网络取 networkDownlinks 与 networkRTTs。单测会挡住不配对的 GPU。
+// webglUnmaskedRenderersMap(这两者按**同一下标**对齐,不是按 vendor 名查表:
+// renderer 必须取自它自己 vendor 那一组的列表),分辨率取 screenResolutions,
+// DPR 取 devicePixelRatios,网络取 networkDownlinks 与 networkRTTs。
+// 单测会挡住不配对的 GPU。
 var templates = []Template{
 	{
 		ID:       1,
