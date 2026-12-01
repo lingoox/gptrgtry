@@ -2112,3 +2112,23 @@
   ⇒ 可能重踩「删占位符 ⇒ 红因错位」的坑。
 - **可能的修法**：把这条写进 `docs/orchestration/README.md` 的「硬护栏」一节（一处，全局生效）。
 - **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M126 · S6（与既有的 S4）的 `status` 断言是**死断言**
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 1 修复轮 1 的 scoped re-review（新增 Minor）
+- **位置**：`internal/pool/sqlite/sqlite_test.go` 的
+  `TestReleaseLease_FreshAccountWithRealTokenIsRejected`（S6）与
+  `TestReleaseLease_FromFreshAccountIsRejected`（S4）
+- **问题**：这两个用例里账号初始 `status='fresh'`，而 `ReleaseLease` 传的 `next` **也是** `fresh`
+  ⇒ 无论归还成功与否，`a.Status` 必然是 `fresh`
+  ⇒ `a.Status != pool.StatusFresh` **永远不可能为真** ⇒ 这条断言**没有鉴别力**。
+  对照 S3 的同类断言是**活的**（账号是 `suspect`、`next` 是 `fresh`，
+  去掉 M94 的闸后 `suspect` 会被洗回 `fresh` 而被抓到）。
+  brief 原文写的就是「status 仍是 fresh」，实施者是照抄的，**不算违规**。
+- **可能的修法**：把 `next` 换成 `pool.StatusSuspect`（或 `StatusCooldown`）——
+  归还一旦被错误放行，`status` 会被改掉 ⇒ 这条断言就被抓到。
+  （注意：`ReleaseLease` 会校验 `next` 在词表里，`suspect` 是合法的。）
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮** ——
+  S6 的**主**断言（`ErrLeaseLost`）本来就有牙，这只是附带的第二条断言空转）
