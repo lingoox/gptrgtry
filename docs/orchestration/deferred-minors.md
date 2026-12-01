@@ -150,7 +150,11 @@
   1. P2-3 修复轮 1 之后的 **scoped re-review** 必须在当前 diff 上**重新列一遍**
      仍然开放的 Minor，把措辞落盘；
   2. **最终整枝评审**也要独立重推一遍，不能只信这份清单。
-- **状态**：todo（**整枝评审前必须重列**）
+- **进展**：✅ 第 1 条已完成 —— 修复轮 1 的 scoped re-review
+  （subagent(a1c8afc7194e3c832)）在当前 diff 上重列了一遍，
+  产出 **M12 ~ M23 共 12 条新条目**（见下节），本条原文缺失造成的漏洞已补上。
+  第 2 条（最终整枝评审独立重推）仍待办。
+- **状态**：todo（**整枝评审前必须独立重推一遍**）
 
 ---
 
@@ -174,5 +178,193 @@
   2. 或者在 `internal/proxy.Normalize` 的文档里写明「新增写法时要同步 `redactProxy`」，
      并在两处各留一条互相指认的注释。
 - **状态**：todo
+
+---
+
+# P2-3 修复轮 1 的 scoped re-review 产出的新 Minor
+
+> 来源：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（subagent(a1c8afc7194e3c832)）。
+> 那一轮把 5 条 findings 全部判为 ADDRESSED、无新 Critical/Important；
+> 下面是它同时重列出来的、**当时仍然开放**的 Minor。
+> ★ 标记的是这一轮**新**发现的，其余是在册但仍开放。
+
+---
+
+## M12 · 重试时长无上限钳制，`time.Duration` 会溢出
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（★ 新）
+- **位置**：`internal/imgapi/retry.go` 的 delta-seconds 分支与 JSON number 分支
+- **问题**：解析出的秒数**直接**乘成 `time.Duration`，没有上限。
+  极大值（delta-seconds 或 JSON number）会 int64 溢出成**负数或乱值** ——
+  账号池拿到的是错误的冷却时长（可能立刻又打过去）。
+  `time.ParseDuration` 那条路径自带溢出保护，只有这两条没有。
+- **为什么是 Minor 而不是 Important**：触发它需要上游返回一个荒谬的秒数；
+  现实里 429 的 `Retry-After` 不会那么大。但溢出成**负数**的后果是
+  「立刻重试」—— 对一个正在被限流的账号来说不太妙。
+- **建议**：钳一个上限（例如 1 小时），或改成饱和加法。
+- **状态**：todo
+
+---
+
+## M13 · HTTP-date 已过期时会吞掉 body 里的重试时长
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（★ 新）
+- **位置**：`internal/imgapi/retry.go` —— 头的解析返回 `(0, true)`，于是
+  `retryAfter()` 认为「头里有值」，**不再回退**去读 body。
+- **问题**：两种「头无效」的处理**不一致**：
+  - 头是**乱值** → 返回 `(0, false)` → 回退读 body（合理）；
+  - 头是**已过期的 HTTP-date** → 返回 `(0, true)` → **不回退**，
+    body 里的 `retry_after` 被白白丢掉。
+- **为什么是 Minor**：已过期的 `Retry-After` 本身就说明「现在可以重试了」，
+  语义上不算错 —— 但两种无效头行为不一致，是**说不清**而不是**做错**。
+- **建议**：统一成「头认不出 → 一律回退读 body」，或者明确注释说明
+  「过期的头表示立即可重试，故不再看 body」。
+- **状态**：todo
+
+---
+
+## M14 · `RetryAfter` 对非 429 状态也会被填
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（★ 新）
+- **位置**：`internal/imgapi/errors.go` 的 `httpError` —— 无条件 `RetryAfter: retryAfter(header, raw)`
+- **问题**：spec `:555` 写的是 `RetryAfter time.Duration  // 429 / cooldown 用`。
+  现在 503 的 `Retry-After` 头也会生效，body 字段解析也对 401/403/500 的 body 一律执行。
+- **为什么可能是好事**：503 + `Retry-After` 是标准 HTTP 语义，填上是有用的信息。
+- **但要有意识地选**：要么把 spec `:555` 的注释改成「任何带 `Retry-After` 的错误」，
+  要么在 `httpError` 里按 `Kind == ErrRateLimited` 收窄。
+  **现在两边不一致** —— 实现比 spec 宽。
+- **状态**：todo（**整枝评审要拍一个板**：改实现还是改 spec 注释）
+
+---
+
+## M15 · body 里的重试字段只扫顶层 JSON，嵌套形态认不出
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（★ 新）
+- **位置**：`internal/imgapi/retry.go` 的 body 解析 —— 只扫顶层 map
+- **问题**：上游若把重试时长嵌在 `detail.retry_after` / `error.resets_in_seconds`
+  之类的子对象里，就认不出来。
+  （P2-5 原本的 brief 里那份 `retryAfterFromBody` **是**覆盖嵌套的 ——
+  已被 P2-3 抢先做掉，嵌套这一半随之落空，见 P2-5 卡片的协调方注记。）
+- **为什么现在不能补**：真实上游的 429 body 到底嵌不嵌套 —— **未实测**
+  （spec §9.4 `:340` / §11 `:373` 两项都还没勾）。
+  **不要凭猜测把嵌套路径写死。**
+- **处置**：等 P2-7 拿到真实样本再决定要不要补。届时另开卡。
+- **状态**：todo（**等实测样本**）
+
+---
+
+## M16 · `Profile.Language` 只判空，没把 trim 后的值写回
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（★ 新）
+- **位置**：`internal/imgapi/imgapi.go` 的 `New` —— 用 `strings.TrimSpace(...)` 判空，
+  但**没有**把 trim 后的值写进 `Config.Fingerprint.Profile.Language`
+- **问题**：模板语言带前后空格时（如 `" en-US "`），校验能过，
+  但 `acceptLanguage` / `Oai-Language` 拿到的是**带空格的**原值，
+  产出畸形的 `Accept-Language` / `Oai-Language` 头。
+- **现状**：`internal/browserfp` 的 12 条模板语言都干净，所以**当前触发不了**。
+  属于「将来有人手搓模板才会踩」的坑。
+- **建议**：要么 `New` 里把 trim 后的值写回去，要么在 `browserfp` 侧保证模板语言永远干净
+  并加断言。
+- **状态**：todo
+
+---
+
+## M17 · `Config.UserAgent` 覆盖时不校验，`secCHUA` 退回硬编码 `"148"`
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（★ 新）
+- **位置**：`internal/imgapi/imgapi.go` 的 `New`（UA 覆盖）+ `secCHUA`（默认值 `"148"`）
+- **问题**：`Config.UserAgent` 文档写的是「覆盖模板的 UA,一般不填」。
+  若调用方填了一个**不含 `Chrome/`** 的 UA，`secCHUA` 的正则匹配不到，
+  就退回硬编码的 `"148"` —— 产出「UA 说 A、`sec-ch-ua` 说 148」的自相矛盾头对。
+- **为什么是 Minor**：这是**调用方误用**，且默认值对 7/12 的模板恰好是对的。
+  但「自相矛盾的头」正是这套指纹模板库要消灭的那类缺陷。
+- **建议**：`New` 校验覆盖的 UA 含 `Chrome/`，或 `secCHUA` 在匹配不到时返回错误而不是猜一个版本。
+- **状态**：todo
+
+---
+
+## M18 · `isKind` 只被测试调用，且用指针比较而不是 `errors.Is`
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（★ 新）
+- **位置**：`internal/imgapi/errors.go` 的 `isKind`
+- **问题**：
+  - 生产代码**零调用** —— 只有测试在用。要么它是给 P2-4/P2-5 预留的，要么该删。
+  - 它用 `e.Kind == kind`（指针相等）判断，而不是 `errors.Is`。
+    现在 `e.Kind` 是直接赋的 sentinel，指针相等成立；
+    但一旦有人把它包一层（`fmt.Errorf("...: %w", ErrRateLimited)`），这个判断就失效。
+- **建议**：改成 `errors.Is(e.Kind, kind)`；并明确它是「预留 API」还是「该删」。
+- **状态**：todo（P2-4/P2-5 动到错误分类时一并处理）
+
+---
+
+## M19 · 模板条数硬断言 == 12，模板池一改就红
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（★ 新）
+- **位置**：`internal/imgapi/templates_test.go` 的模板条数断言
+- **问题**：这是**有意为之**的探针（提醒「加模板要同步更新断言」），
+  但它把「往模板池加一条模板」变成**必须同步改测试**的动作 ——
+  加模板本来是纯数据操作。
+- **权衡**：探针的价值（提醒同步）vs 摩擦（加模板要改测试）。
+- **建议**：改成「至少 12 条」之类的下界断言，另加一条「每条模板的语言非空」的自洽断言 ——
+  既保住探针价值，又不挡着加模板。
+- **状态**：todo
+
+---
+
+## M20 · 「非 429 状态也填 `RetryAfter`」这一新行为没有测试
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（★ 新）
+- **位置**：`internal/imgapi/retry_test.go`
+- **问题**：M14 说的那个行为（503 也填 `RetryAfter`）目前是**隐式**的 ——
+  没有测试咬住它。将来有人把 `httpError` 收窄成只对 429 填，
+  或者反过来，全都不会有测试变红。
+- **关联**：与 M14 是一对 —— **先定了 M14 怎么收口，再补这条测试**，
+  否则测试会把还没拍板的行为固化下来。
+- **状态**：todo
+
+---
+
+## M21 · `postJSON` 用 `io.ReadAll` 无上限读响应体
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（越界观察 3）
+- **位置**：`internal/imgapi/imgapi.go` 的 `postJSON`
+- **问题**：响应体多大都全读进内存。修复轮 1 又在同一个 body 上多做了一次 JSON 解析
+  （`parseRetryAfterBody`）—— 内存里同时存在原始字节和解出来的 map。
+- **现状**：生图端点的响应本来就有界（额度查询是几 KB、SSE 是流式另算），
+  真实风险低。
+- **建议**：`io.LimitReader` 封个上限（例如 8 MB），超了报错。
+- **状态**：todo
+
+---
+
+## M22 · `New` 只校验 `Fingerprint.ID > 0`，不校验模板是否真实存在
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（越界观察 4）
+- **位置**：`internal/imgapi/imgapi.go` 的 `New`
+- **问题**：手搓一个 `ID=999`、`UA` 为空的 `browserfp.Template` 能通过 `New` ——
+  然后 `util.FixedUserAgent` 兜底、`secCHUA` 猜一个 `"148"`，
+  产出一整套「看起来像那么回事」但**库里根本没有**的画像。
+- **为什么现在无害**：模板是按 id 从 `internal/browserfp` 取的，
+  调用方不会手搓。`internal/imgapi` 目前也没有外部调用方。
+- **建议**：用 `browserfp.TemplateByID(cfg.Fingerprint.ID)` 核对一遍。
+  但要注意 `browserfp` 是 **append-only** 库，模板只会加不会改 ——
+  核对「这个 id 存在」是安全的。
+- **状态**：todo
+
+---
+
+## M23 · 错误文本回显上游原始 body（上限 300 rune）
+
+- **来源卡**：[P2-3](tasks/P2-3.md) 修复轮 1 的 scoped re-review（★ 新 / 越界观察 2）
+- **位置**：`internal/imgapi/errors.go` 的 `httpError` → `Message: fmt.Sprintf("%s: %s", path, snippet(raw, 300))`
+- **问题**：上游 400 的错误体若**回显请求内容**（有些上游会把收到的字段原样退回），
+  或错误体里带邮箱 / token，那就会随 `err.Error()` 落进日志 ——
+  与全局约束「上游返回的 token / cookie / 邮箱一律不进错误文本」**擦边**。
+- **重要**：这是**修复前就存在**的行为（修复轮 1 只改了缩进），不是本轮引入。
+- **为什么还没定性**：要看上游 4xx 的错误体到底长什么样 —— 同样是**未实测**
+  （spec §11「403 的响应体形状(有没有可判定的封禁信号)」也还没勾）。
+- **建议**：等真实样本到手再定 —— 如果上游 4xx 的 body 里确实会带凭据，
+  那 `Message` 要改成「按错误码归一化 + 只留可判定的信号」，不能原样回显。
+- **状态**：todo（**等实测样本**，与 P2-7 联动）
 
 ---

@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-01 19:06:26",
+  "generated_at": "2026-12-01 19:13:36",
   "counts": {
-    "done": 8,
-    "doing": 1,
+    "done": 9,
+    "doing": 0,
     "todo": 32,
     "blocked": 0,
     "human": 4
   },
-  "next": "P2-3",
-  "next_todo": null,
-  "in_flight": [
-    "P2-3"
-  ],
+  "next": "P2-4",
+  "next_todo": "P2-4",
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -164,18 +162,18 @@
       "title": "internal/imgapi 骨架 —— Config / Client / 头 / sentinel / 额度",
       "phase": "P2",
       "tier": "now",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P2-2"
       ],
-      "stage": "review",
+      "stage": "",
       "fix_round": "1/5",
       "goal": "搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel 求解、额度查询。",
       "result": "能拿到账号的 image_gen 剩余额度（remaining / reset_after），不消耗额度。",
       "human_only": false,
-      "agent": "subagent(a1c8afc7194e3c832)",
+      "agent": "impl=subagent(ace8407e2a810715e); fix1=subagent(a3affb9d6da70085d); review=subagent(ad7a4b82db784b839); re-review=subagent(a1c8afc7194e3c832)",
       "updated": "2026-12-01",
-      "commit": "",
+      "commit": "2da22e6,221a53d,5ea7900",
       "file": "docs/orchestration/tasks/P2-3.md"
     },
     {
