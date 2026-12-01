@@ -6,9 +6,14 @@
 # （用 / 锚在仓库根目录：这些是**工作目录**里的东西，
 #   config/ 下的 *.example.* 模板要能进库）
 /outlook.txt
+/gptfree*.txt
 /accounts*.txt
 /credentials*.txt
+/tokens*.txt
 *.secret
+
+# 临时验证探针：用完即删，但别误提交
+/cmd/imgprobe/
 
 # 代理池：里面是 http://user:pass@host:port 这种带账号密码的地址
 /proxies*.txt
