@@ -35,6 +35,8 @@ const (
 	actionRegister action = iota
 	// actionLogin 是密码登录。
 	actionLogin
+	// actionRefresh 是用 refresh_token 换新 token(不发码、不重新登录)。
+	actionRefresh
 )
 
 // 注册/登录入口的包级间接层。
@@ -54,10 +56,14 @@ type options struct {
 	doLogin    bool
 	email      string
 	password   string
-	proxy      string
-	code       string
-	mailFile   string
-	mailIndex  int
+	// totpSecret 是账号绑定的身份验证器密钥(Base32),账号开了 MFA 时必需。
+	totpSecret string
+	// refreshToken 非空时走 refresh 授权:用它换一组新 token。
+	refreshToken string
+	proxy        string
+	code         string
+	mailFile     string
+	mailIndex    int
 	// mailIndexSet 记录 -mail-index 是否被显式给过。
 	mailIndexSet bool
 	name         string
@@ -74,6 +80,9 @@ func (o options) validate() error {
 	if o.doLogin && o.doRegister {
 		return errors.New("-login and -register are mutually exclusive")
 	}
+	if o.refreshToken != "" && (o.doLogin || o.doRegister) {
+		return errors.New("-refresh-token and -login/-register are mutually exclusive")
+	}
 	if o.mailIndexSet && o.mailFile == "" {
 		return errors.New("-mail-index requires -mail-file")
 	}
@@ -86,6 +95,9 @@ func (o options) validate() error {
 func (o options) resolveAction() action {
 	if o.doLogin {
 		return actionLogin
+	}
+	if o.refreshToken != "" {
+		return actionRefresh
 	}
 	return actionRegister
 }
@@ -150,6 +162,8 @@ func parseFlags(args []string, out io.Writer) (*options, error) {
 	fs.BoolVar(&o.doLogin, "login", false, "登录")
 	fs.StringVar(&o.email, "email", "", "邮箱")
 	fs.StringVar(&o.password, "password", "", "密码")
+	fs.StringVar(&o.refreshToken, "refresh-token", os.Getenv("OPENAI_REFRESH_TOKEN"), "现有的 refresh_token;给了就换新 token(不重新登录)")
+	fs.StringVar(&o.totpSecret, "totp-secret", os.Getenv("OPENAI_TOTP_SECRET"), "账号绑定的身份验证器密钥(Base32);账号开了 MFA 时必需")
 	fs.StringVar(&o.proxy, "proxy", os.Getenv("OPENAI_PROXY"), "HTTP 代理")
 	fs.StringVar(&o.code, "code", "", "手动注入的 6 位邮箱验证码")
 	fs.StringVar(&o.mailFile, "mail-file", "", "outlook.txt 格式的邮箱清单")
@@ -188,12 +202,17 @@ func run(o options) error {
 
 	// 账号密码只认 -password:邮箱清单第 2 段是邮箱自己的密码,不是账号密码。
 	cfg := register.Config{
-		Email:     o.email,
-		Password:  o.password,
-		Proxy:     o.proxy,
-		Name:      o.name,
-		Birthdate: o.birthdate,
-		SkipSO:    o.skipSO,
+		Email:      o.email,
+		Password:   o.password,
+		TOTPSecret: o.totpSecret,
+		Proxy:      o.proxy,
+		Name:       o.name,
+		Birthdate:  o.birthdate,
+		SkipSO:     o.skipSO,
+	}
+
+	if o.resolveAction() == actionRefresh {
+		return refreshTokens(o)
 	}
 
 	if o.resolveAction() == actionLogin {
@@ -310,6 +329,41 @@ func waitForOTP(o options, provider mailbox.Provider, params mailbox.Params, sta
 		return "", fmt.Errorf("wait otp failed: %w", err)
 	}
 	return otp, nil
+}
+
+// refreshTokens 用 refresh_token 换一组新 token。
+//
+// 服务端会轮换 refresh_token:旧的立即失效,所以新值必须覆盖旧值。
+// 账号被停用时返回 403 account_deactivated;
+// refresh_token 被吊销时返回 400 refresh_token_invalidated
+// —— 两者都会在错误里原样出现,不能混为一谈。
+func refreshTokens(o options) error {
+	client, err := auth.NewClient(auth.Config{
+		Proxy:     o.proxy,
+		UserAgent: auth.Chrome146UserAgent,
+	})
+	if err != nil {
+		return fmt.Errorf("new client: %w", err)
+	}
+	resp, err := client.Refresh(o.refreshToken)
+	if err != nil {
+		return fmt.Errorf("refresh failed: %w", err)
+	}
+	if o.asJSON {
+		out, err := json.MarshalIndent(resp, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal tokens: %w", err)
+		}
+		fmt.Println(string(out))
+		return nil
+	}
+	fmt.Printf("access_token : %s\n", resp.AccessToken)
+	fmt.Printf("refresh_token: %s\n", resp.RefreshToken)
+	fmt.Printf("id_token     : %s\n", resp.IDToken)
+	if resp.EarliestRefreshAt > 0 {
+		fmt.Printf("earliest_refresh_at: %d\n", resp.EarliestRefreshAt)
+	}
+	return nil
 }
 
 // printTokens 把 token 打到标准输出;-json 时输出 JSON。

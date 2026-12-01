@@ -33,6 +33,11 @@ const (
 	FlowOAuthCreateAccount = "oauth_create_account"
 	// FlowPasswordVerify 对应 password/verify。
 	FlowPasswordVerify = "password_verify"
+	// FlowVerifyMFA 对应 mfa/verify(校验 TOTP 验证码)。
+	//
+	// 2026-12-01 补抓(抓包报告 §11.3)确认:密码校验通过后如果账号开了 MFA,
+	// 下一步是 mfa/verify,它带的是**另一个** flow —— 不是 password_verify。
+	FlowVerifyMFA = "verify_mfa"
 )
 
 // authPageSearchKeys 是 auth 域页面的 query key 列表,进 25 字段指纹的 [15]。

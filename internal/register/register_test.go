@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"gptrgtry/internal/totp"
 )
 
 // requestLog 记录假服务器收到的请求。
@@ -64,6 +66,9 @@ type fakeOptions struct {
 	ValidatePageType string
 	// SendOTPFails 让 passwordless/send-otp 返回 500。
 	SendOTPFails bool
+	// MFAFactorID 非空表示这个账号开了 MFA:password/verify 的响应里
+	// 会带上因子列表,后面还要走 issue_challenge 与 mfa/verify。
+	MFAFactorID string
 }
 
 // fakeServer 模拟 auth.openai.com 的注册与登录流程。
@@ -124,6 +129,17 @@ func fakeServer(t *testing.T, log *requestLog, opts fakeOptions) *httptest.Serve
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.CODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
 		case path == "/api/accounts/password/verify":
+			w.Header().Set("Content-Type", "application/json")
+			if opts.MFAFactorID != "" {
+				// 账号开了 MFA:密码校验通过后页面推进到 MFA 挑战。
+				io.WriteString(w, `{"continue_url":"https://auth.openai.com/mfa?auth_page=MV","method":"GET","page":{"type":"mfa_challenge","payload":{"mfa_challenge_factors":[{"id":"`+opts.MFAFactorID+`","factor_type":"totp"}]}}}`)
+				return
+			}
+			io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.LOGINCODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
+		case path == "/api/accounts/mfa/issue_challenge":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"oai-client-auth-session":{"session_id":"mfa-sess"},"mfa_challenge_factors":[{"id":"`+opts.MFAFactorID+`","factor_type":"totp"}]}`)
+		case path == "/api/accounts/mfa/verify":
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.LOGINCODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
 		case path == "/api/accounts/oauth/token":
@@ -706,5 +722,84 @@ func TestLoginWithCode_UnknownModeFails(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "email verification mode") {
 		t.Fatalf("error = %v, want it to mention the unknown mode", err)
+	}
+}
+
+// TestLogin_WithMFA 账号开了 MFA 时,密码校验通过后还要走两步:
+// issue_challenge 与 mfa/verify。mfa/verify 带的是我们用 TOTP 密钥算出来的码,
+// 因子 id 来自 password/verify 的响应。
+func TestLogin_WithMFA(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinuePageType: "login_password",
+		MFAFactorID:      "factor-1",
+	})
+	defer srv.Close()
+
+	const secret = "VLMFXLRW6ANZ3WCEKOXHWRVM3H2Y4IF2"
+	wantCode, err := totp.Now(secret)
+	if err != nil {
+		t.Fatalf("totp.Now() error = %v", err)
+	}
+
+	st, err := Login(Config{
+		Email:       "user@example.com",
+		Password:    "pwd",
+		TOTPSecret:  secret,
+		BaseURL:     srv.URL,
+		PlatformURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Login() error = %v", err)
+	}
+	if st.Stage() != StageDone {
+		t.Fatalf("stage = %s, want done", st.Stage())
+	}
+	if st.Tokens() == nil || st.Tokens().AccessToken != "AT" {
+		t.Fatalf("tokens = %+v", st.Tokens())
+	}
+
+	paths := log.joined()
+	for _, want := range []string{"/api/accounts/password/verify", "/api/accounts/mfa/issue_challenge", "/api/accounts/mfa/verify"} {
+		if !strings.Contains(paths, want) {
+			t.Fatalf("paths = %q, want %q in it", paths, want)
+		}
+	}
+	if body := log.lastBody("/api/accounts/mfa/issue_challenge"); !strings.Contains(body, `"id":"factor-1"`) {
+		t.Fatalf("issue_challenge body = %q", body)
+	}
+	verifyBody := log.lastBody("/api/accounts/mfa/verify")
+	if !strings.Contains(verifyBody, `"id":"factor-1"`) {
+		t.Fatalf("mfa/verify body = %q, want the factor id", verifyBody)
+	}
+	if !strings.Contains(verifyBody, `"code":"`+wantCode+`"`) {
+		t.Fatalf("mfa/verify body = %q, want code %s", verifyBody, wantCode)
+	}
+}
+
+// TestLogin_MFAWithoutSecret 账号开了 MFA 却没给 TOTP 密钥时必须明确报错:
+// 猜不出来,也不能悄悄跳过这一步 —— 跳过只会换一个更难懂的错误。
+func TestLogin_MFAWithoutSecret(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinuePageType: "login_password",
+		MFAFactorID:      "factor-1",
+	})
+	defer srv.Close()
+
+	_, err := Login(Config{
+		Email:       "user@example.com",
+		Password:    "pwd",
+		BaseURL:     srv.URL,
+		PlatformURL: srv.URL,
+	})
+	if err == nil {
+		t.Fatal("Login() error = nil, want an error about the missing TOTP secret")
+	}
+	if !strings.Contains(err.Error(), "TOTP secret") {
+		t.Fatalf("error = %v, want it to mention the missing TOTP secret", err)
+	}
+	if strings.Contains(log.joined(), "/api/accounts/mfa/verify") {
+		t.Fatalf("mfa/verify must not be called without a secret, paths = %q", log.joined())
 	}
 }

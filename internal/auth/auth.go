@@ -213,7 +213,38 @@ func (c *Client) AuthorizeURL() string {
 //
 // 必须临时关掉自动跟随重定向(httpclient.AuroraHttpClient.SetFollowRedirect),
 // 否则 302 的 Location 会被跟掉,拿不到 auth_page。
+//
+// 服务端**偶尔**会返回一个不带 auth_page 的 302(2026-12-01 实测两次:
+// index 7 的 Platform 登录、index 8 的 MFA 登录,都在第一次 authorize 上撞到)。
+// 对照实验排除了我们这边的嫌疑:同样的请求头、带上和不上 oai-did cookie
+// 各测 3 次,全都带 auth_page —— 所以这是服务端偶发,不是请求头的问题。
+// 因此这里**重试**:第二次总是正常,不该因为一次偶发就把整个流程判死。
 func (c *Client) Authorize() (string, error) {
+	var lastLoc string
+	for attempt := 1; attempt <= authorizeAttempts; attempt++ {
+		page, loc, err := c.authorizeOnce()
+		if err != nil {
+			return "", err
+		}
+		if page != "" {
+			c.AuthPage = page
+			return page, nil
+		}
+		lastLoc = loc
+	}
+	return "", fmt.Errorf("auth: authorize redirect has no auth_page after %d attempts: %q",
+		authorizeAttempts, lastLoc)
+}
+
+// authorizeAttempts 是 authorize 的最大尝试次数。
+//
+// 3 次是够的:实测偶发只出现一次,第二次就带 auth_page 了。
+const authorizeAttempts = 3
+
+// authorizeOnce 发一次 authorize 请求,返回 auth_page 与 Location。
+//
+// auth_page 为空表示这次 302 没带 —— 调用方决定要不要重试。
+func (c *Client) authorizeOnce() (page string, location string, err error) {
 	c.HTTP.SetFollowRedirect(false)
 	defer c.HTTP.SetFollowRedirect(true)
 
@@ -223,23 +254,18 @@ func (c *Client) Authorize() (string, error) {
 	}
 	resp, err := c.HTTP.Request(httpclient.GET, c.AuthorizeURL(), headers, nil, nil)
 	if err != nil {
-		return "", fmt.Errorf("auth: authorize: %w", err)
+		return "", "", fmt.Errorf("auth: authorize: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusFound {
-		return "", fmt.Errorf("auth: authorize status %d", resp.StatusCode)
+		return "", "", fmt.Errorf("auth: authorize status %d", resp.StatusCode)
 	}
 	loc := resp.Header.Get("Location")
 	u, err := url.Parse(loc)
 	if err != nil {
-		return "", fmt.Errorf("auth: parse location: %w", err)
+		return "", "", fmt.Errorf("auth: parse location: %w", err)
 	}
-	page := u.Query().Get("auth_page")
-	if page == "" {
-		return "", fmt.Errorf("auth: authorize redirect has no auth_page: %q", loc)
-	}
-	c.AuthPage = page
-	return page, nil
+	return u.Query().Get("auth_page"), loc, nil
 }
 
 // stepHeaders 组装一个账号端点请求的头。

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"gptrgtry/internal/auth"
+	"gptrgtry/internal/totp"
 )
 
 // Stage 是注册/登录流程的阶段。
@@ -133,6 +134,12 @@ type Config struct {
 	Email string
 	// Password 非空时走「设密码」路径(user/register + email-otp/send)。
 	Password string
+	// TOTPSecret 是账号绑定的身份验证器密钥(Base32)。
+	//
+	// 账号开了 MFA 时,密码登录在 password/verify 之后还要再走一步
+	// mfa/verify,那一步要一个 6 位 TOTP 码 —— 用这个密钥算出来。
+	// 空则不做 MFA(账号没开 MFA 时也留空)。
+	TOTPSecret string
 	// Name 是建号时填的名字。
 	Name string
 	// Birthdate 是建号时填的出生日期 YYYY-MM-DD。
@@ -401,6 +408,15 @@ func Login(cfg Config) (*State, error) {
 	if err != nil {
 		return nil, fmt.Errorf("register: verify password: %w", err)
 	}
+	// 账号开了 MFA 时,password/verify 之后还要再走一步 mfa/verify。
+	// 服务端把因子列表放在响应里(policy 见 auth.MFAFactorID 的注释),
+	// 拿不到因子就说明这个账号没开 MFA,直接往下走。
+	if factorID := auth.MFAFactorID(step); factorID != "" {
+		step, err = verifyMFA(client, factorID, cfg.TOTPSecret)
+		if err != nil {
+			return nil, err
+		}
+	}
 	authCode := step.Code()
 	if authCode == "" {
 		return nil, fmt.Errorf("register: password/verify did not return a code")
@@ -411,6 +427,33 @@ func Login(cfg Config) (*State, error) {
 		return nil, fmt.Errorf("register: exchange token: %w", err)
 	}
 	return &State{client: client, stage: StageDone, tokens: tokens}, nil
+}
+
+// verifyMFA 走完 MFA 那一步:发挑战 → 算 TOTP 码 → 校验。
+//
+// 没给 TOTPSecret 时直接报错:这时候不能猜 —— 猜错会白白消耗一次挑战,
+// 而且真正的码只有身份验证器有。
+func verifyMFA(client *auth.Client, factorID, totpSecret string) (*auth.StepResponse, error) {
+	if strings.TrimSpace(totpSecret) == "" {
+		return nil, fmt.Errorf("register: account requires MFA but no TOTP secret was given")
+	}
+	challenge, err := client.IssueMFAChallenge(factorID)
+	if err != nil {
+		return nil, fmt.Errorf("register: issue mfa challenge: %w", err)
+	}
+	// 挑战可能换因子(比如服务端指定了另一个),优先用挑战里给的那个。
+	if len(challenge.Factors) > 0 && challenge.Factors[0].ID != "" {
+		factorID = challenge.Factors[0].ID
+	}
+	code, err := totp.Now(totpSecret)
+	if err != nil {
+		return nil, fmt.Errorf("register: compute totp: %w", err)
+	}
+	step, err := client.VerifyMFA(factorID, code)
+	if err != nil {
+		return nil, fmt.Errorf("register: verify mfa: %w", err)
+	}
+	return step, nil
 }
 
 // ContinuePasswordless 在已有的 auth 会话上触发「邮箱验证码登录」的发码,

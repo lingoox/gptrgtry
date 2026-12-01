@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"gptrgtry/internal/browserfp"
@@ -531,5 +532,61 @@ func TestClient_SessionDump(t *testing.T) {
 	}
 	if dump.CountryCodeHint != "US" {
 		t.Fatalf("country hint = %q", dump.CountryCodeHint)
+	}
+}
+
+// TestClient_AuthorizeRetriesWithoutAuthPage 服务端偶尔返回一个**不带** auth_page
+// 的 302(2026-12-01 实测两次)。客户端必须重试:第二次就正常,不该因为一次
+// 偶发就把整个注册/登录流程判死。
+func TestClient_AuthorizeRetriesWithoutAuthPage(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Location", "/log-in-or-create-account")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.Header().Set("Location", "/log-in-or-create-account?auth_page=RETRY_OK")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	page, err := c.Authorize()
+	if err != nil {
+		t.Fatalf("Authorize() error = %v", err)
+	}
+	if page != "RETRY_OK" {
+		t.Fatalf("auth page = %q, want RETRY_OK", page)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("authorize calls = %d, want 2", got)
+	}
+	if c.AuthPage != "RETRY_OK" {
+		t.Fatalf("client auth page = %q, want RETRY_OK", c.AuthPage)
+	}
+}
+
+// TestClient_AuthorizeGivesUpAfterAttempts 一直拿不到 auth_page 时才报错,
+// 并且错误里带上最后一次的 Location —— 排查时要看得见服务端到底回了什么。
+func TestClient_AuthorizeGivesUpAfterAttempts(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Location", "/log-in-or-create-account")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	_, err := c.Authorize()
+	if err == nil {
+		t.Fatal("Authorize() error = nil, want an error")
+	}
+	if !strings.Contains(err.Error(), "auth_page") {
+		t.Fatalf("error = %v, want it to mention auth_page", err)
+	}
+	if got := calls.Load(); got != int32(authorizeAttempts) {
+		t.Fatalf("authorize calls = %d, want %d", got, authorizeAttempts)
 	}
 }
