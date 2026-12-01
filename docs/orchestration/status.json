@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-01 16:52:53",
+  "generated_at": "2026-12-01 16:53:17",
   "counts": {
     "done": 7,
-    "doing": 0,
-    "todo": 32,
+    "doing": 1,
+    "todo": 31,
     "blocked": 0,
     "human": 3
   },
   "next": "P2-2",
-  "next_todo": "P2-2",
-  "in_flight": [],
+  "next_todo": null,
+  "in_flight": [
+    "P2-2"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -129,14 +131,14 @@
       "title": "指纹「同一份」喂两处（prooftoken + turnstile）",
       "phase": "P2",
       "tier": "now",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P2-1"
       ],
       "goal": "让 prooftoken 与 turnstile 使用模板库给出的同一份画像，而不是各自读全局随机值。",
       "result": "两处产出的画像与模板 id 严格对应，同一账号多次运行画像不变。",
       "human_only": false,
-      "agent": "",
+      "agent": "subagent(a1cd077d1af8b0040)",
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P2-2.md"
