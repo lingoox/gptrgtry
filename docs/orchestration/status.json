@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-01 17:10:16",
+  "generated_at": "2026-12-01 17:17:14",
   "counts": {
     "done": 7,
     "doing": 1,
@@ -142,7 +142,7 @@
       "deps": [
         "P2-1"
       ],
-      "stage": "review",
+      "stage": "impl",
       "goal": "让 prooftoken 与 turnstile 使用模板库给出的同一份画像，而不是各自读全局随机值。",
       "result": "两处产出的画像与模板 id 严格对应，同一账号多次运行画像不变。",
       "human_only": false,
@@ -656,8 +656,8 @@
         "P2-2"
       ],
       "stage": "",
-      "goal": "让 internal/sentinel/client.go 用上 P2-2 新增的 prooftoken.NewConfigForTemplate 与 turnstile.SolveDXWith，使注册/登录链路也能按账号绑定模板画像。",
-      "result": "sentinel/client.go 不再调包级 turnstile.SolveDX 与手搓 prooftoken.Config，而是接受一个模板画像往下传。",
+      "goal": "让 internal/sentinel/client.go 与 internal/so/so.go 用上 P2-2 新增的 prooftoken.NewConfigForTemplate 与 turnstile.SolveDXWith，使注册/登录链路也能按账号绑定模板画像。",
+      "result": "sentinel/client.go 与 so/so.go 不再调包级 turnstile.SolveDX 与手搓 prooftoken.Config，而是接受一个模板画像往下传；同一次 sentinel 请求里不再同时出现两台设备的描述。",
       "human_only": false,
       "agent": "",
       "updated": "2026-12-01",
