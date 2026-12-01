@@ -2,6 +2,7 @@ package imgapi
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -508,5 +509,192 @@ func TestError_Error_Branches(t *testing.T) {
 	e = &Error{Kind: ErrForbidden}
 	if e.Error() != ErrForbidden.Error() {
 		t.Errorf("错误文本=%q,想要 %q", e.Error(), ErrForbidden.Error())
+	}
+}
+
+// ─── 修复轮 2:HTTP 错误链路的脱敏 ────────────────────────────
+
+// httpError 造出来的 *Error ⇒ err.Error() ⇒ 里面**没有凭据**。
+//
+// ⚠️ 断言查的是**凭据的实际值**,不是「"***" 出现没出现」。
+//
+// 为什么这条重要:`Error.Message` 会经 err.Error() 进**账号池日志** ——
+// 上游 4xx 的 body 若回显了请求里的 Authorization / Cookie / 邮箱,
+// 原样回显就等于把凭据抄进日志(全局硬约束第 1 条)。
+func TestHTTPError_RedactsSecretsFromBody(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		secret string
+	}{
+		{
+			name:   "Authorization + Bearer",
+			body:   "Authorization: Bearer s3cr3tvalue123",
+			secret: "s3cr3tvalue123",
+		},
+		{
+			name:   "Cookie",
+			body:   "Cookie: sessionvalue123",
+			secret: "sessionvalue123",
+		},
+		{
+			name:   "token 标签",
+			body:   "token: test-access-token",
+			secret: "test-access-token",
+		},
+		{
+			name:   "邮箱",
+			body:   "上游说这个账号 user@example.com 已被封禁",
+			secret: "user@example.com",
+		},
+		{
+			name:   "JWT",
+			body:   "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+			secret: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+		},
+	}
+	// httpError 不用 client 的任何字段 —— 直接给一个零值 client,
+	// 这样这条用例**一个网络包都不发**。
+	c := &Client{}
+	for _, tc := range cases {
+		err := c.httpError("/backend-api/f/conversation", http.StatusBadRequest, nil, []byte(tc.body))
+		out := err.Error()
+		if strings.Contains(out, tc.secret) {
+			t.Errorf("%s:错误文本里带出了凭据 %q:%s", tc.name, tc.secret, out)
+		}
+		// 顺便确认错误文本本身还在(别把整个 Message 抹空了)。
+		if !strings.Contains(out, "/backend-api/f/conversation") {
+			t.Errorf("%s:路径不该被抹掉:%s", tc.name, out)
+		}
+	}
+}
+
+// 脱敏**不许**影响 RetryAfter 的计算。
+//
+// retryAfter(header, raw) 用的是**原始 body** —— 脱敏只该作用于 Message。
+// 要是把 raw 本身换成脱敏后的版本,冷却时长就可能算错。
+func TestHTTPError_RetryAfterNotAffectedByRedaction(t *testing.T) {
+	c := &Client{}
+
+	// ① 响应头给 Retry-After。
+	h := http.Header{}
+	h.Set("Retry-After", "90")
+	err := c.httpError("/backend-api/f/conversation", http.StatusTooManyRequests, h,
+		[]byte(`{"detail":"token: test-access-token 被拒绝了"}`))
+	var e *Error
+	if !errors.As(err, &e) {
+		t.Fatalf("错误类型不对:%T", err)
+	}
+	if e.RetryAfter != 90*time.Second {
+		t.Errorf("RetryAfter=%v,想要 90s", e.RetryAfter)
+	}
+	if strings.Contains(e.Message, "test-access-token") {
+		t.Errorf("错误文本里带出了凭据:%s", e.Message)
+	}
+
+	// ② body 顶层字段给重试时长(响应头没有)。
+	err = c.httpError("/backend-api/f/conversation", http.StatusTooManyRequests, http.Header{},
+		[]byte(`{"detail":"authorization: Bearer s3cr3tvalue123","retry_after":30}`))
+	if !errors.As(err, &e) {
+		t.Fatalf("错误类型不对:%T", err)
+	}
+	if e.RetryAfter != 30*time.Second {
+		t.Errorf("RetryAfter=%v,想要 30s", e.RetryAfter)
+	}
+	if strings.Contains(e.Message, "s3cr3tvalue123") {
+		t.Errorf("错误文本里带出了凭据:%s", e.Message)
+	}
+}
+
+// JSON 形态的错误体 —— 上游 /backend-api/* 的错误体**最可能就是 JSON**。
+//
+// ⚠️ 协调方实测:修复轮 2 之前,`redactSecrets` 对 JSON 形态**9 条里漏 7 条**
+// (JSON 的闭引号卡在标签和冒号之间;`access_token` 的关键词前面是下划线,
+// 没有词边界 ⇒ `\btoken\b` 压根匹配不到)。
+//
+// 断言的是**凭据原值**不在 `err.Error()` 里 —— 中间隔着 snippet 的截断,
+// 这是最容易出错的地方(所以要端到端测,别只测 redactSecrets 自己)。
+func TestHTTPError_RedactsJSONBodies(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		secret string
+	}{
+		{"token", `{"token":"sk-abcdef123456"}`, "sk-abcdef123456"},
+		{"access_token", `{"access_token":"abc123def456"}`, "abc123def456"},
+		{"cookie", `{"cookie":"sessionvalue123"}`, "sessionvalue123"},
+		{"password", `{"password":"hunter2"}`, "hunter2"},
+		{"set-cookie", `{"set-cookie":"sid=abc123; path=/"}`, "sid=abc123"},
+		{"secret", `{"secret":"shhh-9f8e7d"}`, "shhh-9f8e7d"},
+		{"api_key", `{"api_key":"AKIAIOSFODNN7EXAMPLE"}`, "AKIAIOSFODNN7EXAMPLE"},
+		{"error 里的 Bearer", `{"error":"Authorization: Bearer s3cr3tvalue123"}`, "s3cr3tvalue123"},
+		{"message 里的邮箱", `{"message":"contact user@example.com"}`, "user@example.com"},
+		// 嵌 JSON:标签在里层。
+		{"嵌套 JSON", `{"error":{"message":"denied","token":"sk-abcdef123456"}}`, "sk-abcdef123456"},
+		// 值后面还有 JSON 尾巴 —— 值字符集不许把后面的引号/逗号一起吃进去,
+		// 尾巴也不许被当成值。
+		{"带尾巴", `{"token":"sk-abcdef123456","expires":3600}`, "sk-abcdef123456"},
+	}
+	c := &Client{}
+	for _, tc := range cases {
+		err := c.httpError("/backend-api/f/conversation", http.StatusBadRequest, nil, []byte(tc.body))
+		out := err.Error()
+		if strings.Contains(out, tc.secret) {
+			t.Errorf("%s:错误文本里带出了凭据 %q:%s", tc.name, tc.secret, out)
+		}
+	}
+	// 「带尾巴」那条:尾巴必须还在(证明值字符集没把 JSON 结构一起吃掉)。
+	err := c.httpError("/backend-api/f/conversation", http.StatusBadRequest, nil,
+		[]byte(`{"token":"sk-abcdef123456","expires":3600}`))
+	out := err.Error()
+	if !strings.Contains(out, "expires") || !strings.Contains(out, "3600") {
+		t.Errorf("JSON 尾巴被吃掉了:%s", out)
+	}
+}
+
+// 脱敏必须在**截断之前** —— 截断会把凭据劈成两半。
+//
+// 反了(先截断再脱敏)的后果:截断切在凭据中间,剩下那半截**不带完整形态**
+// (JWT 少了三段结构、Bearer 少了标签),脱敏规则认不出来 ——
+// 半截凭据就以「裸片段」的形式留在错误文本里。
+//
+// 这条用例把凭据摆到正好跨过第 300 个 rune 的位置。
+func TestHTTPError_NoHalfCredentialAtBoundary(t *testing.T) {
+	const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl"
+	const bearerToken = "secret-at-the-boundary"
+
+	cases := []struct {
+		name string
+		// body 是塞进响应体的那一段(可能带标签,可能不带)。
+		body string
+		// secret 是**不许**出现在错误文本里的值。
+		secret string
+	}{
+		// 无标签的 JWT:截断切在中间时,剩下的半截**不带三段结构**,
+		// jwtRe 认不出来 —— 这是「顺序反了」真正会漏的那一种。
+		{"JWT(无标签)", jwt, jwt},
+		// 带标签的:标签后面的值同样不许剩下任何前缀残片。
+		{"Bearer(带标签)", "Bearer " + bearerToken, bearerToken},
+	}
+	c := &Client{}
+	for _, tc := range cases {
+		// 填充到凭据正好跨过第 300 个 rune(截断会切在凭据中间)。
+		// 填充与凭据之间留一个空格 —— 真实 body 里凭据前面总有个分隔符,
+		// 而且脱敏规则认标签靠的是**词边界**:
+		// 「aaaBearer」是**一个词**,标签根本认不出来(那是填充的伪影,不是真实形态)。
+		pad := strings.Repeat("a", 300-len(tc.body)/2)
+		err := c.httpError("/backend-api/f/conversation", http.StatusBadRequest, nil,
+			[]byte(pad+" "+tc.body))
+		out := err.Error()
+		if strings.Contains(out, tc.secret) {
+			t.Errorf("%s:错误文本里带出了完整的凭据:%s", tc.name, out)
+		}
+		// 半截凭据(前缀残片)也不许在。
+		for n := 4; n < len(tc.secret); n++ {
+			if strings.Contains(out, tc.secret[:n]) {
+				t.Errorf("%s:错误文本里带出了凭据的前缀残片 %q:%s", tc.name, tc.secret[:n], out)
+				break
+			}
+		}
 	}
 }

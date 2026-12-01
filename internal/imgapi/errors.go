@@ -102,7 +102,15 @@ func (c *Client) httpError(path string, status int, header http.Header, raw []by
 		Kind:       kindForStatus(status),
 		Status:     status,
 		RetryAfter: retryAfter(header, raw),
-		Message:    fmt.Sprintf("%s: %s", path, snippet(raw, 300)),
+		// ⚠️ body 要**先脱敏、再截断** —— 顺序反了会把凭据**劈成两半**:
+		// 截断切在凭据中间时,剩下那半截不带完整形态(比如 JWT 少了三段结构),
+		// 脱敏规则认不出来,半截凭据就以「裸片段」的形式留在错误文本里。
+		//
+		// ⚠️ 脱敏**只作用于 Message**:`raw` 本身不能动 ——
+		// retryAfter(header, raw) 要用**原始 body** 算冷却时长。
+		//
+		// 跟 classifyText 保持同一个形状,别搞出第二种风格。
+		Message: fmt.Sprintf("%s: %s", path, snippet([]byte(redactSecrets(string(raw))), 300)),
 	}
 }
 
@@ -299,17 +307,38 @@ func unitDuration(unit string) time.Duration {
 // 代价是**非 ASCII 的凭据形态理论上会漏**(实际凭据都是 ASCII)。
 var bearerSecretRe = regexp.MustCompile(`(?i)\b(bearer|basic|digest)\s+([A-Za-z0-9._\-+/=~]+)`)
 
+// secretLabelPattern 是「凭据标签」的通用形状。
+//
+// 为什么是这么写的(修复轮 2 的追加条目):
+//
+//   - **JSON 形状的键是 `"token":"值"`** —— 标签后面多了一个**闭引号**,
+//     所以标签与分隔符之间必须容忍一个可选的引号(否则 `\btoken\b\s*[:=]`
+//     匹配不上 `"token":`,JSON 形态的凭据一个都认不出来);
+//   - `access_token` / `refresh_token` / `x-api-key` 这类标签的关键词前面是
+//     **下划线或连字符**(都是单词字符)⇒ `\btoken\b` **压根匹配不到**。
+//     所以标签允许「若干个 `词 + 分隔符`」的前缀。
+//
+// 关键词:authorization / token / secret / password / passwd / key / id / bearer。
+// ⚠️ 「cookie」**不在**这里 —— cookie 有自己的规则(cookieSecretRe),
+// 它要抹的是**整串** cookie 值("k=v; k2=v2"),不是第一段。
+//
+// ⚠️ 扩表会**多抹一点散文**(比如 {"id":"file_x"} 里的 id 也会被抹)——
+// 这是**已知且可接受**的取舍:宁可丢一点诊断信息,也不能漏凭据。
+const secretLabelPattern = `(?:[a-z0-9]+[_\-])*(?:authorization|token|secret|password|passwd|key|id|bearer)`
+
 // labelledSecretRe 认「带标签的凭据」:token=xxx / secret: xxx / authorization: xxx。
 //
 // ⚠️ 值**不含空格** —— 值后面跟的是空格就算另一个词了。
 // 这条规则**不认识认证 scheme**:scheme 由上面那条处理。
-var labelledSecretRe = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|bearer|token|api[-_ ]?key|secret|password|passwd|session[-_ ]?id)\b\s*[:=]\s*["']?([A-Za-z0-9._\-+/=~]+)`)
+var labelledSecretRe = regexp.MustCompile(`(?i)\b(` + secretLabelPattern + `)\b["']?\s*[:=]\s*["']?([A-Za-z0-9._\-+/=~]+)`)
 
 // cookieSecretRe 认 cookie 的值。
 //
 // cookie 的值常常是 "k=v; k2=v2" 一串 —— 只抹第一段会漏,所以这里按
 // 「抹掉整串 cookie 值」处理(段与段之间允许有空格)。
-var cookieSecretRe = regexp.MustCompile(`(?i)\b(set-cookie|cookie)\b\s*[:=]\s*["']?[A-Za-z0-9._\-+/=~]+(?:\s*;\s*[A-Za-z0-9._\-+/=~]+)*`)
+//
+// 标签允许 "set-cookie" 这种**连字符前缀**。
+var cookieSecretRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[_\-])*cookie)\b["']?\s*[:=]\s*["']?[A-Za-z0-9._\-+/=~]+(?:\s*;\s*[A-Za-z0-9._\-+/=~]+)*`)
 
 // jwtRe 认 JWT(上游的 access token 就是这种形态)。
 var jwtRe = regexp.MustCompile(`eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+`)
