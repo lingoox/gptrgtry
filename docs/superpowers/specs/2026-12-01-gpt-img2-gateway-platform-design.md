@@ -338,6 +338,10 @@ sentinel → conversation prepare → SSE → 资产下载 → 额度查询 → 
 - 额度用完的**真实文案**(得等这 5 次用完)
 - 内容策略拒绝的文案(需要一个会触发策略的 prompt)
 - 真 429 的 `Retry-After` 表现
+  （**解析器已就位**：`internal/imgapi/retry.go`，容错写法；
+  响应头认 delta-seconds 与 HTTP-date，body 认顶层 `retry_after`/`resets_in_seconds`/`clears_in`。
+  单位是**按字段名推断**、嵌套位置**未覆盖** —— 实测后要回来校正。校正落点与
+  验收动作见 [P2-7](../orchestration/tasks/P2-7.md)）
 - 403 的响应体形状
 - SSE 尾部到底有没有额度信息(**这次没看到** —— 额度是从 `/conversation/init` 查的)
 - `download_url` 的有效期
@@ -371,6 +375,8 @@ sentinel → conversation prepare → SSE → 资产下载 → 额度查询 → 
 - [ ] 额度用完的真实文案 + 「X 后重置」解析样本
 - [ ] 内容策略拒绝的真实文案样本
 - [ ] 429 的 `Retry-After` / body 字段实际取值
+      （解析器已就位：`internal/imgapi/retry.go`。待确认：头给不给、给哪种形态、
+      body 有哪些字段、**嵌不嵌套**、**单位是什么** —— 见 [P2-7](../orchestration/tasks/P2-7.md)）
 - [ ] 403 的响应体形状(有没有可判定的封禁信号)
 - [ ] `download_url` 的有效期
 - [ ] SSE 尾部到底有没有额度信息(这次没看到)
