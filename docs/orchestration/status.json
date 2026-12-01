@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-01 21:50:32",
+  "generated_at": "2026-12-01 21:57:06",
   "counts": {
     "done": 11,
     "doing": 1,
@@ -225,12 +225,12 @@
       "deps": [
         "P2-5"
       ],
-      "stage": "review",
-      "fix_round": "",
+      "stage": "impl",
+      "fix_round": "1/5",
       "goal": "给 cmd/regtest 加 -image 动作串起全链路，并清掉临时探针 cmd/imgprobe 留下的 .gitignore 规则。",
       "result": "命令行能发起一次生图并落盘图片；.gitignore 里不再有 /cmd/imgprobe/ 规则（探针目录已由协调方在主仓库删除）。",
       "human_only": false,
-      "agent": "impl=subagent(a82457cc8281419da); review=subagent(a82bfdb5356342076)",
+      "agent": "impl=subagent(a82457cc8281419da); review=subagent(a82bfdb5356342076); fix1=subagent(a82457cc8281419da)",
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P2-6.md"
