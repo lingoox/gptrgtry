@@ -110,3 +110,14 @@ func snippet(b []byte, n int) string {
 	}
 	return s
 }
+
+// classifyText 把「HTTP 200 但正文是拒绝文案」的情况分类。
+//
+// Task 5 会把完整的关键词表和顺序规则补齐;这里先给一个
+// 保守实现 —— 认不出就返回 nil(别把正常文本误判成错误)。
+func classifyText(text string) error {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	return nil
+}

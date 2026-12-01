@@ -1,0 +1,207 @@
+package imgapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	"gptrgtry/internal/httpclient"
+	"gptrgtry/internal/util"
+)
+
+// GenerateOptions 是一次生图的参数。
+type GenerateOptions struct {
+	// Prompt 是提示词。
+	Prompt string
+	// Model 是模型 slug,空表示 "auto"。
+	//
+	// ⚠️ 上游只认 "auto"(gpt-image-2 这类名字会被换算成 auto)。
+	Model string
+}
+
+// Result 是一次生图的结果。
+type Result struct {
+	// ConversationID 是上游的会话 id。
+	ConversationID string
+	// Images 是下载好的图片。
+	Images []Image
+	// Text 是上游返回的文本(正常是空的;被拒绝时是拒绝说明)。
+	Text string
+}
+
+// Image 是一张生成好的图片。
+type Image struct {
+	// FileID 是上游的资产 id。
+	FileID string
+	// Filename 上游给了就有,没给就是空串。
+	Filename string
+	// MIME 是图片类型。上游没给就从 Content-Type 推。
+	MIME string
+	// Data 是图片字节。
+	Data []byte
+}
+
+// Generate 生成一张图片。
+func (c *Client) Generate(ctx context.Context, opts GenerateOptions) (*Result, error) {
+	if opts.Prompt == "" {
+		return nil, fmt.Errorf("imgapi: prompt 不能为空")
+	}
+	ch, chatToken, err := c.chatRequirementsToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	h := c.headers("*/*")
+	h.Set("OpenAI-Sentinel-Chat-Requirements-Token", chatToken)
+	if ch.ProofToken != "" {
+		h.Set("OpenAI-Sentinel-Proof-Token", ch.ProofToken)
+	}
+	if ch.TurnstileToken != "" {
+		h.Set("OpenAI-Sentinel-Turnstile-Token", ch.TurnstileToken)
+	}
+
+	conduit, err := c.prepareConversation(ctx, h, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	events, err := c.runConversation(ctx, h, conduit, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	res := &Result{}
+	var assets []assetPointer
+	for _, ev := range events {
+		if res.ConversationID == "" && ev.ConversationID != "" {
+			res.ConversationID = ev.ConversationID
+		}
+		assets = append(assets, ev.Assets...)
+		res.Text += ev.Text
+	}
+
+	// 额度用完 / 内容策略拒绝都是「HTTP 200 但正文是拒绝文案」——
+	// 所以要在下载之前先判一次,别把错误当成「没出图」。
+	if err := classifyText(res.Text); err != nil {
+		return res, err
+	}
+
+	for _, a := range assets {
+		img, err := c.downloadAsset(ctx, res.ConversationID, a)
+		if err != nil {
+			return res, err
+		}
+		res.Images = append(res.Images, img)
+	}
+	return res, nil
+}
+
+// prepareConversation 调 /f/conversation/prepare 拿 conduit_token。
+func (c *Client) prepareConversation(ctx context.Context, h httpclient.AuroraHeaders, opts GenerateOptions) (string, error) {
+	payload := map[string]any{
+		"action":                "next",
+		"fork_from_shared_post": false,
+		"parent_message_id":     util.NewUUID(),
+		"model":                 c.model(opts),
+		"client_prepare_state":  "success",
+		"timezone_offset_min":   c.tzOffsetMin(),
+		"timezone":              c.fingerprint.Timezone,
+		"conversation_mode":     map[string]string{"kind": "primary_assistant"},
+		"system_hints":          []string{"picture_v2"},
+		"partial_query": map[string]any{
+			"id":      util.NewUUID(),
+			"author":  map[string]string{"role": "user"},
+			"content": map[string]any{"content_type": "text", "parts": []string{opts.Prompt}},
+		},
+		"supports_buffering":     true,
+		"supported_encodings":    []string{"v1"},
+		"client_contextual_info": map[string]any{"app_name": "chatgpt.com"},
+	}
+	status, header, raw, err := c.postJSON(ctx, "/backend-api/f/conversation/prepare", h, payload)
+	if err != nil {
+		return "", err
+	}
+	if status != 200 {
+		return "", c.httpError("/backend-api/f/conversation/prepare", status, header, raw)
+	}
+	var resp struct {
+		ConduitToken string `json:"conduit_token"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", fmt.Errorf("imgapi: parse conversation prepare: %w", err)
+	}
+	if resp.ConduitToken == "" {
+		return "", fmt.Errorf("imgapi: conversation prepare 没返回 conduit_token")
+	}
+	return resp.ConduitToken, nil
+}
+
+// runConversation 调 /f/conversation,读 SSE。
+func (c *Client) runConversation(ctx context.Context, h httpclient.AuroraHeaders, conduit string, opts GenerateOptions) ([]streamEvent, error) {
+	h = cloneHeaders(h)
+	h.Set("Accept", "text/event-stream")
+	h.Set("X-Conduit-Token", conduit)
+	h.Set("X-Oai-Turn-Trace-Id", util.NewUUID())
+
+	payload := map[string]any{
+		"action": "next",
+		"messages": []map[string]any{{
+			"id":          util.NewUUID(),
+			"author":      map[string]string{"role": "user"},
+			"create_time": time.Now().Unix(),
+			"content":     map[string]any{"content_type": "text", "parts": []string{opts.Prompt}},
+			"metadata": map[string]any{
+				"developer_mode_connector_ids": []string{},
+				"selected_github_repos":        []string{},
+				"selected_all_github_repos":    false,
+				"system_hints":                 []string{"picture_v2"},
+				"serialization_metadata":       map[string]any{"custom_symbol_offsets": []int{}},
+			},
+		}},
+		"parent_message_id":        util.NewUUID(),
+		"model":                    c.model(opts),
+		"client_prepare_state":     "sent",
+		"timezone_offset_min":      c.tzOffsetMin(),
+		"timezone":                 c.fingerprint.Timezone,
+		"conversation_mode":        map[string]string{"kind": "primary_assistant"},
+		"enable_message_followups": true,
+		"system_hints":             []string{"picture_v2"},
+		"supports_buffering":       true,
+		"supported_encodings":      []string{"v1"},
+		"client_contextual_info": map[string]any{
+			"is_dark_mode": false, "time_since_loaded": 1200,
+			"page_height": 1072, "page_width": 1724, "pixel_ratio": 1.2,
+			"screen_height": 1440, "screen_width": 2560,
+			"app_name": "chatgpt.com",
+		},
+		"paragen_cot_summary_display_override": "allow",
+		"force_parallel_switch":                "auto",
+		"thinking_effort":                      "standard",
+	}
+	buf, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("imgapi: marshal conversation: %w", err)
+	}
+	resp, err := c.HTTP.Request(httpclient.POST, c.BaseURL+"/backend-api/f/conversation", h, nil, bytes.NewReader(buf))
+	if err != nil {
+		return nil, fmt.Errorf("imgapi: f/conversation: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		return nil, c.httpError("/backend-api/f/conversation", resp.StatusCode, resp.Header, raw)
+	}
+	return parseSSE(resp.Body)
+}
+
+// model 返回上游认的模型 slug。
+func (c *Client) model(opts GenerateOptions) string {
+	if opts.Model == "" {
+		return "auto"
+	}
+	return opts.Model
+}
