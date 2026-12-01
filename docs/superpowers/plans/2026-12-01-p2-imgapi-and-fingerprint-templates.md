@@ -95,7 +95,7 @@
 - Consumes: 现有 `browserfp.Profile`(16 字段)、`browserfp.UserAgents`、`browserfp.Languages`、`browserfp.DefaultBuildID`、
   同包私有的 `webglUnmaskedVendors` / `webglUnmaskedRenderersMap` / `screenResolutions` / `devicePixelRatios` / `networkDownlinks` / `networkRTTs`
 - Produces:
-```go
+  ```go
   type Template struct {
       ID       int     // 稳定 id,append-only
       Name     string  // 人可读,便于运营挑
@@ -106,7 +106,11 @@
   func Templates() []Template                    // 返回副本,调用方改不到内部状态
   func TemplateByID(id int) (*Template, bool)
   func RandomTemplate(rng *rand.Rand) *Template   // rng 为 nil 时用时间种子
-```
+
+  // CurrentTimezoneOffset 返回该模板**当前生效**的时区偏移(分钟)。
+  // Profile.TimezoneOffset 存的是标准时偏移,夏令时期间两者差 60 分钟。
+  func (t Template) CurrentTimezoneOffset() int
+  ```
 
 **背景(为什么不是继续随机):**
 现在的 `Generate(rng)` 是**逐字段独立随机**的,会造出自相矛盾的画像:
@@ -134,15 +138,22 @@ func platformForUA(ua string) string {
 		return "Win32"
 	case strings.Contains(ua, "Macintosh"):
 		return "MacIntel"
+	case strings.Contains(ua, "Linux armv8l"):
+		return "Linux armv8l"
+	case strings.Contains(ua, "Linux i686"):
+		return "Linux i686"
 	case strings.Contains(ua, "Linux"):
 		return "Linux x86_64"
 	}
 	return ""
 }
 
-// uaInPool 判断 UA 是否逐字取自 UserAgents 池。
+// uaInPool 判断 UA 是否逐字取自模板库的 UA 池。
+//
+// ⚠️ 用的是 templateUserAgents() 而不是 browserfp.UserAgents:
+// 模板库自带一个池(注册流程的 5 条 + 3 条 Linux),理由见 templates.go。
 func uaInPool(ua string) bool {
-	for _, u := range UserAgents {
+	for _, u := range templateUserAgents() {
 		if u == ua {
 			return true
 		}
@@ -173,6 +184,46 @@ func webglPairExists(vendor, renderer string) bool {
 			if r == renderer {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// screenInPool 判断分辨率是否在池子里。
+func screenInPool(w, h int) bool {
+	for _, r := range screenResolutions {
+		if r[0] == w && r[1] == h {
+			return true
+		}
+	}
+	return false
+}
+
+// dprInPool 判断 devicePixelRatio 是否在池子里。
+func dprInPool(v float64) bool {
+	for _, d := range devicePixelRatios {
+		if d == v {
+			return true
+		}
+	}
+	return false
+}
+
+// downlinkInPool 判断 networkDownlink 是否在池子里。
+func downlinkInPool(v float64) bool {
+	for _, d := range networkDownlinks {
+		if d == v {
+			return true
+		}
+	}
+	return false
+}
+
+// rttInPool 判断 networkRTT 是否在池子里。
+func rttInPool(v int) bool {
+	for _, r := range networkRTTs {
+		if r == v {
+			return true
 		}
 	}
 	return false
@@ -230,6 +281,19 @@ func TestTemplates_IDsUnique(t *testing.T) {
 	}
 }
 
+// spec §12.1 要求模板库覆盖 Win/Mac/Linux —— 别退回成只有 Windows。
+func TestTemplates_CoverAllPlatforms(t *testing.T) {
+	seen := map[string]bool{}
+	for _, tpl := range Templates() {
+		seen[tpl.Profile.Platform] = true
+	}
+	for _, want := range []string{"Win32", "MacIntel", "Linux x86_64"} {
+		if !seen[want] {
+			t.Errorf("模板库没有 %s 的模板", want)
+		}
+	}
+}
+
 func TestTemplates_SelfConsistent(t *testing.T) {
 	for _, tpl := range Templates() {
 		t.Run(tpl.Name, func(t *testing.T) {
@@ -259,9 +323,9 @@ func TestTemplates_SelfConsistent(t *testing.T) {
 				t.Errorf("语言 %q 与时区 %q 不匹配", p.Language, tpl.Timezone)
 			}
 
-			// 4. UA 必须逐字取自 UserAgents 池
+			// 4. UA 必须逐字取自模板库的 UA 池
 			if !uaInPool(tpl.UA) {
-				t.Errorf("UA 不在 UserAgents 池里:%q", tpl.UA)
+				t.Errorf("UA 不在模板库的 UA 池里:%q", tpl.UA)
 			}
 
 			// 5. 语言必须在 Languages 池里
@@ -308,10 +372,40 @@ func TestTemplates_SelfConsistent(t *testing.T) {
 			if p.NetworkRTT <= 0 {
 				t.Errorf("networkRTT=%d 不合理", p.NetworkRTT)
 			}
+
+			// 8. 分辨率 / DPR / 网络值必须逐字取自池子
+			if !screenInPool(p.ScreenWidth, p.ScreenHeight) {
+				t.Errorf("分辨率 %dx%d 不在 screenResolutions 池里", p.ScreenWidth, p.ScreenHeight)
+			}
+			if !dprInPool(p.DevicePixelRatio) {
+				t.Errorf("devicePixelRatio=%v 不在 devicePixelRatios 池里", p.DevicePixelRatio)
+			}
+			if !downlinkInPool(p.NetworkDownlink) {
+				t.Errorf("networkDownlink=%v 不在 networkDownlinks 池里", p.NetworkDownlink)
+			}
+			if !rttInPool(p.NetworkRTT) {
+				t.Errorf("networkRTT=%d 不在 networkRTTs 池里", p.NetworkRTT)
+			}
 			if p.BuildID == "" {
 				t.Error("buildID 不能为空")
 			}
 		})
+	}
+}
+
+// CurrentTimezoneOffset 必须给**当前生效**的偏移(夏令时要跟着变),
+// 不能直接吐 Profile.TimezoneOffset 里的标准时值。
+func TestTemplate_CurrentTimezoneOffset(t *testing.T) {
+	for _, tpl := range Templates() {
+		loc, err := time.LoadLocation(tpl.Timezone)
+		if err != nil {
+			t.Fatalf("%s: 时区非法:%v", tpl.Name, err)
+		}
+		_, want := time.Now().In(loc).Zone()
+		want /= 60
+		if got := tpl.CurrentTimezoneOffset(); got != want {
+			t.Errorf("%s: CurrentTimezoneOffset()=%d,想要 %d", tpl.Name, got, want)
+		}
 	}
 }
 
@@ -393,6 +487,26 @@ type Template struct {
 	// 与 [13]/[17] 的时间自洽都依赖它,不能只存 offset。
 	Timezone string
 	Profile  Profile
+}
+
+// templateUserAgents 是模板库专用的真实 Chrome UA 池。
+//
+// 为什么不直接用 browserfp.UserAgents:那个池是**注册流程**用的,
+// 而注册流程把 navigator.platform 固定成 "Win32"
+// (见 internal/prooftoken 的 buildConfig)。往那个池里加 Linux UA,
+// 会让注册流程产出「UA 说 Linux、platform 说 Win32」的自相矛盾画像 ——
+// 正是这个模板库要消灭的那类缺陷。
+//
+// 所以模板库自带一个池:注册流程的 5 条 + 3 条 Linux。
+func templateUserAgents() []string {
+	out := make([]string, 0, len(UserAgents)+3)
+	out = append(out, UserAgents...)
+	out = append(out,
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+	)
+	return out
 }
 
 // templates 是模板库本体。
@@ -503,6 +617,54 @@ var templates = []Template{
 	},
 	{
 		ID:   5,
+		Name: "win-chrome148-2560x1440-en-US",
+		UA:   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+		Timezone: "America/New_York",
+		Profile: Profile{
+			Language:            "en-US",
+			BuildID:             DefaultBuildID,
+			Platform:            "Win32",
+			ScreenWidth:         2560,
+			ScreenHeight:        1440,
+			ScreenAvailHeight:   1400,
+			ScreenColorDepth:    24,
+			HardwareConcurrency: 12,
+			DeviceMemory:        8,
+			JSHeapSizeLimit:     4294967296,
+			NetworkDownlink:     9.75,
+			NetworkRTT:          50,
+			DevicePixelRatio:    1,
+			TimezoneOffset:      -300,
+			WebGLUnmaskedVendor: "Google Inc. (NVIDIA)",
+			WebGLUnmaskedRenderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3080 (0x00002206) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+		},
+	},
+	{
+		ID:   6,
+		Name: "win-chrome147-1366x768-zh-CN",
+		UA:   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+		Timezone: "Asia/Shanghai",
+		Profile: Profile{
+			Language:            "zh-CN",
+			BuildID:             DefaultBuildID,
+			Platform:            "Win32",
+			ScreenWidth:         1366,
+			ScreenHeight:        768,
+			ScreenAvailHeight:   728,
+			ScreenColorDepth:    24,
+			HardwareConcurrency: 8,
+			DeviceMemory:        8,
+			JSHeapSizeLimit:     4294967296,
+			NetworkDownlink:     9.35,
+			NetworkRTT:          100,
+			DevicePixelRatio:    1,
+			TimezoneOffset:      480,
+			WebGLUnmaskedVendor: "Google Inc. (Intel)",
+			WebGLUnmaskedRenderer: "ANGLE (Intel, Intel(R) Arc(TM) A750 Graphics (0x000056A1) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+		},
+	},
+	{
+		ID:   7,
 		Name: "mac-chrome148-2560x1600-en-US",
 		UA:   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
 		Timezone: "America/New_York",
@@ -526,7 +688,7 @@ var templates = []Template{
 		},
 	},
 	{
-		ID:   6,
+		ID:   8,
 		Name: "mac-chrome147-2880x1800-en-US",
 		UA:   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
 		Timezone: "America/Los_Angeles",
@@ -547,6 +709,102 @@ var templates = []Template{
 			TimezoneOffset:      -480,
 			WebGLUnmaskedVendor: "Google Inc. (Apple)",
 			WebGLUnmaskedRenderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)",
+		},
+	},
+	{
+		ID:   9,
+		Name: "mac-chrome148-1440x900-en-US",
+		UA:   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+		Timezone: "America/Chicago",
+		Profile: Profile{
+			Language:            "en-US",
+			BuildID:             DefaultBuildID,
+			Platform:            "MacIntel",
+			ScreenWidth:         1440,
+			ScreenHeight:        900,
+			ScreenAvailHeight:   875,
+			ScreenColorDepth:    30,
+			HardwareConcurrency: 8,
+			DeviceMemory:        8,
+			JSHeapSizeLimit:     4294967296,
+			NetworkDownlink:     8.45,
+			NetworkRTT:          50,
+			DevicePixelRatio:    2,
+			TimezoneOffset:      -360,
+			WebGLUnmaskedVendor: "Google Inc. (Apple)",
+			WebGLUnmaskedRenderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M1, Unspecified Version)",
+		},
+	},
+	{
+		ID:   10,
+		Name: "linux-chrome148-1920x1080-en-US",
+		UA:   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+		Timezone: "America/Los_Angeles",
+		Profile: Profile{
+			Language:            "en-US",
+			BuildID:             DefaultBuildID,
+			Platform:            "Linux x86_64",
+			ScreenWidth:         1920,
+			ScreenHeight:        1080,
+			ScreenAvailHeight:   1040,
+			ScreenColorDepth:    24,
+			HardwareConcurrency: 8,
+			DeviceMemory:        8,
+			JSHeapSizeLimit:     4294967296,
+			NetworkDownlink:     9.75,
+			NetworkRTT:          50,
+			DevicePixelRatio:    1,
+			TimezoneOffset:      -480,
+			WebGLUnmaskedVendor: "Google Inc. (Intel)",
+			WebGLUnmaskedRenderer: "ANGLE (Intel, Mesa Intel(R) UHD Graphics 630 (KBL GT2), OpenGL 4.6)",
+		},
+	},
+	{
+		ID:   11,
+		Name: "linux-chrome147-1920x1080-zh-CN",
+		UA:   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+		Timezone: "Asia/Shanghai",
+		Profile: Profile{
+			Language:            "zh-CN",
+			BuildID:             DefaultBuildID,
+			Platform:            "Linux x86_64",
+			ScreenWidth:         1920,
+			ScreenHeight:        1080,
+			ScreenAvailHeight:   1032,
+			ScreenColorDepth:    24,
+			HardwareConcurrency: 16,
+			DeviceMemory:        16,
+			JSHeapSizeLimit:     8589934592,
+			NetworkDownlink:     10,
+			NetworkRTT:          50,
+			DevicePixelRatio:    1,
+			TimezoneOffset:      480,
+			WebGLUnmaskedVendor: "Google Inc. (AMD)",
+			WebGLUnmaskedRenderer: "ANGLE (AMD, AMD Radeon RX 6700 XT (radeonsi, navi22, LLVM 16.0.0, DRM 3.49, 6.5.0-15-generic), OpenGL 4.6)",
+		},
+	},
+	{
+		ID:   12,
+		Name: "linux-chrome146-1536x864-en-US",
+		UA:   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+		Timezone: "America/New_York",
+		Profile: Profile{
+			Language:            "en-US",
+			BuildID:             DefaultBuildID,
+			Platform:            "Linux x86_64",
+			ScreenWidth:         1536,
+			ScreenHeight:        864,
+			ScreenAvailHeight:   824,
+			ScreenColorDepth:    24,
+			HardwareConcurrency: 12,
+			DeviceMemory:        8,
+			JSHeapSizeLimit:     4294967296,
+			NetworkDownlink:     8.45,
+			NetworkRTT:          100,
+			DevicePixelRatio:    1.25,
+			TimezoneOffset:      -300,
+			WebGLUnmaskedVendor: "Google Inc. (NVIDIA)",
+			WebGLUnmaskedRenderer: "ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 3060/PCIe/SSE2, OpenGL 4.6.0 NVIDIA 535.146.02)",
 		},
 	},
 }
@@ -577,9 +835,27 @@ func RandomTemplate(rng *rand.Rand) *Template {
 	t := templates[rng.Intn(len(templates))]
 	return &t
 }
+
+// CurrentTimezoneOffset 返回该模板**当前生效**的时区偏移(分钟)。
+//
+// 为什么不能直接用 Profile.TimezoneOffset:那里存的是**标准时**偏移
+// (纽约 -300 / 洛杉矶 -480),而浏览器上报的是**当前生效**的偏移 ——
+// 夏令时期间两者差 60 分钟。真实浏览器就是这样,所以要现算。
+//
+// 这不破坏「账号指纹固定」:夏令时切换对所有真实用户同时发生,
+// 是时间的函数,不是账号个体的区分信号。
+func (t Template) CurrentTimezoneOffset() int {
+	loc, err := time.LoadLocation(t.Timezone)
+	if err != nil {
+		// 时区名非法 —— 退回模板里存的标准时偏移。
+		return t.Profile.TimezoneOffset
+	}
+	_, off := time.Now().In(loc).Zone()
+	return off / 60
+}
 ```
 
-> **若 `TestTemplates_SelfConsistent` 报「WebGL 不是配对的一组」**:
+> **若 `TestTemplates_SelfConsistent` 报「WebGL vendor/renderer 不是池子里配对的一组」**:
 > 说明上面抄的 renderer 字符串与 vendor 池子对不上(下标没对齐)。
 > 用这个命令核对,把报错的 vendor 换成池子里真实存在的那个:
 > `grep -n "ANGLE (" internal/browserfp/data.go`
@@ -2044,9 +2320,12 @@ func (c *Client) Quota(ctx context.Context) (Quota, error) {
 	return Quota{}, nil
 }
 
-// tzOffsetMin 返回该账号时区对应的分钟偏移(用于上游的 timezone_offset_min)。
+// tzOffsetMin 返回该账号时区**当前生效**的分钟偏移(用于上游的 timezone_offset_min)。
+//
+// 用 CurrentTimezoneOffset 而不是 Profile.TimezoneOffset:后者存的是标准时
+// 偏移(纽约 -300 / 洛杉矶 -480),夏令时期间与真实浏览器差 60 分钟。
 func (c *Client) tzOffsetMin() int {
-	return c.fingerprint.Profile.TimezoneOffset
+	return c.fingerprint.CurrentTimezoneOffset()
 }
 ```
 
