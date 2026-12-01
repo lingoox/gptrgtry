@@ -1474,3 +1474,108 @@
 - **状态**：**已转成 loop 硬约束 13**（`docs/orchestration/loop-prompt.md`），
   账本留一条备查
 ---
+
+---
+
+## M82 · `SetStatus` 不清租约字段 —— `in_use` 直接改成 `fresh` 会留下陈旧 `lease_token`
+
+- **来源卡**：[P3-1](tasks/P3-1.md) 任务评审的 Minor A
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `SetStatus`
+- **问题**：`SetStatus` 只改 `status`/`status_until`/`last_error`，**不清** `lease_token`/`lease_expires_at`。
+  ⇒ 可以把一个 `in_use` 的号直接改成 `fresh`，**留下陈旧的 `lease_token`**；
+  而 `ReclaimExpiredLeases` 的 WHERE 要求 `status='in_use'` ⇒ **这个号永远不会被回收**。
+- **为什么记账**：本卡**没有状态迁移规则**（那是 P3-3），
+  所以「谁负责清租约」现在没有定义。
+- **可能的修法**（留给最终整枝评审 triage）：
+  ① `SetStatus` 在**离开 `in_use`** 时一并清租约字段；
+  ② 或者在 `SetStatus` 的注释里写明「状态迁移与租约字段的清理由上层（P3-3）保证」。
+- **状态**：todo（最终整枝评审 triage；**P3-3 之前必须拍板**）
+
+---
+
+## M83 · `mapWriteError` 把所有约束错误都写成「唯一性冲突」；`device_id` 冲突不是 sentinel
+
+- **来源卡**：[P3-1](tasks/P3-1.md) 任务评审的 Minor B
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `mapWriteError`
+- **问题**：
+  ① `SQLITE_CONSTRAINT` 的**主码 19** 覆盖 NOT NULL / CHECK / FK / UNIQUE ——
+  现在统统报成「唯一性冲突」，**措辞会误导后来人**；
+  ② `device_id` 冲突返回的是每次新建的 `error`（**非 sentinel**），
+  调用方**无法 `errors.Is`**。
+- **可能的修法**：① 措辞改成「写入账号违反约束」；
+  ② 在 sqlite 包里导出 `ErrDeviceIDExists`（或归到 `pool` 包里）。
+- **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M84 · 邮箱归一化到写入侧 ⇒ `Account.Email` 往返不等于调用方传的原串
+
+- **来源卡**：[P3-1](tasks/P3-1.md) 任务评审的 Minor C
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `InsertAccount`（`normalizeEmail`）
+- **问题**：写入前把邮箱转成小写 ⇒ 读回来的 `Account.Email` **是归一化后的**，
+  不等于调用方传的原串。
+- **为什么记账**：归一化本身**是对的**（否则 UNIQUE 拦不住大小写变体，同一个号能存成两条）。
+  代价只是「往返不相等」，不是缺陷。
+- **可能的修法**：在 `InsertAccount` 的注释里写明「**回读到的 Email 是小写**」，
+  别让 P3-5 的批量导入踩坑。
+- **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M85 · `InsertAccount` 不校验 `device_id` 非空
+
+- **来源卡**：[P3-1](tasks/P3-1.md) 任务评审的 Minor D
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `InsertAccount`
+- **问题**：空 `device_id` 能插进去；插第二条没填 `device_id` 的账号时，
+  报的是「设备 id 已被占用」—— **错误信息完全指错方向**。
+- **为什么记账**：`device_id` 每号唯一是规格 §12.2 的硬要求，但**空串**在库里能存在，
+  批量导入（**P3-5**）时很容易踩。
+- **可能的修法**：像 `email` 一样先挡空串。
+- **状态**：todo（最终整枝评审 triage；**P3-5 之前必须拍板**）
+
+---
+
+## M86 · `AcquireLease` 用 `s.now()` 而非 `s.nowSec()`
+
+- **来源卡**：[P3-1](tasks/P3-1.md) 任务评审的 Minor E
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `AcquireLease`
+- **问题**：**行为等价**（后面截断了），但与其它地方不一致 ——
+  读代码会以为有时钟语义差别。
+- **状态**：accepted（纯一致性；可留可改，不影响正确性）
+
+---
+
+## M87 · `InsertAccount` 挡词表外状态没有单写测试
+
+- **来源卡**：[P3-1](tasks/P3-1.md) 任务评审的 Minor F（实施者顾虑 4）
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `InsertAccount`
+- **问题**：实现是对的（比 brief 更严），但**少一条测试**。
+- **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M88 · 接口 `UpdateAccount` 的注释与实现不一致
+
+- **来源卡**：[P3-1](tasks/P3-1.md) 任务评审的 Minor G
+- **位置**：`internal/pool/store.go` 的 `Store.UpdateAccount` 注释
+- **问题**：接口注释只说「不改 status、也不改租约字段」，
+  而实现还额外不改 `status_until`/`forbidden_count`/`used_count`/`email`/`created_at`。
+- **为什么重要**：接口注释是**下游唯一的契约说明** ——
+  P3-4/P3-5/P3-9 的人照着它写代码，注释与实现不一致他们会踩坑。
+- **状态**：**已修**（修复轮 1 的 F4，只改注释、不改签名）
+
+---
+
+## M89 · 「空库 + 任意令牌」这条路径的测试强度不高
+
+- **来源卡**：[P3-1](tasks/P3-1.md) 任务评审的变异观察
+- **位置**：`internal/pool/sqlite/sqlite_test.go` 的租约相关测试
+- **问题**：评审变异时发现，把 WHERE 改成 `id = (SELECT id FROM accounts WHERE 1=1 LIMIT 1)` 这类形式后，
+  `TestRenewLease_StaleToken` 在**空库**上**仍然**返回 `ErrLeaseLost`（子查询返回 NULL ⇒ 0 行）。
+  ⇒ 「空库 + 任意令牌」这条路径的断言强度不高 —— 它可能是**因为库是空的**才通过，
+  而不是**因为令牌校验**才通过。
+- **为什么记账**：不是缺陷，是**断言强度**的问题。
+  要让「令牌校验」这条不变量真正被钉住，测试库里**必须有别的行**（否则「匹配不到任何行」和「匹配不到这个令牌」分不开）。
+- **可能的修法**：租约相关测试里**先塞两个账号**，再拿其中一个的令牌去操作另一个。
+- **状态**：todo（最终整枝评审 triage；与 M80「换驱动必复验」一起看）
+---
