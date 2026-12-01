@@ -590,6 +590,11 @@ WHERE lease_token = ? AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`
 // ⚠️ **令牌校验就是 WHERE 里的 lease_token**:对不上(或已归还)⇒ pool.ErrLeaseLost。
 //
 //	这条是 ABA 防护 —— A 的租约超时被 B 领走后,A 迟到的归还不能把 B 的租约释放掉。
+//
+// ⚠️ **只允许从 in_use 迁出**(M94):状态不是 in_use 的号(比如被别的路径改成了 suspect),
+// 这次归还必须失败,否则会把撕裂写「洗」回 fresh。
+//
+// 令牌对不上与状态不对,**都**返回 pool.ErrLeaseLost。
 func (s *Store) ReleaseLease(ctx context.Context, token string, next pool.Status, until time.Time) error {
 	if !next.Valid() {
 		return fmt.Errorf("状态 %q 不在词表里", next)
@@ -598,7 +603,7 @@ func (s *Store) ReleaseLease(ctx context.Context, token string, next pool.Status
 	res, err := s.q.ExecContext(ctx, `
 UPDATE accounts SET
   status = ?, status_until = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?
-WHERE lease_token = ?`,
+WHERE lease_token = ? AND status = 'in_use'`,
 		string(next), toDBTime(until), toDBTime(now), token,
 	)
 	if err != nil {
@@ -646,15 +651,24 @@ WHERE status = 'in_use' AND lease_expires_at IS NOT NULL AND lease_expires_at <=
 // ⚠️ 状态**不在词表里就直接报错** —— 存储层也要挡一道,
 //
 //	不能把垃圾状态写进库(否则取号永远取不到,而且事后没人知道是哪写错的)。
+//
+// ⚠️ **离开 in_use 时清掉租约字段**(M82):租约字段残留会让过期令牌还能改状态。
+//
+//	判据是**新状态** —— 改成 in_use 时**保留**原租约字段
+//	(领用走 AcquireLease,SetStatus 不该用来置 in_use)。
 func (s *Store) SetStatus(ctx context.Context, id int64, st pool.Status, until time.Time, reason string) error {
 	if !st.Valid() {
 		return fmt.Errorf("状态 %q 不在词表里", st)
 	}
 	now := s.nowSec()
 	res, err := s.q.ExecContext(ctx, `
-UPDATE accounts SET status = ?, status_until = ?, last_error = ?, updated_at = ?
+UPDATE accounts SET
+  status = ?, status_until = ?, last_error = ?, updated_at = ?,
+  lease_token      = CASE WHEN ? <> 'in_use' THEN NULL ELSE lease_token      END,
+  lease_expires_at = CASE WHEN ? <> 'in_use' THEN NULL ELSE lease_expires_at END
 WHERE id = ?`,
-		string(st), toDBTime(until), nullString(reason), toDBTime(now), id,
+		string(st), toDBTime(until), nullString(reason), toDBTime(now),
+		string(st), string(st), id,
 	)
 	if err != nil {
 		return fmt.Errorf("设置状态 id=%d: %w", id, err)

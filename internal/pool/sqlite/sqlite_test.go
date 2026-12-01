@@ -842,6 +842,151 @@ func TestSetStatus_RejectsUnknownStatus(t *testing.T) {
 	}
 }
 
+// ---- P3-4 Task 1:M82(离开 in_use 清租约字段)与 M94(归还只认 in_use) ----
+
+// leaseFields 直接查库里的租约字段。
+//
+// ⚠️ 租约字段**不在领域模型**里(pool.Account 里没有),
+// 只看 GetAccount 的返回值是**测不出来**的 —— 必须查库。
+func leaseFields(t *testing.T, st *Store, id int64) (sql.NullString, sql.NullInt64) {
+	t.Helper()
+	var token sql.NullString
+	var expires sql.NullInt64
+	if err := st.db.QueryRow(`SELECT lease_token, lease_expires_at FROM accounts WHERE id = ?`, id).Scan(&token, &expires); err != nil {
+		t.Fatalf("查租约字段 id=%d: %v", id, err)
+	}
+	return token, expires
+}
+
+// TestSetStatus_LeavingInUseClearsLease M82:离开 in_use 时必须清掉租约字段。
+//
+// ⚠️ 为什么要有这条:租约字段残留会让后续的 ReleaseLease 拿着过期令牌还能改状态,
+// 也会让「这个号是不是还被人占着」的判断失真。
+func TestSetStatus_LeavingInUseClearsLease(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	// 前置条件:领用后租约字段必须有值,否则下面的断言是空的。
+	before, _ := leaseFields(t, st, id)
+	if !before.Valid || before.String != lease.Token {
+		t.Fatalf("前置条件不成立:lease_token = %v,想要 %q", before, lease.Token)
+	}
+
+	if err := st.SetStatus(ctx, id, pool.StatusSuspect, baseTime.Add(10*time.Minute), "http_403"); err != nil {
+		t.Fatalf("SetStatus: %v", err)
+	}
+
+	token, expires := leaseFields(t, st, id)
+	if token.Valid {
+		t.Errorf("lease_token = %q,想要 NULL", token.String)
+	}
+	if expires.Valid {
+		t.Errorf("lease_expires_at = %d,想要 NULL", expires.Int64)
+	}
+}
+
+// TestSetStatus_ToInUseKeepsLease M82 的另一半:改成 in_use 时**不动**租约字段。
+//
+// ⚠️ 为什么要有这条:CASE 判据写反的话,会连 in_use 的租约一起清掉 ——
+// 领用中的号当场变成「没有租约」的号,归还时必然对不上令牌。
+func TestSetStatus_ToInUseKeepsLease(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+
+	if err := st.SetStatus(ctx, id, pool.StatusInUse, baseTime.Add(10*time.Minute), ""); err != nil {
+		t.Fatalf("SetStatus: %v", err)
+	}
+
+	token, _ := leaseFields(t, st, id)
+	if !token.Valid {
+		t.Fatal("lease_token = NULL,想要原样保留")
+	}
+	if token.String != lease.Token {
+		t.Errorf("lease_token = %q,想要 %q", token.String, lease.Token)
+	}
+}
+
+// TestReleaseLease_FromNonInUseStatusIsRejected M94:状态不是 in_use 时不许归还。
+//
+// ⚠️ 必须用**裸 SQL**改 status,不能用 SetStatus ——
+// 用了 SetStatus 的话 M82 会把令牌一起清掉,ReleaseLease 因**令牌不匹配**而失败,
+// 测的就不是 M94 了(令牌对不上 ≠ 状态不对)。
+//
+// 这里模拟的是**撕裂写**:状态被别的路径改掉了,令牌却还在。
+func TestReleaseLease_FromNonInUseStatusIsRejected(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	// 裸 SQL 只改 status,**不动** lease_token / lease_expires_at。
+	if _, err := st.db.Exec(`UPDATE accounts SET status = 'suspect' WHERE id = ?`, id); err != nil {
+		t.Fatalf("裸 SQL 改 status: %v", err)
+	}
+
+	if err := st.ReleaseLease(ctx, lease.Token, pool.StatusFresh, time.Time{}); !errors.Is(err, pool.ErrLeaseLost) {
+		t.Fatalf("错误 = %v,想要 ErrLeaseLost", err)
+	}
+	// 状态不该被这次失败的归还改掉。
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusSuspect {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusSuspect)
+	}
+}
+
+// TestReleaseLease_FromFreshAccountIsRejected 没领用过的号,谁也还不了。
+func TestReleaseLease_FromFreshAccountIsRejected(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	if err := st.ReleaseLease(ctx, "no-such-token", pool.StatusFresh, time.Time{}); !errors.Is(err, pool.ErrLeaseLost) {
+		t.Fatalf("错误 = %v,想要 ErrLeaseLost", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusFresh {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusFresh)
+	}
+}
+
+// TestSetStatus_ReasonStillRecorded M82 的改动不能把 reason 写丢。
+func TestSetStatus_ReasonStillRecorded(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	if err := st.SetStatus(ctx, id, pool.StatusSuspect, baseTime.Add(10*time.Minute), "http_403"); err != nil {
+		t.Fatalf("SetStatus: %v", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.LastError != "http_403" {
+		t.Errorf("last_error = %q,想要 %q", a.LastError, "http_403")
+	}
+}
+
 func TestIncrementForbidden_ReturnsNewCount(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
