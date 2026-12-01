@@ -35,9 +35,15 @@ func captureStdout(t *testing.T, fn func()) string {
 		_, _ = io.Copy(&buf, r)
 		done <- buf.String()
 	}()
+	// ⚠️ 恢复必须放进 defer:fn panic 时不恢复的话,
+	// os.Stdout 会一直指着这个管道(还会被 GC 关掉)⇒ 整个测试进程的输出都没了。
+	// 重复 Close 无害(错误被忽略)。
+	defer func() {
+		os.Stdout = orig
+		_ = w.Close()
+	}()
 	fn()
-	os.Stdout = orig
-	_ = w.Close()
+	_ = w.Close() // 先关写端,读端才会 EOF
 	out := <-done
 	_ = r.Close()
 	return out
@@ -58,8 +64,12 @@ func captureStderr(t *testing.T, fn func()) string {
 		_, _ = io.Copy(&buf, r)
 		done <- buf.String()
 	}()
+	// ⚠️ 恢复必须放进 defer(理由同 captureStdout)。
+	defer func() {
+		os.Stderr = orig
+		_ = w.Close()
+	}()
 	fn()
-	os.Stderr = orig
 	_ = w.Close()
 	out := <-done
 	_ = r.Close()
@@ -541,32 +551,62 @@ func TestRunImage_EndToEndOfflineJSON(t *testing.T) {
 		t.Errorf("stdout 里的 refresh_token = %v,想要 RT-NEW", m["refresh_token"])
 	}
 	// 图片路径在 stderr(stdout 只留 JSON)。
-	if strings.Contains(stdout, "evil.png") {
+	//
+	// ⚠️ 断言用的是**输出目录前缀**,不是上游给的文件名 ——
+	// 上游给什么名字是上游的事,这条要证明的是「图片路径没进 stdout」。
+	if strings.Contains(stdout, o.outDir) {
 		t.Errorf("stdout 里不该有图片路径:%q", stdout)
 	}
 }
 
-// N3 —— 上游给的文件名带非法字符 / Windows 保留名 / 结尾的点时,
+// N3 / I3 —— 上游给的文件名带非法字符 / Windows 保留名 / 结尾的点时,
 // 必须净化后写成功(不能报错 —— 图已经生成、额度已经花掉了)。
 //
-// ⚠️ 中文名**要保留**,别把它也洗掉。
+// ⚠️ **断言的是「文件真的落盘了」,不是「写盘没报错」** ——
+// Windows 设备名(CON/NUL/COM1…)写盘时 err=nil、os.Stat 也成功,
+// 但目录里**一个文件都没有**(stat 的是设备,不是磁盘上的文件)
+// ⇒ 图无声无息地丢了。
+// 所以这里必须**列目录**(os.ReadDir)来断言。
+//
+// ⚠️ 中文名与合法名**要原样保留**,别被一起洗掉。
 func TestWriteImageFiles_SanitizesBadNames(t *testing.T) {
 	cases := []struct {
 		name string
 		want string
 	}{
+		// 非法字符。
 		{"a<b.png", "a_b.png"},
+		// Windows 保留设备名(大小写都要挡住)。
 		{"CON", "_CON"},
+		{"con", "_con"},
 		{"NUL.png", "_NUL.png"},
+		{"aux", "_aux"},
+		{"com1", "_com1"},
+		{"com9", "_com9"},
+		{"lpt1", "_lpt1"},
+		{"lpt9", "_lpt9"},
+		{"com1.png", "_com1.png"},
+		// 多点名:第一个点之前是设备名就算。
+		{"CON.tar.gz", "_CON.tar.gz"},
+		{"NUL.tar.gz", "_NUL.tar.gz"},
+		// 兜底名。
 		{"..", "image_1.png"},
 		{"trailing.", "trailing"},
-		{"with space.png", "with space.png"},
+		// 合法名:必须原样保留。
+		{"auxiliary.txt", "auxiliary.txt"},
+		{"COM10", "COM10"},
+		{"COM0", "COM0"},
+		{"LPT0", "LPT0"},
 		{"普通名字.png", "普通名字.png"},
+		{"with space.png", "with space.png"},
+		{"a..b.png", "a..b.png"},
+		{"image.1.png", "image.1.png"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			outDir := filepath.Join(t.TempDir(), "out")
-			paths, err := writeImageFiles(outDir, []imgapi.Image{{Filename: tc.name, Data: []byte("x")}})
+			payload := []byte("image-bytes")
+			paths, err := writeImageFiles(outDir, []imgapi.Image{{Filename: tc.name, Data: payload}})
 			if err != nil {
 				t.Fatalf("writeImageFiles(%q): %v", tc.name, err)
 			}
@@ -576,11 +616,38 @@ func TestWriteImageFiles_SanitizesBadNames(t *testing.T) {
 			if got := filepath.Base(paths[0]); got != tc.want {
 				t.Errorf("文件名 = %q,想要 %q", got, tc.want)
 			}
-			if _, err := os.Stat(paths[0]); err != nil {
-				t.Errorf("文件没落盘: %v", err)
+
+			// ⚠️ 列目录断言「真的落盘了」——
+			// 只断言「写盘没报错」抓不住设备名那一族(err=nil 但文件没落盘)。
+			entries, err := os.ReadDir(outDir)
+			if err != nil {
+				t.Fatalf("列目录: %v", err)
+			}
+			if len(entries) != 1 {
+				t.Fatalf("目录里有 %d 项,想要 1 项:%v", len(entries), entryNames(entries))
+			}
+			if entries[0].Name() != tc.want {
+				t.Errorf("目录里的文件 = %q,想要 %q", entries[0].Name(), tc.want)
+			}
+			// 内容也要一致。
+			got, err := os.ReadFile(filepath.Join(outDir, tc.want))
+			if err != nil {
+				t.Fatalf("读 %s: %v", tc.want, err)
+			}
+			if string(got) != string(payload) {
+				t.Errorf("%s 的内容 = %q,想要 %q", tc.want, got, payload)
 			}
 		})
 	}
+}
+
+// entryNames 把目录项的名字取出来(报错信息用)。
+func entryNames(entries []os.DirEntry) []string {
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.Name())
+	}
+	return out
 }
 
 // N4 —— 本批里两张同名图必须落成**两个**文件(不能互相覆盖)。

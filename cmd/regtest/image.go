@@ -142,11 +142,15 @@ func writeImageFiles(outDir string, imgs []imgapi.Image) ([]string, error) {
 //
 // 只洗**非法**的部分:非法字符 `< > : " / \ | ? *` 与 ASCII 控制字符(0x00-0x1F)
 // 换成 `_`;结尾的点与空格去掉(Windows 不允许);Windows 保留设备名
-// (CON PRN AUX NUL COM1-9 LPT1-9,大小写不敏感,去掉扩展名之后命中就算)
+// (CON PRN AUX NUL COM1-9 LPT1-9,大小写不敏感,**第一个点之前**是设备名就算)
 // 前面加一个 `_`。
 //
 // ⚠️ 中文名与长度**都保留** —— 上游给什么名字就用什么,
 // 别顺手把合法的名字也洗掉。
+//
+// ⚠️ 为什么要洗设备名:这些名字写盘时 **err=nil、os.Stat 也成功**,
+// 但文件**根本没落盘**(stat 的是设备,不是磁盘上的文件)
+// ⇒ 图无声无息地丢了。所以这里不能只靠「写盘没报错」来判断成功。
 func sanitizeImageName(name string) string {
 	name = strings.Map(func(r rune) rune {
 		if r < 0x20 || strings.ContainsRune(`<>:"/\|?*`, r) {
@@ -166,15 +170,26 @@ func sanitizeImageName(name string) string {
 }
 
 // isWindowsDeviceName 判断名字是不是 Windows 的保留设备名(大小写不敏感)。
+//
+// ⚠️ 两个容易漏的点(2026-12-01 实测,修复轮 3):
+//   - **大小写**:Windows 的设备名不区分大小写(com1 与 COM1 一样是设备),
+//     而 COM/LPT 的比较如果写成敏感比较,小写的 com1…com9/lpt1…lpt9 就漏网了;
+//   - **多点名**:Microsoft 的规则是「**第一个点之前**是设备名就算」
+//     (CON.tar.gz 等价于 CON),用**最后一个**扩展名去切会漏。
+//
+// ⚠️ 命中这些名字的后果不是报错,而是**静默丢图**:
+// os.WriteFile 返回 err=nil、os.Stat 也返回成功(它 stat 的是设备,不是磁盘上的文件),
+// 但目录里一个文件都没有 —— 必须用 os.ReadDir 列目录才看得见。
 func isWindowsDeviceName(name string) bool {
-	base := strings.TrimSuffix(name, filepath.Ext(name))
+	// 「第一个点之前」才是设备名(Windows 的规则)。
+	base := strings.SplitN(name, ".", 2)[0]
 	switch strings.ToUpper(base) {
 	case "CON", "PRN", "AUX", "NUL":
 		return true
 	}
 	// COM1-COM9 / LPT1-LPT9。
 	if len(base) == 4 {
-		switch base[:3] {
+		switch strings.ToUpper(base[:3]) {
 		case "COM", "LPT":
 			if base[3] >= '1' && base[3] <= '9' {
 				return true
