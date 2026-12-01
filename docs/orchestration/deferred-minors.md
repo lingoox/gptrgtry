@@ -1482,14 +1482,21 @@
 - **来源卡**：[P3-1](tasks/P3-1.md) 任务评审的 Minor A
 - **位置**：`internal/pool/sqlite/sqlite.go` 的 `SetStatus`
 - **问题**：`SetStatus` 只改 `status`/`status_until`/`last_error`，**不清** `lease_token`/`lease_expires_at`。
-  ⇒ 可以把一个 `in_use` 的号直接改成 `fresh`，**留下陈旧的 `lease_token`**；
-  而 `ReclaimExpiredLeases` 的 WHERE 要求 `status='in_use'` ⇒ **这个号永远不会被回收**。
+  ⇒ 可以把一个 `in_use` 的号直接改成 `fresh`/`suspect`/`banned`，**留下陈旧的 `lease_token`**；
+  而 `ReclaimExpiredLeases` 的 WHERE 要求 `status='in_use'` ⇒ **这个号不会被 `ReclaimExpiredLeases` 回收**。
+- **⚠️ 2026-12-02 描述订正（scoped re-review 1 提出，协调方已独立复现）**：
+  原文写的「**这个号永远不会被回收**」**是错的**，不要照着这个症状去修。
+  账号变回 `fresh` 后**能**被 `candidateIDs` 选中并被下一次 `AcquireLease` 重新领走
+  （`claimAccount` 的 `AND status='fresh'` 会直接覆盖那个陈旧令牌）。
+  **真正的风险不是「收不回来」，而是「陈旧令牌在那段窗口期里仍然有效」** ——
+  一个迟到的 `ReleaseLease` 能用旧令牌把上层刚写下的状态改回去（见 **M94**，
+  协调方已用临时探针实测复现）。
 - **为什么记账**：本卡**没有状态迁移规则**（那是 P3-3），
   所以「谁负责清租约」现在没有定义。
 - **可能的修法**（留给最终整枝评审 triage）：
   ① `SetStatus` 在**离开 `in_use`** 时一并清租约字段；
   ② 或者在 `SetStatus` 的注释里写明「状态迁移与租约字段的清理由上层（P3-3）保证」。
-- **状态**：todo（最终整枝评审 triage；**P3-3 之前必须拍板**）
+- **状态**：todo（**P3-3 之前必须拍板**；已同步写进 [P3-3](tasks/P3-3.md) 卡片的「前置必须拍板」一节）
 
 ---
 
@@ -1622,3 +1629,81 @@
   不会产生额外分支。但机器休眠这种真实场景值得记一笔。
 - **状态**：accepted（不修；留档备查）
 ---
+
+---
+
+## M93 · `ReleaseLease` **不校验租约是否过期** —— 过期令牌仍能归还、仍能改状态
+
+- **来源卡**：[P3-1](tasks/P3-1.md) scoped re-review 1（顾虑 1 的补充）
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `ReleaseLease` —— WHERE 只有 `lease_token = ?`
+- **问题**：租约**已过期但尚未被 `ReclaimExpiredLeases` 回收**的令牌，
+  **仍然能成功归还**，返回 `nil`，并把 `status` 改成调用方给的 `next`。
+  ⇒ 一个已经超时、按规定早该让位的持有者，**仍能改账号的状态**。
+- **协调方独立复现（2026-12-02，临时探针，跑完即删）**：
+  领 1 分钟租约 → 时钟推到 2 分钟（不跑回收）→ `ReleaseLease` 返回 `err=<nil>`、
+  `ErrLeaseLost? false`、`status` 被改回 `fresh`。
+- **可能的修法**：`ReleaseLease` 的 WHERE 加 `AND status = 'in_use'`（归还只能从 `in_use` 迁出）；
+  或加 `AND lease_expires_at > ?`（过期令牌一律归还不了）。
+  ⚠️ 两个条件语义不同，要哪个取决于 P3-3 定的状态机 —— **别先拍板**。
+- **状态**：todo（**P3-3 之前必须拍板**；与 M82 / M94 一并决定）
+
+---
+
+## M94 · 迟到/过期的归还能**覆盖上层刚写下的状态**（实测 `suspect` 被改回 `fresh`）
+
+- **来源卡**：[P3-1](tasks/P3-1.md) scoped re-review 1（顾虑 1 的实测部分）
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `ReleaseLease` + `SetStatus`
+- **问题**：`ReleaseLease` 无条件 `SET status = ?`，
+  而 `SetStatus` **不清** `lease_token`（M82）⇒
+  「标了 suspect → 归还租约」这一串里，**归还那一步会把 `suspect` 改回 `fresh`**，
+  而且**返回 `nil`**（上层根本不知道自己踩了）。
+- **协调方独立复现（2026-12-02，临时探针，跑完即删）**：
+  领号 → `SetStatus(suspect)` → `ReleaseLease(token, fresh)` ⇒
+  `err=<nil>`、`status=fresh`。**已复现。**
+- **为什么这不是纯理论**：
+  P3-9 的正常流程就是「403 → 标 suspect → 归还租约」。
+  **归还那一步会把 suspect 盖掉** —— 除非归还时传的 `next` 本身就是 `suspect`。
+  ⇒ 这是 P3-9 的**必经之路**，不是罕见时序。
+- **可能的修法**：与 M93 同一个（`ReleaseLease` 只允许从 `in_use` 迁出），
+  加上 M82 的 ①（`SetStatus` 离开 `in_use` 时清租约字段）。
+  **两者取其一即可堵住**，但一起做更稳。
+- **状态**：todo（**P3-3 之前必须拍板**；已同步写进 [P3-3](tasks/P3-3.md) 卡片）
+
+---
+
+## M95 · 接口注释提到「删除后重新插入」，但接口**没有删除原语**
+
+- **来源卡**：[P3-1](tasks/P3-1.md) scoped re-review 1 的 Minor M-1
+- **位置**：`internal/pool/store.go`（`UpdateAccount` 的接口注释）与 `internal/pool/sqlite/sqlite.go`（实现里的同一句）
+- **问题**：注释写「要换邮箱应该删除后重新插入」，
+  但 `pool.Store` **没有 `Delete` 方法**（全包 grep 无 `Delete`）⇒ 下游照着找会落空。
+- **可能的修法**：① 注释改成「（删除原语待补）」；② 或者给接口补一个 `DeleteAccount`。
+- **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M96 · F3 的 ABA 测试没断言 `lease_expires_at` / `status_until`「原封不动」
+
+- **来源卡**：[P3-1](tasks/P3-1.md) scoped re-review 1 的 Minor M-2
+- **位置**：`internal/pool/sqlite/sqlite_test.go` 的 `TestReleaseLease_ABAStaleTokenCannotReleaseNewLease`
+- **问题**：测试只断言了 B 的 `status` 与 `lease_token`，
+  没断言 `lease_expires_at` / `status_until` 也没被动过 ——
+  而 brief 的措辞是「**B 的租约原封不动**」。
+- **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M97 · 私有函数里误用 `s.q` 的失败信号是「挂死」而不是「断言失败」
+
+- **来源卡**：[P3-1](tasks/P3-1.md) scoped re-review 1 的 Minor M-3
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `acquireLease` / `renewLease` / `incrementForbidden`
+- **问题**：这三个私有函数必须**只接受形参 `q`**、不得回落到 `s.q`。
+  但如果回归成 `s.q`（= `*sql.DB`），在外层事务占着唯一连接时
+  （`SetMaxOpenConns(1)`）会**无限等待** —— 默认要 10 分钟才 panic，
+  变异测试里表现为「测试超时」而不是「断言失败」。
+  ⇒ 失败信号不友好，容易被误读成「测试卡住了」而不是「实现坏了」。
+- **复审实测**：变异 F（把 `candidateIDs(ctx, s.q, …)` 塞回私有函数）
+  挂到 `-timeout 40s` 才出 goroutine dump，**不是红**。
+- **可能的修法**：加一条 3 行断言 —— `inTx == true ⇒ s.q` 必须是 `*sql.Tx`
+  （测试文件是 `package sqlite`，`q` 字段可直接访问）。
+- **状态**：todo（最终整枝评审 triage）
