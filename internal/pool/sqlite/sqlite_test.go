@@ -1175,3 +1175,108 @@ func TestWithTx_NestedRejected(t *testing.T) {
 		t.Fatal("嵌套 WithTx 没有报错")
 	}
 }
+
+// session_id 必须能原样往返 —— 它进 oai-session-id 头,不能丢。
+//
+// ⚠️ 这里**两条路径都要钉**:直接带 session_id 插入(钉 INSERT 的列),
+// 以及事后用 UpdateAccount 改(钉 UPDATE 的列)。
+// 只测后者的话,INSERT 漏掉这一列也测不出来。
+func TestInsertGet_SessionIDRoundTrip(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	// ① 插入时就带上 session_id
+	id, err := st.InsertAccount(ctx, pool.Account{
+		Email:         "sess@example.com",
+		AccessToken:   "test-access-token",
+		RefreshToken:  "test-refresh-token",
+		Status:        pool.StatusFresh,
+		FingerprintID: 1,
+		DeviceID:      "test-device-1",
+		SessionID:     "test-session-1",
+	})
+	if err != nil {
+		t.Fatalf("InsertAccount: %v", err)
+	}
+	got, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if got.SessionID != "test-session-1" {
+		t.Errorf("插入后 session id = %q,想要 %q", got.SessionID, "test-session-1")
+	}
+
+	// ② 再用 UpdateAccount 改成另一个值
+	got.SessionID = "test-session-2"
+	if err := st.UpdateAccount(ctx, got); err != nil {
+		t.Fatalf("UpdateAccount: %v", err)
+	}
+	got2, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if got2.SessionID != "test-session-2" {
+		t.Errorf("更新后 session id = %q,想要 %q", got2.SessionID, "test-session-2")
+	}
+}
+
+// 没设 session id 的账号:存成 NULL,读回来是空串。
+func TestInsertGet_EmptySessionIDRoundTripsAsEmpty(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "nosess@example.com")
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.SessionID != "" {
+		t.Errorf("没设 session id 时读回来 = %q,想要空串", a.SessionID)
+	}
+}
+
+// 两个号共用一个 session id 必须被拒 —— 那等于「同一台浏览器登了两个号」。
+func TestInsertAccount_DuplicateSessionIDRejected(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	a1 := pool.Account{
+		Email:         "dup1@example.com",
+		AccessToken:   "test-access-token",
+		RefreshToken:  "test-refresh-token",
+		Status:        pool.StatusFresh,
+		FingerprintID: 1,
+		DeviceID:      "test-device-1",
+		SessionID:     "test-session-shared",
+	}
+	if _, err := st.InsertAccount(ctx, a1); err != nil {
+		t.Fatalf("插入第一个号: %v", err)
+	}
+	a2 := a1
+	a2.Email = "dup2@example.com"
+	a2.DeviceID = "test-device-2"
+	if _, err := st.InsertAccount(ctx, a2); err == nil {
+		t.Fatal("两个号共用一个 session id 时想要报错,却成功了")
+	}
+}
+
+// device_id 不能是空串 —— 全批账号共用空串 =「同一台机器登了所有号」。
+func TestInsertAccount_EmptyDeviceIDRejected(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	_, err := st.InsertAccount(ctx, pool.Account{
+		Email:         "nodev@example.com",
+		AccessToken:   "test-access-token",
+		RefreshToken:  "test-refresh-token",
+		Status:        pool.StatusFresh,
+		FingerprintID: 1,
+		DeviceID:      "",
+	})
+	if err == nil {
+		t.Fatal("空 device id 时想要报错,却成功了")
+	}
+	if strings.Contains(err.Error(), "nodev@example.com") {
+		t.Errorf("错误文本里出现了邮箱: %v", err)
+	}
+}

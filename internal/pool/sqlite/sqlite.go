@@ -157,7 +157,7 @@ func normalizeEmail(email string) string {
 
 // accountColumns 是账号表的可读列(不含租约列 —— 租约不进领域模型)。
 const accountColumns = `id, email, access_token, refresh_token, status, status_until,
-	fingerprint_id, device_id, image_remaining, image_reset_at, quota_checked_at,
+	fingerprint_id, device_id, session_id, image_remaining, image_reset_at, quota_checked_at,
 	forbidden_count, used_count, last_error, proxy_url, proxy_identity,
 	created_at, updated_at`
 
@@ -172,12 +172,13 @@ func scanAccount(sc scanner) (pool.Account, error) {
 		a                                         pool.Account
 		accessToken, refreshToken                 sql.NullString
 		lastError, proxyURL, proxyIdentity        sql.NullString
+		sessionID                                 sql.NullString
 		statusUntil, imageRemaining, imageResetAt sql.NullInt64
 		quotaCheckedAt, createdAt, updatedAt      sql.NullInt64
 	)
 	err := sc.Scan(
 		&a.ID, &a.Email, &accessToken, &refreshToken, &a.Status, &statusUntil,
-		&a.FingerprintID, &a.DeviceID, &imageRemaining, &imageResetAt, &quotaCheckedAt,
+		&a.FingerprintID, &a.DeviceID, &sessionID, &imageRemaining, &imageResetAt, &quotaCheckedAt,
 		&a.ForbiddenCount, &a.UsedCount, &lastError, &proxyURL, &proxyIdentity,
 		&createdAt, &updatedAt,
 	)
@@ -189,6 +190,7 @@ func scanAccount(sc scanner) (pool.Account, error) {
 	a.LastError = lastError.String
 	a.ProxyURL = proxyURL.String
 	a.ProxyIdentity = proxyIdentity.String
+	a.SessionID = sessionID.String
 	a.StatusUntil = fromDBTime(statusUntil)
 	a.ImageResetAt = fromDBTime(imageResetAt)
 	a.QuotaCheckedAt = fromDBTime(quotaCheckedAt)
@@ -274,15 +276,21 @@ func (s *Store) InsertAccount(ctx context.Context, a pool.Account) (int64, error
 	if email == "" {
 		return 0, errors.New("邮箱不能为空")
 	}
+	// ⚠️ device_id 挡空:NOT NULL 挡不住空串 ——
+	// 一批账号都塞空串 = 全批账号共用「同一台设备」,比共用指纹严重得多。
+	// 错误文本里**只有 id 与模板 id 这类非凭据信息**,绝不带邮箱。
+	if strings.TrimSpace(a.DeviceID) == "" {
+		return 0, errors.New("设备 id 不能为空")
+	}
 	res, err := s.q.ExecContext(ctx, `
 INSERT INTO accounts (
   email, access_token, refresh_token, status, status_until,
-  fingerprint_id, device_id, image_remaining, image_reset_at, quota_checked_at,
+  fingerprint_id, device_id, session_id, image_remaining, image_reset_at, quota_checked_at,
   forbidden_count, used_count, last_error, proxy_url, proxy_identity,
   created_at, updated_at
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		email, nullString(a.AccessToken), nullString(a.RefreshToken), string(a.Status), toDBTime(a.StatusUntil),
-		a.FingerprintID, a.DeviceID, nullInt(a.ImageRemaining), toDBTime(a.ImageResetAt), toDBTime(a.QuotaCheckedAt),
+		a.FingerprintID, a.DeviceID, nullString(a.SessionID), nullInt(a.ImageRemaining), toDBTime(a.ImageResetAt), toDBTime(a.QuotaCheckedAt),
 		a.ForbiddenCount, a.UsedCount, nullString(a.LastError), nullString(a.ProxyURL), nullString(a.ProxyIdentity),
 		toDBTime(created), toDBTime(now),
 	)
@@ -345,13 +353,13 @@ func (s *Store) UpdateAccount(ctx context.Context, a pool.Account) error {
 	res, err := s.q.ExecContext(ctx, `
 UPDATE accounts SET
   access_token = ?, refresh_token = ?,
-  fingerprint_id = ?, device_id = ?,
+  fingerprint_id = ?, device_id = ?, session_id = ?,
   image_remaining = ?, image_reset_at = ?, quota_checked_at = ?,
   last_error = ?, proxy_url = ?, proxy_identity = ?,
   updated_at = ?
 WHERE id = ?`,
 		nullString(a.AccessToken), nullString(a.RefreshToken),
-		a.FingerprintID, a.DeviceID,
+		a.FingerprintID, a.DeviceID, nullString(a.SessionID),
 		nullInt(a.ImageRemaining), toDBTime(a.ImageResetAt), toDBTime(a.QuotaCheckedAt),
 		nullString(a.LastError), nullString(a.ProxyURL), nullString(a.ProxyIdentity),
 		toDBTime(now),

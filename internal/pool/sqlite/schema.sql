@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS accounts (
   status_until      INTEGER,
   fingerprint_id    INTEGER NOT NULL,
   device_id         TEXT    NOT NULL UNIQUE,
+  -- session_id 是会话标识,进 oai-session-id 头;空 = 没单独设(回落 device_id)。
+  -- ⚠️ UNIQUE 允许出现多个 NULL,所以「没设会话 id」的账号可以有任意多个。
+  session_id        TEXT    UNIQUE,
   image_remaining   INTEGER,
   image_reset_at    INTEGER,
   quota_checked_at  INTEGER,
