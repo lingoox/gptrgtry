@@ -120,7 +120,46 @@ func TestDownloadAsset_URLError(t *testing.T) {
 	if err == nil {
 		t.Fatal("404 应该报错")
 	}
-	if strings.Contains(err.Error(), "Bearer") {
-		t.Error("错误信息里不能出现凭据")
+	// 查 token 的**实际值**。查 "Bearer" 这个字面量前缀是恒真的:
+	// 测试用的 token 是 "test-access-token",压根不含那三个字 ——
+	// 真的把 token 的值塞进错误文本,这条断言也不会响。
+	if strings.Contains(err.Error(), c.accessToken) {
+		t.Errorf("错误信息里带出了 access token:%s", err.Error())
+	}
+}
+
+// estuary 主机不可达时,transport 错误里不能带出 download_url 的 sig= 签名
+// (那是上游签发的一次性签名,等同资产级 bearer capability)。
+//
+// 但**诊断信息必须留着** —— 抹成 "***" 等于把排查线索也毁掉。
+func TestDownloadAsset_EstuaryTransportErrorRedactsSignature(t *testing.T) {
+	const sig = "SUPERSECRET"
+	// 127.0.0.1:1 连不上:这一跳必然失败在 transport 层。
+	const downloadURL = "http://127.0.0.1:1/backend-api/estuary/content?id=file_x&sig=" + sig
+
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/files/file_x/download":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"download_url":"` + downloadURL + `"}`))
+		default:
+			t.Errorf("打错了端点:%s", r.URL.Path)
+		}
+	}))
+
+	_, err := c.downloadAsset(context.Background(), "conv-1", assetPointer{Scheme: "file-service", ID: "file_x"})
+	if err == nil {
+		t.Fatal("estuary 不可达应该报错")
+	}
+	msg := err.Error()
+	t.Logf("estuary transport 错误的文本:%s", msg)
+	if strings.Contains(msg, sig) {
+		t.Errorf("错误文本里带出了 sig 的值:%s", msg)
+	}
+	if strings.Contains(msg, downloadURL) {
+		t.Errorf("错误文本里带出了完整的 download_url:%s", msg)
+	}
+	if !strings.Contains(msg, "dial tcp") && !strings.Contains(msg, "connect") {
+		t.Errorf("错误文本里没有诊断信息(host / dial tcp / 连接被拒):%s", msg)
 	}
 }

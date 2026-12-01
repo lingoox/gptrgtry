@@ -84,3 +84,61 @@ func TestParseSSE_IgnoresBadJSON(t *testing.T) {
 		t.Errorf("坏 JSON 不该产生事件,拿到 %d 个", len(events))
 	}
 }
+
+// 同一事件里两个 text 块的拼接顺序必须**每次都一样**。
+//
+// map 的迭代序是随机的:不排序的话评审实测 200 次得到
+// "ALPHABRAVO" 177 次 / "BRAVOALPHA" 23 次。
+// P2-5 的 classifyText 如果按「串里先匹配谁」判,顺序一飘就会在
+// ErrQuotaExhausted 与 ErrContentPolicy 之间随机翻转 ——
+// 那正是规格 §3.4 点名的最坏误判。
+func TestParseSSE_TextOrderIsDeterministic(t *testing.T) {
+	raw := `data: {"message":{"content":{"content_type":"text","parts":["ALPHA"]},"other":{"content_type":"text","parts":["BRAVO"]}}}`
+	for i := 0; i < 200; i++ {
+		events, err := parseSSE(strings.NewReader(raw))
+		if err != nil {
+			t.Fatalf("parseSSE: %v", err)
+		}
+		if len(events) != 1 {
+			t.Fatalf("事件数=%d", len(events))
+		}
+		if events[0].Text != "ALPHABRAVO" {
+			t.Fatalf("第 %d 次的文本=%q,想要 %q(顺序必须稳定)", i, events[0].Text, "ALPHABRAVO")
+		}
+	}
+}
+
+// 资产的顺序同样必须稳定(排序保证 map 遍历序固定)。
+func TestParseSSE_AssetOrderIsDeterministic(t *testing.T) {
+	raw := `data: {"message":{"a_asset":{"content_type":"image_asset_pointer","asset_pointer":"sediment://file_a"},"b_asset":{"content_type":"image_asset_pointer","asset_pointer":"sediment://file_b"}}}`
+	for i := 0; i < 200; i++ {
+		events, err := parseSSE(strings.NewReader(raw))
+		if err != nil {
+			t.Fatalf("parseSSE: %v", err)
+		}
+		if len(events) != 1 {
+			t.Fatalf("事件数=%d", len(events))
+		}
+		if len(events[0].Assets) != 2 {
+			t.Fatalf("资产数=%d,想要 2", len(events[0].Assets))
+		}
+		if events[0].Assets[0].ID != "file_a" || events[0].Assets[1].ID != "file_b" {
+			t.Fatalf("第 %d 次的资产顺序=%+v,想要 file_a 在前", i, events[0].Assets)
+		}
+	}
+}
+
+// 同一个资产指针重复回显时只该产出一个资产。
+func TestParseSSE_DedupesRepeatedAssetPointers(t *testing.T) {
+	raw := `data: {"message":{"content":{"content_type":"image_asset_pointer","asset_pointer":"sediment://file_dup"},"other":{"content_type":"image_asset_pointer","asset_pointer":"sediment://file_dup"}}}`
+	events, err := parseSSE(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("parseSSE: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("事件数=%d", len(events))
+	}
+	if len(events[0].Assets) != 1 {
+		t.Errorf("重复指针只该产出 1 个资产,拿到 %d 个:%+v", len(events[0].Assets), events[0].Assets)
+	}
+}

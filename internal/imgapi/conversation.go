@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"gptrgtry/internal/httpclient"
@@ -47,7 +48,8 @@ type Image struct {
 
 // Generate 生成一张图片。
 func (c *Client) Generate(ctx context.Context, opts GenerateOptions) (*Result, error) {
-	if opts.Prompt == "" {
+	// 纯空白的提示词也该在本地拦掉 —— 照发上游就是白白浪费一次生图额度。
+	if strings.TrimSpace(opts.Prompt) == "" {
 		return nil, fmt.Errorf("imgapi: prompt 不能为空")
 	}
 	ch, chatToken, err := c.chatRequirementsToken(ctx)
@@ -83,6 +85,9 @@ func (c *Client) Generate(ctx context.Context, opts GenerateOptions) (*Result, e
 		assets = append(assets, ev.Assets...)
 		res.Text += ev.Text
 	}
+	// 同一个资产指针可能在多个事件里被重复回显(真实 SSE 有 26 个 `(no type)`
+	// 事件)—— 不去重的话同一张图会被下载两次,还可能撞上限流。
+	assets = dedupeAssets(assets)
 
 	// 额度用完 / 内容策略拒绝都是「HTTP 200 但正文是拒绝文案」——
 	// 所以要在下载之前先判一次,别把错误当成「没出图」。
@@ -188,7 +193,10 @@ func (c *Client) runConversation(ctx context.Context, h httpclient.AuroraHeaders
 	}
 	resp, err := c.HTTP.Request(httpclient.POST, c.BaseURL+"/backend-api/f/conversation", h, nil, bytes.NewReader(buf))
 	if err != nil {
-		return nil, fmt.Errorf("imgapi: f/conversation: %w", err)
+		// 这一跳的 URL 里没有凭据(只有 chatgpt.com 的路径),
+		// 但统一按「地址不进错误文本」处理更干净。
+		return nil, fmt.Errorf("imgapi: f/conversation: %w",
+			safeTransportError(c.BaseURL+"/backend-api/f/conversation", err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

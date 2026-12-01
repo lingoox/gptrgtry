@@ -3,9 +3,13 @@ package imgapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
 
 	"gptrgtry/internal/httpclient"
 )
@@ -53,7 +57,10 @@ func (c *Client) downloadAsset(ctx context.Context, conversationID string, a ass
 	estuaryHeaders := httpclient.AuroraHeaders{"User-Agent": c.userAgent}
 	resp, err := c.HTTP.Request(httpclient.GET, u, estuaryHeaders, nil, nil)
 	if err != nil {
-		return Image{}, fmt.Errorf("imgapi: fetch estuary: %w", err)
+		// ⚠️ 这一跳的 URL 里有 sig=(上游签发的一次性下载签名,等同资产级
+		// bearer capability)—— 绝不能让它进错误文本。诊断信息(host、
+		// dial tcp、连接被拒)必须留着,否则这条错误就没法排查了。
+		return Image{}, fmt.Errorf("imgapi: fetch estuary: %w", safeTransportError(u, err))
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
@@ -96,7 +103,7 @@ func (c *Client) getJSON(ctx context.Context, path string, h httpclient.AuroraHe
 	h.Set("Accept", "application/json")
 	resp, err := c.HTTP.Request(httpclient.GET, c.BaseURL+path, h, nil, nil)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("imgapi: get %s: %w", path, err)
+		return 0, nil, nil, fmt.Errorf("imgapi: get %s: %w", path, safeTransportError(c.BaseURL+path, err))
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
@@ -104,4 +111,73 @@ func (c *Client) getJSON(ctx context.Context, path string, h httpclient.AuroraHe
 		return 0, nil, nil, fmt.Errorf("imgapi: read %s: %w", path, err)
 	}
 	return resp.StatusCode, resp.Header, raw, nil
+}
+
+// safeTransportError 把 transport 层错误包成一个**文本里没有地址**的错误。
+//
+// 为什么必须做:Go 的 http 客户端(fhttp 也是)返回的是 *url.Error,
+// 它的 Error() 形如
+//
+//	Get "http://host/backend-api/estuary/content?id=file_x&sig=SECRET": dial tcp ...
+//
+// 整条 URL 被带了出来。estuary 的 download_url 里带 sig= —— 那是上游签发的
+// 一次性下载签名(等同资产级 bearer capability),进了错误文本就等于进了
+// 账号池日志。
+//
+// 而**诊断信息必须留着**:host、dial tcp、连接被拒 —— 抹成 "***" 等于
+// 把排查线索也毁掉。所以这里只抹 URL 的 query 与 userinfo。
+func safeTransportError(rawURL string, err error) error {
+	return &safeErr{err: err, text: transportErrText(rawURL, err)}
+}
+
+// safeErr 是「文本安全、语义不变」的错误包装:
+// Error() 给出去的是抹掉地址后的文本,
+// Unwrap() 交回原错误 —— errors.Is/As 仍然可用
+// (context.Canceled 之类不能因为包一层就丢掉)。
+type safeErr struct {
+	err  error
+	text string
+}
+
+func (e *safeErr) Error() string { return e.text }
+
+// Unwrap 交回原始错误,保住 errors.Is / errors.As 的语义。
+func (e *safeErr) Unwrap() error { return e.err }
+
+// transportErrText 从 transport 错误里取出**不带地址**的文本。
+//
+// 做法参照 internal/proxy/normalize.go 的 parseReason:只取内层的错误理由
+// (ue.Err)与 Op。**不 import internal/proxy** —— imgapi 是纯协议库。
+func transportErrText(rawURL string, err error) string {
+	text := err.Error()
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		text = strings.TrimSpace(ue.Op + " " + ue.Err.Error())
+	}
+	// 双保险:万一内层错误自己也提到了这条 URL(或别的带 query 的 URL),
+	// 照样把 query 与 userinfo 抹掉。
+	if rawURL != "" {
+		text = strings.ReplaceAll(text, rawURL, redactURL(rawURL))
+	}
+	text = urlInTextRe.ReplaceAllStringFunc(text, redactURL)
+	return strings.TrimSpace(text)
+}
+
+// urlInTextRe 认出错误文本里夹带的 URL。
+var urlInTextRe = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]+`)
+
+// redactURL 抹掉 URL 的 query 与 userinfo,保留 scheme/host/path。
+//
+// 保留 host 与 path 是刻意的:排查时要看得见「连的是哪个主机、哪条路径」,
+// 要看不见的是 query 里的一次性签名和 userinfo 里的口令。
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "***"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	return u.String()
 }

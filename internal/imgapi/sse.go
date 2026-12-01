@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"io"
+	"sort"
 	"strings"
 )
 
@@ -97,6 +98,28 @@ func collectAssets(v any) []assetPointer {
 			out = append(out, assetPointer{Scheme: "sediment", ID: strings.TrimPrefix(ap, "sediment://")})
 		}
 	})
+	return dedupeAssets(out)
+}
+
+// dedupeAssets 按 Scheme+ID 去重,保留**首次出现**的顺序。
+//
+// 为什么必须去重:上游的真实 SSE 有 26 个 `(no type)` 事件,同一个资产指针
+// 在多个事件里重复回显完全正常。不去重的话同一张图会被下载两次
+// (两跳下载 = 两次往返),还可能撞上限流。
+func dedupeAssets(in []assetPointer) []assetPointer {
+	if len(in) < 2 {
+		return in
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]assetPointer, 0, len(in))
+	for _, a := range in {
+		key := a.Scheme + "://" + a.ID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, a)
+	}
 	return out
 }
 
@@ -125,12 +148,25 @@ func collectText(v any) string {
 }
 
 // walk 深度优先遍历任意 JSON 结构。
+//
+// ⚠️ map **按 key 排序**后再走 —— 不能用 `for k, v := range m` 的随机序。
+//
+// 为什么:同一事件里多个 text 块的拼接顺序会跟着 map 迭代序飘,
+// 评审实测 200 次得到 "ALPHABRAVO" 177 次 / "BRAVOALPHA" 23 次。
+// P2-5 的 classifyText 如果按「串里先匹配谁」判(而不是按规则优先级判),
+// 顺序一飘就会在 ErrQuotaExhausted 与 ErrContentPolicy 之间**随机翻转** ——
+// 那正是规格 §3.4 点名的最坏误判(额度耗尽被误判成策略拒绝)。
 func walk(v any, fn func(any)) {
 	fn(v)
 	switch t := v.(type) {
 	case map[string]any:
-		for _, x := range t {
-			walk(x, fn)
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			walk(t[k], fn)
 		}
 	case []any:
 		for _, x := range t {
