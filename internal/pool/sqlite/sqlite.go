@@ -212,6 +212,12 @@ var errNestedTx = errors.New("不能在事务里再开事务")
 //
 // ⚠️ inTx 时直接报错而不是 BeginTx:连接池上限是 1,
 // 外层事务占着唯一那条连接,内层 BeginTx 会一直等下去(死等,不是报错)。
+//
+// ⚠️ 这个早退**只拦「事务里再开事务」**(嵌套 WithTx),
+//
+//	不拦事务内调用 AcquireLease / RenewLease / IncrementForbidden ——
+//	那三个方法在事务内会**复用外层事务**(见各自拆出来的私有函数),
+//	所以它们在 WithTx 回调里是可用的。
 func (s *Store) runInTx(ctx context.Context, fn func(q querier) error) error {
 	if s.inTx {
 		return errNestedTx
@@ -238,6 +244,12 @@ func (s *Store) runInTx(ctx context.Context, fn func(q querier) error) error {
 //
 // ⚠️⚠️ **fn 里必须只用 fn 给的那个 Store** —— 用外层那个会**死等**:
 // 连接池上限是 1,唯一那条连接正被这个事务占着,外层 Store 的 SQL 会一直等下去。
+//
+// ✅ fn 给的那个 Store 是**绑定在事务上的**:它在事务里调
+// AcquireLease / RenewLease / ReleaseLease / IncrementForbidden / IncrementUsed /
+// SetStatus / SetQuota / UpdateAccount 全部可用 —— 这些方法在事务内会**复用外层事务**,
+// 不会再去开一个(所以不会嵌套、不会死等)。
+// 唯独 fn 里**再调 WithTx** 会报错(不能在事务里再开事务)。
 func (s *Store) WithTx(ctx context.Context, fn func(pool.Store) error) error {
 	return s.runInTx(ctx, func(tx querier) error {
 		txStore := &Store{db: s.db, q: tx, now: s.now, inTx: true}
@@ -385,6 +397,32 @@ func (s *Store) ListAccounts(ctx context.Context) ([]pool.Account, error) {
 // 但那只是**筛选**;真正决定「能不能领走」的是 UPDATE 里的同一句 ——
 // 它是原子的,是两个事务抢同一个号时的最后一道闸。
 func (s *Store) AcquireLease(ctx context.Context, req pool.AcquireRequest) (pool.Lease, error) {
+	// ⚠️ 已经在事务里 ⇒ 复用外层事务,不要再开一个(连接池上限 1,会死等)。
+	if s.inTx {
+		return s.acquireLease(ctx, req, s.q)
+	}
+	var lease pool.Lease
+	err := s.runInTx(ctx, func(q querier) error {
+		l, err := s.acquireLease(ctx, req, q)
+		if err != nil {
+			return err
+		}
+		lease = l
+		return nil
+	})
+	if err != nil {
+		return pool.Lease{}, err
+	}
+	return lease, nil
+}
+
+// acquireLease 是真正干活的版本,接受 querier ——
+// 顶层方法开事务后调它,事务内的 Store 也直接调它(同一个 q),**同一条路径**。
+//
+// ⚠️ 这就是「事务内的 Store 走同一条路径」的落地:领号逻辑只有一份,
+//
+//	顶层与事务内跑的是同一段代码,不存在「事务内的 Store 走另一套语义」的问题。
+func (s *Store) acquireLease(ctx context.Context, req pool.AcquireRequest, q querier) (pool.Lease, error) {
 	now := req.Now
 	if now.IsZero() {
 		now = s.now()
@@ -396,35 +434,27 @@ func (s *Store) AcquireLease(ctx context.Context, req pool.AcquireRequest) (pool
 	}
 	expires := now.Add(ttl).Truncate(time.Second)
 
-	var lease pool.Lease
-	err := s.runInTx(ctx, func(q querier) error {
-		ids, err := candidateIDs(ctx, q, req.Candidates)
-		if err != nil {
-			return err
-		}
-		for _, id := range ids {
-			token := util.NewUUID()
-			claimed, err := claimAccount(ctx, q, id, token, expires, now)
-			if err != nil {
-				return err
-			}
-			if !claimed {
-				// 候选已经过时(被别人领走了)⇒ 试下一个候选。
-				continue
-			}
-			a, err := getAccountBy(ctx, q, id)
-			if err != nil {
-				return err
-			}
-			lease = pool.Lease{Account: a, Token: token, ExpiresAt: expires}
-			return nil
-		}
-		return pool.ErrNoAvailableAccount
-	})
+	ids, err := candidateIDs(ctx, q, req.Candidates)
 	if err != nil {
 		return pool.Lease{}, err
 	}
-	return lease, nil
+	for _, id := range ids {
+		token := util.NewUUID()
+		claimed, err := claimAccount(ctx, q, id, token, expires, now)
+		if err != nil {
+			return pool.Lease{}, err
+		}
+		if !claimed {
+			// 候选已经过时(被别人领走了)⇒ 试下一个候选。
+			continue
+		}
+		a, err := getAccountBy(ctx, q, id)
+		if err != nil {
+			return pool.Lease{}, err
+		}
+		return pool.Lease{Account: a, Token: token, ExpiresAt: expires}, nil
+	}
+	return pool.Lease{}, pool.ErrNoAvailableAccount
 }
 
 // claimAccount 尝试把某个候选账号领下来(盖上租约令牌)。
@@ -495,42 +525,56 @@ func placeholders(n int) string {
 // RenewLease 续租:把 lease_expires_at 往后推,并同步 status_until。
 // 令牌对不上(已被顶掉/已归还)⇒ pool.ErrLeaseLost。
 func (s *Store) RenewLease(ctx context.Context, token string, ttl time.Duration) (pool.Lease, error) {
-	if ttl <= 0 {
-		ttl = pool.DefaultLeaseTTL
+	// ⚠️ 已经在事务里 ⇒ 复用外层事务,不要再开一个(连接池上限 1,会死等)。
+	if s.inTx {
+		return s.renewLease(ctx, token, ttl, s.q)
 	}
-	now := s.nowSec()
-	expires := now.Add(ttl).Truncate(time.Second)
-
 	var lease pool.Lease
 	err := s.runInTx(ctx, func(q querier) error {
-		// ⚠️ 条件里带 lease_expires_at > now:已过期的租约不许续 ——
-		//   否则一个卡了很久的节点醒来能把别人的新租约抢走。
-		res, err := q.ExecContext(ctx, `
-UPDATE accounts SET lease_expires_at = ?, status_until = ?, updated_at = ?
-WHERE lease_token = ? AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`,
-			toDBTime(expires), toDBTime(expires), toDBTime(now), token, toDBTime(now),
-		)
-		if err != nil {
-			return fmt.Errorf("续租: %w", err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("看续租影响行数: %w", err)
-		}
-		if n != 1 {
-			return pool.ErrLeaseLost
-		}
-		a, err := getAccountByToken(ctx, q, token)
+		l, err := s.renewLease(ctx, token, ttl, q)
 		if err != nil {
 			return err
 		}
-		lease = pool.Lease{Account: a, Token: token, ExpiresAt: expires}
+		lease = l
 		return nil
 	})
 	if err != nil {
 		return pool.Lease{}, err
 	}
 	return lease, nil
+}
+
+// renewLease 是真正干活的版本,接受 querier ——
+// 顶层方法开事务后调它,事务内的 Store 也直接调它(同一个 q),**同一条路径**。
+func (s *Store) renewLease(ctx context.Context, token string, ttl time.Duration, q querier) (pool.Lease, error) {
+	if ttl <= 0 {
+		ttl = pool.DefaultLeaseTTL
+	}
+	now := s.nowSec()
+	expires := now.Add(ttl).Truncate(time.Second)
+
+	// ⚠️ 条件里带 lease_expires_at > now:已过期的租约不许续 ——
+	//   否则一个卡了很久的节点醒来能把别人的新租约抢走。
+	res, err := q.ExecContext(ctx, `
+UPDATE accounts SET lease_expires_at = ?, status_until = ?, updated_at = ?
+WHERE lease_token = ? AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`,
+		toDBTime(expires), toDBTime(expires), toDBTime(now), token, toDBTime(now),
+	)
+	if err != nil {
+		return pool.Lease{}, fmt.Errorf("续租: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return pool.Lease{}, fmt.Errorf("看续租影响行数: %w", err)
+	}
+	if n != 1 {
+		return pool.Lease{}, pool.ErrLeaseLost
+	}
+	a, err := getAccountByToken(ctx, q, token)
+	if err != nil {
+		return pool.Lease{}, err
+	}
+	return pool.Lease{Account: a, Token: token, ExpiresAt: expires}, nil
 }
 
 // ReleaseLease 归还租约:清租约字段 + 把状态落到 next。
@@ -614,27 +658,46 @@ WHERE id = ?`,
 //
 // ⚠️ 「+1」与「读回新值」在同一个事务里,否则并发下读到的是别人的值。
 func (s *Store) IncrementForbidden(ctx context.Context, id int64) (int, error) {
+	// ⚠️ 已经在事务里 ⇒ 复用外层事务,不要再开一个(连接池上限 1,会死等)。
+	//   P3-9 要把「403 计数 +1」与「状态改 suspect」放进同一个事务,靠的就是这条路。
+	if s.inTx {
+		return s.incrementForbidden(ctx, id, s.q)
+	}
 	var count int
 	err := s.runInTx(ctx, func(q querier) error {
-		now := s.nowSec()
-		res, err := q.ExecContext(ctx, `
-UPDATE accounts SET forbidden_count = forbidden_count + 1, updated_at = ? WHERE id = ?`,
-			toDBTime(now), id,
-		)
+		c, err := s.incrementForbidden(ctx, id, q)
 		if err != nil {
-			return fmt.Errorf("累加 403 计数 id=%d: %w", id, err)
-		}
-		if err := checkAffected(res, id); err != nil {
 			return err
 		}
-		row := q.QueryRowContext(ctx, `SELECT forbidden_count FROM accounts WHERE id = ?`, id)
-		if err := row.Scan(&count); err != nil {
-			return fmt.Errorf("读 403 计数 id=%d: %w", id, err)
-		}
+		count = c
 		return nil
 	})
 	if err != nil {
 		return 0, err
+	}
+	return count, nil
+}
+
+// incrementForbidden 是真正干活的版本,接受 querier ——
+// 顶层方法开事务后调它,事务内的 Store 也直接调它(同一个 q),**同一条路径**。
+//
+// ⚠️ 「+1」与「读回新值」必须在同一个事务里,否则并发下读到的是别人的值。
+func (s *Store) incrementForbidden(ctx context.Context, id int64, q querier) (int, error) {
+	now := s.nowSec()
+	res, err := q.ExecContext(ctx, `
+UPDATE accounts SET forbidden_count = forbidden_count + 1, updated_at = ? WHERE id = ?`,
+		toDBTime(now), id,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("累加 403 计数 id=%d: %w", id, err)
+	}
+	if err := checkAffected(res, id); err != nil {
+		return 0, err
+	}
+	var count int
+	row := q.QueryRowContext(ctx, `SELECT forbidden_count FROM accounts WHERE id = ?`, id)
+	if err := row.Scan(&count); err != nil {
+		return 0, fmt.Errorf("读 403 计数 id=%d: %w", id, err)
 	}
 	return count, nil
 }

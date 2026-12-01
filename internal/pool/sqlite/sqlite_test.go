@@ -29,12 +29,23 @@ func testDSN(t *testing.T) string {
 // newStore 开一个时钟固定在 baseTime 的库。
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	st, err := Open(testDSN(t), WithClock(func() time.Time { return baseTime }))
+	st, _ := newStoreClocked(t)
+	return st
+}
+
+// newStoreClocked 开一个**时钟可改**的库,返回库与时钟指针。
+//
+// ⚠️ 需要「租约已过期」这类场景时,把 *clock 往前推就行 ——
+// 绝不用 time.Sleep(那是 flaky 的来源)。
+func newStoreClocked(t *testing.T) (*Store, *time.Time) {
+	t.Helper()
+	now := baseTime
+	st, err := Open(testDSN(t), WithClock(func() time.Time { return now }))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	return st
+	return st, &now
 }
 
 // insertFresh 插一个 fresh 账号,返回它的 id。
@@ -542,6 +553,40 @@ func TestRenewLease_StaleToken(t *testing.T) {
 	}
 }
 
+// TestRenewLease_ExpiredLeaseIsRejected 过期租约不许续。
+//
+// ⚠️ 为什么这条重要:一个卡了很久的节点醒来,若能续一个**已经过期**的租约,
+// 就能把「现在持有这个号的人」的租约抢走 —— 代码注释里担心的正是这个。
+// 这条不变量必须有自己的测试,否则「续租宽容一点」的重构不会被测出来。
+func TestRenewLease_ExpiredLeaseIsRejected(t *testing.T) {
+	st, clock := newStoreClocked(t)
+	ctx := context.Background()
+	id := insertFresh(t, st, "test@example.com")
+
+	// 领 1 分钟的租约 ⇒ 到期时刻 = baseTime+1m。
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+
+	// 把时钟推到租约到期之后。
+	*clock = baseTime.Add(2 * time.Minute)
+
+	if _, err := st.RenewLease(ctx, lease.Token, time.Minute); !errors.Is(err, pool.ErrLeaseLost) {
+		t.Fatalf("错误 = %v,想要 ErrLeaseLost", err)
+	}
+
+	// 续租没成功 ⇒ 到期时刻必须还是原来那个(不能被推后)。
+	var expires sql.NullInt64
+	if err := st.db.QueryRow(`SELECT lease_expires_at FROM accounts WHERE id = ?`, id).Scan(&expires); err != nil {
+		t.Fatalf("查 lease_expires_at: %v", err)
+	}
+	want := baseTime.Add(time.Minute).Unix()
+	if !expires.Valid || expires.Int64 != want {
+		t.Errorf("lease_expires_at = %v,想要 %d", expires, want)
+	}
+}
+
 func TestReleaseLease_BackToFresh(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
@@ -628,6 +673,70 @@ func TestReleaseLease_StaleToken(t *testing.T) {
 	}
 	if a.Status != pool.StatusFresh {
 		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusFresh)
+	}
+}
+
+// TestReleaseLease_ABAStaleTokenCannotReleaseNewLease 真正的 ABA 场景。
+//
+// A 领了租约 → 租约过期 → 被回收 → B 领走了同一个号
+// ⇒ A 迟到的归还不能把 B 的租约释放掉。
+//
+// ⚠️ 这与 TestReleaseLease_StaleToken 钉的是**两件事**:
+//
+//	那个钉「不能重复归还」(租约已清空),这个钉「A 的旧令牌不能动 B 的新租约」。
+//	分布式阶段就靠后者 —— 节点 A 卡住、租约被别人接管、A 醒来的那一次迟到归还。
+func TestReleaseLease_ABAStaleTokenCannotReleaseNewLease(t *testing.T) {
+	st, clock := newStoreClocked(t)
+	ctx := context.Background()
+	id := insertFresh(t, st, "test@example.com")
+
+	// 1. A 领号,拿到 tokenA。
+	tokenA, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease(A): %v", err)
+	}
+
+	// 2. 租约过期 ⇒ 被回收(账号回到 fresh,租约清空)。
+	*clock = baseTime.Add(2 * time.Minute)
+	n, err := st.ReclaimExpiredLeases(ctx, *clock)
+	if err != nil {
+		t.Fatalf("ReclaimExpiredLeases: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("回收条数 = %d,想要 1", n)
+	}
+
+	// 3. B 领走同一个号,拿到 tokenB(必须与 tokenA 不同,否则没走到 ABA 场景)。
+	leaseB, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: *clock, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease(B): %v", err)
+	}
+	if leaseB.Token == tokenA.Token {
+		t.Fatal("B 的令牌与 A 相同 —— 这个测试没走到 ABA 场景")
+	}
+	if leaseB.Account.ID != id {
+		t.Fatalf("B 领到的账号 id = %d,想要 %d", leaseB.Account.ID, id)
+	}
+
+	// 4. A 迟到的归还 ⇒ 必须被拒。
+	if err := st.ReleaseLease(ctx, tokenA.Token, pool.StatusFresh, time.Time{}); !errors.Is(err, pool.ErrLeaseLost) {
+		t.Fatalf("错误 = %v,想要 ErrLeaseLost", err)
+	}
+
+	// 5. B 的租约必须原封不动:状态仍是 in_use,租约令牌仍是 B 的。
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusInUse {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusInUse)
+	}
+	var leaseToken sql.NullString
+	if err := st.db.QueryRow(`SELECT lease_token FROM accounts WHERE id = ?`, id).Scan(&leaseToken); err != nil {
+		t.Fatalf("查 lease_token: %v", err)
+	}
+	if leaseToken.String != leaseB.Token {
+		t.Errorf("lease_token = %q,想要 %q", leaseToken.String, leaseB.Token)
 	}
 }
 
@@ -852,6 +961,166 @@ func TestWithTx_Rollback(t *testing.T) {
 	}
 	if len(list) != 0 {
 		t.Fatalf("账号数 = %d,想要 0(改动应回滚)", len(list))
+	}
+}
+
+// TestWithTx_AcquireLeaseWorks 事务内可以领号 ——
+// 这是 P3-4「领号 + used_count+1 放同一个事务」的前提。
+func TestWithTx_AcquireLeaseWorks(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+	id := insertFresh(t, st, "test@example.com")
+
+	var lease pool.Lease
+	err := st.WithTx(ctx, func(tx pool.Store) error {
+		l, err := tx.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+		if err != nil {
+			return err
+		}
+		lease = l
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithTx: %v", err)
+	}
+	if lease.Token == "" {
+		t.Fatal("租约令牌是空的")
+	}
+	if lease.Account.ID != id {
+		t.Errorf("领到的账号 id = %d,想要 %d", lease.Account.ID, id)
+	}
+
+	// 提交之后,状态必须是 in_use。
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusInUse {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusInUse)
+	}
+}
+
+// TestWithTx_AcquireLeaseRollsBack 事务内领号后回滚 ⇒ 不能留下任何痕迹。
+func TestWithTx_AcquireLeaseRollsBack(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+	id := insertFresh(t, st, "test@example.com")
+
+	boom := errors.New("boom")
+	err := st.WithTx(ctx, func(tx pool.Store) error {
+		if _, err := tx.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute}); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("错误 = %v,想要 boom", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusFresh {
+		t.Errorf("status = %q,想要 %q(回滚后不该留下痕迹)", a.Status, pool.StatusFresh)
+	}
+	var leaseToken sql.NullString
+	if err := st.db.QueryRow(`SELECT lease_token FROM accounts WHERE id = ?`, id).Scan(&leaseToken); err != nil {
+		t.Fatalf("查 lease_token: %v", err)
+	}
+	if leaseToken.Valid {
+		t.Errorf("lease_token = %q,想要 NULL(回滚后不该留下痕迹)", leaseToken.String)
+	}
+}
+
+// TestWithTx_IncrementForbiddenWorks 事务内可以累加 403 计数 ——
+// 这是 P3-9「计数 +1 与状态改 suspect 放同一个事务」的前提。
+func TestWithTx_IncrementForbiddenWorks(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+	id := insertFresh(t, st, "test@example.com")
+
+	var got int
+	err := st.WithTx(ctx, func(tx pool.Store) error {
+		n, err := tx.IncrementForbidden(ctx, id)
+		if err != nil {
+			return err
+		}
+		got = n
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithTx: %v", err)
+	}
+	if got != 1 {
+		t.Errorf("事务内返回的计数 = %d,想要 1", got)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.ForbiddenCount != 1 {
+		t.Errorf("forbidden_count = %d,想要 1", a.ForbiddenCount)
+	}
+}
+
+// TestWithTx_IncrementForbiddenRollsBack 事务内 +1 后回滚 ⇒ 计数不变。
+func TestWithTx_IncrementForbiddenRollsBack(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+	id := insertFresh(t, st, "test@example.com")
+
+	boom := errors.New("boom")
+	err := st.WithTx(ctx, func(tx pool.Store) error {
+		if _, err := tx.IncrementForbidden(ctx, id); err != nil {
+			return err
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("错误 = %v,想要 boom", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.ForbiddenCount != 0 {
+		t.Errorf("forbidden_count = %d,想要 0(回滚后不该留下痕迹)", a.ForbiddenCount)
+	}
+}
+
+// TestWithTx_RenewLeaseWorks 事务内可以续租。
+func TestWithTx_RenewLeaseWorks(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+	id := insertFresh(t, st, "test@example.com")
+
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+
+	var renewed pool.Lease
+	err = st.WithTx(ctx, func(tx pool.Store) error {
+		l, err := tx.RenewLease(ctx, lease.Token, 10*time.Minute)
+		if err != nil {
+			return err
+		}
+		renewed = l
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithTx: %v", err)
+	}
+	if !renewed.ExpiresAt.After(lease.ExpiresAt) {
+		t.Errorf("续租后 expires_at = %v,想要大于 %v", renewed.ExpiresAt, lease.ExpiresAt)
+	}
+	// 提交之后,库里的到期时刻必须就是续租后的那个。
+	var expires sql.NullInt64
+	if err := st.db.QueryRow(`SELECT lease_expires_at FROM accounts WHERE id = ?`, id).Scan(&expires); err != nil {
+		t.Fatalf("查 lease_expires_at: %v", err)
+	}
+	if !expires.Valid || expires.Int64 != renewed.ExpiresAt.Unix() {
+		t.Errorf("lease_expires_at = %v,想要 %d", expires, renewed.ExpiresAt.Unix())
 	}
 }
 

@@ -171,8 +171,14 @@ type Store interface {
 	// GetAccountByEmail 按邮箱取账号;不存在返回 ErrNotFound。
 	GetAccountByEmail(ctx context.Context, email string) (Account, error)
 	// UpdateAccount 更新账号的**资料字段**。
-	// ⚠️ **不改 status、也不改租约字段** —— 状态只能经 SetStatus 或租约操作改,
-	// 否则会绕开「in_use 的号不能被别人领走」这条不变量。
+	// ⚠️ **不改 status、也不改 status_until** —— 状态(含它的解除时间)只能经
+	// SetStatus 或租约操作改,否则会绕开「in_use 的号不能被别人领走」这条不变量。
+	// ⚠️ **不改 forbidden_count、也不改 used_count** —— 它们各有原子原语
+	// (IncrementForbidden / IncrementUsed),把读到的值原样写回去会**抹掉并发累加的结果**。
+	// ⚠️ **不改 email** —— 邮箱是身份键,改它会让 GetAccountByEmail 的指向漂移;
+	// 要换邮箱应该删除后重新插入。
+	// ⚠️ **不改 created_at** —— 那是入库时间,不可变。
+	// ⚠️ **也不改租约字段**(lease_token / lease_expires_at):租约只归租约原语管。
 	UpdateAccount(ctx context.Context, a Account) error
 	// ListAccounts 列出全部账号,按 id 升序。
 	ListAccounts(ctx context.Context) ([]Account, error)
