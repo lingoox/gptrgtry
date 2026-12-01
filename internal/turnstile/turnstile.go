@@ -74,6 +74,10 @@ type browserHints struct {
 
 // SolveDX 给定 requirementsToken (gAAAAAC<base64>~S) 和 dx 挑战,返回 turnstile response token。
 func SolveDX(requirementsToken, dx string) (string, error) {
+	// 画像没初始化时 deriveBrowserHints 会解引用 nil。
+	// EnsureInit 只在"还没有"的时候补一次,不会换掉已有画像。
+	browserfp.EnsureInit()
+
 	profile, err := parseTurnstileRequirementsProfile(requirementsToken)
 	if err != nil {
 		return "", err
@@ -1015,6 +1019,11 @@ func (s *turnstileSolver) buildWindow() map[string]any {
 
 func deriveBrowserHints(ua, platform, vendor string) browserHints {
 	fp := browserfp.Get()
+	if fp == nil {
+		// 理论上到不了这里:SolveDX 入口已经 EnsureInit 过了。
+		// 但这里是解引用,空指针会一路崩到调用方,宁可直接降级。
+		fp = &browserfp.Profile{}
+	}
 	hints := browserHints{
 		sendClientHints: true,
 		versionMajor:    "148",

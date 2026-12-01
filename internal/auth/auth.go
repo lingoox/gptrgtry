@@ -17,6 +17,7 @@ import (
 	"gptrgtry/internal/httpclient"
 	"gptrgtry/internal/httpclient/bogdanfinn"
 	"gptrgtry/internal/pkce"
+	"gptrgtry/internal/proxy"
 	"gptrgtry/internal/sentinel"
 	"gptrgtry/internal/util"
 )
@@ -48,8 +49,6 @@ const (
 	FlowAuthorizeContinue = sentinel.FlowAuthorizeContinue
 	// FlowEmailOTPValidate 用于 email-otp/validate。
 	FlowEmailOTPValidate = sentinel.FlowEmailOTPValidate
-	// FlowUsernamePasswordCreate 用于 user/register(注册时设密码)。
-	FlowUsernamePasswordCreate = sentinel.FlowUsernamePasswordCreate
 	// FlowOAuthCreateAccount 用于 create_account。
 	FlowOAuthCreateAccount = sentinel.FlowOAuthCreateAccount
 	// FlowPasswordVerify 用于 password/verify(登录时校验密码)。
@@ -65,10 +64,6 @@ const Chrome146UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKi
 
 // Config 是 auth 客户端的配置。
 type Config struct {
-	// Email 是要注册/登录的邮箱。
-	Email string
-	// Password 是密码(注册设密码 / 登录校验密码时用)。
-	Password string
 	// Proxy 是 HTTP 代理,例如 http://127.0.0.1:7890。空表示直连。
 	Proxy string
 	// UserAgent 是浏览器 UA。空则用 Chrome146UserAgent(auth 域自己的常量)。
@@ -92,9 +87,8 @@ type Client struct {
 	HTTP httpclient.AuroraHttpClient
 	// Cfg 是配置。
 	Cfg Config
-	// BaseURL / PlatformURL 是服务地址,测试时可改写。
-	BaseURL     string
-	PlatformURL string
+	// BaseURL 是服务地址,测试时可改写。
+	BaseURL string
 	// Sentinel 是 sentinel 客户端。
 	Sentinel *sentinel.Client
 	// PKCE 是本次流程用的 PKCE 对。
@@ -136,9 +130,29 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 
 	httpClient := bogdanfinn.NewStdClient()
+	if err := httpClient.Err(); err != nil {
+		return nil, fmt.Errorf("auth: new http client: %w", err)
+	}
 	if cfg.Proxy != "" {
-		if err := httpClient.SetProxy(cfg.Proxy); err != nil {
+		// ⚠️ 代理必须**确认生效**,不能只看 SetProxy 的返回值。
+		//
+		// 上游(tls-client v1.15.1)的 SetProxy 在解析失败时会
+		// 静默回退到上一个代理(上一个是空串,也就是直连)并返回 nil。
+		// 于是 `http://user:pass@`(少 host)这种写法不报错,
+		// 客户端却已经直连了 —— 用户以为在走代理,实际流量从真实 IP 出去,
+		// 正好毁掉「一个账号一个出口 IP」这个项目前提。
+		//
+		// 所以这里做两件事:先用 proxy.Normalize 把地址校验/规范化,
+		// 再拿 GetProxy() 核对真正生效的是不是它。
+		norm, err := proxy.Normalize(cfg.Proxy)
+		if err != nil {
+			return nil, fmt.Errorf("auth: invalid proxy: %w", err)
+		}
+		if err := httpClient.SetProxy(norm); err != nil {
 			return nil, fmt.Errorf("auth: set proxy: %w", err)
+		}
+		if got := httpClient.GetProxy(); got != norm {
+			return nil, fmt.Errorf("auth: proxy not applied (want %s, got %q)", proxy.Redact(norm), got)
 		}
 	}
 
@@ -151,7 +165,6 @@ func NewClient(cfg Config) (*Client, error) {
 		HTTP:            httpClient,
 		Cfg:             cfg,
 		BaseURL:         Base,
-		PlatformURL:     PlatformBase,
 		PKCE:            pair,
 		DocNavigationID: util.NewUUID(),
 		PageOpen:        time.Now(),
@@ -188,11 +201,6 @@ func (c *Client) setDeviceCookie() {
 	}})
 }
 
-// AuthorizeURL 拼 authorize 请求的 URL。
-func (c *Client) AuthorizeURL() string {
-	return c.authorizeURL(nil)
-}
-
 // authorizeURL 拼 authorize 请求的 URL,extra 里的键值会附加到 query。
 func (c *Client) authorizeURL(extra map[string]string) string {
 	q := url.Values{}
@@ -217,24 +225,19 @@ func (c *Client) authorizeURL(extra map[string]string) string {
 	return c.BaseURL + "/api/accounts/authorize?" + q.Encode()
 }
 
-// AuthorizeWith 发 authorize 请求,extra 里的键值会附加到 query。
-func (c *Client) AuthorizeWith(extra map[string]string) (string, error) {
-	return c.authorizeWith(extra)
-}
-
 // AuthorizeForPasswordSet 发一次“给已有账号设/改密码”用的 authorize。
 //
 // query 里多一个参数:
 //   - post_login_add_password=true : 验证邮箱验证码之后进「设置新密码」页,
 //     而不是直接给 OAuth code
 //
-// 捕包见拉抩报告 §12.1。
+// 抓包见抓包报告 §12.1。
 //
 // 注意:浏览器里这个页面还带着 reauth=password 与 login_hint=<邮箱>,
 // 但那两个参数是给「已登录会话」用的(浏览器是从设置页进来的),
 // 纯协议一边是匿名会话 —— 带上它们服务端会回 409
 // `invalid_state`(「会话已失效」),它要的是一个**已认证**的会话。
-func (c *Client) AuthorizeForPasswordSet(email string) (string, error) {
+func (c *Client) AuthorizeForPasswordSet() (string, error) {
 	return c.authorizeWith(map[string]string{
 		"post_login_add_password": "true",
 	})
@@ -397,7 +400,7 @@ func parseTokenResponse(raw []byte) (*TokenResponse, error) {
 		return nil, fmt.Errorf("auth: parse token response: %w", err)
 	}
 	if t.AccessToken == "" {
-		return nil, fmt.Errorf("auth: token response has no access_token: %s", string(raw))
+		return nil, fmt.Errorf("auth: token response has no access_token: %s", sanitizeBody(raw))
 	}
 	return &t, nil
 }

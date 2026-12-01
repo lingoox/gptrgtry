@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 
 	"gptrgtry/internal/httpclient"
 	"gptrgtry/internal/sentinel"
@@ -85,7 +84,7 @@ func (c *Client) IssueMFAChallenge(factorID string) (*MFAChallenge, error) {
 		return nil, fmt.Errorf("auth: read mfa challenge: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("auth: mfa issue challenge status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, newAPIError("/api/accounts/mfa/issue_challenge", resp.StatusCode, body)
 	}
 	var ch MFAChallenge
 	if err := json.Unmarshal(body, &ch); err != nil {

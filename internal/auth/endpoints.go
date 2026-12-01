@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 
 	"gptrgtry/internal/httpclient"
 )
@@ -58,7 +57,7 @@ func (c *Client) postJSON(path, flow string, payload any) (*StepResponse, error)
 // parseStep 解析账号端点的响应,并在出错时把服务端错误原样带出来。
 func (c *Client) parseStep(path string, status int, raw []byte) (*StepResponse, error) {
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("auth: %s status %d: %s", path, status, string(raw))
+		return nil, newAPIError(path, status, raw)
 	}
 	var step StepResponse
 	if err := json.Unmarshal(raw, &step); err != nil {
@@ -105,7 +104,7 @@ func (c *Client) SessionDump() (*SessionDump, error) {
 		return nil, fmt.Errorf("auth: read session dump: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("auth: session dump status %d: %s", resp.StatusCode, string(raw))
+		return nil, newAPIError("/api/accounts/client_auth_session_dump", resp.StatusCode, raw)
 	}
 	var dump struct {
 		ClientAuthSession SessionDump `json:"client_auth_session"`
@@ -155,7 +154,7 @@ func (c *Client) ResendOTP() error {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("auth: resend otp status %d: %s", resp.StatusCode, string(raw))
+		return newAPIError("/api/accounts/email-otp/resend", resp.StatusCode, raw)
 	}
 	return nil
 }
@@ -163,45 +162,6 @@ func (c *Client) ResendOTP() error {
 // ValidateOTP 提交邮箱验证码。
 func (c *Client) ValidateOTP(code string) (*StepResponse, error) {
 	return c.postJSON("/api/accounts/email-otp/validate", FlowEmailOTPValidate, map[string]string{"code": code})
-}
-
-// RegisterPassword 注册时设置密码。
-func (c *Client) RegisterPassword(email, password string) (*StepResponse, error) {
-	return c.postJSON("/api/accounts/user/register", FlowUsernamePasswordCreate, map[string]string{
-		"password": password,
-		"username": email,
-	})
-}
-
-// SendSignupOTP 触发注册流程的发码(GET /api/accounts/email-otp/send)。
-// 抓包显示它返回 302 跳回 email-verification 页;这里不跟随重定向。
-func (c *Client) SendSignupOTP() (*StepResponse, error) {
-	c.HTTP.SetFollowRedirect(false)
-	defer c.HTTP.SetFollowRedirect(true)
-
-	headers := httpclient.AuroraHeaders{
-		"accept":     "application/json",
-		"user-agent": c.Cfg.UserAgent,
-		"referer":    "https://auth.openai.com/",
-	}
-	if c.AuthPage != "" {
-		headers["openai-auth-page"] = c.AuthPage
-	}
-	resp, err := c.HTTP.Request(httpclient.GET, c.BaseURL+"/api/accounts/email-otp/send", headers, nil, nil)
-	if err != nil {
-		return nil, fmt.Errorf("auth: send signup otp: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	step := &StepResponse{Raw: raw}
-	if loc := resp.Header.Get("Location"); loc != "" {
-		step.ContinueURL = loc
-		c.trackAuthPage(loc)
-	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusFound {
-		return nil, fmt.Errorf("auth: send signup otp status %d: %s", resp.StatusCode, string(raw))
-	}
-	return step, nil
 }
 
 // CreateAccount 建号,成功后 continue_url 里带 OAuth code。
@@ -221,6 +181,10 @@ func (c *Client) VerifyPassword(password string) (*StepResponse, error) {
 //
 // 必须同源(Origin: https://auth.openai.com)并带会话 cookie,
 // 且 code 是一次性的 —— 失败后不能重试。
+//
+// ⚠️ 这里**关掉自动跟随重定向**:net/http 对 307/308 会保留方法和 body 重发,
+// 也就是把 code + code_verifier(换 token 的全部凭据)POST 到服务端给的任意
+// Location。服务端正常不会重定向这个端点,所以跟随重定向只有坏处。
 func (c *Client) ExchangeToken(code string) (*TokenResponse, error) {
 	payload := map[string]string{
 		"client_id":     ClientID,
@@ -240,6 +204,9 @@ func (c *Client) ExchangeToken(code string) (*TokenResponse, error) {
 		"referer":      "https://auth.openai.com/",
 		"user-agent":   c.Cfg.UserAgent,
 	}
+	c.HTTP.SetFollowRedirect(false)
+	defer c.HTTP.SetFollowRedirect(true)
+
 	resp, err := c.HTTP.Request(httpclient.POST, c.BaseURL+"/api/accounts/oauth/token", headers, nil, bytes.NewReader(raw))
 	if err != nil {
 		return nil, fmt.Errorf("auth: exchange token: %w", err)
@@ -250,7 +217,7 @@ func (c *Client) ExchangeToken(code string) (*TokenResponse, error) {
 		return nil, fmt.Errorf("auth: read token response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("auth: exchange token status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, newAPIError("/api/accounts/oauth/token", resp.StatusCode, body)
 	}
 	return parseTokenResponse(body)
 }

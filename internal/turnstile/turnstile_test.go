@@ -1,0 +1,756 @@
+// Package turnstile 的离线回归测试。
+//
+// 覆盖范围:
+//   - SolveDX 的端到端链路:真实抓包字节码(golden)+ 自造字节码;
+//   - 35-opcode VM 的寄存器读写、队列执行循环与错误分支;
+//   - 纯函数辅助(latin1/base64、XOR、寄存器键名归一化、JSON 序列化等)。
+//
+// 未覆盖的部分(以及原因):
+//   - VM 里 opcode 0 会递归调用 SolveDX 处理嵌套挑战,真实抓包的字节码里没有
+//     触发这一分支的指令,所以嵌套求解路径没有被覆盖;
+//   - window mock 里的 performance.now()/Math.random() 依赖真实时钟与随机源,
+//     所以产物 token 的**长度**会在 920/924 之间抖动(尾部编码了时间/随机数),
+//     测试只断言稳定的前缀与结构,不比对完整 token;
+//   - 整个包**不联网**:dx 是服务端下发的字节码,求解过程纯本地计算。
+//
+// 注意:SolveDX 会解引用 browserfp 的全局画像(deriveBrowserHints 直接读
+// fp.WebGLUnmaskedVendor),画像没初始化时会 nil panic。生产路径由 sentinel
+// 客户端的 browserfp.EnsureInit() 保证,测试里用 TestMain 统一初始化。
+package turnstile
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+
+	"gptrgtry/internal/browserfp"
+)
+
+// fixturePath 指向 sentinel 包里抓到的真实 sentinel 响应样本;
+// turnstile 的 dx 字节码就在这个样本的 turnstile_dx 字段里。
+const fixturePath = "../sentinel/testdata/sentinel_20260810913b.json"
+
+// goldenTokenPrefix 是真实抓包字节码解出来的 token 的稳定前缀。
+//
+// token 尾部编码了 performance.now()/Math.random() 之类的运行时数据,长度会
+// 在 920/924 之间抖动,但前 60 个字符在多次运行(以及不同的全局画像)下都完全
+// 一样 —— 它是"VM 仍然按同样的方式收集同样的字段"的最强信号。
+const goldenTokenPrefix = "TBEbAB8GCwwCE3VLHmITGxEYDB8OERQaaQdXT2t0fn1meXdtYWt2U3Z1SnpkWwJ+bWMOZnZ9fG9mRW5mYwNWbXZbeWBv"
+
+func TestMain(m *testing.M) {
+	// SolveDX 依赖全局浏览器画像,必须先初始化。
+	browserfp.Init()
+	os.Exit(m.Run())
+}
+
+type sentinelFixture struct {
+	Requirements string `json:"requirements"`
+	TurnstileDX  string `json:"turnstile_dx"`
+	DeviceID     string `json:"device_id"`
+}
+
+// loadFixture 读取真实抓包样本。
+func loadFixture(t *testing.T) sentinelFixture {
+	t.Helper()
+	raw, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", fixturePath, err)
+	}
+	var f sentinelFixture
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatalf("parse fixture %s: %v", fixturePath, err)
+	}
+	return f
+}
+
+// craftDX 把一段 VM 指令队列按 sentinel 的编码方式(XOR requirements + base64)
+// 编码成 dx。编码必须和服务端一致,否则 solve() 解出来的明文不是合法 JSON。
+func craftDX(t *testing.T, requirements string, queue []any) string {
+	t.Helper()
+	plain, err := json.Marshal(queue)
+	if err != nil {
+		t.Fatalf("marshal queue: %v", err)
+	}
+	return latin1Base64Encode(xorString(string(plain), requirements))
+}
+
+// newTestSolver 造一个只初始化寄存器表与 window mock 的求解器,
+// 用于单独测寄存器/队列,不跑 solve() 的完整流程。
+func newTestSolver(t *testing.T, profile turnstileRequirementsProfile) *turnstileSolver {
+	t.Helper()
+	s := &turnstileSolver{
+		profile:  profile,
+		regs:     map[string]any{},
+		maxSteps: 50000,
+	}
+	s.window = s.buildWindow()
+	s.initRuntime()
+	return s
+}
+
+// TestSolveDX_RealCaptureFixture 用真实抓包的 turnstile 字节码跑一遍求解器。
+//
+// 这是整个包最重要的一条回归:字节码一变(或者 VM 的某个 opcode 语义被改坏),
+// 这里就会解不出稳定前缀的 token。
+func TestSolveDX_RealCaptureFixture(t *testing.T) {
+	f := loadFixture(t)
+	if f.Requirements == "" || f.TurnstileDX == "" {
+		t.Fatalf("fixture missing requirements/turnstile_dx: %+v", f)
+	}
+
+	tok, err := SolveDX(f.Requirements, f.TurnstileDX)
+	if err != nil {
+		t.Fatalf("SolveDX() error = %v", err)
+	}
+	if tok == "" {
+		t.Fatal("SolveDX() returned an empty token")
+	}
+	if !strings.HasPrefix(tok, goldenTokenPrefix) {
+		t.Fatalf("token prefix changed:\n got = %.80q\nwant = %.80q", tok, goldenTokenPrefix)
+	}
+	// token 是标准 base64(VM 里用 latin1Base64Encode 编码的)。
+	raw, err := base64.StdEncoding.DecodeString(tok)
+	if err != nil {
+		t.Fatalf("token is not valid base64: %v (%q)", err, tok)
+	}
+	if len(raw) < 500 {
+		t.Fatalf("decoded token too short: %d bytes, want >= 500", len(raw))
+	}
+	if len(raw) > 2000 {
+		t.Fatalf("decoded token too long: %d bytes, want <= 2000", len(raw))
+	}
+}
+
+// TestSolveDX_CraftedSuccessOpcode 自造一段"调用成功寄存器"的字节码。
+//
+// opcode 3(turnstileSuccessReg)就是 VM 的出口:它把参数转成字符串再 base64。
+// 用它可以确定性地验证"字节码 → 队列 → 寄存器 → 产物"这条主链路,
+// 不依赖任何随机数据。
+func TestSolveDX_CraftedSuccessOpcode(t *testing.T) {
+	f := loadFixture(t)
+	dx := craftDX(t, f.Requirements, []any{[]any{3, "hello"}})
+
+	tok, err := SolveDX(f.Requirements, dx)
+	if err != nil {
+		t.Fatalf("SolveDX() error = %v", err)
+	}
+	if want := base64.StdEncoding.EncodeToString([]byte("hello")); tok != want {
+		t.Fatalf("SolveDX() = %q, want %q", tok, want)
+	}
+}
+
+// TestSolveDX_CraftedErrorOpcode opcode 4(turnstileErrorReg)是 VM 的失败出口:
+// 产物被当成错误返回,调用方必须看到 error 而不是 token。
+func TestSolveDX_CraftedErrorOpcode(t *testing.T) {
+	f := loadFixture(t)
+	dx := craftDX(t, f.Requirements, []any{[]any{4, "boom"}})
+
+	tok, err := SolveDX(f.Requirements, dx)
+	if err == nil {
+		t.Fatalf("SolveDX() should fail when the VM calls the error opcode, got token %q", tok)
+	}
+	if want := base64.StdEncoding.EncodeToString([]byte("boom")); err.Error() != want {
+		t.Fatalf("error = %q, want %q", err.Error(), want)
+	}
+	if tok != "" {
+		t.Fatalf("SolveDX() returned token %q together with an error", tok)
+	}
+}
+
+// TestSolveDX_RejectsBadRequirements requirements token 解析失败时必须在跑 VM
+// 之前就报错 —— 它是 profile(屏幕/UA/语言)的唯一来源,坏了就没法构造 window mock。
+func TestSolveDX_RejectsBadRequirements(t *testing.T) {
+	cases := []struct {
+		name  string
+		token string
+		want  string
+	}{
+		{"empty", "", "empty requirements token"},
+		{"prefix only", "gAAAAAC", "empty requirements token"},
+		{"not base64", "gAAAAAC!!!!~S", "illegal base64"},
+		{"not json array", "gAAAAAC" + base64.StdEncoding.EncodeToString([]byte(`{"a":1}`)) + "~S", "cannot unmarshal"},
+		{"too few fields", "gAAAAAC" + base64.StdEncoding.EncodeToString([]byte(`[1,2,3]`)) + "~S", "invalid requirements field count: 3"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tok, err := SolveDX(tc.token, "PBp5bWFyc3k=")
+			if err == nil {
+				t.Fatalf("SolveDX() should fail, got token %q", tok)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want it to contain %q", err.Error(), tc.want)
+			}
+			if tok != "" {
+				t.Fatalf("SolveDX() returned token %q together with an error", tok)
+			}
+		})
+	}
+}
+
+// TestSolveDX_RejectsBadDX dx 是服务端给的字节码:base64 坏了、或者解出来的
+// 明文不是合法 JSON 队列,都必须报错而不是 panic。
+func TestSolveDX_RejectsBadDX(t *testing.T) {
+	f := loadFixture(t)
+
+	if _, err := SolveDX(f.Requirements, "!!!not-base64!!!"); err == nil {
+		t.Fatal("SolveDX() should fail on a non-base64 dx")
+	}
+
+	// base64 合法,但异或之后不是 JSON。
+	garbage := latin1Base64Encode(strings.Repeat("\x00\x01\x02", 40))
+	if _, err := SolveDX(f.Requirements, garbage); err == nil {
+		t.Fatal("SolveDX() should fail when the decrypted dx is not a JSON queue")
+	}
+}
+
+// TestSolveDX_UnresolvedQueue 字节码跑完了但既没调成功寄存器也没调失败寄存器,
+// 说明挑战没解出来 —— 必须报错,不能返回一个空 token 冒充成功。
+func TestSolveDX_UnresolvedQueue(t *testing.T) {
+	f := loadFixture(t)
+	// opcode 25 是空操作。
+	dx := craftDX(t, f.Requirements, []any{[]any{25}})
+
+	tok, err := SolveDX(f.Requirements, dx)
+	if err == nil {
+		t.Fatalf("SolveDX() should fail for an unresolved queue, got token %q", tok)
+	}
+	if !strings.Contains(err.Error(), "turnstile vm unresolved") {
+		t.Fatalf("error = %q, want it to mention an unresolved VM", err.Error())
+	}
+}
+
+// TestParseTurnstileRequirementsProfile 真实 requirements token 必须解析出
+// 正确的画像维度:window mock 完全依赖这些字段。
+func TestParseTurnstileRequirementsProfile(t *testing.T) {
+	f := loadFixture(t)
+	profile, err := parseTurnstileRequirementsProfile(f.Requirements)
+	if err != nil {
+		t.Fatalf("parseTurnstileRequirementsProfile() error = %v", err)
+	}
+	if profile.ScreenSum != 3000 {
+		t.Fatalf("ScreenSum = %d, want 3000", profile.ScreenSum)
+	}
+	if !strings.Contains(profile.UserAgent, "Chrome/146") {
+		t.Fatalf("UserAgent = %q, want the Chrome/146 UA", profile.UserAgent)
+	}
+	if profile.Language != "zh-CN" || profile.LanguagesJoin != "zh-CN,zh" {
+		t.Fatalf("language = %q / %q, want zh-CN / zh-CN,zh", profile.Language, profile.LanguagesJoin)
+	}
+	if profile.NavigatorProbe != "deviceMemory−8" {
+		t.Fatalf("NavigatorProbe = %q, want deviceMemory−8", profile.NavigatorProbe)
+	}
+	if profile.DocumentProbe != "__reactContainer$pwahaaz4c8" {
+		t.Fatalf("DocumentProbe = %q, want __reactContainer$pwahaaz4c8", profile.DocumentProbe)
+	}
+	if profile.WindowProbe != "btoa" {
+		t.Fatalf("WindowProbe = %q, want btoa", profile.WindowProbe)
+	}
+	if profile.PerformanceNow != 2114 {
+		t.Fatalf("PerformanceNow = %v, want 2114", profile.PerformanceNow)
+	}
+	if profile.SessionID != "ac19109d-9ea9-4159-8aa2-fe3d436da4e1" {
+		t.Fatalf("SessionID = %q, want ac19109d-9ea9-4159-8aa2-fe3d436da4e1", profile.SessionID)
+	}
+	if profile.HardwareConcurrency != 8 {
+		t.Fatalf("HardwareConcurrency = %d, want 8", profile.HardwareConcurrency)
+	}
+	if profile.TimeOrigin != 1796014520684.3 {
+		t.Fatalf("TimeOrigin = %v, want 1796014520684.3", profile.TimeOrigin)
+	}
+}
+
+// TestParseTurnstileRequirementsProfile_IgnoresWhitespace 抓包工具常常给 token
+// 带上首尾空白;解析必须先 TrimSpace,否则 base64 解码直接失败。
+func TestParseTurnstileRequirementsProfile_IgnoresWhitespace(t *testing.T) {
+	f := loadFixture(t)
+	profile, err := parseTurnstileRequirementsProfile("  " + f.Requirements + "\n")
+	if err != nil {
+		t.Fatalf("parseTurnstileRequirementsProfile() error = %v", err)
+	}
+	if profile.ScreenSum != 3000 {
+		t.Fatalf("ScreenSum = %d, want 3000", profile.ScreenSum)
+	}
+}
+
+// TestBuildWindow_UsesRequirementsProfile window mock 必须描述**同一台**浏览器:
+// UA/语言/并发数来自 requirements token,屏幕尺寸由 ScreenSum 推出。
+// 这里错了,服务端的指纹一致性校验就会挂。
+func TestBuildWindow_UsesRequirementsProfile(t *testing.T) {
+	f := loadFixture(t)
+	profile, err := parseTurnstileRequirementsProfile(f.Requirements)
+	if err != nil {
+		t.Fatalf("parseTurnstileRequirementsProfile() error = %v", err)
+	}
+	s := &turnstileSolver{profile: profile}
+	window := s.buildWindow()
+
+	navigator, ok := window["navigator"].(map[string]any)
+	if !ok {
+		t.Fatalf("window.navigator is %T, want map[string]any", window["navigator"])
+	}
+	if navigator["userAgent"] != profile.UserAgent {
+		t.Fatalf("navigator.userAgent = %v, want %q", navigator["userAgent"], profile.UserAgent)
+	}
+	if navigator["language"] != "zh-CN" {
+		t.Fatalf("navigator.language = %v, want zh-CN", navigator["language"])
+	}
+	if navigator["hardwareConcurrency"] != float64(8) {
+		t.Fatalf("navigator.hardwareConcurrency = %v, want 8", navigator["hardwareConcurrency"])
+	}
+	langs, ok := navigator["languages"].([]any)
+	if !ok || len(langs) != 2 || langs[0] != "zh-CN" || langs[1] != "zh" {
+		t.Fatalf("navigator.languages = %#v, want [zh-CN zh]", navigator["languages"])
+	}
+
+	// ScreenSum 3000 → 1920x1080;innerHeight 是 1080-86,不足 640 时取 640。
+	screen, ok := window["screen"].(map[string]any)
+	if !ok {
+		t.Fatalf("window.screen is %T, want map[string]any", window["screen"])
+	}
+	if screen["width"] != float64(1920) || screen["height"] != float64(1080) {
+		t.Fatalf("screen = %vx%v, want 1920x1080", screen["width"], screen["height"])
+	}
+	if window["innerWidth"] != float64(1920) {
+		t.Fatalf("innerWidth = %v, want 1920", window["innerWidth"])
+	}
+	if window["innerHeight"] != float64(994) {
+		t.Fatalf("innerHeight = %v, want 994", window["innerHeight"])
+	}
+	if window["hardwareConcurrency"] != float64(8) {
+		t.Fatalf("window.hardwareConcurrency = %v, want 8", window["hardwareConcurrency"])
+	}
+
+	// 探测键:window 上的 windowProbe 与 document 上的 documentProbe 必须存在且为 nil。
+	if _, exists := window[profile.WindowProbe]; !exists {
+		t.Fatalf("window is missing the window probe %q", profile.WindowProbe)
+	}
+	if window[profile.WindowProbe] != nil {
+		t.Fatalf("window[%q] = %v, want nil", profile.WindowProbe, window[profile.WindowProbe])
+	}
+	document, ok := window["document"].(map[string]any)
+	if !ok {
+		t.Fatalf("window.document is %T, want map[string]any", window["document"])
+	}
+	if _, exists := document[profile.DocumentProbe]; !exists {
+		t.Fatalf("document is missing the document probe %q", profile.DocumentProbe)
+	}
+
+	// window / self / globalThis 必须指向自己。
+	if window["window"] != any(window) {
+		t.Fatal("window.window does not point back to the window object")
+	}
+	if window["self"] != any(window) {
+		t.Fatal("window.self does not point back to the window object")
+	}
+}
+
+// TestRegKey 寄存器键名归一化:JSON 解出来的数字是 float64,而代码里写的是 int,
+// 两边必须落到同一个键,否则 opcode 读不到刚写的寄存器。
+func TestRegKey(t *testing.T) {
+	cases := []struct {
+		value any
+		want  string
+	}{
+		{nil, "nil"},
+		{"abc", "s:abc"},
+		{3, "n:3"},
+		{int64(3), "n:3"},
+		{float64(3), "n:3"},
+		{3.5, "n:3.5"},
+	}
+	for _, tc := range cases {
+		if got := regKey(tc.value); got != tc.want {
+			t.Fatalf("regKey(%#v) = %q, want %q", tc.value, got, tc.want)
+		}
+	}
+	// int 3 与 float64 3 必须是同一个键(这是 opcode 读写能对上的前提)。
+	if regKey(3) != regKey(float64(3)) {
+		t.Fatalf("regKey(3) = %q != regKey(float64(3)) = %q", regKey(3), regKey(float64(3)))
+	}
+}
+
+// TestJSToString JS 的字符串化语义:undefined/null、布尔、整数字符串化、
+// 数组用逗号连接、location 这种带 href/search 的对象直接给 href。
+func TestJSToString(t *testing.T) {
+	s := &turnstileSolver{}
+	cases := []struct {
+		value any
+		want  string
+	}{
+		{nil, "undefined"},
+		{true, "true"},
+		{false, "false"},
+		{int(42), "42"},
+		{int64(42), "42"},
+		{float64(42), "42"},
+		{3.5, "3.5"},
+		{"hello", "hello"},
+		{[]any{1.0, "a", nil}, "1,a,"},
+		{map[string]any{"href": "https://x/y", "search": ""}, "https://x/y"},
+		{map[string]any{"href": "https://x/y", "search": nil}, "[object Object]"},
+		{map[string]any{"a": 1}, "[object Object]"},
+	}
+	for _, tc := range cases {
+		if got := s.jsToString(tc.value); got != tc.want {
+			t.Fatalf("jsToString(%#v) = %q, want %q", tc.value, got, tc.want)
+		}
+	}
+}
+
+// TestAsNumber JS 的数值转换:空串按 0、可以解析的字符串按数字、
+// 解析不了的字符串是 NaN(而不是 0)。
+func TestAsNumber(t *testing.T) {
+	s := &turnstileSolver{}
+	cases := []struct {
+		value any
+		want  float64
+		ok    bool
+	}{
+		{nil, 0, false},
+		{true, 1, true},
+		{false, 0, true},
+		{int(7), 7, true},
+		{int64(7), 7, true},
+		{float64(7.5), 7.5, true},
+		{"", 0, true},
+		{"  12.5 ", 12.5, true},
+		{"abc", 0, false},
+		{[]any{1}, 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := s.asNumber(tc.value)
+		if ok != tc.ok {
+			t.Fatalf("asNumber(%#v) ok = %v, want %v", tc.value, ok, tc.ok)
+		}
+		if tc.ok && got != tc.want {
+			t.Fatalf("asNumber(%#v) = %v, want %v", tc.value, got, tc.want)
+		}
+	}
+}
+
+// TestValuesEqual 相等判断必须按类型走:数值 1 和字符串 "1" 不相等。
+func TestValuesEqual(t *testing.T) {
+	s := &turnstileSolver{}
+	cases := []struct {
+		left  any
+		right any
+		want  bool
+	}{
+		{float64(1), float64(1), true},
+		{float64(1), float64(2), false},
+		{float64(1), "1", false},
+		{"a", "a", true},
+		{"a", "b", false},
+		{true, true, true},
+		{true, false, false},
+		{nil, nil, true},
+		{nil, "", false},
+	}
+	for _, tc := range cases {
+		if got := s.valuesEqual(tc.left, tc.right); got != tc.want {
+			t.Fatalf("valuesEqual(%#v, %#v) = %v, want %v", tc.left, tc.right, got, tc.want)
+		}
+	}
+}
+
+// TestObjectKeys Object.keys 的模拟:有序键表优先、内部元键(ordered_keys /
+// prototype / storage_* )必须被过滤掉。
+func TestObjectKeys(t *testing.T) {
+	obj := withOrderedKeys(map[string]any{"b": 1, "a": 2}, []string{"z"})
+	obj["__proto__"] = map[string]any{}
+	keys := objectKeys(obj)
+	want := []any{"z", "a", "b"}
+	if len(keys) != len(want) {
+		t.Fatalf("objectKeys() = %#v, want %#v", keys, want)
+	}
+	for i := range want {
+		if keys[i] != want[i] {
+			t.Fatalf("objectKeys() = %#v, want %#v", keys, want)
+		}
+	}
+
+	// 数组 → 索引。
+	arrKeys := objectKeys([]any{"x", "y"})
+	if len(arrKeys) != 2 || arrKeys[0] != float64(0) || arrKeys[1] != float64(1) {
+		t.Fatalf("objectKeys(array) = %#v, want [0 1]", arrKeys)
+	}
+	// 非对象 → 空数组。
+	if got := objectKeys("nope"); len(got) != 0 {
+		t.Fatalf("objectKeys(string) = %#v, want empty", got)
+	}
+}
+
+// TestJSJSONStringify JSON.stringify 的模拟:对象按有序键表输出、
+// NaN/Inf 序列化成 null(JS 的行为)、数组保持顺序。
+func TestJSJSONStringify(t *testing.T) {
+	if got, err := jsJSONStringify(nil); err != nil || got != "null" {
+		t.Fatalf("jsJSONStringify(nil) = %q, %v, want null", got, err)
+	}
+	if got, err := jsJSONStringify(float64(1.5)); err != nil || got != "1.5" {
+		t.Fatalf("jsJSONStringify(1.5) = %q, %v, want 1.5", got, err)
+	}
+	obj := withOrderedKeys(map[string]any{"b": 2, "a": 1}, []string{})
+	got, err := jsJSONStringify(obj)
+	if err != nil {
+		t.Fatalf("jsJSONStringify() error = %v", err)
+	}
+	if got != `{"a":1,"b":2}` {
+		t.Fatalf("jsJSONStringify(obj) = %q, want %q", got, `{"a":1,"b":2}`)
+	}
+	arr, err := jsJSONStringify([]any{1.0, "x", nil})
+	if err != nil {
+		t.Fatalf("jsJSONStringify(array) error = %v", err)
+	}
+	if arr != `[1,"x",null]` {
+		t.Fatalf("jsJSONStringify(array) = %q, want %q", arr, `[1,"x",null]`)
+	}
+}
+
+// TestSplitScreenSum 屏幕尺寸反推:常见分辨率走白名单,其余按比例拆。
+func TestSplitScreenSum(t *testing.T) {
+	if w, h := splitScreenSum(3000); w != 1920 || h != 1080 {
+		t.Fatalf("splitScreenSum(3000) = %dx%d, want 1920x1080", w, h)
+	}
+	if w, h := splitScreenSum(2400); w != 1536 || h != 864 {
+		t.Fatalf("splitScreenSum(2400) = %dx%d, want 1536x864", w, h)
+	}
+	// 未知的小值:宽度就是 sum,高度 0。
+	if w, h := splitScreenSum(1000); w != 1000 || h != 0 {
+		t.Fatalf("splitScreenSum(1000) = %dx%d, want 1000x0", w, h)
+	}
+	// 未知的大值:按 0.64 比例拆。
+	if w, h := splitScreenSum(5000); w != 3200 || h != 1800 {
+		t.Fatalf("splitScreenSum(5000) = %dx%d, want 3200x1800", w, h)
+	}
+}
+
+// TestWithOrderedKeys 有序键表:给定的键优先、去重,其余的按键名排序补在后面;
+// 内部元键不进键表。
+func TestWithOrderedKeys(t *testing.T) {
+	obj := withOrderedKeys(map[string]any{"b": 1, "a": 2, orderedKeysMeta: nil}, []string{"z", "z"})
+	keys, ok := obj[orderedKeysMeta].([]string)
+	if !ok {
+		t.Fatalf("ordered keys = %#v, want []string", obj[orderedKeysMeta])
+	}
+	want := []string{"z", "a", "b"}
+	if len(keys) != len(want) {
+		t.Fatalf("ordered keys = %#v, want %#v", keys, want)
+	}
+	for i := range want {
+		if keys[i] != want[i] {
+			t.Fatalf("ordered keys = %#v, want %#v", keys, want)
+		}
+	}
+
+	// appendOrderedKey:新键追加到末尾,重复键不追加,元键忽略。
+	appendOrderedKey(obj, "c")
+	appendOrderedKey(obj, "c")
+	appendOrderedKey(obj, prototypeMeta)
+	keys = obj[orderedKeysMeta].([]string)
+	if len(keys) != 4 || keys[3] != "c" {
+		t.Fatalf("ordered keys after append = %#v, want [... c]", keys)
+	}
+}
+
+// TestJSGetPropAndSetProp 属性读写:寄存器引用、数组下标、字符串下标、
+// 普通对象,以及越界返回 nil。
+func TestJSGetPropAndSetProp(t *testing.T) {
+	s := newTestSolver(t, turnstileRequirementsProfile{})
+
+	// 寄存器引用:读写的都是同一个寄存器表。
+	s.setReg(7, "hello")
+	ref := regMapRef{solver: s}
+	if got := s.jsGetProp(ref, 7); got != "hello" {
+		t.Fatalf("jsGetProp(regRef, 7) = %v, want hello", got)
+	}
+	if !s.jsSetProp(ref, 8, "world") {
+		t.Fatal("jsSetProp(regRef) should report success")
+	}
+	if got := s.getReg(8); got != "world" {
+		t.Fatalf("getReg(8) = %v, want world", got)
+	}
+
+	// 数组:length 与下标,越界是 nil。
+	arr := []any{"a", "b"}
+	if got := s.jsGetProp(arr, "length"); got != float64(2) {
+		t.Fatalf("jsGetProp(array, length) = %v, want 2", got)
+	}
+	if got := s.jsGetProp(arr, float64(1)); got != "b" {
+		t.Fatalf("jsGetProp(array, 1) = %v, want b", got)
+	}
+	if got := s.jsGetProp(arr, float64(9)); got != nil {
+		t.Fatalf("jsGetProp(array, 9) = %v, want nil", got)
+	}
+
+	// 字符串:length 与按字节下标。
+	if got := s.jsGetProp("abc", "length"); got != float64(3) {
+		t.Fatalf("jsGetProp(string, length) = %v, want 3", got)
+	}
+	if got := s.jsGetProp("abc", float64(0)); got != "a" {
+		t.Fatalf("jsGetProp(string, 0) = %v, want a", got)
+	}
+
+	// 普通对象:按键读;写会追加到有序键表。
+	obj := withOrderedKeys(map[string]any{}, []string{})
+	if got := s.jsGetProp(obj, "k"); got != nil {
+		t.Fatalf("jsGetProp(missing) = %v, want nil", got)
+	}
+	if !s.jsSetProp(obj, "k", float64(7)) {
+		t.Fatal("jsSetProp(object) should report success")
+	}
+	if got := s.jsGetProp(obj, "k"); got != float64(7) {
+		t.Fatalf("jsGetProp(object, k) = %v, want 7", got)
+	}
+	if got := s.jsGetProp(nil, "k"); got != nil {
+		t.Fatalf("jsGetProp(nil) = %v, want nil", got)
+	}
+}
+
+// TestLocalStorageMock localStorage 是 VM 采集指纹的重要来源:
+// getItem/setItem/removeItem/clear 与键表、length 必须同步。
+func TestLocalStorageMock(t *testing.T) {
+	s := newTestSolver(t, turnstileRequirementsProfile{})
+	storage, ok := s.window["localStorage"].(map[string]any)
+	if !ok {
+		t.Fatalf("window.localStorage is %T, want map[string]any", s.window["localStorage"])
+	}
+
+	getItem, ok := storage["getItem"].(vmFunc)
+	if !ok {
+		t.Fatalf("localStorage.getItem is %T, want vmFunc", storage["getItem"])
+	}
+	got, err := getItem("statsig.stable_id.444584300")
+	if err != nil {
+		t.Fatalf("getItem() error = %v", err)
+	}
+	if text, _ := got.(string); !strings.Contains(text, "9e5f94bc-e8a4-4e73-b8be-63364c29d753") {
+		t.Fatalf("getItem(stable_id) = %v, want the device id", got)
+	}
+
+	setItem, ok := storage["setItem"].(vmFunc)
+	if !ok {
+		t.Fatalf("localStorage.setItem is %T, want vmFunc", storage["setItem"])
+	}
+	if _, err := setItem("probe.key", "probe-value"); err != nil {
+		t.Fatalf("setItem() error = %v", err)
+	}
+	got, err = getItem("probe.key")
+	if err != nil {
+		t.Fatalf("getItem() error = %v", err)
+	}
+	if got != "probe-value" {
+		t.Fatalf("getItem(probe.key) = %v, want probe-value", got)
+	}
+	// 写进去的值必须能读回来。
+	//
+	// 注意:mock 的 __storage_keys__/length 取自 localStorageData 的"有序键表",
+	// 而有序键表是初始化时写死的 3 个 statsig 键 —— 新写的键不会进键表。
+	// 这是 window mock 已知的取舍(键表只用来模拟 statsig 的形状),这里不对它
+	// 做断言,免得把已知怪癖钉成契约。
+	got, err = getItem("probe.key")
+	if err != nil {
+		t.Fatalf("getItem() error = %v", err)
+	}
+	if got != "probe-value" {
+		t.Fatalf("getItem(probe.key) = %v, want probe-value", got)
+	}
+
+	removeItem, ok := storage["removeItem"].(vmFunc)
+	if !ok {
+		t.Fatalf("localStorage.removeItem is %T, want vmFunc", storage["removeItem"])
+	}
+	if _, err := removeItem("probe.key"); err != nil {
+		t.Fatalf("removeItem() error = %v", err)
+	}
+	got, err = getItem("probe.key")
+	if err != nil {
+		t.Fatalf("getItem() error = %v", err)
+	}
+	if got != nil {
+		t.Fatalf("getItem(removed) = %v, want nil", got)
+	}
+}
+
+// TestRunQueue_NotCallableOpcode 队列里出现不可调用的指令时必须报错,
+// 不能 panic 也不能静默跳过(否则解出来的产物是错的)。
+func TestRunQueue_NotCallableOpcode(t *testing.T) {
+	s := newTestSolver(t, turnstileRequirementsProfile{})
+	s.setReg(turnstileQueueReg, []any{[]any{"not-an-opcode"}})
+	err := s.runQueue()
+	if err == nil {
+		t.Fatal("runQueue() should fail for a non-callable opcode")
+	}
+	if !strings.Contains(err.Error(), "vm opcode not callable") {
+		t.Fatalf("runQueue() error = %q, want it to mention a non-callable opcode", err.Error())
+	}
+}
+
+// TestRunQueue_StepOverflow 恶意/损坏的字节码可能塞几百万条指令,
+// 必须在 maxSteps 处停下,而不是把 CPU 跑满。
+func TestRunQueue_StepOverflow(t *testing.T) {
+	s := newTestSolver(t, turnstileRequirementsProfile{})
+	s.maxSteps = 2
+	// opcode 25 是空操作。
+	s.setReg(turnstileQueueReg, []any{[]any{25}, []any{25}, []any{25}})
+	err := s.runQueue()
+	if err == nil {
+		t.Fatal("runQueue() should fail when the step budget is exhausted")
+	}
+	if !strings.Contains(err.Error(), "step overflow") {
+		t.Fatalf("runQueue() error = %q, want it to mention a step overflow", err.Error())
+	}
+}
+
+// TestToIntIndex 数值 → 数组下标:整数值可以转,其它一律 -1(越界)。
+func TestToIntIndex(t *testing.T) {
+	cases := []struct {
+		value any
+		want  int
+	}{
+		{int(3), 3},
+		{int64(4), 4},
+		{float64(5), 5},
+		{float64(5.5), -1},
+		{"6", 6},
+		{"x", -1},
+		{nil, -1},
+	}
+	for _, tc := range cases {
+		if got := toIntIndex(tc.value); got != tc.want {
+			t.Fatalf("toIntIndex(%#v) = %d, want %d", tc.value, got, tc.want)
+		}
+	}
+}
+
+// TestLatin1Base64RoundTrip latin1 <-> base64 的往返:字节按 latin1 解释,
+// 超过 127 的字符也要原样还原(指纹里常见)。
+func TestLatin1Base64RoundTrip(t *testing.T) {
+	plain := "hello-world-äöü"
+	encoded := latin1Base64Encode(plain)
+	decoded, err := latin1Base64Decode(encoded)
+	if err != nil {
+		t.Fatalf("latin1Base64Decode() error = %v", err)
+	}
+	if decoded != plain {
+		t.Fatalf("round trip = %q, want %q", decoded, plain)
+	}
+}
+
+// TestXorString XOR 是加解密的对偶:同一把钥匙异或两次回到原文,
+// 钥匙为空时原样返回。
+func TestXorString(t *testing.T) {
+	plain := "the quick brown fox"
+	key := "gAAAAAC-key~S"
+	out := xorString(plain, key)
+	if out == plain {
+		t.Fatal("xorString() did not change the payload")
+	}
+	if back := xorString(out, key); back != plain {
+		t.Fatalf("double xor = %q, want %q", back, plain)
+	}
+	if got := xorString(plain, ""); got != plain {
+		t.Fatalf("xorString(plain, \"\") = %q, want %q", got, plain)
+	}
+}

@@ -1,0 +1,196 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"gptrgtry/internal/httpclient"
+	"gptrgtry/internal/httpclient/bogdanfinn"
+)
+
+// Exit 是一个出口 IP 的信息。
+type Exit struct {
+	// IP 是出口 IP。
+	IP string
+	// Country 是出口所在国家/地区(尽力而为,探到才有)。
+	Country string
+}
+
+// DefaultProbeURLs 是默认的出口 IP 回显地址(按顺序试,前一个不通才试下一个)。
+//
+// 第一个是 Cloudflare 的 trace 接口:它除了 ip 还给 loc(国家代码),
+// 正好能一眼看出「这个出口在不在美国」——
+// 实测香港节点用 ChatGPT 会被区域封锁,代理池里混进香港出口是白烧号。
+//
+// 第二个是 ipify 的 JSON 接口,作为兜底。
+var DefaultProbeURLs = []string{
+	"https://chatgpt.com/cdn-cgi/trace",
+	"https://api.ipify.org?format=json",
+}
+
+// ExitProber 是出口 IP 探测器的接口。
+//
+// 抽成接口是为了让 Pool 能被测试:探活要真的走网络,
+// 测试里没法让一个假代理真的连通,所以测试用替身注入。
+type ExitProber interface {
+	// Probe 走给定代理访问回显服务,返回出口信息。
+	Probe(ctx context.Context, proxyURL string) (Exit, error)
+}
+
+// Prober 探测代理的出口 IP。
+type Prober struct {
+	// URLs 是回显服务地址,按顺序试。留空用 DefaultProbeURLs。
+	URLs []string
+	// Timeout 是单个地址的超时,默认 15 秒。
+	Timeout time.Duration
+}
+
+// 编译期断言:默认探测器满足接口。
+var _ ExitProber = (*Prober)(nil)
+
+// Probe 走给定代理访问回显服务,返回出口信息。
+//
+// 探不通(连接失败、超时、回显内容里没有 IP)都算失败:
+// 探不通的代理对注册来说等于没有 —— 注册流程会在中途因为连不上而失败,
+// 那时候再回头查是哪个代理有问题,已经烧掉半个账号了。
+func (p *Prober) Probe(ctx context.Context, proxyURL string) (Exit, error) {
+	urls := p.URLs
+	if len(urls) == 0 {
+		urls = DefaultProbeURLs
+	}
+	timeout := p.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+
+	var lastErr error
+	for _, u := range urls {
+		ctx2, cancel := context.WithTimeout(ctx, timeout)
+		exit, err := probeOnce(ctx2, u, proxyURL)
+		cancel()
+		if err == nil {
+			return exit, nil
+		}
+		lastErr = err
+	}
+	return Exit{}, fmt.Errorf("proxy: probe %s failed: %w", Redact(proxyURL), lastErr)
+}
+
+// probeOnce 访问一次回显服务并解析结果。
+func probeOnce(ctx context.Context, probeURL, proxyURL string) (Exit, error) {
+	client := bogdanfinn.NewStdClient()
+	// 构造失败时 client.Client 是 nil,后面每一步都会 panic。
+	// 探活的全部意义是「这条不通就跳过」,探活自己先崩了就没意义了。
+	if err := client.Err(); err != nil {
+		return Exit{}, err
+	}
+	if proxyURL != "" {
+		if err := client.SetProxy(proxyURL); err != nil {
+			return Exit{}, fmt.Errorf("set proxy: %w", err)
+		}
+		// 上游的 SetProxy 解析失败时会静默回退直连(还返回 nil)。
+		// 不核对的话,回显服务返回的是**本机**的出口 IP,
+		// 于是池子会把一个错的出口记进状态文件 —— 一号一出口就废了。
+		if got := client.GetProxy(); got != proxyURL {
+			return Exit{}, fmt.Errorf("proxy not applied (want %s, got %q)", Redact(proxyURL), Redact(got))
+		}
+	}
+	defer func() {
+		if client.Client != nil {
+			client.Client.CloseIdleConnections()
+		}
+	}()
+
+	headers := httpclient.AuroraHeaders{
+		"accept": "text/plain,application/json;q=0.9,*/*;q=0.8",
+		"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+			"(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+	}
+	resp, err := client.Request(httpclient.GET, probeURL, headers, nil, nil)
+	if err != nil {
+		return Exit{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return Exit{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return Exit{}, fmt.Errorf("status %d: %s", resp.StatusCode, truncate(string(body), 120))
+	}
+	exit := ParseExit(string(body))
+	if exit.IP == "" {
+		return Exit{}, fmt.Errorf("no ip in response: %s", truncate(string(body), 120))
+	}
+	return exit, nil
+}
+
+// ParseExit 从回显服务的响应里解析出口 IP 与国家。
+//
+// 支持三种回显格式:
+//
+//	{"ip":"1.2.3.4"}                 —— JSON(ipify)
+//	ip=1.2.3.4\nloc=US\nts=…        —— key=value(Cloudflare trace)
+//	1.2.3.4                         —— 纯文本
+func ParseExit(body string) Exit {
+	trimmed := strings.TrimSpace(body)
+
+	// 1) JSON。
+	var j struct {
+		IP          string `json:"ip"`
+		Country     string `json:"country"`
+		CountryCode string `json:"country_code"`
+		Loc         string `json:"loc"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &j); err == nil {
+		if isIP(j.IP) {
+			country := firstNonEmpty(j.Country, j.CountryCode, j.Loc)
+			return Exit{IP: j.IP, Country: country}
+		}
+	}
+
+	// 2) key=value。
+	var ip, loc string
+	for _, line := range strings.Split(trimmed, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "ip":
+			ip = strings.TrimSpace(v)
+		case "loc", "country", "country_code":
+			loc = strings.TrimSpace(v)
+		}
+	}
+	if isIP(ip) {
+		return Exit{IP: ip, Country: loc}
+	}
+
+	// 3) 纯文本。
+	if isIP(trimmed) {
+		return Exit{IP: trimmed}
+	}
+	return Exit{}
+}
+
+// isIP 判断字符串是不是一个合法 IP。
+func isIP(s string) bool {
+	return net.ParseIP(strings.TrimSpace(s)) != nil
+}
+
+// firstNonEmpty 返回第一个非空字符串。
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}

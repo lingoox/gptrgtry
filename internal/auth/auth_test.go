@@ -19,7 +19,6 @@ import (
 func newTestClient(t *testing.T, srv *httptest.Server) *Client {
 	t.Helper()
 	c, err := NewClient(Config{
-		Email:      "user@example.com",
 		Proxy:      "",
 		UserAgent:  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
 		Language:   "zh-CN",
@@ -31,7 +30,6 @@ func newTestClient(t *testing.T, srv *httptest.Server) *Client {
 		t.Fatalf("NewClient() error = %v", err)
 	}
 	c.BaseURL = srv.URL
-	c.PlatformURL = srv.URL
 	c.Sentinel.ReqURL = srv.URL + "/backend-api/sentinel/req"
 	return c
 }

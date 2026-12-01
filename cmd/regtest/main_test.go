@@ -363,7 +363,6 @@ func TestLogin_PasswordPathContinuesOnSameSession(t *testing.T) {
 		calls.loginCalls++
 		calls.loginCfg = cfg
 		cfg.BaseURL = srv.URL
-		cfg.PlatformURL = srv.URL
 		return register.Login(cfg)
 	}
 
@@ -560,8 +559,10 @@ func TestParseFlags_Defaults(t *testing.T) {
 	if opts.birthdate != "1996-11-30" {
 		t.Errorf("birthdate = %q, want %q", opts.birthdate, "1996-11-30")
 	}
-	if opts.mailIndex != 0 {
-		t.Errorf("mailIndex = %d, want 0", opts.mailIndex)
+	// -mail-index 的默认是 7:号池里 index < 7 的号已经弃用了,
+	// 默认值不该指向一个已弃用的号。
+	if opts.mailIndex != defaultMailIndex {
+		t.Errorf("mailIndex = %d, want %d", opts.mailIndex, defaultMailIndex)
 	}
 	if opts.mailIndexSet {
 		t.Error("mailIndexSet = true, want false when -mail-index is not given")

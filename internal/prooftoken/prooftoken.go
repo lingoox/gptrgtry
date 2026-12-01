@@ -129,8 +129,11 @@ func EncodeString(s string) string {
 	return base64.StdEncoding.EncodeToString(b)
 }
 
-// FNV1aHash FNV-1a 32 位哈希, 返回 8 位 hex (小写)。
-// 对齐 Python fnv1a_hash + _imul。
+// hashHexLen 是 FNV1aHash 输出的十六进制长度(定长 8)。
+const hashHexLen = 8
+
+// FNV1aHash 计算 32 位 FNV-1a 哈希,返回 8 位十六进制字符串。
+// 对齐 Python fnv1a_hash + _imul,返回 8 位 hex(小写)。
 func FNV1aHash(text string) string {
 	const (
 		fnvOffset = 2166136261
@@ -291,6 +294,15 @@ func (c *Config) SolveProofOfWork(seed, difficulty string) string {
 	rng := mathRandNew(time.Now().UnixNano())
 	diffLen := len(difficulty)
 	const maxIter = 500_000
+
+	// ⚠️ difficulty 是**服务端给的不可信输入**。
+	// 哈希是定长的 8 位十六进制:difficulty 比它长时,
+	// 切串 hashResult[:diffLen] 会直接 panic(索引越界)。
+	// 这种情况下这个难度用这个哈希长度根本满足不了,
+	// 老老实实返回失败 token,别 panic。
+	if diffLen > hashHexLen {
+		return PrefixProof + ErrorPrefix + DefaultErrorPayload + Suffix
+	}
 
 	for i := 0; i < maxIter; i++ {
 		nonce := i

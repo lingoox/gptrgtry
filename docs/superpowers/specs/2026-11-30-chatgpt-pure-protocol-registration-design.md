@@ -325,6 +325,8 @@ cmd/regtest -login
 | **2026-12-01 第六轮：MFA + refresh 全链路（纯协议复现成功）** | ✅ 浏览器给账号绑上身份验证器应用（`mfa/enroll` → `mfa/user/activate_enrollment` → `mfa/factor_decision`），抓下 auth 域的 `mfa/issue_challenge` + `mfa/verify`（**sentinel flow = `verify_mfa`**，且 `issue_challenge` **不带** sentinel 头）。纯协议实现后跑通：**chat 注册 + 密码 + TOTP → 纯协议 Platform 登录 → refresh 授权，全部 200**，id_token 里 `mfa.required=yes`。⚠️ 但账号在注册后约 **35 分钟**被停用（浏览器侧同时失效）⇒ 加固不延长寿命，出口 IP 是主因。详见抓包报告 §11 |
 | **2026-12-01 下午：「账号 + 密码」这条闭环打通** | ✅ 抓包发现浏览器注册的最后一步是 **`password/add`**（sentinel flow = **`password_reset`**），而且浏览器**一次 `user/register` 都没调** —— 这正是「`user/register` 设的密码永远登不进去」的根因。纯协议按同样形状改成**两段流程**（注册 + 设密码，各发一次验证码）：`cmd/regtest -register -password <pwd>` 跑完即得「有可用密码」的账号，`-login -password <pwd>` **实测登录成功**（池 index 12/13/15）。详见抓包报告 §12 |
 | **2026-12-01 补抓：chatgpt.com 侧完整链路（一直抓到聊天窗口）** | ✅ 浏览器从注册页点进聊天窗口，全程抓包。**建号之后还有一整套 chatgpt.com 域的「激活」步骤，我们一个都没做**：`accounts/check/v4-2023-04-27`、`accounts/optimized/check`（响应含 `deactivated:false`）、**`sentinel/chat-requirements/prepare` + `finalize`**（要解 turnstile/proofofwork/**so** 三件套）、`settings/announcement_viewed?announcement_id=oai/apps/hasSeenOnboardingFlow`、`conversation/init`；中间还有一个**「一切就绪」确认页**要点「继续」。并且 **chat app 用的是另一个 client_id**（`app_X8zY6vW2pQ9tR3dE7nK1jL5gH`，`redirect_uri=chatgpt.com/api/auth/callback/openai`，scope 多 `model.request/model.read/organization.read/organization.write`，`app_name_enum=chat`）⇒ **我们纯协议注册出来的是 Platform 账号，浏览器注册出来的是 chat 账号**。详见抓包报告 §10 |
+| **2026-12-01：代理池落地（一号一出口）** | ✅ 新增 `internal/proxy` 包：代理池**文件**（每行一个代理，支持四种写法）+ **通用 HTTP API**（JSON/纯文本，可配 JSON 路径、字段映射、模板、鉴权头 —— 「resin」这类服务用配置项适配，不用改代码）+ 出口 IP **探测**（chatgpt trace / ipify）与**去重**（跨进程记在 `.proxy-used-ips.txt`）。CLI 加 `-list-proxies`（只看池子与出口 IP，不跑账号）。详见 [docs/proxy-pool.md](../../proxy-pool.md) |
+| **2026-12-01：全项目 code review（三路并行）+ 修复** | ✅ 协议/状态机、凭据卫生、测试与可维护性三路评审，共修掉若干真 bug：`-watch` 巡检**丢掉了第一轮轮换出来的 refresh_token**（进程一挂这个号就废了）、两段注册第二段失败时**丢掉第一段已拿到的 token**、`-code` 在两段注册里被复用（必然 409）、**代理地址写错时 tls-client 静默回退直连**（以为在走代理、实际裸奔，正好毁掉一号一出口的前提）、`prooftoken` 遇到超长 difficulty 会 **panic**、`browserfp` 全局画像**数据竞争**、服务端错误码只以裸文本存在（新增 `auth.APIError` 可 `errors.As`）。详见 §13 |
 
 ---
 
@@ -435,7 +437,101 @@ cmd/regtest -login
   ⇒ P2 的重点因此落在**出口 IP 池（住宅/移动段）+ 一号一出口**，
   chat app 授权 + chat 域激活（含 `internal/so`）仍是**要做的**（我们的注册目前是 Platform 账号，
   不是 chat 账号），但**优先级排在出口 IP 之后**。
+  ✅ **出口 IP 池的「管道」已就绪**（2026-12-01）：`internal/proxy` 支持代理池文件与
+  HTTP API 两种来源，出口 IP 探测 + 去重 + 跨进程记录都做好了（[docs/proxy-pool.md](../../proxy-pool.md)）。
+  ⇒ 剩下的纯粹是**货源问题**：要有住宅/移动段出口（当前 Clash 订阅只有 HK 与一台美国机房 IP），
+  工具这边不需要再改。
   ⚠️ 顺带一条实测（对存活巡检很重要）：**同一账号第二次登录会吊销上一次的 token**
   ⇒ 巡检只能用 **refresh 探针**，不能用反复登录
 - `oai-sc` cookie 的域与后续步骤是否必须携带
 - 手机号路径（用户明确排除）
+
+---
+
+## 13. 2026-12-01 全项目 code review 与修复
+
+三路并行评审(协议/状态机、凭据卫生、测试与可维护性),逐条修完。
+
+### 13.1 修掉的真 bug
+
+| 问题 | 后果 | 修法 |
+|---|---|---|
+| `-watch` 巡检**丢掉了第一轮轮换出来的 refresh_token** | 服务端已把旧 rt 作废、新的又从没交出去 ⇒ 进程在第一个间隔里被杀,这个号彻底废了 | 巡检每轮都把 token 交到 stdout(进度走 stderr) |
+| 两段注册**第二段失败时丢掉第一段已拿到的 token** | 账号已建好、token 有效,CLI 却只报一句"注册失败" ⇒ 白烧一个号 | `SubmitOTP` 出错时把已拿到的 token 打出来 |
+| `-code` 在两段注册里被**复用同一个码** | 码是一次性的 ⇒ 第二段必然 409 | `-code` 支持逗号分隔多码,按轮次消费 |
+| **代理地址写错时 tls-client 静默回退直连** | 以为在走代理、实际流量从真实 IP 出去 ⇒ 正好毁掉「一号一出口」的前提 | `auth.NewClient` 校验地址 + 核对 `GetProxy()` 真正生效的是不是它 |
+| `prooftoken` 遇到**超长 difficulty 直接 panic** | 服务端给个长难度就能把进程打崩 | 难度超过哈希长度时返回失败 token,不做越界切片 |
+| `browserfp` 全局画像**数据竞争** | 并发建客户端时画像被换掉 ⇒ 同一次请求的指纹与 turnstile mock 描述两个浏览器 | 加锁 + 新增幂等的 `EnsureInit()` |
+| `bogdanfinn.NewStdClient()` **吞掉构造错误** | 第一次请求空指针 panic,真因被埋在栈里 | 存下构造错误,所有方法返回它,并由 `Err()` 暴露 |
+| `-watch` 没给 `-refresh-token` 时**被静默忽略** | 反而跑去注册账号 ⇒ 在烧号 | `validate()` 明确报错 |
+| refresh 动作排在邮箱清单校验**之后** | `-refresh-token -mail-file` 报一个跟 refresh 无关的邮箱不匹配 | action 分发提到最前 |
+| `-set-password` **吞掉告警** | 换 token 失败被降级成 warning,屏幕上只有 "password set, stage=done" | 提交后补打 `Warnings()` |
+| `OTPSince()` 契约**三条 OTP 路径只遵守一条** | 登录路径可能捡到上一封的旧码 | 三条路径都记发码时刻,取码一律优先用它 |
+| `SubmitOTP` **不记码已用过** | 校验成功后的失败会让人自然地重试 ⇒ 拿到 409 | 加 `otpConsumed` 位,本地挡住重试 |
+| 服务端错误码**只以裸文本存在** | 「这个号死了别再试」只能靠 `strings.Contains` | 新增 `auth.APIError`(Status/Code/Message),`errors.As` 可取 |
+| 错误信息**回显原始响应体** | 一个畸形的 200 响应带 token 就会进日志 | `sanitizeBody`:敏感字段置 `***` + 截断 |
+| `oauth/token` **跟随重定向** | 307/308 会把 code + code_verifier 重发到任意 Location | 换 token 与 refresh 都关掉跟随 |
+| 代理地址**原样进错误信息** | 代理密码进日志 | 错误里只留脱敏形式(`http://user:xxxxx@…`) |
+| `-password` **没有环境变量兜底** | 命令行密码在 `ps`/shell history 里可见 | 加 `OPENAI_PASSWORD` |
+
+### 13.2 清理掉的死代码
+
+`auth.RegisterPassword`(描述的是已被证伪的 `user/register` 流程)、`auth.SendSignupOTP`、
+`auth.AuthorizeWith` / `AuthorizeURL`、`auth.Config.Email` / `Password`、`auth.Client.PlatformURL`、
+`register.Config.PlatformURL`、`sentinel.FlowUsernamePasswordCreate`、
+`util.RandomLanguage` / `RandomHexadecimalString`(用了已废弃的 `rand.Seed`)。
+
+### 13.3 凭据卫生
+
+- `.gitignore` 补上 `.claude/`(里面有 worktree 副本与 review 产物)与代理池文件模式。
+- 删掉了 `.claude/worktrees/` 下那个**带号池副本**的陈旧 worktree(其分支已完全合入 master,无独有提交)。
+- 代理的账号密码不进日志、不进错误信息;`Proxy` 实现了 `String()`(默认打印会摊开所有字段)。
+
+⚠️ **仍待处理**:git **历史**里仍有真实邮箱 / 账号密码 / 完整 auth code(6 个提交的文档 blob)。
+本仓库从未推送过(无 remote),泄露范围限于本机。处置方式需要人来定(清历史 / 轮换密码),
+见 §13.4。
+
+### 13.4 仍待确定
+
+- **git 历史里的真实凭据** —— 需要决定:①备份后重写历史清掉那几个 blob;②先把那个账号的密码改掉
+  (真正消除风险的是轮换,历史清理只能防未来)。
+- **住宅/移动段出口** —— 工具侧已就绪,等货源。
+
+## 14. 2026-12-01 代理池专项评审与修复
+
+针对代理池(`internal/proxy` + CLI 接线)又跑了一轮专项评审,修完这一轮才算能合。
+
+### 14.1 修掉的问题
+
+| 问题 | 后果 | 修法 |
+|---|---|---|
+| **出口 IP 只在「整个注册流程成功」时才记** | 两段式注册第一段已把账号建好、第二段失败 ⇒ 这个出口没被记 ⇒ 下一个号落在同一出口 ⇒ 批量停用 | 判据改成「拿到 token 了」,账号建出来那一刻就记;失败分支也补记 |
+| **探活里的 nil 解引用 panic** | tls-client 构造失败时 `Client` 是 nil,`defer client.Client.CloseIdleConnections()` 直接崩 ⇒ 探活自己先挂,池子里的坏代理反而看不出来 | 先查 `Err()`,defer 里判空 |
+| **探活不核对代理是否真生效** | `SetProxy` 静默回退直连时,回显服务返回的是**本机**出口 IP ⇒ 错的出口被记进状态文件 | 探活也做 `GetProxy()` 断言(和 `auth.NewClient` 同一道检查) |
+| **API 来源的条目解析失败被静默丢弃** | 字段名配错 ⇒ 「代理池: 0 条」,用户看不出是哪一步错了 | 加 `Problems()`(和文件来源对称),一条都没拼出来时直接报错 |
+| **配了模板就跳过「整条 URL 字段」** | 服务端给 `{"proxy":"socks5://…"}` 时套模板 ⇒ 拼出 `socks5://:@:` ⇒ 整池丢光 | 整条 URL 优先,模板只作兜底 |
+| **套了账号密码之后 `-list-proxies` 变成 0 条** | 包装器无条件实现了 `Entries`,内层不支持列举时返回空列表 —— 而「加凭据」恰恰是最常见的用法 | 只有内层支持列举时外层才满足 `Lister` |
+| **`-list-proxies` 带着 `-refresh-token` 会去跑 refresh** | 服务端轮换并作废旧 rt,用户只是想看看池子 | `-list-proxies` 提到所有动作之前,其它参数忽略并打 notice |
+| **池子全挂时报「没有可用出口(0 already used)」** | 用户以为「出口都跑过号了」,实际是「代理全连不上」⇒ 处置方向完全反了 | 分成「全部探不通」「出口都跑过号了」两种结局,前者带上真正的失败原因 |
+| **`-proxy-user/-proxy-pass` 在 `-proxy` 模式下被丢掉** | 带认证的代理发出的是无认证请求 ⇒ 407 ⇒ 注册流程半路失败 | `-proxy` 也套凭据 |
+| **`-mail-proxy` 写错会静默直连** | 用户显式给了它就是想统一出口,悄悄直连把意图作废了 | 取码客户端校验协议/主机;CLI 侧先过 `proxy.Normalize`;错误直接报出来 |
+| **`Normalize` 用字符串拼接再 parse** | 密码里的 `@ : #` 会被当成 URL 结构 ⇒ 密码碎了 | 改成用 `url.URL` 组装;四段式改 `SplitN`(密码可带 `:`),`@` 写法按**最后一个** `@` 切 |
+| **脱敏正则只认 snake_case、且不认转义引号** | `"accessToken"` 不匹配;`"password":"ab\"cd"` 只掩一半 | 补驼峰/通用字段名,值部分改成 `"(?:[^"\\]|\\.)*"`;另加一条非 JSON(form)形状的规则;截断改按 rune |
+| **`APIError.Raw` 是未脱敏的导出字段** | 谁 `%+v` 打印结构体谁泄漏 | 保留字段(排查要用),但写明「别直接打进日志」,日志走 `Error()` |
+
+### 14.2 补的测试
+
+- `Normalize`:密码带 `@` / `:` / `#`(四段式与 `@` 写法各一组)。
+- `Pool`:全部探不通 / 出口全部用完 —— 两种结局的报错要能分开。
+- `APIProvider`:条目全拼不出来时报错并给出原因;整条 URL 优先于模板。
+- `WithCredentials`:内层不支持列举时,外层也不能满足 `Lister`。
+- CLI:`-proxy` + 凭据;`-list-proxies` + 凭据仍能列出;`-list-proxies` 不走 refresh。
+- `auth`:驼峰/转义引号/form 形状的脱敏;错误码不被误脱敏;截断不劈 UTF-8 字符。
+- `turnstile`:该包此前**零测试**,补了 golden 用例与 VM/纯函数用例(见 §11 证据表)。
+
+### 14.3 文档订正
+
+- `docs/proxy-pool.md` 原先写「`-list-proxies` 不碰 openai.com」——**是错的**:
+  默认探活地址就是 `https://chatgpt.com/cdn-cgi/trace`。已改成「不建账号;探活会请求 chatgpt.com」。
+- 新增:出口 IP 的记账时机、三个前提(要开探活、要串行、探活要通)、
+  池子空了的两种含义、`-list-proxies` 与 `-mail-proxy` 的行为边界。

@@ -66,6 +66,11 @@ func (c *Client) Refresh(refreshToken string) (*RefreshResponse, error) {
 		"referer":      "https://auth.openai.com/",
 		"user-agent":   c.Cfg.UserAgent,
 	}
+	// 不跟随重定向:refresh 请求带着 refresh_token,
+	// 让它被重发到服务端给的任意 Location 没有好处。
+	c.HTTP.SetFollowRedirect(false)
+	defer c.HTTP.SetFollowRedirect(true)
+
 	resp, err := c.HTTP.Request(httpclient.POST, c.BaseURL+"/api/accounts/oauth/token", headers, nil, bytes.NewReader(raw))
 	if err != nil {
 		return nil, fmt.Errorf("auth: refresh: %w", err)
@@ -76,14 +81,14 @@ func (c *Client) Refresh(refreshToken string) (*RefreshResponse, error) {
 		return nil, fmt.Errorf("auth: read refresh response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("auth: refresh status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, newAPIError("/api/accounts/oauth/token", resp.StatusCode, body)
 	}
 	var out RefreshResponse
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("auth: parse refresh response: %w", err)
 	}
 	if out.AccessToken == "" {
-		return nil, fmt.Errorf("auth: refresh response has no access_token: %s", string(body))
+		return nil, fmt.Errorf("auth: refresh response has no access_token: %s", sanitizeBody(body))
 	}
 	return &out, nil
 }

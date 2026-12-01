@@ -76,12 +76,22 @@ var (
 type Microsoft struct {
 	// BaseURL 是 mail.chatai.codes 的地址。
 	BaseURL string
+	// Proxy 是取码请求走的 HTTP 代理,空表示直连。
+	//
+	// 默认直连:取码走的是第三方邮件服务,它的出口跟 OpenAI 的风控无关,
+	// 而代理一挂就取不到码,账号也就废了。要统一出口时再显式设。
+	Proxy string
 
 	// fetch 是协议抓取器,默认使用真实的 *mailclient.Client。
 	fetch protocolFetcher
 	// initSession 建立安全会话,默认调用 client.InitSession。
 	// 注入测试替身时可以留空(替身自行管理会话)。
 	initSession func() error
+	// proxyErr 是设置代理时的错误。
+	//
+	// 设不上代理就静默直连是不行的:用户显式给了 -mail-proxy 就是想统一出口,
+	// 悄悄直连把这个意图作废了 —— 所以这里把错误记下来,取码时直接报出来。
+	proxyErr error
 }
 
 // NewMicrosoft 构造 Microsoft provider。
@@ -97,6 +107,12 @@ func NewMicrosoft(baseURL string) *Microsoft {
 func (m *Microsoft) resolve() (protocolFetcher, func() error) {
 	if m.fetch == nil {
 		client := mailclient.NewClient(m.BaseURL)
+		if m.Proxy != "" {
+			// 代理设不上就**报出来**,不能悄悄直连:
+			// 用户显式给了 -mail-proxy 就是想统一出口,
+			// 静默直连既作废了意图,也让人以为「取码走了代理」。
+			m.proxyErr = client.SetProxy(m.Proxy)
+		}
 		return client, client.InitSession
 	}
 	if m.initSession == nil {
@@ -119,6 +135,10 @@ func (m *Microsoft) WaitOTP(ctx context.Context, p Params) (string, error) {
 	}
 
 	fetcher, initSession := m.resolve()
+	if m.proxyErr != nil {
+		// 代理没设上,就别假装在走代理 —— 直接报错。
+		return "", fmt.Errorf("mailbox: 取码代理没生效: %w", m.proxyErr)
+	}
 	deadline := time.Now().Add(p.Timeout)
 	// lastErr 记住最近一次抓取出现的协议错误,超时后一并报给调用方,
 	// 免得"某个协议一直在失败"这件事被一个笼统的"没找到验证码"盖掉。

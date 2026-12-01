@@ -351,13 +351,12 @@ func (c *Client) solveSO(ctx context.Context, requirements string, ch *Challenge
 
 // ensureBrowserProfile 保证 browserfp.Get() 非 nil。
 //
-// 只在全局画像还没初始化时补一次 Init —— browserfp.Init() 会**重新随机生成**
-// 画像,已经初始化过就再调一次会让指纹与 turnstile/so 的 window mock 描述
-// 两个不同的浏览器。
+// 用 browserfp.EnsureInit():它只在画像还没初始化时补一次,
+// **不会换掉已有的画像** ——
+// browserfp.Init() 每次调用都重新随机生成,已经初始化过再调一次
+// 会让指纹与 turnstile/so 的 window mock 描述两个不同的浏览器。
 func ensureBrowserProfile() {
-	if browserfp.Get() == nil {
-		browserfp.Init()
-	}
+	browserfp.EnsureInit()
 }
 
 // truncate 截断长字符串,用于错误信息。

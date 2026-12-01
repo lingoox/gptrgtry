@@ -3,6 +3,7 @@ package browserfp
 import (
 	"math/rand"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -147,13 +148,48 @@ type Profile struct {
 
 // ─── 全局单例 ──────────────────────────────────────────────────────────────
 
-var current *Profile
+// currentMu 保护 current。
+//
+// 为什么需要锁:全局画像是**进程级共享**的,而它会在请求期间被读
+// (sentinel 准备时读一次、turnstile 求解时再读一次)。
+// 没有锁的话,并发建客户端就是一次数据竞争 ——
+// 而且不是良性竞争:两次读之间画像被换掉,同一次请求里的指纹与
+// turnstile 的 window mock 就描述了两个不同的浏览器。
+var (
+	currentMu sync.RWMutex
+	current   *Profile
+)
 
-// Init 启动时调用一次，生成全局唯一的 Profile。
-func Init() { current = Generate(nil) }
+// Init 生成全局唯一的 Profile(**每次调用都会重新随机生成**)。
+//
+// ⚠️ 重新生成是有代价的:指纹是在请求时从**活的**全局画像取的,
+// 而 turnstile 的 window mock 是在求解时再读一次 ——
+// 两次读之间画像被换掉,同一次请求里的指纹与 mock 就描述了两个不同的浏览器。
+// 所以正常流程里不要重复调 Init;要"确保有画像"用 EnsureInit。
+func Init() {
+	currentMu.Lock()
+	defer currentMu.Unlock()
+	current = Generate(nil)
+}
+
+// EnsureInit 在全局画像还没初始化时补一次初始化,已有则**原样保留**。
+//
+// 这才是正常流程该用的入口(sentinel 建客户端时调它):
+// 它不会换掉已有的画像,所以不会出现"指纹和 mock 描述两个浏览器"。
+func EnsureInit() {
+	currentMu.Lock()
+	defer currentMu.Unlock()
+	if current == nil {
+		current = Generate(nil)
+	}
+}
 
 // Get 返回全局唯一的 Profile。
-func Get() *Profile { return current }
+func Get() *Profile {
+	currentMu.RLock()
+	defer currentMu.RUnlock()
+	return current
+}
 
 // Generate 从真实数据池中随机生成 Profile。
 func Generate(rng *rand.Rand) *Profile {

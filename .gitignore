@@ -8,6 +8,14 @@ accounts*.txt
 credentials*.txt
 *.secret
 
+# 代理池：里面是 http://user:pass@host:port 这种带账号密码的地址
+proxies*.txt
+proxy*.txt
+*.proxy
+.proxy-used-ips.txt
+
 # 本地私有配置与临时产物
-.claude/settings.local.json
+# （.claude/ 整个忽略：里面有 worktree 副本和 review 产物，
+#   而 worktree 副本里可能带着号池文件 —— 打包工作区就会一次性带走凭据）
+.claude/
 .superpowers/

@@ -1,6 +1,7 @@
 package bogdanfinn
 
 import (
+	"fmt"
 	"gptrgtry/internal/httpclient"
 	"io"
 	"net/http"
@@ -14,20 +15,33 @@ import (
 type TlsClient struct {
 	Client    tls_client.HttpClient
 	ReqBefore handler
+	// initErr 是构造时的错误。
+	//
+	// 构造失败时 Client 是 nil,直接用会空指针 panic ——
+	// 所以这里把错误存下来,所有方法都返回它,
+	// 并由 Err() 暴露给调用方(auth.NewClient 会据此直接报错)。
+	initErr error
 }
 
 type handler func(r *fhttp.Request) error
 
 func NewStdClient() *TlsClient {
-	client, _ := tls_client.NewHttpClient(tls_client.NewNoopLogger(), []tls_client.HttpClientOption{
+	client, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(), []tls_client.HttpClientOption{
 		tls_client.WithCookieJar(tls_client.NewCookieJar()),
 		tls_client.WithTimeoutSeconds(600),
 		tls_client.WithClientProfile(profiles.Chrome_146),
 	}...)
-
-	stdClient := &TlsClient{Client: client}
-	return stdClient
+	if err != nil {
+		// 别把错误吞掉(以前是 client, _ := ...):
+		// 吞掉的后果是第一次请求时空指针 panic,
+		// 而真正的原因(比如 profile 名字写错)被埋在栈里。
+		return &TlsClient{initErr: fmt.Errorf("bogdanfinn: new http client: %w", err)}
+	}
+	return &TlsClient{Client: client}
 }
+
+// Err 返回构造时的错误(正常情况是 nil)。
+func (t *TlsClient) Err() error { return t.initErr }
 
 func convertResponse(resp *fhttp.Response) *http.Response {
 	response := &http.Response{
@@ -79,6 +93,9 @@ func (t *TlsClient) handleCookies(req *fhttp.Request, cookies []*http.Cookie) {
 }
 
 func (t *TlsClient) Request(method httpclient.HttpMethod, url string, headers httpclient.AuroraHeaders, cookies []*http.Cookie, body io.Reader) (*http.Response, error) {
+	if t.initErr != nil {
+		return nil, t.initErr
+	}
 	req, err := fhttp.NewRequest(string(method), url, body)
 	if err != nil {
 		return nil, err
@@ -98,11 +115,27 @@ func (t *TlsClient) Request(method httpclient.HttpMethod, url string, headers ht
 }
 
 func (t *TlsClient) SetProxy(url string) error {
+	if t.initErr != nil {
+		return t.initErr
+	}
 	return t.Client.SetProxy(url)
 }
 
+// GetProxy 返回当前生效的代理地址(没设代理时是空串)。
+//
+// 存在的理由:上游的 SetProxy 在**解析失败时会静默回退到上一个代理**
+// (上一个是空串,也就是直连)并且返回 nil ——
+// 调用方以为在走代理,实际流量从真实 IP 出去。
+// 所以设完代理必须拿这个值核对一遍(见 auth.NewClient)。
+func (t *TlsClient) GetProxy() string {
+	if t.initErr != nil {
+		return ""
+	}
+	return t.Client.GetProxy()
+}
+
 func (t *TlsClient) SetCookies(rawUrl string, cookies []*http.Cookie) {
-	if cookies == nil {
+	if cookies == nil || t.initErr != nil {
 		return
 	}
 	u, err := url.Parse(rawUrl)
@@ -131,10 +164,16 @@ func (t *TlsClient) SetCookies(rawUrl string, cookies []*http.Cookie) {
 
 // SetFollowRedirect 控制是否自动跟随 3xx。
 func (t *TlsClient) SetFollowRedirect(follow bool) {
+	if t.initErr != nil {
+		return
+	}
 	t.Client.SetFollowRedirect(follow)
 }
 
 func (t *TlsClient) GetCookies(rawUrl string) []*http.Cookie {
+	if t.initErr != nil {
+		return nil
+	}
 	currUrl, err := url.Parse(rawUrl)
 	if err != nil {
 		return nil

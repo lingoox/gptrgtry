@@ -83,7 +83,7 @@ const (
 //	page.type=email_otp_verification + mode=passwordless_login  → 账号存在(验证码登录)
 //	page.type=login_password                                    → 账号存在(密码登录)
 //
-// 未知 mode 必须明确报错,不能当成新账号:那样会一路走到 user/register,
+// 未知 mode 必须明确报错,不能当成新账号:那样会一路走到建号,
 // 服务端只会回一个语焉不详的 400,排查起来要多绕一大圈。
 // (唯一例外是设密码路径上的未知 mode,见 Start。)
 func classifyAccount(step *auth.StepResponse) (accountState, error) {
@@ -158,9 +158,8 @@ type Config struct {
 	UserAgent string
 	// SkipSO 为 true 时不发 openai-sentinel-so-token 头。
 	SkipSO bool
-	// BaseURL / PlatformURL 是服务地址,测试时可改写。
-	BaseURL     string
-	PlatformURL string
+	// BaseURL 是服务地址,测试时可改写。
+	BaseURL string
 }
 
 // flowKind 是这个 State 走的是哪条流程,决定 SubmitOTP 的后续动作。
@@ -193,7 +192,15 @@ type State struct {
 	// 否则会拿到上一次流程留下的旧码(码是单次性的,拿错会拿到
 	// wrong_email_otp_code)。
 	otpSince time.Time
-	warnings []string
+	// otpConsumed 标记这个会话里的验证码**已经被校验过**。
+	//
+	// 码是一次性的:服务端只认第一次提交,第二次是 409 invalid_state。
+	// 记这个位是为了在**本地**就挡住重试 ——
+	// 校验通过之后的失败(create_account 500、换 token 失败之类)
+	// 会让调用方很自然地想「再试一次」,而那时码早没了,
+	// 重试只会拿到一个让人误解的 409。
+	otpConsumed bool
+	warnings    []string
 }
 
 // OTPSince 返回「应该从这个时刻之后的邮件里等验证码」的时刻。
@@ -217,8 +224,6 @@ func (s *State) Warnings() []string {
 // newClient 按配置造一个 auth 客户端,并按需改写服务地址(测试用)。
 func newClient(cfg Config) (*auth.Client, error) {
 	client, err := auth.NewClient(auth.Config{
-		Email:     cfg.Email,
-		Password:  cfg.Password,
 		Proxy:     cfg.Proxy,
 		UserAgent: cfg.UserAgent,
 		SkipSO:    cfg.SkipSO,
@@ -229,14 +234,6 @@ func newClient(cfg Config) (*auth.Client, error) {
 	if cfg.BaseURL != "" {
 		client.BaseURL = cfg.BaseURL
 		client.Sentinel.ReqURL = cfg.BaseURL + "/backend-api/sentinel/req"
-	}
-	// PlatformURL 单独给时优先;否则跟着 BaseURL 走(测试时两者同源)。
-	// 不能直接赋空串:那会把默认的 platform 地址抹掉。
-	switch {
-	case cfg.PlatformURL != "":
-		client.PlatformURL = cfg.PlatformURL
-	case cfg.BaseURL != "":
-		client.PlatformURL = cfg.BaseURL
 	}
 	return client, nil
 }
@@ -287,13 +284,17 @@ func Start(cfg Config) (*State, error) {
 		return nil, err
 	}
 
+	// 发码发生在 authorize/continue 里(服务端收到邮箱就发码),
+	// 所以「发码时刻」要在这一步**之前**记 ——
+	// 记晚了会漏掉那封刚到的验证码邮件。
+	otpSince := time.Now()
 	step, err := continueStep(client, cfg.Email)
 	if err != nil {
 		return nil, err
 	}
 	state, err := classifyAccount(step)
 	if err != nil {
-		// 未知的 mode:设密码路径上继续往下走(让 user/register 裁决),
+		// 未知的 mode:设密码路径上继续往下走(让服务端裁决),
 		// 其余情况(无密码的注册路径、未知 page.type)仍然明确报错。
 		var unknownMode *unknownModeError
 		if cfg.Password == "" || !errors.As(err, &unknownMode) {
@@ -306,7 +307,11 @@ func Start(cfg Config) (*State, error) {
 		// 新账号:验证码已发。
 	case accountPasswordlessLogin:
 		// 账号已存在,只是服务端在提供验证码登录这条路。
-		return nil, fmt.Errorf("register: account %s already exists; use passwordless login", cfg.Email)
+		//
+		// 包上 ErrPasswordlessLogin:调用方可以 errors.Is 判断,
+		// 改成走验证码登录(Login 里同一个情形就是包了这个哨兵)。
+		return nil, fmt.Errorf("register: account %s already exists; use passwordless login: %w",
+			cfg.Email, ErrPasswordlessLogin)
 	case accountPasswordLogin:
 		return nil, fmt.Errorf("register: account %s already exists", cfg.Email)
 	default:
@@ -329,7 +334,7 @@ func Start(cfg Config) (*State, error) {
 	// 所以现在:密码留给 create_account 之后的 password/add 去设,
 	// 这里只等 authorize/continue 发来的那封验证码邮件。
 
-	return &State{client: client, kind: flowRegister, stage: StageNeedOTP, name: cfg.Name, birthdate: cfg.Birthdate, password: cfg.Password, cfg: cfg}, nil
+	return &State{client: client, kind: flowRegister, stage: StageNeedOTP, name: cfg.Name, birthdate: cfg.Birthdate, password: cfg.Password, cfg: cfg, otpSince: otpSince}, nil
 }
 
 // StartPasswordSet 跑「给已有账号设/改密码」的流程,
@@ -369,7 +374,7 @@ func StartPasswordSet(cfg Config) (*State, error) {
 		return nil, err
 	}
 
-	if _, err := client.AuthorizeForPasswordSet(cfg.Email); err != nil {
+	if _, err := client.AuthorizeForPasswordSet(); err != nil {
 		return nil, fmt.Errorf("register: authorize: %w", err)
 	}
 	if _, err := client.SessionDump(); err != nil {
@@ -413,6 +418,11 @@ func (s *State) SubmitOTP(code string) (*State, error) {
 	if s.stage != StageNeedOTP {
 		return s, fmt.Errorf("register: cannot submit otp in stage %s", s.stage)
 	}
+	// 码是一次性的:已经校验过就不要再打服务端了 ——
+	// 服务端对第二次提交回 409 invalid_state,那个错会让人误以为是会话坏了。
+	if s.otpConsumed {
+		return s, fmt.Errorf("register: otp already used in this session (codes are single-use); start a new session")
+	}
 	if strings.TrimSpace(code) == "" {
 		return s, fmt.Errorf("register: otp code is empty")
 	}
@@ -421,6 +431,8 @@ func (s *State) SubmitOTP(code string) (*State, error) {
 	if err != nil {
 		return s, fmt.Errorf("register: validate otp: %w", err)
 	}
+	// 校验成功 ⇒ 这个码已经废了(哪怕后面建号/换 token 失败)。
+	s.otpConsumed = true
 
 	if s.kind == flowPasswordSet {
 		// 改密码流程:验证码校验通过后,页面被推进到「设置新密码」
@@ -660,6 +672,8 @@ func ContinuePasswordless(st *State) (*State, error) {
 		return nil, fmt.Errorf("register: state is not a passwordless-login session")
 	}
 	st.stage = StageNeedOTP
+	// 发码时刻:调用方只该等这之后的邮件。
+	st.otpSince = time.Now()
 	if _, err := st.client.SendPasswordlessOTP(); err != nil {
 		st.warnings = append(st.warnings, fmt.Sprintf("send passwordless otp: %v", err))
 	}

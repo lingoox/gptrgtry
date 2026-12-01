@@ -78,6 +78,18 @@ type fakeOptions struct {
 	// MFAFactorID 非空表示这个账号开了 MFA:password/verify 的响应里
 	// 会带上因子列表,后面还要走 issue_challenge 与 mfa/verify。
 	MFAFactorID string
+	// MFAChallengeFactorID 是 mfa/issue_challenge 返回的因子 id。
+	//
+	// 非空时用它(而不是 MFAFactorID):模拟「服务端发挑战时换了一个因子」。
+	MFAChallengeFactorID string
+	// TokenExchangeFails 让 /api/accounts/oauth/token 回 400 invalid_grant。
+	TokenExchangeFails bool
+	// NthContinueCall 是 NthContinuePageType 在第几次 authorize/continue 时
+	// 生效(从 1 起;0 表示不启用)。
+	NthContinueCall int
+	// NthContinuePageType 是第 NthContinueCall 次 authorize/continue 返回的
+	// page.type —— 用来模拟「第二次进会话时服务端给了一个没见过的页面」。
+	NthContinuePageType string
 }
 
 // fakeServer 模拟 auth.openai.com 的注册与登录流程。
@@ -101,6 +113,7 @@ func fakeServer(t *testing.T, log *requestLog, opts fakeOptions) *httptest.Serve
 	// 「注册 → 设密码」两段流程要的就是这个转变。
 	var mu sync.Mutex
 	created := false
+	continueCalls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		raw, _ := io.ReadAll(r.Body)
@@ -120,6 +133,16 @@ func fakeServer(t *testing.T, log *requestLog, opts fakeOptions) *httptest.Serve
 			io.WriteString(w, `{"session_id":"authsess_x","client_auth_session":{"session_id":"authsess_x"}}`)
 		case path == "/api/accounts/authorize/continue":
 			w.Header().Set("Content-Type", "application/json")
+			// 「第 N 次返回某个页型」优先于其它分支:
+			// 模拟第二条会话(设密码那一段)拿到一个没见过的页面。
+			mu.Lock()
+			continueCalls++
+			callNo := continueCalls
+			mu.Unlock()
+			if opts.NthContinueCall == callNo && opts.NthContinuePageType != "" {
+				io.WriteString(w, `{"continue_url":"https://auth.openai.com/mystery?auth_page=BQ","method":"GET","page":{"type":"`+opts.NthContinuePageType+`"}}`)
+				return
+			}
 			if accountExists {
 				// 账号已存在:服务端给「密码登录」这条路(实测就是 login_password)。
 				io.WriteString(w, `{"continue_url":"https://auth.openai.com/log-in/password?auth_page=BQ","method":"GET","page":{"type":"login_password","payload":{"passwordless_disabled":false}}}`)
@@ -183,12 +206,21 @@ func fakeServer(t *testing.T, log *requestLog, opts fakeOptions) *httptest.Serve
 			io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.PWCODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
 		case path == "/api/accounts/mfa/issue_challenge":
 			w.Header().Set("Content-Type", "application/json")
-			io.WriteString(w, `{"oai-client-auth-session":{"session_id":"mfa-sess"},"mfa_challenge_factors":[{"id":"`+opts.MFAFactorID+`","factor_type":"totp"}]}`)
+			challengeFactorID := opts.MFAFactorID
+			if opts.MFAChallengeFactorID != "" {
+				challengeFactorID = opts.MFAChallengeFactorID
+			}
+			io.WriteString(w, `{"oai-client-auth-session":{"session_id":"mfa-sess"},"mfa_challenge_factors":[{"id":"`+challengeFactorID+`","factor_type":"totp"}]}`)
 		case path == "/api/accounts/mfa/verify":
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, `{"continue_url":"https://platform.openai.com/auth/callback?code=ac.1.LOGINCODE&scope=openid","method":"GET","page":{"type":"external_url"}}`)
 		case path == "/api/accounts/oauth/token":
 			w.Header().Set("Content-Type", "application/json")
+			if opts.TokenExchangeFails {
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{"error":{"code":"invalid_grant","message":"code is invalid or expired"}}`)
+				return
+			}
 			io.WriteString(w, `{"access_token":"AT","refresh_token":"RT","id_token":"IT","expires_in":3600}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -809,11 +841,10 @@ func TestLogin_WithMFA(t *testing.T) {
 	}
 
 	st, err := Login(Config{
-		Email:       "user@example.com",
-		Password:    "pwd",
-		TOTPSecret:  secret,
-		BaseURL:     srv.URL,
-		PlatformURL: srv.URL,
+		Email:      "user@example.com",
+		Password:   "pwd",
+		TOTPSecret: secret,
+		BaseURL:    srv.URL,
 	})
 	if err != nil {
 		t.Fatalf("Login() error = %v", err)
@@ -854,10 +885,9 @@ func TestLogin_MFAWithoutSecret(t *testing.T) {
 	defer srv.Close()
 
 	_, err := Login(Config{
-		Email:       "user@example.com",
-		Password:    "pwd",
-		BaseURL:     srv.URL,
-		PlatformURL: srv.URL,
+		Email:    "user@example.com",
+		Password: "pwd",
+		BaseURL:  srv.URL,
 	})
 	if err == nil {
 		t.Fatal("Login() error = nil, want an error about the missing TOTP secret")
@@ -991,5 +1021,305 @@ func TestStartPasswordSet_AddFails(t *testing.T) {
 		t.Fatal("SubmitOTP() error = nil, want an error")
 	} else if !strings.Contains(err.Error(), "add password") {
 		t.Fatalf("error = %v, want it to mention add password", err)
+	}
+}
+
+// TestSubmitOTP_UnexpectedPageTypeAfterOTP 注册路径:验证码校验通过之后,
+// 服务端必须把页面推进到 about_you。别的页型说明这条会话走错了分支
+// (比如服务端把这次请求当成登录处理),必须**明确报错** ——
+// 不报错继续往下调 create_account,只会拿到一个语焉不详的服务端 400,
+// 排查时根本看不出是「验证码校验之后页面不对」。
+func TestSubmitOTP_UnexpectedPageTypeAfterOTP(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{ValidatePageType: "login_password"})
+	defer srv.Close()
+
+	st, err := Start(Config{
+		Email:     "user@example.com",
+		Name:      "Test User",
+		Birthdate: "1996-11-30",
+		BaseURL:   srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	st, err = st.SubmitOTP("123456")
+	if err == nil {
+		t.Fatal("SubmitOTP() error = nil, want an unexpected page type error")
+	}
+	if !strings.Contains(err.Error(), `unexpected page type "login_password" after otp`) {
+		t.Fatalf("error = %v, want it to mention the unexpected page type", err)
+	}
+	// 页面不对就不该建号:建号成功与否不是这里要证明的事。
+	if joined := log.joined(); strings.Contains(joined, "/api/accounts/create_account") {
+		t.Fatalf("calls %q must not create the account after an unexpected page type", joined)
+	}
+	// 流程没走完,状态必须还停在「等验证码」。
+	if st.Stage() != StageNeedOTP {
+		t.Fatalf("stage = %v, want StageNeedOTP", st.Stage())
+	}
+}
+
+// TestSubmitOTP_UnexpectedPageTypeAfterOTPOnPasswordSet 设/改密码路径:
+// 验证码校验通过后必须拿到 reset_password_new_password(「设置新密码」页),
+// 之后才能调 password/add。页型不对(这里让服务端回到 about_you)
+// 说明这条会话根本没进「设密码」那条路,继续调 password/add 是白费劲 ——
+// 必须明确报错并把「想要的页型」一起带出来。
+func TestSubmitOTP_UnexpectedPageTypeAfterOTPOnPasswordSet(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinuePageType: "email_otp_verification",
+		ContinueMode:     ModePasswordlessLogin,
+		ValidatePageType: "about_you",
+	})
+	defer srv.Close()
+
+	st, err := StartPasswordSet(Config{
+		Email:    "user@example.com",
+		Password: "new-password-123",
+		BaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("StartPasswordSet() error = %v", err)
+	}
+
+	_, err = st.SubmitOTP("123456")
+	if err == nil {
+		t.Fatal("SubmitOTP() error = nil, want an unexpected page type error")
+	}
+	want := `unexpected page type "about_you" after otp (want "reset_password_new_password")`
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want it to contain %q", err, want)
+	}
+	// 页型不对就不该设密码:那一步会 409。
+	if joined := log.joined(); strings.Contains(joined, "/api/accounts/password/add") {
+		t.Fatalf("calls %q must not add the password after an unexpected page type", joined)
+	}
+}
+
+// TestLogin_MFAUsesFactorIDFromChallenge MFA 挑战可能换因子:
+// issue_challenge 返回的因子 id 才是这一步真正能用的那个,
+// 必须用它去调 mfa/verify —— 用 password/verify 里那个旧 id 会被服务端拒。
+func TestLogin_MFAUsesFactorIDFromChallenge(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinuePageType:     "login_password",
+		MFAFactorID:          "factor-1",
+		MFAChallengeFactorID: "factor-2",
+	})
+	defer srv.Close()
+
+	const secret = "VLMFXLRW6ANZ3WCEKOXHWRVM3H2Y4IF2"
+	st, err := Login(Config{
+		Email:      "user@example.com",
+		Password:   "pwd",
+		TOTPSecret: secret,
+		BaseURL:    srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Login() error = %v", err)
+	}
+	if st.Stage() != StageDone {
+		t.Fatalf("stage = %s, want done", st.Stage())
+	}
+
+	// 发挑战时用的还是 password/verify 给的那个因子。
+	if body := log.lastBody("/api/accounts/mfa/issue_challenge"); !strings.Contains(body, `"id":"factor-1"`) {
+		t.Fatalf("issue_challenge body = %q, want the factor id from password/verify", body)
+	}
+	// 校验时必须换成挑战给的那个因子。
+	verifyBody := log.lastBody("/api/accounts/mfa/verify")
+	if !strings.Contains(verifyBody, `"id":"factor-2"`) {
+		t.Fatalf("mfa/verify body = %q, want the factor id from the challenge", verifyBody)
+	}
+	if strings.Contains(verifyBody, `"id":"factor-1"`) {
+		t.Fatalf("mfa/verify body = %q, want it not to use the stale factor id", verifyBody)
+	}
+}
+
+// TestSubmitOTP_TokenExchangeFailureFails 注册路径:换 token 失败必须报错。
+//
+// 账号已经建好了,但拿不到 token —— 调用方需要知道「注册没走完」,
+// 不能返回一个看起来成功的 State。
+func TestSubmitOTP_TokenExchangeFailureFails(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{TokenExchangeFails: true})
+	defer srv.Close()
+
+	st, err := Start(Config{
+		Email:     "user@example.com",
+		Name:      "Test User",
+		Birthdate: "1996-11-30",
+		BaseURL:   srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	st, err = st.SubmitOTP("123456")
+	if err == nil {
+		t.Fatal("SubmitOTP() error = nil, want the token exchange failure")
+	}
+	if !strings.Contains(err.Error(), "exchange token") {
+		t.Fatalf("error = %v, want it to mention the token exchange", err)
+	}
+	if !strings.Contains(err.Error(), "invalid_grant") {
+		t.Fatalf("error = %v, want it to mention the server side error code", err)
+	}
+	// 没换到 token 就不能算完成。
+	if st.Stage() != StageNeedOTP {
+		t.Fatalf("stage = %v, want StageNeedOTP", st.Stage())
+	}
+	if st.Tokens() != nil {
+		t.Fatalf("tokens = %#v, want nil after a failed exchange", st.Tokens())
+	}
+}
+
+// TestSubmitOTP_TokenExchangeFailureIsWarningOnPasswordSet 设/改密码路径:
+// 换 token 失败只降级成一条 warning —— 密码**已经设上了**(password/add 成功),
+// 账号是能用的,不该把整个流程判死。
+func TestSubmitOTP_TokenExchangeFailureIsWarningOnPasswordSet(t *testing.T) {
+	log := newRequestLog()
+	srv := fakeServer(t, log, fakeOptions{
+		ContinuePageType:   "email_otp_verification",
+		ContinueMode:       ModePasswordlessLogin,
+		ValidatePageType:   "reset_password_new_password",
+		TokenExchangeFails: true,
+	})
+	defer srv.Close()
+
+	st, err := StartPasswordSet(Config{
+		Email:    "user@example.com",
+		Password: "new-password-123",
+		BaseURL:  srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("StartPasswordSet() error = %v", err)
+	}
+
+	st, err = st.SubmitOTP("123456")
+	if err != nil {
+		t.Fatalf("SubmitOTP() error = %v, want the exchange failure to be downgraded to a warning", err)
+	}
+	if st.Stage() != StageDone {
+		t.Fatalf("stage = %v, want StageDone", st.Stage())
+	}
+	// 密码真的设上了:password/add 被调过了。
+	if joined := log.joined(); !strings.Contains(joined, "/api/accounts/password/add") {
+		t.Fatalf("calls %q missing %q", joined, "/api/accounts/password/add")
+	}
+	// 换不到 token 就真的没有 token。
+	if st.Tokens() != nil {
+		t.Fatalf("tokens = %#v, want nil after a failed exchange", st.Tokens())
+	}
+	// 但失败必须以 warning 的形式报出来,不能被吞掉。
+	warnings := st.Warnings()
+	found := false
+	for _, w := range warnings {
+		if strings.Contains(w, "exchange token after password set") {
+			found = true
+			if !strings.Contains(w, "invalid_grant") {
+				t.Fatalf("warning = %q, want it to mention the server side error code", w)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("warnings = %q, want one about the failed token exchange", warnings)
+	}
+}
+
+// TestSubmitOTP_PasswordPhaseFailureKeepsFirstPhaseTokens 两段注册:
+// 第二段(设密码)起不来时,第一段(注册 + 换 token)的成果不能丢 ——
+// 账号已经建好了,那组 token 还能用(可以走验证码登录)。
+//
+// 所以 SubmitOTP 必须把**第一段的 State**和错误一起返回:
+// 只返回错误就等于把已经拿到的凭据扔了,调用方只能从头再来一遍。
+func TestSubmitOTP_PasswordPhaseFailureKeepsFirstPhaseTokens(t *testing.T) {
+	log := newRequestLog()
+	// 第二次 authorize/continue(设密码那一段)返回一个没见过的页型,
+	// StartPasswordSet 因此起不来。
+	srv := fakeServer(t, log, fakeOptions{
+		NthContinueCall:     2,
+		NthContinuePageType: "mystery_page",
+	})
+	defer srv.Close()
+
+	st, err := Start(Config{
+		Email:     "user@example.com",
+		Password:  "pwd-123",
+		Name:      "Test User",
+		Birthdate: "1996-11-30",
+		BaseURL:   srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	st, err = st.SubmitOTP("123456")
+	if err == nil {
+		t.Fatal("SubmitOTP() error = nil, want the password phase to fail")
+	}
+	if !strings.Contains(err.Error(), "start password set") {
+		t.Fatalf("error = %v, want it to mention the password set phase", err)
+	}
+	if st == nil {
+		t.Fatal("SubmitOTP() state = nil, want the first phase's state to be returned with the error")
+	}
+	tok := st.Tokens()
+	if tok == nil {
+		t.Fatalf("tokens = nil, want the first phase's tokens to survive the failure")
+	}
+	if tok.AccessToken != "AT" {
+		t.Fatalf("access token = %q, want %q", tok.AccessToken, "AT")
+	}
+	if tok.RefreshToken != "RT" {
+		t.Fatalf("refresh token = %q, want %q", tok.RefreshToken, "RT")
+	}
+}
+
+// TestSubmitOTP_SecondSubmitFailsLocally 验证码是一次性的:
+// 校验通过之后(哪怕后面建号/换 token 失败)码就废了,
+// 第二次提交同一个码必须在**本地**被挡住 ——
+// 打到服务端只会拿到一个 409 invalid_state,让人误以为是会话坏了。
+func TestSubmitOTP_SecondSubmitFailsLocally(t *testing.T) {
+	log := newRequestLog()
+	// 换 token 失败:第一次提交在校验码之后就挂了(码已经废了),
+	// 调用方很自然会想「再试一次」—— 那时码早没了。
+	srv := fakeServer(t, log, fakeOptions{TokenExchangeFails: true})
+	defer srv.Close()
+
+	st, err := Start(Config{
+		Email:     "user@example.com",
+		Name:      "Test User",
+		Birthdate: "1996-11-30",
+		BaseURL:   srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	st, err = st.SubmitOTP("123456")
+	if err == nil {
+		t.Fatal("SubmitOTP() error = nil, want the token exchange failure")
+	}
+	if st.Stage() != StageNeedOTP {
+		t.Fatalf("stage = %v, want StageNeedOTP (the flow is still unfinished)", st.Stage())
+	}
+	if n := log.count("/api/accounts/email-otp/validate"); n != 1 {
+		t.Fatalf("email-otp/validate called %d times after the first submit, want 1", n)
+	}
+
+	// 第二次提交:必须在本地就失败。
+	_, err = st.SubmitOTP("123456")
+	if err == nil {
+		t.Fatal("SubmitOTP() error = nil, want the already-used guard to fire")
+	}
+	if !strings.Contains(err.Error(), "already used") {
+		t.Fatalf("error = %v, want it to mention that the code was already used", err)
+	}
+	// 服务端不能再收到一次校验请求。
+	if n := log.count("/api/accounts/email-otp/validate"); n != 1 {
+		t.Fatalf("email-otp/validate called %d times, want exactly 1 (the retry must fail locally)", n)
 	}
 }
