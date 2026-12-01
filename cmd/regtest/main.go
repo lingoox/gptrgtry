@@ -270,8 +270,28 @@ func (o options) validate() error {
 	// 粘性网关的身份可以由邮箱派生,但**空邮箱派生出来的是常量身份**
 	// (AccountForEmail("") 对所有账号算出同一个 sha256)
 	// ⇒ 所有账号共用一个出口,与「一号一出口」正好相反。
-	if o.doImage && o.proxySticky != "" && o.proxyAccount == "" && strings.TrimSpace(o.email) == "" {
-		return errors.New("-image 用 -proxy-sticky 时必须给 -proxy-account(或 -email)")
+	//
+	// ⚠️ 光看「给了 -proxy-account 或 -email」还不够:身份**模板**
+	// (internal/proxy/sticky.go 的 renderIdentity)只替换
+	// {account} / {platform} / {email} 三个占位符 ——
+	// 模板只写 {platform} 时,渲染出来的是常量身份,
+	// 给不给 -proxy-account 都没用,检查会被绕过去。
+	if o.doImage && o.proxySticky != "" {
+		if o.proxyAccount == "" && strings.TrimSpace(o.email) == "" {
+			return errors.New("-image 用 -proxy-sticky 时必须给 -proxy-account(或 -email)")
+		}
+		tmpl := strings.TrimSpace(o.proxyIdentity)
+		if tmpl == "" {
+			tmpl = "{account}" // proxy 包的默认模板
+		}
+		if !strings.Contains(tmpl, "{account}") && !strings.Contains(tmpl, "{email}") {
+			return errors.New("-image 用 -proxy-sticky 时身份模板必须含 {account} 或 {email}:" +
+				"否则渲染出来的是常量身份,所有账号共用一个出口")
+		}
+		// 模板用了 {email} 却没给邮箱 ⇒ 渲染出来是空串,同样不是一个号一个身份。
+		if strings.Contains(tmpl, "{email}") && strings.TrimSpace(o.email) == "" {
+			return errors.New("-image 的身份模板用了 {email},但没给 -email")
+		}
 	}
 	if o.doLogin && o.doRegister {
 		return errors.New("-login and -register are mutually exclusive")

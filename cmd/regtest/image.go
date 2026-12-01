@@ -104,26 +104,28 @@ func emitRefreshedTokens(o options, resp *auth.RefreshResponse) error {
 
 // writeImageFiles 把图片写到 outDir,返回写出的路径。
 //
-// ⚠️ 文件名**只取 base**:上游给的 file_name 是原样透传的
-// (internal/imgapi/assets.go 不做任何净化),于是
-// "../evil.png" 会写到 outDir 的上一层,
-// "sub/evil.png" 会让 os.WriteFile 报「no such file or directory」——
-// 而图已经生成、额度已经花掉了,报错却长得像「生图没成功」,
-// 人会以为失败而重跑、再烧一次额度。
+// ⚠️ 文件名要过三关(上游给的 file_name 是**原样透传**的,
+// internal/imgapi/assets.go 不做任何净化):
+//   - `../evil.png` 会跳出 outDir、`sub/evil.png` 会写盘失败 ⇒ 取 base;
+//   - `a<b.png`、Windows 保留名会让写盘报错 ⇒ 净化;
+//   - 本批里重名会让后一张盖掉前一张 ⇒ 加后缀。
+//
+// 报错也不能白报:这些名字一旦让写盘失败,**图已经生成、额度已经花掉了**,
+// 而报错长得像「生图没成功」,人会重跑、再烧一次额度。
 //
 // 建目录要建到**最终路径的那一层**,不能只建 outDir。
 func writeImageFiles(outDir string, imgs []imgapi.Image) ([]string, error) {
 	if strings.TrimSpace(outDir) == "" {
 		return nil, errors.New("输出目录不能为空")
 	}
+	taken := map[string]bool{}
 	var paths []string
 	for i, img := range imgs {
-		name := filepath.Base(strings.TrimSpace(img.Filename))
-		// Base 之后还剩这几种「不是文件名」的值:空串、.、..
-		// ⇒ 回退到兜底名(与「上游没给文件名」的处理一致)。
-		if name == "" || name == "." || name == ".." {
+		name := sanitizeImageName(filepath.Base(strings.TrimSpace(img.Filename)))
+		if name == "" {
 			name = fmt.Sprintf("image_%d.png", i+1)
 		}
+		name = uniqueImageName(name, taken)
 		path := filepath.Join(outDir, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, fmt.Errorf("建输出目录 %s: %w", filepath.Dir(path), err)
@@ -134,6 +136,72 @@ func writeImageFiles(outDir string, imgs []imgapi.Image) ([]string, error) {
 		paths = append(paths, path)
 	}
 	return paths, nil
+}
+
+// sanitizeImageName 净化上游给的文件名(只针对 Windows 的文件名限制)。
+//
+// 只洗**非法**的部分:非法字符 `< > : " / \ | ? *` 与 ASCII 控制字符(0x00-0x1F)
+// 换成 `_`;结尾的点与空格去掉(Windows 不允许);Windows 保留设备名
+// (CON PRN AUX NUL COM1-9 LPT1-9,大小写不敏感,去掉扩展名之后命中就算)
+// 前面加一个 `_`。
+//
+// ⚠️ 中文名与长度**都保留** —— 上游给什么名字就用什么,
+// 别顺手把合法的名字也洗掉。
+func sanitizeImageName(name string) string {
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			return '_'
+		}
+		return r
+	}, name)
+	// Windows 不允许结尾的点与空格("..." 会报「is a directory」)。
+	name = strings.TrimRight(name, ". ")
+	if name == "" {
+		return ""
+	}
+	if isWindowsDeviceName(name) {
+		name = "_" + name
+	}
+	return name
+}
+
+// isWindowsDeviceName 判断名字是不是 Windows 的保留设备名(大小写不敏感)。
+func isWindowsDeviceName(name string) bool {
+	base := strings.TrimSuffix(name, filepath.Ext(name))
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	// COM1-COM9 / LPT1-LPT9。
+	if len(base) == 4 {
+		switch base[:3] {
+		case "COM", "LPT":
+			if base[3] >= '1' && base[3] <= '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// uniqueImageName 让**本批**里的文件名不重名:重了就加 _2 / _3 后缀。
+//
+// ⚠️ 只看本批,不去查磁盘上已有的文件 ——
+// 那会把上次跑的文件也算进来,行为不可预期。
+func uniqueImageName(name string, taken map[string]bool) string {
+	if !taken[name] {
+		taken[name] = true
+		return name
+	}
+	ext := filepath.Ext(name)
+	base := strings.TrimSuffix(name, ext)
+	for i := 2; ; i++ {
+		candidate := fmt.Sprintf("%s_%d%s", base, i, ext)
+		if !taken[candidate] {
+			taken[candidate] = true
+			return candidate
+		}
+	}
 }
 
 // runImage 跑一次生图。
@@ -156,6 +224,11 @@ func runImage(ctx context.Context, o options) error {
 		if chosen.ExitIP != "" {
 			fmt.Fprintf(os.Stderr, "exit_ip=%s %s\n", chosen.ExitIP, chosen.Country)
 		}
+	} else {
+		// ⚠️ 直连也要说一声:如果这个号当初是**带代理**注册的,
+		// 这次生图就换了出口 —— 而「一个账号一个出口 IP」是本项目最核心的假设。
+		// 之前这里一声不吭,人根本不会意识到出口变了。
+		fmt.Fprintln(os.Stderr, "notice: 没有指定代理,本次直连 —— 确认这个号注册时是不是也走的直连")
 	}
 
 	accessToken, err := resolveImageAccessToken(o, proxyURL)

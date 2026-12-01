@@ -43,6 +43,29 @@ func captureStdout(t *testing.T, fn func()) string {
 	return out
 }
 
+// captureStderr 捕获 os.Stderr 的输出(提示与告警都走 stderr)。
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	orig := os.Stderr
+	os.Stderr = w
+	done := make(chan string, 1)
+	go func() {
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		done <- buf.String()
+	}()
+	fn()
+	os.Stderr = orig
+	_ = w.Close()
+	out := <-done
+	_ = r.Close()
+	return out
+}
+
 // 从模板 id 和 device id 组出 imgapi.Config;参数不合法时返回错误。
 func TestBuildImageConfig(t *testing.T) {
 	if _, err := buildImageConfig("1", "device-under-test", "test-token", ""); err != nil {
@@ -335,18 +358,16 @@ func imageTestEnv(t *testing.T, chatgpt http.HandlerFunc) options {
 	}
 }
 
-// 端到端(离线):换 token → 额度 → 生图 → 落盘。
+// imageTestChatgptHandler 是标准生图假服务器的 handler:额度 + 一张图。
 //
-// 这是本卡最险的那条路径 ——「轮换后的 refresh_token 必须交出去」
-// 在真实域名上没法测,只能靠这对假服务器。
-func TestRunImage_EndToEndOffline(t *testing.T) {
+// ⚠️ file_name 故意带 "../"(F1):落盘必须落回 outDir 内。
+// seen/mu 用来记录假服务器收到的路径(请求在别的 goroutine 里跑,得加锁)。
+func imageTestChatgptHandler(t *testing.T, seen *[]string, mu *sync.Mutex) http.HandlerFunc {
+	t.Helper()
 	pngBytes := []byte("\x89PNG\r\n\x1a\nfake-image-bytes")
-	var mu sync.Mutex
-	var seen []string
-
-	o := imageTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		seen = append(seen, r.URL.Path)
+		*seen = append(*seen, r.URL.Path)
 		mu.Unlock()
 		switch r.URL.Path {
 		case "/backend-api/conversation/init":
@@ -373,7 +394,19 @@ func TestRunImage_EndToEndOffline(t *testing.T) {
 			t.Errorf("chatgpt 域打错了端点:%s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 		}
-	})
+	}
+}
+
+// 端到端(离线):换 token → 额度 → 生图 → 落盘。
+//
+// 这是本卡最险的那条路径 ——「轮换后的 refresh_token 必须交出去」
+// 在真实域名上没法测,只能靠这对假服务器。
+func TestRunImage_EndToEndOffline(t *testing.T) {
+	pngBytes := []byte("\x89PNG\r\n\x1a\nfake-image-bytes")
+	var mu sync.Mutex
+	var seen []string
+
+	o := imageTestEnv(t, imageTestChatgptHandler(t, &seen, &mu))
 
 	dir := t.TempDir()
 	outDir := filepath.Join(dir, "out")
@@ -460,5 +493,176 @@ func TestRunImage_NoImagesIsError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "没有返回任何图片") {
 		t.Errorf("错误信息没说清是 0 张图:%v", err)
+	}
+}
+
+// N1 —— -fingerprint-id 的 flag 默认值必须是空。
+//
+// 指纹模板是按账号绑定的,给个静默的默认值(比如 1)会让
+// 「号注册时用的不是模板 1」的操作者带着另一套画像去生图。
+//
+// ⚠️ 这条必须走 parseFlags:直接构造 options{} 是绕过去的,
+// 咬不住「flag 默认值」本身。
+func TestParseFlags_FingerprintIDHasNoSilentDefault(t *testing.T) {
+	opts, err := parseFlags([]string{"-image"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if opts.fingerprintID != "" {
+		t.Errorf("fingerprintID 默认值 = %q,想要空(指纹按账号绑定,不能默认)", opts.fingerprintID)
+	}
+}
+
+// N2 —— -image -json 时 stdout 必须是**纯 JSON**,图片路径不许混进去。
+//
+// 这条约定(F2)在 runImage 全链路上要有回归保护:
+// 把图片路径那行换成 fmt.Printf(直接进 stdout)时,这条测试必须变红。
+func TestRunImage_EndToEndOfflineJSON(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+
+	o := imageTestEnv(t, imageTestChatgptHandler(t, &seen, &mu))
+	o.asJSON = true
+	o.outDir = filepath.Join(t.TempDir(), "out")
+
+	var err error
+	stdout := captureStdout(t, func() {
+		err = runImage(context.Background(), o)
+	})
+	if err != nil {
+		t.Fatalf("runImage: %v", err)
+	}
+
+	var m map[string]any
+	if err := json.Unmarshal([]byte(stdout), &m); err != nil {
+		t.Fatalf("stdout 不是合法 JSON: %v (%q)", err, stdout)
+	}
+	if m["refresh_token"] != "RT-NEW" {
+		t.Errorf("stdout 里的 refresh_token = %v,想要 RT-NEW", m["refresh_token"])
+	}
+	// 图片路径在 stderr(stdout 只留 JSON)。
+	if strings.Contains(stdout, "evil.png") {
+		t.Errorf("stdout 里不该有图片路径:%q", stdout)
+	}
+}
+
+// N3 —— 上游给的文件名带非法字符 / Windows 保留名 / 结尾的点时,
+// 必须净化后写成功(不能报错 —— 图已经生成、额度已经花掉了)。
+//
+// ⚠️ 中文名**要保留**,别把它也洗掉。
+func TestWriteImageFiles_SanitizesBadNames(t *testing.T) {
+	cases := []struct {
+		name string
+		want string
+	}{
+		{"a<b.png", "a_b.png"},
+		{"CON", "_CON"},
+		{"NUL.png", "_NUL.png"},
+		{"..", "image_1.png"},
+		{"trailing.", "trailing"},
+		{"with space.png", "with space.png"},
+		{"普通名字.png", "普通名字.png"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outDir := filepath.Join(t.TempDir(), "out")
+			paths, err := writeImageFiles(outDir, []imgapi.Image{{Filename: tc.name, Data: []byte("x")}})
+			if err != nil {
+				t.Fatalf("writeImageFiles(%q): %v", tc.name, err)
+			}
+			if len(paths) != 1 {
+				t.Fatalf("写了 %d 个文件,想要 1", len(paths))
+			}
+			if got := filepath.Base(paths[0]); got != tc.want {
+				t.Errorf("文件名 = %q,想要 %q", got, tc.want)
+			}
+			if _, err := os.Stat(paths[0]); err != nil {
+				t.Errorf("文件没落盘: %v", err)
+			}
+		})
+	}
+}
+
+// N4 —— 本批里两张同名图必须落成**两个**文件(不能互相覆盖)。
+func TestWriteImageFiles_DuplicateNamesDontOverwrite(t *testing.T) {
+	outDir := filepath.Join(t.TempDir(), "out")
+	paths, err := writeImageFiles(outDir, []imgapi.Image{
+		{Filename: "same.png", Data: []byte("first")},
+		{Filename: "same.png", Data: []byte("second")},
+	})
+	if err != nil {
+		t.Fatalf("writeImageFiles: %v", err)
+	}
+	if len(paths) != 2 {
+		t.Fatalf("落了 %d 个文件,想要 2:%v", len(paths), paths)
+	}
+	if paths[0] == paths[1] {
+		t.Fatalf("两个路径相同:%v", paths)
+	}
+	for i, want := range []string{"first", "second"} {
+		got, err := os.ReadFile(paths[i])
+		if err != nil {
+			t.Fatalf("读 %s: %v", paths[i], err)
+		}
+		if string(got) != want {
+			t.Errorf("%s 的内容 = %q,想要 %q", paths[i], got, want)
+		}
+	}
+	// 磁盘上确实有两个文件。
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatalf("读目录: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Errorf("目录里有 %d 个文件,想要 2", len(entries))
+	}
+}
+
+// N5 —— 直连时也要说一声:
+// 如果这个号当初是带代理注册的,这次生图就换了出口。
+func TestRunImage_DirectConnectionNotice(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+
+	o := imageTestEnv(t, imageTestChatgptHandler(t, &seen, &mu))
+	o.outDir = filepath.Join(t.TempDir(), "out")
+
+	var err error
+	stderr := captureStderr(t, func() {
+		captureStdout(t, func() {
+			err = runImage(context.Background(), o)
+		})
+	})
+	if err != nil {
+		t.Fatalf("runImage: %v", err)
+	}
+	if !strings.Contains(stderr, "直连") {
+		t.Errorf("直连时应该有一条 stderr 提示,实际 stderr = %q", stderr)
+	}
+}
+
+// N6 —— 身份模板不含 {account}/{email} 时必须报错:
+// 渲染出来的是常量身份 ⇒ 所有账号共用一个出口(F3 的检查被绕过去了)。
+func TestValidate_ImageStickyIdentityTemplateMustBindAccount(t *testing.T) {
+	base := options{doImage: true, deviceID: "d", fingerprintID: "1", imageToken: "t",
+		proxySticky: "http://gw.example:8080", proxyAccount: "acct-1"}
+
+	// 模板只含 {platform} ⇒ 常量身份 ⇒ 报错。
+	o := base
+	o.proxyIdentity = "{platform}"
+	if err := o.validate(); err == nil {
+		t.Error("身份模板不含 {account}/{email} 应该报错")
+	}
+	// 模板含 {account} ⇒ 不报错。
+	o = base
+	o.proxyIdentity = "{account}"
+	if err := o.validate(); err != nil {
+		t.Errorf("validate: %v", err)
+	}
+	// 模板含 {email} 但没给邮箱 ⇒ 渲染出来是空串 ⇒ 报错。
+	o = base
+	o.proxyIdentity = "{email}"
+	if err := o.validate(); err == nil {
+		t.Error("身份模板用了 {email} 却没给 -email 应该报错")
 	}
 }
