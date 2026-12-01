@@ -12,9 +12,6 @@
 /tokens*.txt
 *.secret
 
-# 临时验证探针：用完即删，但别误提交
-/cmd/imgprobe/
-
 # 代理池：里面是 http://user:pass@host:port 这种带账号密码的地址
 /proxies*.txt
 /proxy*.txt
