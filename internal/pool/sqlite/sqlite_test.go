@@ -969,6 +969,43 @@ func TestReleaseLease_FromFreshAccountIsRejected(t *testing.T) {
 	}
 }
 
+// TestReleaseLease_FreshAccountWithRealTokenIsRejected M94 的边界:fresh 的号 + **真令牌**。
+//
+// ⚠️ 为什么要有这条:S4 传的是「库里根本不存在的令牌」,
+// `WHERE lease_token = ?` 无论加不加 `AND status='in_use'` 都匹配不到行 ⇒ S4 改动前后都是绿的。
+// 真正有判别力的是:**令牌确实存在**(撕裂写 —— 令牌残留、状态不是 in_use),此时归还必须被拒。
+//
+// ⚠️ 必须用**裸 SQL**写令牌:用 AcquireLease 会把 status 一起改成 in_use,那就变成 S3 了。
+func TestReleaseLease_FreshAccountWithRealTokenIsRejected(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	const token = "tok-x"
+	if _, err := st.db.Exec(
+		`UPDATE accounts SET lease_token = ?, lease_expires_at = ? WHERE id = ?`,
+		token, baseTime.Add(time.Minute).Unix(), id,
+	); err != nil {
+		t.Fatalf("裸 SQL 写残留令牌: %v", err)
+	}
+	// 前置条件:令牌确实在库里(否则这条又变成 S4 那种「令牌不存在」的情形)。
+	got, _ := leaseFields(t, st, id)
+	if !got.Valid || got.String != token {
+		t.Fatalf("前置条件不成立:lease_token = %v,想要 %q", got, token)
+	}
+
+	if err := st.ReleaseLease(ctx, token, pool.StatusFresh, time.Time{}); !errors.Is(err, pool.ErrLeaseLost) {
+		t.Fatalf("错误 = %v,想要 ErrLeaseLost", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.Status != pool.StatusFresh {
+		t.Errorf("status = %q,想要 %q", a.Status, pool.StatusFresh)
+	}
+}
+
 // TestSetStatus_ReasonStillRecorded M82 的改动不能把 reason 写丢。
 func TestSetStatus_ReasonStillRecorded(t *testing.T) {
 	st := newStore(t)
@@ -984,6 +1021,46 @@ func TestSetStatus_ReasonStillRecorded(t *testing.T) {
 	}
 	if a.LastError != "http_403" {
 		t.Errorf("last_error = %q,想要 %q", a.LastError, "http_403")
+	}
+}
+
+// TestSetStatus_NonInUseWithResidualTokenClearsLease M82 的判别力:
+// 一个**状态不是 in_use** 的号(裸 SQL 造的撕裂写:status=suspect 但令牌残留)
+// ⇒ 再 SetStatus 成**另一个非 in_use 状态**时,租约字段**必须**被清成 NULL。
+//
+// ⚠️ 为什么要有这条:只钉「离开 in_use 时清」的话,
+// 「非 in_use 的号不许留残留令牌」这条语义没人管 ——
+// 实现写成「只有离开 in_use 才清」也能让 S1~S6 全绿。
+//
+// ⚠️ **两列都要断言**:只清一列骗不过这条测试。
+func TestSetStatus_NonInUseWithResidualTokenClearsLease(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	const token = "tok-y"
+	if _, err := st.db.Exec(
+		`UPDATE accounts SET status = 'suspect', lease_token = ?, lease_expires_at = ? WHERE id = ?`,
+		token, baseTime.Add(time.Minute).Unix(), id,
+	); err != nil {
+		t.Fatalf("裸 SQL 造撕裂写: %v", err)
+	}
+	// 前置条件:令牌确实残留(否则下面断言是空的)。
+	before, _ := leaseFields(t, st, id)
+	if !before.Valid || before.String != token {
+		t.Fatalf("前置条件不成立:lease_token = %v,想要 %q", before, token)
+	}
+
+	if err := st.SetStatus(ctx, id, pool.StatusCooldown, baseTime.Add(10*time.Minute), "upstream 429"); err != nil {
+		t.Fatalf("SetStatus: %v", err)
+	}
+
+	leaseToken, expires := leaseFields(t, st, id)
+	if leaseToken.Valid {
+		t.Errorf("lease_token = %q,想要 NULL", leaseToken.String)
+	}
+	if expires.Valid {
+		t.Errorf("lease_expires_at = %d,想要 NULL", expires.Int64)
 	}
 }
 
