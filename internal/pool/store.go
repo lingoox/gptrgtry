@@ -104,6 +104,13 @@ type Account struct {
 	FingerprintID int
 	DeviceID      string
 
+	// SessionID 是会话标识,进 oai-session-id 请求头。
+	// 空 = 没单独设,实际用 DeviceID 顶上(见 Identity.EffectiveSessionID)。
+	//
+	// ⚠️ 它和 DeviceID 是**两回事**:DeviceID 是设备级(每号固定),
+	// SessionID 是会话级。真浏览器里这两个值不一样。
+	SessionID string
+
 	// ImageRemaining 是 image_gen 的剩余额度。
 	// ⚠️ 用指针区分「额度是 0」与「额度未知」——
 	// 0 = 用完了(要下架),未知 = 还没查过(不能当成 0 处理)。
