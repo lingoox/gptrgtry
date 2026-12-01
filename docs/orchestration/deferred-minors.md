@@ -516,3 +516,88 @@
 - **状态**：todo（**表述纠正**；不是缺陷）
 
 ---
+
+## M35 · `safeErr.Unwrap()` 把带 `sig=` 的原始 `*url.Error` 留在错误链里
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 修复轮 1 的实现者顾虑（协调方裁定：接受为 Minor）
+- **位置**：`internal/imgapi/assets.go` 的 `safeErr.Unwrap()`
+- **问题**：`safeErr.Error()` 给出的文本**没有地址**（这是修复轮 1 的成果，Important 1 已修），
+  但 `Unwrap()` 交回的是**原始的 `*url.Error`** —— 那个结构体的 `URL` 字段里
+  `sig=` 还在。调用方若写 `var ue *url.Error; errors.As(err, &ue)`，
+  再打印 `ue.Error()` 或 `ue.URL`，**签名又出来了**。
+- **为什么不是 Important**：`err.Error()` 是本仓唯一的日志出口，
+  且目前**没有任何调用方**去 `errors.As` 掏 `*url.Error` 再单独渲染。
+  这是一条**潜在**泄漏路径，不是正在漏。
+- **将来怎么修**：`ue2 := *ue; ue2.URL = redactURL(ue.URL)` ——
+  复制一份脱敏的 `*url.Error` 再包进去，`errors.As` 照样认得出 `*url.Error`，
+  但它自己的 `Error()` 里已经没有 `sig=`。**改的时候别忘了 `errors.Is(context.Canceled)` 仍要成立。**
+- **状态**：todo
+
+---
+
+## M36 · `transportErrText` 的兜底正则拦不住「没有完整 URL 的裸 `sig=xxx`」
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 修复轮 1 的实现者顾虑（协调方裁定：接受为 Minor）
+- **位置**：`internal/imgapi/assets.go` 的 `transportErrText` / `urlInTextRe`
+- **问题**：兜底逻辑 `urlInTextRe` 只认**形如 `scheme://…` 的完整 URL**。
+  上游错误文本里若单独出现 `sig=xxx`（没有完整 URL 兜着），正则**匹配不到**，
+  那段文本会原样留在错误里。
+- **为什么是 Minor**：`sig=` 在本仓里**只出现在 `download_url` 的 query 里**，
+  而那条路径一定带完整 URL，第一道 `strings.ReplaceAll(text, rawURL, redactURL(rawURL))`
+  就已经把它抹掉了。裸 `sig=` 只可能来自上游**自己**在错误文本里回显 ——
+  那需要上游先自己泄漏，不是本仓引入的。
+- **将来怎么修**：在 `transportErrText` 末尾加一条针对 `sig=` / `token=` / `key=`
+  这类**键名**的兜底替换（只抹键值对，不动其余文本）。
+- **状态**：todo
+
+---
+
+## M37 · 「地址不进错误文本」这条规则在包内**不统一**
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 修复轮 1 的实现者顾虑（协调方裁定：接受为 Minor）
+- **位置**：`internal/imgapi/imgapi.go` 的 `postJSON`（**P2-3 归档的实现，本卡 brief 明令不许动**）
+- **问题**：修复轮 1 把 `assets.go` 的 `getJSON` / `downloadAsset`、
+  `conversation.go` 的 `runConversation` 都套上了 `safeTransportError`，
+  但 `imgapi.go` 的 `postJSON` **没有**。同一条规则，包内一半管一半不管。
+- **为什么不是 Important**：`postJSON` 打的是 `c.BaseURL + path`，
+  path 是 `/backend-api/sentinel/chat-requirements/prepare|finalize` 这类路径，
+  **URL 里没有凭据**（凭据在 header 里，不在 URL 里）。
+- **为什么仍然要记**：① 规则不统一，下一个改 `postJSON` 的人不知道该守哪条；
+  ② 将来若把某个带 query 参数的端点走 `postJSON`，就漏了。
+- **将来怎么修**：给 `postJSON` 也套上 `safeTransportError`，
+  顺手在 `internal/imgapi` 放一条包级注释说明「**凡是把 transport 错误拼进文本的地方，
+  一律走 `safeTransportError`**」。
+- **状态**：todo
+
+---
+
+## M38 · `redactURL` 保留 host 与 path → 资产 id 仍留在路径里
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 修复轮 1 的实现者顾虑（协调方裁定：接受）
+- **位置**：`internal/imgapi/assets.go` 的 `redactURL`
+- **问题**：脱敏只抹 `query` 与 `userinfo`，`/backend-api/estuary/content?id=file_x`
+  里的 `file_x`（资产 id）**留在路径中**。
+- **为什么接受**：资产 id **不是** bearer capability ——
+  estuary 的下载凭证是 `sig=`，那个已经被抹了。只有 id 没有 sig，
+  上游不会把字节给出来。而 host 与 path 是**排查必须的信息**
+  （「连的是哪个主机、哪条路径」），抹掉等于把诊断线索也毁掉 ——
+  正是修复轮 1 brief 明确禁止的修法。
+- **状态**：accepted（**理由：资产 id 非凭据，host/path 是诊断必需**）
+
+---
+
+## M39 · `walk` 的排序是 **JSON key 字典序**，不是上游语义序
+
+- **来源卡**：[P2-4](tasks/P2-4.md) 修复轮 1 的实现者顾虑（协调方裁定：接受为 Minor）
+- **位置**：`internal/imgapi/sse.go` 的 `walk`
+- **问题**：修复轮 1 把 map 遍历改成**按 key 排序**，顺序因此**确定**了 ——
+  但那是**字典序**，不一定是上游原本的语义顺序
+  （真实 SSE 里各 part 的先后是上游定的，字典序可能与它相反）。
+- **为什么不是缺陷**：本轮的目标只是「**顺序必须可复现**」，
+  字典序达到了这个目标 —— 而且字典序**比上游语义序更可复现**。
+  真实顺序要等 P2-7 的真实样本到手才谈得上「对齐」。
+- **对下游的影响**：**无**。P2-5 的 `classifyText` 按**规则优先级**判
+  （额度先于策略），不靠 part 先后 —— 这正是修复轮 1 修 M-1 的原因。
+- **状态**：todo（若 P2-7 的真实样本显示 part 顺序有语义，再回来对齐）
+
+---
