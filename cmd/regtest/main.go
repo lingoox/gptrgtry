@@ -188,6 +188,8 @@ type options struct {
 	proxyAccount string
 	// proxyToken 是粘性网关的口令(代理密码)。
 	proxyToken string
+	// configPath 是配置文件路径(留空表示没用配置文件)。
+	configPath string
 	// listProxies 为 true 时只打印代理池与出口 IP,不跑账号。
 	listProxies bool
 	// mailProxy 是取验证码时用的代理,空表示直连。
@@ -234,8 +236,12 @@ func (o options) validate() error {
 	}
 	// 代理池:一个池子一个来源。给了 -proxy 又给池子,到底走哪条代理
 	// 全靠猜 —— 这种时候直接报错,让人把话说清楚。
+	//
+	// (提示:命令行可以用 `-proxy-file=` / `-proxy-api=` / `-proxy-sticky=`
+	//  把配置文件里的值清空,好换用别的来源。)
 	if o.proxy != "" && (o.proxyFile != "" || o.proxyAPI != "" || o.proxySticky != "") {
-		return errors.New("-proxy and -proxy-file/-proxy-api/-proxy-sticky are mutually exclusive")
+		return errors.New("-proxy and -proxy-file/-proxy-api/-proxy-sticky are mutually exclusive " +
+			"(要换来源,先用 -proxy-file= / -proxy-api= / -proxy-sticky= 把配置里的值清空)")
 	}
 	if o.proxyFile != "" && o.proxyAPI != "" {
 		return errors.New("-proxy-file and -proxy-api are mutually exclusive")
@@ -328,6 +334,7 @@ func parseFlags(args []string, out io.Writer) (*options, error) {
 	fs.SetOutput(out)
 
 	var o options
+	fs.StringVar(&o.configPath, "config", "", "配置文件路径(一行一个开关,格式同命令行;命令行覆盖配置文件)")
 	fs.BoolVar(&o.doRegister, "register", false, "注册(默认动作)")
 	fs.BoolVar(&o.doLogin, "login", false, "登录")
 	fs.BoolVar(&o.doSetPassword, "set-password", false, "给已有账号设/改密码(会发一次邮箱验证码)")
@@ -365,10 +372,24 @@ func parseFlags(args []string, out io.Writer) (*options, error) {
 	fs.BoolVar(&o.skipSO, "skip-so", false, "不发 openai-sentinel-so-token 头")
 	fs.BoolVar(&o.asJSON, "json", false, "以 JSON 输出 token")
 
-	if err := fs.Parse(args); err != nil {
+	// 配置文件要先读出来:它的参数要排在命令行参数**前面**,
+	// 这样命令行里给的同名开关能覆盖配置文件里的值。
+	configPath, rest, err := splitConfigArg(args)
+	if err != nil {
 		return nil, err
 	}
-	// 验证码队列在参数解析完才有内容。
+	parseArgs := rest
+	if configPath != "" {
+		fileArgs, err := configFileArgs(configPath)
+		if err != nil {
+			return nil, err
+		}
+		parseArgs = append(fileArgs, rest...)
+	}
+	if err := fs.Parse(parseArgs); err != nil {
+		return nil, err
+	}
+	o.configPath = configPath
 	o.codes = newCodeQueue(o.code)
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "mail-index" {

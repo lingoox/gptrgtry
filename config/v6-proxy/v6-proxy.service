@@ -1,0 +1,55 @@
+# v6-proxy(IPv6 段代理)的 systemd 配置模板。
+#
+# v6-proxy 在本机开一个 HTTP 代理端口,从你给的 IPv6 段里取地址出口:
+#   sudo v6-proxy --cidr=<你的 IPv6 段> --port=33300
+#
+# 它默认是**每次随机**取一个 IPv6。要做成粘性(一个身份固定一个 IPv6),
+# 需要服务端改成「按用户名固定 IPv6」——
+# 见本目录下的 README.md(要改什么、用户名格式怎么定)。
+#
+# 安装:
+#   sudo install -m 0755 v6-proxy /usr/local/bin/v6-proxy
+#   sudo cp config/v6-proxy/v6-proxy.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now v6-proxy
+#
+# ⚠️ 它要改路由和转发,必须 root。
+# ⚠️ --cidr 给的 IPv6 段必须**真的路由到这台机器**,否则出口还是宿主的地址。
+
+[Unit]
+Description=v6-proxy (IPv6 段代理)
+Documentation=https://github.com/learnLi/v6-proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 需要 CAP_NET_ADMIN(加路由)和 CAP_NET_RAW。
+# --auto-route / --auto-forwarding 默认开着:它们把 IPv6 段引到本机。
+# 不用 systemd 的 root 权限跑整个进程,只给这两个 capability 就够。
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=true
+
+# ── 下面几处按你的实际情况改 ──────────────────────────────
+# 你的 IPv6 段(/64 或 /48 由你的隧道/服务商给)
+Environment=CIDR=2001:db8:1234:5678::/64
+# 代理端口
+Environment=PORT=33300
+# 只监听本机(默认):远程用的话走 SSH 隧道,别直接暴露。
+Environment=BIND=127.0.0.1
+# 代理端的认证(留空表示不认证;regtest 侧对应 -proxy-user / -proxy-pass)
+Environment=PROXY_USERNAME=
+Environment=PROXY_PASSWORD=
+
+ExecStart=/usr/local/bin/v6-proxy \
+  --cidr=${CIDR} \
+  --port=${PORT} \
+  --bind=${BIND} \
+  --username=${PROXY_USERNAME} \
+  --password=${PROXY_PASSWORD}
+
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

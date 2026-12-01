@@ -3,16 +3,25 @@
 *.log
 
 # 真实凭据：邮箱/账号清单，绝不入库
-outlook.txt
-accounts*.txt
-credentials*.txt
+# （用 / 锚在仓库根目录：这些是**工作目录**里的东西，
+#   config/ 下的 *.example.* 模板要能进库）
+/outlook.txt
+/accounts*.txt
+/credentials*.txt
 *.secret
 
 # 代理池：里面是 http://user:pass@host:port 这种带账号密码的地址
-proxies*.txt
-proxy*.txt
+/proxies*.txt
+/proxy*.txt
 *.proxy
-.proxy-used-ips.txt
+/.proxy-used-ips.txt
+
+# 填好之后的本地配置：里面有网关口令、代理密码
+# （仓库里只提交 config/**.example.* 与 config/*.service 模板）
+config/local.conf
+config/*.local.conf
+config/resin/.env
+config/v6-proxy/env
 
 # 本地私有配置与临时产物
 # （.claude/ 整个忽略：里面有 worktree 副本和 review 产物，

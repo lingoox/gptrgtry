@@ -16,6 +16,34 @@ OpenAI 有**出口 IP 风控**:同一个出口 IP 上连续注册的账号会被
 
 ## 用法
 
+### 配置文件:把不常变的那些开关写进文件
+
+代理那几套配置(池文件、池 API、粘性网关、探活地址、状态文件)不常变,
+每次敲一遍又长又容易错。所以支持一个配置文件:
+
+```bash
+regtest -config config/local.conf -register -mail-file outlook.txt -mail-index 7
+```
+
+格式是**一行一个开关**,和命令行一模一样:
+
+```
+# 注释
+-proxy-file=proxies.txt
+-proxy-token=${RESIN_PROXY_TOKEN}
+```
+
+规则:
+
+- `#` 开头是注释,空行忽略;`--开关=值` 也认;
+- 值里可以写 `${NAME}`,解析时换成环境变量的值 ——
+  口令/token 用这个写法,文件里就不留明文凭据;
+- **命令行里给的开关覆盖配置文件里的同名开关**(配置文件的参数排在前面);
+- 想临时换用别的来源:命令行写 `-proxy-file=`(等号后面留空)
+  把配置文件里的值清空,否则「一个来源一个池子」的互斥检查会拦下来;
+- 模板在 [`config/`](../config/README.md) 目录里,复制一份填值即可
+  (`config/local.conf` 已被 gitignore,不会被提交)。
+
 ### 先验收,再跑号
 
 ```bash
@@ -302,6 +330,7 @@ regtest -register -email a@hotmail.com -mail-file outlook.txt \
 
 | 开关 | 说明 |
 |---|---|
+| `-config` | 配置文件路径(一行一个开关;命令行覆盖配置文件) |
 | `-proxy` | 单个代理(直连式用法) |
 | `-proxy-file` | 代理池文件 |
 | `-proxy-api` | 代理池 API 地址 |

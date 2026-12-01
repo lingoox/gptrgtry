@@ -593,3 +593,40 @@ regtest -register -email a@hotmail.com -mail-file outlook.txt \
 
 跟 Resin 同一个模型(身份在用户名、口令固定),只是没有 Platform 这一层。
 客户端侧已经就绪;服务端那一改动在 v6-proxy 那边做。
+
+## 16. 2026-12-01 配置与模板(货源未到,先把路铺好)
+
+代理源**暂时还没到手**(Resin 没找到、IPv6 段也没有),所以这一轮不跑账号,
+只把「拿到货源之后要填的东西」全部写好。
+
+### 16.1 配置文件入口(`-config`)
+
+代理那几套开关(池文件 / 池 API / 粘性网关 / 探活地址 / 状态文件)不常变,
+每次敲一遍又长又容易错 —— 所以给 CLI 加了配置文件:
+
+- 格式:**一行一个开关**,和命令行完全一样(`-开关=值`);`#` 注释、空行忽略;
+- 值里可写 `${NAME}`,解析时换成环境变量的值 ——
+  **口令/token 不用写明文**(文件里只剩变量名);
+- 命令行覆盖配置文件(配置文件的参数排在前面,flag 包后者覆盖前者);
+- 读不到文件 / 不是开关的行 / 引用了没设置的环境变量 → **报错并指出行号**。
+
+### 16.2 模板目录 `config/`
+
+| 文件 | 内容 |
+|---|---|
+| `config/README.md` | 索引:三种形态怎么选、三步上手 |
+| `config/regtest.example.conf` | CLI 配置模板(三种代理来源各一段) |
+| `config/proxies.example.txt` | 代理池文件模板(六种行格式 + 注释规则) |
+| `config/resin/docker-compose.yml` + `.env.example` | Resin 部署(WebUI 加订阅、建 Platform) |
+| `config/v6-proxy/v6-proxy.service` + `README.md` | IPv6 段代理的 systemd 单元 + 「用户名固定 IPv6」要改什么 |
+
+⚠️ 填好之后的文件(`config/local.conf`、`config/resin/.env`)已在 `.gitignore` 里;
+模板本身要能进库,所以把 `outlook.txt` / `proxies*.txt` 这些忽略规则**锚到仓库根目录**
+(`/outlook.txt` 等)—— 否则 `config/proxies.example.txt` 会被一起忽略掉。
+
+### 16.3 文档
+
+- `docs/proxy-setup.md`:操作手册 —— 选形态 → 装配置 → **验收** → 跑号 → 巡检 → 排错表 → 纪律清单;
+  末尾一份「还没货源时先把能做的做了」的清单(已完成的打勾,剩下的留空)。
+- `docs/proxy-pool.md`:补「配置文件」一节与 `-config` 开关。
+- 根目录 `README.md`:从哪儿看起 + 两条硬规矩(凭据不进库、一号一出口)。

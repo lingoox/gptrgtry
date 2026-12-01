@@ -1,0 +1,41 @@
+# Resin(粘性会话代理网关)的部署配置模板。
+#
+# Resin = 统一入口 + 身份决定出口的代理池网关:
+#   - 入口:HTTP 正向代理 / SOCKS5 正向代理 / 反向代理(同一个端口)
+#   - 身份写在代理认证的用户名里:Platform.Account
+#   - 口令是 RESIN_PROXY_TOKEN
+#   - 同一身份一直落在同一出口节点(节点挂了会在同 IP 的另一节点无缝切换)
+#
+# 用法:
+#   cp .env.example .env     # 填两个 token
+#   $EDITOR .env
+#   docker compose up -d
+#
+# 填完之后:
+#   - WebUI(http://<host>:2260)用 RESIN_ADMIN_TOKEN 登录,
+#     在「Subscriptions」里加你的代理订阅;
+#   - 在「Platforms」里建平台(比如只留美国节点 —— 香港出口用 ChatGPT 会被区域封锁);
+#   - regtest 侧:见 ../regtest.example.conf 的 (3) 粘性会话网关那一段。
+
+services:
+  resin:
+    image: ghcr.io/resinat/resin:latest
+    container_name: resin
+    restart: unless-stopped
+    environment:
+      # WebUI 的登录口令。
+      RESIN_ADMIN_TOKEN: "${RESIN_ADMIN_TOKEN}"
+      # 代理入口的口令(regtest 侧就是 -proxy-token)。
+      RESIN_PROXY_TOKEN: "${RESIN_PROXY_TOKEN}"
+      # 监听地址与端口。远程部署时别暴露成 0.0.0.0 的明文端口,
+      # 前面挂个 TLS 终结或者只监听内网。
+      RESIN_LISTEN_ADDRESS: "${RESIN_LISTEN_ADDRESS:-0.0.0.0}"
+      RESIN_PORT: "${RESIN_PORT:-2260}"
+    ports:
+      - "${RESIN_PORT:-2260}:${RESIN_PORT:-2260}"
+    volumes:
+      # 节点健康状态、延迟统计、租约绑定(粘性关系)都在 state 里,
+      # 这个目录要持久化 —— 删了等于把所有粘性关系清零。
+      - ./data/state:/var/lib/resin
+      - ./data/cache:/var/cache/resin
+      - ./data/log:/var/log/resin
