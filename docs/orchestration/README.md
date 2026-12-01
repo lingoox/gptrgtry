@@ -165,7 +165,7 @@ acceptance:
 - **不处理手机短信验证码**。
 - **不批量注册**，不反复登录同一账号（二次登录会吊销前一次 session 的 token）；
   存活巡检走 refresh 探针。授权只用邮箱池 index ≥ 7。
-- **临时探针用完即删**（当前待删：`cmd/imgprobe`，见 P2-6）。
+- **临时探针用完即删**（`cmd/imgprobe` 已于 2026-12-01 由协调方在主仓库删除；`.gitignore` 里那条规则由 P2-6 清掉）。
 - **git 历史里的凭据残留未获用户拍板前，不得擅自改写历史**（P0-8 / X-1），
   也不得 push。
 
@@ -203,7 +203,7 @@ acceptance:
 | [`P2-3`](tasks/P2-3.md) | 🔴 now | internal/imgapi 骨架 —— Config / Client / 头 / sentinel / 额度 | ✅ done | P2-2 | 搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel … |
 | [`P2-4`](tasks/P2-4.md) | 🔴 now | internal/imgapi 的会话 + SSE + 资产两跳下载 | ✅ done | P2-3 | 打通生图主链：prepare → finalize → conversation(prep… |
 | [`P2-5`](tasks/P2-5.md) | 🔴 now | 错误分类 —— 正文文案与重试时间 | ✅ done | P2-4 | 把上游响应分类成：额度用尽 / 内容策略拒绝 / 429 限流 / 401 token 失… |
-| [`P2-6`](tasks/P2-6.md) | 🔴 now | -image 动作 + 端到端 + 删临时探针 | ⬜ todo | P2-5 | 给 cmd/regtest 加 -image 动作串起全链路，并删掉临时探针 cmd/im… |
+| [`P2-6`](tasks/P2-6.md) | 🔴 now | -image 动作 + 端到端 + 删临时探针 | ⬜ todo | P2-5 | 给 cmd/regtest 加 -image 动作串起全链路，并清掉临时探针 cmd/im… |
 | [`P1-3`](tasks/P1-3.md) | 🟡 next | 与 gptrgtry proxy 源对接（粘性身份） | ⬜ todo | P1-1, P1-2 | 把 v6-proxy 接进 internal/proxy 的代理源抽象，身份与账号绑定。 |
 | [`P3-1`](tasks/P3-1.md) | 🟡 next | 存储接口与 SQLite 实现 | ⬜ todo | P2-3 | 定义账号池存储接口（预留分布式租约的位置），并给出 SQLite 实现。 |
 | [`P3-2`](tasks/P3-2.md) | 🟡 next | 账号表结构（fingerprint_id + device_id + 出口 IP） | ⬜ todo | P3-1, P2-1 | 设计窄账号表：只存模板下标与标识字段，不存画像大串。 |

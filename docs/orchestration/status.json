@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-01 21:27:56",
+  "generated_at": "2026-12-01 21:42:57",
   "counts": {
     "done": 11,
     "doing": 0,
@@ -225,8 +225,8 @@
       ],
       "stage": "",
       "fix_round": "",
-      "goal": "给 cmd/regtest 加 -image 动作串起全链路，并删掉临时探针 cmd/imgprobe。",
-      "result": "命令行能发起一次生图并落盘图片；仓库里不再有 cmd/imgprobe。",
+      "goal": "给 cmd/regtest 加 -image 动作串起全链路，并清掉临时探针 cmd/imgprobe 留下的 .gitignore 规则。",
+      "result": "命令行能发起一次生图并落盘图片；.gitignore 里不再有 /cmd/imgprobe/ 规则（探针目录已由协调方在主仓库删除）。",
       "human_only": false,
       "agent": "",
       "updated": "2026-12-01",
