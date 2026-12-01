@@ -1,7 +1,7 @@
 # P3-2 报告 —— 账号身份模型与窄表补齐
 
 **卡**：`docs/orchestration/tasks/P3-2.md`（账号表结构：fingerprint_id + device_id + 出口 IP）
-**状态**：DONE_WITH_CONCERNS（实现与验收全绿；有两条非阻塞顾虑，见 §4）
+**状态**：DONE_WITH_CONCERNS（实现与验收全绿；共 **8 条**顾虑，其中 1~3 条非阻塞、4~8 条记录，见 §4）
 **执行者**：Claude Code（实现轮）
 **工作目录**：`D:/lingoox_workspace/gptrgtry/.claude/worktrees/feature+p2-imgapi-fingerprint-templates`
 

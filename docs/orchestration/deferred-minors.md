@@ -1538,9 +1538,10 @@
 - **为什么记账**：`device_id` 每号唯一是规格 §12.2 的硬要求，但**空串**在库里能存在，
   批量导入（**P3-5**）时很容易踩。
 - **可能的修法**：像 `email` 一样先挡空串。
-- **状态**：**已拍板（2026-12-02，在 P3-2 的方案里定了）** ——
+- **状态**：**已修（2026-12-02，P3-2 落地）** ——
   `InsertAccount` 挡空 `device_id`，报错文案「设备 id 不能为空」，**错误文本里不带邮箱**。
-  **P3-2 实现时落地。**（方案：`docs/superpowers/plans/2026-12-02-p3-2-account-identity.md`，Task 2 Step 4）
+  （落点：`internal/pool/sqlite/sqlite.go` 的 `InsertAccount`；变异自证 M5 钉住。）
+  ⚠️ **但只挡了插入路径** —— 更新路径的缺口见 **M98**。
 
 ---
 
@@ -1709,3 +1710,81 @@
 - **可能的修法**：加一条 3 行断言 —— `inTx == true ⇒ s.q` 必须是 `*sql.Tx`
   （测试文件是 `package sqlite`，`q` 字段可直接访问）。
 - **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M98 · `UpdateAccount` 能把 `device_id` 改成空串 —— D7 的保证只在插入路径成立
+
+- **来源卡**：[P3-2](tasks/P3-2.md) 任务评审的 Minor 1（实施者顾虑 3）
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `UpdateAccount`
+- **问题**：`InsertAccount` 挡空 `device_id`（D7），但 `UpdateAccount` **不挡** ⇒
+  能把一个号的 `device_id` 改成 `""`，且**返回 `nil`**。
+  **实测**：第一个号改成空串成功；第二个号再改报「设备 id 已被占用」。
+- **为什么记账（危害有限，但不是零）**：
+  ① UNIQUE 约束把「全批账号共用空 device_id」限成**最多一个号** ——
+  卡里 M85 要防的那个灾难场景**被挡住了**；
+  ② 现实调用路径是读-改-写（`GetAccount` → `UpdateAccount`），`device_id` 会从库里带回原值，不会被误抹；
+  ③ 残留危害：**那一个号**的 `Identity.DeviceID` 变成 `""`，
+  若 `session_id` 也空 ⇒ `EffectiveSessionID()` 返回 `""` ⇒
+  发出**空的 `oai-session-id` 头** —— 正是 `model.go` 注释里警告「空串会被当成『没有会话』」的情形。
+- **可能的修法**：`UpdateAccount` 里加与插入同款的挡空检查（4 行 + 1 条测试）。
+- **状态**：todo（**P3-5 之前必须拍板**；已同步写进 [P3-5](tasks/P3-5.md) 卡片的「必须保证」一节）
+
+---
+
+## M99 · `session_id` 撞 UNIQUE 的错误文本是通用兜底 —— `mapWriteError` 少一条分支
+
+- **来源卡**：[P3-2](tasks/P3-2.md) 任务评审的 Minor 2（实施者顾虑 2）
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `mapWriteError`
+- **问题**：`mapWriteError` 只映射了 `accounts.email` 与 `accounts.device_id`；
+  `accounts.session_id` 撞车时走通用兜底：
+  `写入账号违反唯一性约束: constraint failed: UNIQUE constraint failed: accounts.session_id (2067)`
+- **为什么记账**：**不泄漏凭据**（无邮箱/token/口令），也点名了列名 ⇒ 不是安全缺陷，只是可读性差。
+  实施者「不擅自加映射」是对的 —— 方案 Task 2 没列这个改动点。
+- **可能的修法**：`mapWriteError` 加一条 `accounts.session_id` → 「会话 id 已被占用」。
+- **状态**：todo（最终整枝评审 triage；**P3-5 之前最好补上** —— 批量导入最容易撞它）
+
+---
+
+## M100 · `TestInsertGet_EmptySessionIDRoundTripsAsEmpty` 的注释承诺了测试没验的事
+
+- **来源卡**：[P3-2](tasks/P3-2.md) 任务评审的 Minor 3
+- **位置**：`internal/pool/sqlite/sqlite_test.go`
+- **问题**：注释写「没设 session id 的账号：**存成 NULL**，读回来是空串」，
+  但断言只查了读回值 `== ""` —— 存 `''` 也一样通过，**这条测试验不出 NULL**。
+- **为什么记账**：不是覆盖缺失 —— 评审的变异 V1（`nullString` → 直传）让
+  **8 条 P3-1 既有测试**变红（多个无 session 的号撞 `accounts.session_id` UNIQUE），
+  所以「空 session 必须存 NULL」这条不变量**确实被钉住了**，只是**归错了测试**。
+- **可能的修法**：① 给这条测试补一句直查 `typeof(session_id)='null'`；② 或把注释改成实际断言的内容。
+- **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M101 · `Identity()` 返回裸 `fmt.Errorf` —— 下游没法用 `errors.Is` 判断「模板不存在」
+
+- **来源卡**：[P3-2](tasks/P3-2.md) 任务评审的 Minor 4
+- **位置**：`internal/pool/model.go` 的 `Account.Identity()`
+- **问题**：模板 id 不存在时返回 `fmt.Errorf(...)`，**没有哨兵错误** ⇒
+  下游（P3-4 取号、P3-5 导入）无法 `errors.Is` 区分「模板 id 不存在」与其他错误，只能字符串匹配。
+- **为什么记账**：这是**方案 Step 4 明文规定的代码**（照抄），实施者不该擅自改。
+- **可能的修法**：加 `pool.ErrTemplateNotFound` 哨兵。
+- **状态**：todo（最终整枝评审 triage；**P3-4 / P3-5 真要用时再加**）
+
+---
+
+## M102 · 实施者报告的自述与正文不一致（「两条顾虑」实为 8 条）
+
+- **来源卡**：[P3-2](tasks/P3-2.md) 任务评审的 Minor 5
+- **位置**：`docs/orchestration/reports/P3-2-report.md` 的头部状态行
+- **问题**：头部写「有两条非阻塞顾虑，见 §4」，§4 实际列了 **8 条** ⇒
+  读者按「两条」理解会漏看第 3~8 条。
+- **状态**：**已修**（2026-12-02 由协调方订正头部措辞）
+
+---
+
+## M103 · 类型名 `Identity` 与方法名 `Account.Identity()` 同词
+
+- **来源卡**：[P3-2](tasks/P3-2.md) 任务评审的 Minor 6
+- **位置**：`internal/pool/model.go`
+- **问题**：调用处 `a.Identity()` 返回一个 `Identity`。Go 合法，**方案钦定**，纯可读性。
+- **状态**：accepted（cosmetic，不建议改）
