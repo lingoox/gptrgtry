@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // ─── 正文文案分类 ─────────────────────────────────────────────
@@ -312,5 +313,200 @@ func TestError_Unwrap(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "限流") {
 		t.Errorf("错误文本=%q", err.Error())
+	}
+}
+
+// ─── 修复轮 1 新增 ───────────────────────────────────────────
+
+// 凭据的**实际值**一个字符都不许留在输出里。
+//
+// ⚠️ 断言查的是**值**,不是「"***" 出现没出现」——
+// 评审实测过:只查 "***" 的话,「authorization=*** s3cr3tvalue123」
+// 这种「真 token 被孤立出来」的情况照样能过。
+func TestRedactSecrets_SecretValuesAreGone(t *testing.T) {
+	cases := []struct {
+		name   string
+		text   string
+		secret string
+	}{
+		{
+			name:   "Authorization + Bearer(不透明 token)",
+			text:   "Authorization: Bearer s3cr3tvalue123",
+			secret: "s3cr3tvalue123",
+		},
+		{
+			// 短 token 也得没 —— 门槛高一点就会漏。
+			name:   "authorization + Bearer 短 token",
+			text:   "authorization: Bearer abc",
+			secret: "abc",
+		},
+		{
+			name:   "Cookie",
+			text:   "Cookie: sessionvalue123",
+			secret: "sessionvalue123",
+		},
+		{
+			name:   "cookie 多段值",
+			text:   "Cookie: sid=abc123456; other=zzz987654",
+			secret: "zzz987654",
+		},
+		{
+			name:   "token 标签",
+			text:   "token: test-access-token",
+			secret: "test-access-token",
+		},
+		{
+			name:   "JWT",
+			text:   "会话 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJlMTIz 不能用了",
+			secret: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJlMTIz",
+		},
+		{
+			name:   "邮箱",
+			text:   "邮箱 tester@example.com。",
+			secret: "tester@example.com",
+		},
+		{
+			// 没有标签的裸 Bearer —— 这条专门咬住 bearerSecretRe。
+			name:   "无标签的 Bearer",
+			text:   "上游说 Bearer baretokenvalue123 已经失效了",
+			secret: "baretokenvalue123",
+		},
+	}
+	for _, c := range cases {
+		out := redactSecrets(c.text)
+		if strings.Contains(out, c.secret) {
+			t.Errorf("%s:输出里还留着凭据 %q:%s", c.name, c.secret, out)
+		}
+	}
+}
+
+// 脱敏之后的值必须**进不了**错误文本(err.Error() 走的是同一份 Message)。
+func TestRedactSecrets_SecretNotInErrorText(t *testing.T) {
+	text := "图像生成请求上限已达到。Authorization: Bearer s3cr3tvalue123"
+	err := classifyText(text)
+	if err == nil {
+		t.Fatal("应该识别出额度用完")
+	}
+	if strings.Contains(err.Error(), "s3cr3tvalue123") {
+		t.Errorf("err.Error() 里带出了凭据:%s", err.Error())
+	}
+}
+
+// 英文重置时长必须**紧跟在 reset 之后** —— 别处出现的时长不算。
+//
+// 评审实测过的坏例子:"Your quota resets tomorrow. The request took 5 seconds."
+// 在「全文第一个时长」的做法下会解析成 5 秒 ——
+// 那等于告诉账号池「额度耗尽的号 5 秒后可用」,是卡片「坑」段点名的最坏误判。
+func TestResetAfterDuration_EnglishMustBeAdjacentToReset(t *testing.T) {
+	cases := []struct {
+		text string
+		want time.Duration
+	}{
+		{"Your quota resets in 3 hours.", 3 * time.Hour},
+		{"Processing took 2 hours. Your quota resets in 3 days.", 72 * time.Hour},
+		// 「tomorrow」不猜 —— 宁可给 0(交给账号池的保守冷却兜底)。
+		{"Your quota resets tomorrow. The request took 5 seconds.", 0},
+		{"The request took 5 seconds.", 0},
+		// reset 与时长之间隔了一个句号 → 不算邻近。
+		{"Your quota resets. The request took 5 seconds.", 0},
+	}
+	for _, c := range cases {
+		if got := resetAfterDuration(c.text); got != c.want {
+			t.Errorf("resetAfterDuration(%q)=%v,想要 %v", c.text, got, c.want)
+		}
+	}
+}
+
+// 「3 小时内重置」不是「3 小时后重置」—— 偏短的时长是有害方向。
+func TestResetAfterDuration_RejectsShorterDirection(t *testing.T) {
+	if d := resetAfterDuration("你的额度将在 3 小时内重置。"); d != 0 {
+		t.Errorf("resetAfterDuration=%v,想要 0(「小时内」是偏短方向)", d)
+	}
+	// 「3 小时后重置」仍然要认 —— 别把好的那条也堵掉。
+	if d := resetAfterDuration("你的额度将在 3 小时后重置。"); d != 3*time.Hour {
+		t.Errorf("resetAfterDuration=%v,想要 3h", d)
+	}
+}
+
+// 规格 §3.4 点名的词**必须在表里** —— 谁删了表都会变红。
+//
+// 之前的 TestMarkers_ArePhrasesNotBareWords 只查「不该有什么」,
+// 从不查「该有什么」:把 policyMarkers 里的「违反」删掉,全包测试照样绿。
+func TestMarkers_ContainSpecWords(t *testing.T) {
+	quotaSpec := []string{"图像生成请求上限", "用量上限"}
+	for _, m := range quotaSpec {
+		if !markerListHas(quotaMarkers, m) {
+			t.Errorf("额度表里没有规格 §3.4 点名的词 %q", m)
+		}
+	}
+	policySpec := []string{"内容政策", "防护限制", "违反"}
+	for _, m := range policySpec {
+		if !markerListHas(policyMarkers, m) {
+			t.Errorf("策略表里没有规格 §3.4 点名的词 %q", m)
+		}
+	}
+}
+
+// markerListHas 判断标记表里有没有某个词。
+func markerListHas(list []string, m string) bool {
+	for _, x := range list {
+		if x == m {
+			return true
+		}
+	}
+	return false
+}
+
+// snippet 的边界:恰好 n 不截断,超过 n 截断且不劈开 UTF-8。
+func TestSnippet_Boundaries(t *testing.T) {
+	// 恰好等于 n:不截断。
+	if got := snippet([]byte("abcde"), 5); got != "abcde" {
+		t.Errorf("snippet=%q,想要 %q", got, "abcde")
+	}
+	// 超过 n:截断到 n 个 rune,加省略号。
+	if got := snippet([]byte("abcdef"), 5); got != "abcde…" {
+		t.Errorf("snippet=%q,想要 %q", got, "abcde…")
+	}
+	// 多字节字符当边界 —— 不能劈开 UTF-8。
+	got := snippet([]byte("🐱🐱🐱"), 2)
+	if got != "🐱🐱…" {
+		t.Errorf("snippet=%q,想要 %q", got, "🐱🐱…")
+	}
+	if !utf8.ValidString(got) {
+		t.Errorf("snippet 截出了非法 UTF-8:%q", got)
+	}
+	// 两端空白先去掉。
+	if got := snippet([]byte("  ab  "), 5); got != "ab" {
+		t.Errorf("snippet=%q,想要 %q", got, "ab")
+	}
+}
+
+// Error.Error() 的各分支:Status / RetryAfter / ResetAt / Message 各自出现时都要在文本里。
+func TestError_Error_Branches(t *testing.T) {
+	e := &Error{Kind: ErrUnauthorized, Status: 401}
+	if !strings.Contains(e.Error(), "HTTP 401") {
+		t.Errorf("Status 没进错误文本:%q", e.Error())
+	}
+
+	e = &Error{Kind: ErrRateLimited, RetryAfter: 90 * time.Second}
+	if !strings.Contains(e.Error(), "retry_after=1m30s") {
+		t.Errorf("RetryAfter 没进错误文本:%q", e.Error())
+	}
+
+	ts := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	e = &Error{Kind: ErrQuotaExhausted, ResetAt: ts}
+	if !strings.Contains(e.Error(), "reset_at=2026-12-01T08:00:00Z") {
+		t.Errorf("ResetAt 没进错误文本:%q", e.Error())
+	}
+
+	e = &Error{Kind: ErrContentPolicy, Message: "上游正文"}
+	if !strings.Contains(e.Error(), ": 上游正文") {
+		t.Errorf("Message 没进错误文本:%q", e.Error())
+	}
+
+	// 四个可选字段都没有时,只出主分支。
+	e = &Error{Kind: ErrForbidden}
+	if e.Error() != ErrForbidden.Error() {
+		t.Errorf("错误文本=%q,想要 %q", e.Error(), ErrForbidden.Error())
 	}
 }

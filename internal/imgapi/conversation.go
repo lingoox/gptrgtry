@@ -90,9 +90,23 @@ func (c *Client) Generate(ctx context.Context, opts GenerateOptions) (*Result, e
 	assets = dedupeAssets(assets)
 
 	// 额度用完 / 内容策略拒绝都是「HTTP 200 但正文是拒绝文案」——
-	// 所以要在下载之前先判一次,别把错误当成「没出图」。
-	if err := classifyText(res.Text); err != nil {
-		return res, err
+	// 但**只有上游一个资产都没给的时候**才可能是拒绝文案。
+	//
+	// 为什么必须加这道闸门:规格 §3.4 的关键词表里有「用量上限」「违反」这类
+	// **会出现在正常正文里**的词(「你的套餐用量上限是每月 100 张」就是一次
+	// 正常的回答)。无条件分类会把一次**成功的生图**判成失败 ——
+	// 图被丢弃(白扔一次额度),健康账号还被按「额度耗尽」标上
+	// (规格 §4.1:额度耗尽的号要停小时~天)。
+	//
+	// 闸门的依据:拿到资产 ⇒ 上游**确实出图了** ⇒ 正文里的关键词是
+	// 图注/闲聊,不是拒绝文案。
+	//
+	// 残余风险:上游**既出图又给拒绝文案**(理论上不会,但上游形态未实测)
+	// —— 这种情况下拒绝会被当成正常结果放过去。
+	if len(assets) == 0 {
+		if err := classifyText(res.Text); err != nil {
+			return res, err
+		}
 	}
 
 	for _, a := range assets {

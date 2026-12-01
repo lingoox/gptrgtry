@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"testing"
@@ -231,6 +232,94 @@ func TestGenerate_DedupesRepeatedAssetPointers(t *testing.T) {
 	}
 	if downloads != 1 {
 		t.Errorf("资产定位端点被打了 %d 次,想要 1 次(重复指针不该重复下载)", downloads)
+	}
+}
+
+// 有资产 + 正文含额度关键词 → **必须成功返回图片**。
+//
+// 守的是 Generate 里那道闸门:拿到资产 ⇒ 上游确实出图了 ⇒
+// 正文里的「用量上限」是图注/闲聊,不是拒绝文案。
+//
+// 评审实测过的坏情况:无条件做文案分类时,「你的套餐用量上限是每月 100 张」
+// 这种**正常回答**会被判成「额度用完」—— 已经生成好的图被丢弃(白扔一次额度),
+// 健康账号还被按「额度耗尽」标上(规格 §4.1:要停小时~天)。
+func TestGenerate_AssetGateIgnoresQuotaWordsInText(t *testing.T) {
+	pngBytes := []byte("\x89PNG\r\n\x1a\nfake-image-bytes")
+
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/sentinel/chat-requirements/prepare":
+			_, _ = w.Write([]byte(`{"persona":"chatgpt-freeaccount","prepare_token":"pt","proofofwork":{"required":false},"turnstile":{"required":false}}`))
+		case "/backend-api/sentinel/chat-requirements/finalize":
+			_, _ = w.Write([]byte(`{"token":"crt","expire_after":540}`))
+		case "/backend-api/f/conversation/prepare":
+			_, _ = w.Write([]byte(`{"conduit_token":"conduit-abc"}`))
+		case "/backend-api/f/conversation":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(
+				"data: {\"conversation_id\":\"conv-g\",\"message\":{\"content\":{\"content_type\":\"text\",\"parts\":[\"你的套餐用量上限是每月 100 张\"]}}}\n\n" +
+					"data: {\"message\":{\"content\":{\"content_type\":\"image_asset_pointer\",\"asset_pointer\":\"sediment://file_g\"}}}\n\n" +
+					"data: [DONE]\n\n"))
+		case "/backend-api/conversation/conv-g/attachment/file_g/download":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"download_url":"http://` + r.Host +
+				`/backend-api/estuary/content?id=file_g&sig=s"}`))
+		case "/backend-api/estuary/content":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		default:
+			t.Errorf("打错了端点:%s", r.URL.Path)
+		}
+	}))
+
+	res, err := c.Generate(context.Background(), GenerateOptions{Prompt: "a cat"})
+	if err != nil {
+		t.Fatalf("有资产时不该报文案分类错,却拿到 %v", err)
+	}
+	if len(res.Images) != 1 {
+		t.Fatalf("拿到 %d 张图,想要 1", len(res.Images))
+	}
+	if string(res.Images[0].Data) != string(pngBytes) {
+		t.Errorf("图片字节不对:%q", res.Images[0].Data)
+	}
+}
+
+// 无资产 + 正文是额度拒绝文案 → **必须报额度用完**,且 ResetAt 非零。
+//
+// 这条守的是闸门的另一半:没有资产时,拒绝文案不能被放过
+// (否则请求会静默返回空结果,而不是「额度用完」的语义)。
+func TestGenerate_QuotaTextWithoutAssetsIsClassified(t *testing.T) {
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/sentinel/chat-requirements/prepare":
+			_, _ = w.Write([]byte(`{"persona":"chatgpt-freeaccount","prepare_token":"pt","proofofwork":{"required":false},"turnstile":{"required":false}}`))
+		case "/backend-api/sentinel/chat-requirements/finalize":
+			_, _ = w.Write([]byte(`{"token":"crt","expire_after":540}`))
+		case "/backend-api/f/conversation/prepare":
+			_, _ = w.Write([]byte(`{"conduit_token":"conduit-abc"}`))
+		case "/backend-api/f/conversation":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(
+				"data: {\"conversation_id\":\"conv-q\",\"message\":{\"content\":{\"content_type\":\"text\",\"parts\":[\"图像生成请求上限已达到,你的额度将在 3 小时后重置。\"]}}}\n\n" +
+					"data: [DONE]\n\n"))
+		default:
+			t.Errorf("打错了端点:%s", r.URL.Path)
+		}
+	}))
+
+	_, err := c.Generate(context.Background(), GenerateOptions{Prompt: "a cat"})
+	if err == nil {
+		t.Fatal("无资产 + 额度文案应该报错")
+	}
+	if !isKind(err, ErrQuotaExhausted) {
+		t.Fatalf("判成了 %v,想要额度用完", err)
+	}
+	var e *Error
+	if !errors.As(err, &e) {
+		t.Fatalf("错误类型不对:%T", err)
+	}
+	if e.ResetAt.IsZero() {
+		t.Error("ResetAt 没解析出来")
 	}
 }
 

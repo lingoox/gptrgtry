@@ -36,7 +36,10 @@ type Error struct {
 	RetryAfter time.Duration
 	// ResetAt 是额度重置时刻(额度用完用)。
 	ResetAt time.Time
-	// Message 是上游原文(已截断)。
+	// Message 是上游原文(**先脱敏,再截断**)。
+	//
+	// ⚠️ 不是「原文」—— 上游正文里可能带 token/cookie/邮箱,
+	// 进错误文本之前先过一遍 redactSecrets。
 	Message string
 }
 
@@ -167,14 +170,28 @@ var policyMarkers = []string{
 //
 // ⚠️ 「重置」两个字是**必须**的 —— 少了它,任何提到时长的句子都会被
 // 当成重置时长(比如「处理这个请求用了 5 秒」)。
-var resetAfterRe = regexp.MustCompile(`(\d+)\s*(天|周|小时|分钟|秒钟|秒)\s*(?:之后|后|以内|内)?\s*重置`)
-
-// resetAfterEnRe 解析英文形态的重置时长("resets in 3 hours")。
 //
-// ⚠️ 英文文案形态同样**未实测** —— 这条比中文那条宽松
-// (只要正文里出现过 "reset" 就认时长),宁可多给一个时长,也不要漏掉:
-// 漏掉的代价是 ResetAt 留空,账号池会立刻把这个号再拉起来。
-var resetAfterEnRe = regexp.MustCompile(`(\d+)\s*(hours?|minutes?|days?|seconds?)`)
+// ⚠️ 「之后 / 后」是**唯一**允许的连接词 —— 「3 **小时内**重置」的语义是
+// 「在 3 小时内」,不是「3 小时后重置」,那是**偏短**的方向(给出一个比
+// 真实更短的冷却 = 号被提前拉起来再失败)。宁可解析不出来(ResetAt 留空,
+// 交给账号池的保守冷却兜底),也不给偏短的时长。
+var resetAfterRe = regexp.MustCompile(`(\d+)\s*(天|周|小时|分钟|秒钟|秒)\s*(?:之后|后)?\s*重置`)
+
+// resetAfterEnRe 解析英文形态的重置时长("your quota resets in 3 hours")。
+//
+// ⚠️ **邻近判据**:时长必须**紧跟在 reset 之后**,且
+//   - 二者之间不跨句号/换行(同一句子里),
+//   - 二者之间不超过 20 个字符(「resets in 3 hours」中间的 " in " 只有 4 个)。
+//
+// 为什么这么定:评审实测过「全文里只要出现过 reset 就取第一个时长」的做法 ——
+// "Your quota resets tomorrow. The request took 5 seconds." 会解析成 **5 秒**,
+// 也就是「额度耗尽的号 5 秒后就能用」—— 那正是卡片「坑」段点名的最坏误判。
+// 偏短的时长比偏长的有害,所以只认**贴着 reset 的那一个**。
+//
+// 只认「reset 在前、时长在后」的形态:反过来写成「3 days until it resets」
+// 的句子不猜 —— 「5 seconds before it resets」这类句子会把**请求耗时**
+// 当成重置时长,又是偏短的方向。
+var resetAfterEnRe = regexp.MustCompile(`(?i)\bresets?\b[^.\n]{0,20}?\b(\d+)\s*(hours?|minutes?|days?|seconds?)`)
 
 // classifyText 把「HTTP 200 但正文是拒绝文案」的情况分类。
 //
@@ -230,12 +247,9 @@ func resetAfterDuration(text string) time.Duration {
 		}
 		return 0
 	}
-	// 英文形态:文案形态未实测,这里要求正文里出现过 "reset"
-	// 才把时长当重置时长 —— 否则「the request took 5 seconds」会被误读。
+	// 英文形态:时长必须**紧跟在 reset 之后**(判据见 resetAfterEnRe 的注释)——
+	// 别处出现的时长不算,给出一个偏短的冷却比不给更糟。
 	low := strings.ToLower(text)
-	if !strings.Contains(low, "reset") {
-		return 0
-	}
 	m := resetAfterEnRe.FindStringSubmatch(low)
 	if m == nil {
 		return 0
@@ -268,15 +282,34 @@ func unitDuration(unit string) time.Duration {
 }
 
 // ─── 错误文本脱敏 ─────────────────────────────────────────────
-
-// labelledSecretRe 认「带标签的凭据」:token=xxx / cookie: xxx / Bearer xxx。
 //
-// 值只收 ASCII 的凭据字符集,长度至少 6 —— 这样散文里的
-// 「token: 建议重新登录」不会被误抹,排查信息还留得住。
-var labelledSecretRe = regexp.MustCompile(`(?i)\b(bearer|authorization|token|cookie|api[-_ ]?key|secret|password|passwd|session[-_ ]?id)\b\s*[:=]\s*["']?([A-Za-z0-9._\-+/=]{6,})`)
+// ⚠️ **执行顺序是有讲究的**:先跑「认证 scheme」那条,再跑「带标签」那条。
+// 反过来的话,带标签那条会把 scheme 词本身(Bearer,正好 6 个 ASCII 字符)
+// 当成「标签的值」抹掉,真 token 被孤立出来留在错误文本里 ——
+// 那是**凭据泄漏**,评审实测到过:
+//   redactSecrets("authorization: Bearer s3cr3tvalue123")
+//     == "authorization=*** s3cr3tvalue123"   ← token 原样留着
 
-// bearerSecretRe 认「Bearer xxx」这种不带冒号的形态。
-var bearerSecretRe = regexp.MustCompile(`(?i)\b(bearer)\s+([A-Za-z0-9._\-+/=]{8,})`)
+// bearerSecretRe 认「认证 scheme + 值」:Bearer xxx(也覆盖 Basic / Digest)。
+//
+// 值的长度门槛是 **1** —— 评审要求「无论 token 什么形态什么长度都不许剩」,
+// 门槛高一点就会漏掉短 token。
+//
+// 字符集只收 ASCII 的凭据字符(十六进制 / base64 / base64url / JWT 都覆盖得到);
+// 代价是**非 ASCII 的凭据形态理论上会漏**(实际凭据都是 ASCII)。
+var bearerSecretRe = regexp.MustCompile(`(?i)\b(bearer|basic|digest)\s+([A-Za-z0-9._\-+/=~]+)`)
+
+// labelledSecretRe 认「带标签的凭据」:token=xxx / secret: xxx / authorization: xxx。
+//
+// ⚠️ 值**不含空格** —— 值后面跟的是空格就算另一个词了。
+// 这条规则**不认识认证 scheme**:scheme 由上面那条处理。
+var labelledSecretRe = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|bearer|token|api[-_ ]?key|secret|password|passwd|session[-_ ]?id)\b\s*[:=]\s*["']?([A-Za-z0-9._\-+/=~]+)`)
+
+// cookieSecretRe 认 cookie 的值。
+//
+// cookie 的值常常是 "k=v; k2=v2" 一串 —— 只抹第一段会漏,所以这里按
+// 「抹掉整串 cookie 值」处理(段与段之间允许有空格)。
+var cookieSecretRe = regexp.MustCompile(`(?i)\b(set-cookie|cookie)\b\s*[:=]\s*["']?[A-Za-z0-9._\-+/=~]+(?:\s*;\s*[A-Za-z0-9._\-+/=~]+)*`)
 
 // jwtRe 认 JWT(上游的 access token 就是这种形态)。
 var jwtRe = regexp.MustCompile(`eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+`)
@@ -290,10 +323,19 @@ var emailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2
 // 万一上游把 token/cookie/邮箱回显进来,原样进错误文本就等于把它抄进了
 // 账号池日志。所以这里抹一遍。
 //
-// 只抹「像凭据」的形态,散文照留 —— 排查还得看得见原文。
+// ⚠️ **已知取舍(M46)**:宁可丢一点诊断信息,也不能漏凭据。
+// 值字符集只收 ASCII,所以**中文散文不会被误抹**
+// (「token: 建议重新登录」原样保留 —— 值不是 ASCII,匹配不上);
+// 但**英文散文会被误抹**:「token: please sign in again」会变成
+// 「token=*** sign in again」("please" 正好 6 个字符,过了门槛)。
+// 这条取舍是**故意**的:门槛不能为了保住散文而抬高(那会放大漏抹面)。
+//
+// 副作用:认证 scheme 先跑、带标签后跑时,输出可能是
+// 「authorization=*** ***」这种轻微冗余 —— 宁可丑,也不能让真 token 剩下一个字符。
 func redactSecrets(text string) string {
-	text = labelledSecretRe.ReplaceAllString(text, "${1}=***")
 	text = bearerSecretRe.ReplaceAllString(text, "${1} ***")
+	text = labelledSecretRe.ReplaceAllString(text, "${1}=***")
+	text = cookieSecretRe.ReplaceAllString(text, "${1}=***")
 	text = jwtRe.ReplaceAllString(text, "***")
 	text = emailRe.ReplaceAllString(text, "***")
 	return text
