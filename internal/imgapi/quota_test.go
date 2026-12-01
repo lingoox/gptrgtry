@@ -32,7 +32,10 @@ func TestQuota_ParsesImageGenLimit(t *testing.T) {
 	if q.Remaining != 5 {
 		t.Errorf("Remaining=%d,想要 5", q.Remaining)
 	}
-	want := time.Date(2026, 12, 2, 5, 42, 33, 0, time.UTC)
+	// fixture 里写的是 "2026-12-02T05:42:33.504559+00:00",
+	// 所以 want 要带上小数部分(.504559 秒 = 504559000 纳秒)——
+	// 之前这里写成整秒,是断言把 fixture 自己带的小数丢了。
+	want := time.Date(2026, 12, 2, 5, 42, 33, 504559000, time.UTC)
 	if !q.ResetAt.Equal(want) {
 		t.Errorf("ResetAt=%v,想要 %v", q.ResetAt, want)
 	}

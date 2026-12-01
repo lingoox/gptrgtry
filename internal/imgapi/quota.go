@@ -55,10 +55,16 @@ func (c *Client) Quota(ctx context.Context) (Quota, error) {
 		}
 		if it.ResetAfter != "" {
 			if t, err := time.Parse(time.RFC3339Nano, it.ResetAfter); err == nil {
-				// 上游给的是微秒精度(如 ...33.504559+00:00),
-				// 但重置时刻的语义是「到点放开」—— 截断到秒,
-				// 免得调度侧算出 33.5 秒这种没法对齐的时刻。
-				q.ResetAt = t.Truncate(time.Second)
+				// 上游给的时刻是权威值,原样保留 —— **不要截断**。
+				//
+				// Truncate 是向过去截:截到整秒会让调度侧以为额度在真实重置时刻
+				// 之前就放开了,那个窗口里放出去的请求会吃到 429。
+				// 这套逻辑存在的理由正是「额度用完要有准确的恢复时间」,
+				// 恢复时刻算错方向是实质问题。
+				//
+				// 真要「对齐到整秒」,唯一正确的方向是向上取整
+				// (t.Truncate(time.Second).Add(time.Second)),而不是截断。
+				q.ResetAt = t
 			}
 		}
 		return q, nil
