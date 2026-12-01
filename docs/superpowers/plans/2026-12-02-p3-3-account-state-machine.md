@@ -581,8 +581,8 @@ func (a Account) stepTimeElapsed(now time.Time) (Transition, error) {
 | **M2** | `stepRequestOutcome` 里删掉 R3 的终态分支（`case StatusBanned, StatusDead, StatusDisabled:`） | T28 |
 | **M3** | 403 分支里把 `count >= p.ForbiddenThreshold` 改成 `count > p.ForbiddenThreshold` | T9（阈值恰好等于时不该封，却封了 ⇒ 变红） |
 | **M4** | `release := a.Status == StatusInUse` 改成 `release := false` | T3 / T5 |
-| **M5** | `stepTimeElapsed` 的 `suspect` 分支里把 `StatusUntil.After(now)` 的判断去掉 | T17 / T21 |
-| **M6** | `TriggerQuotaExhausted` 分支里把 `p.ResetAt.IsZero()` 的兜底删掉（`Until` 留零值） | T13 |
+| **M5** | `stepTimeElapsed` 里 `case StatusSuspect:` 的**整个 `if` 守卫删掉**（让 suspect 无论到期没到期都直接回 `fresh`） —— ⚠️ 只删 `&& a.StatusUntil.After(now)` **不会**变红（`IsZero()` 那一半仍会挡住） | **T21**（T17 也一起红，属预期） |
+| **M6** | `TriggerQuotaExhausted` 分支里把 `if p.ResetAt.IsZero() { … } else { … }` **整块删掉**（`Until` 保持零值） | **T13**（T12 也一起红，属预期） |
 
 **临时探针跑完立刻 `git checkout --` 还原**，还原后 `go test ./internal/pool/... -count=1` 必须仍然全绿。
 
