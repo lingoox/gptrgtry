@@ -23,6 +23,7 @@ docs/orchestration/
 ├── status.json        ← 机器可读状态（含 next 字段：下一个该干的卡片）
 ├── sync.py            ← 状态投影器。改完任何卡片状态就跑它
 ├── loop-prompt.md     ← loop 的提示词本体（也是给 /loop 用的）
+├── deferred-minors.md ← 遗留 Minor 清单（不阻塞归档的，由最终整枝评审 triage）
 ├── tasks/             ← 任务卡片，每张一个文件（编号规则：P<阶段>-<序号>）
 │   ├── P0-*.md   注册/代理底座
 │   ├── P1-*.md   v6-proxy（独立仓库）
@@ -148,6 +149,14 @@ acceptance:
 - **`agent` 字段记的是「当前阶段的执行者」，派发新执行者时必须覆盖它。**
   留着旧 id 会让下一轮拿一个已结束的 id 去查存活，查不到就误判成「评审者失联」，
   在真评审者还活着时重复派一个。历史执行者记在卡片的「执行记录」表里。
+
+## 遗留 Minor
+
+各张卡里**已归档但不阻塞**的 Minor 汇总在 [`deferred-minors.md`](deferred-minors.md)。
+
+按 SDD 规则 Minor 不进修复循环（进修复循环的只有 Critical / Important），
+但也不能就这么丢掉 —— 它们由**最终整枝评审** triage，决定哪些必须在合入前修。
+新发现一条 Minor 就往那个文件里加一条，**别只留在某张卡片里**。
 
 ## 硬护栏（所有自动执行都必须遵守）
 
