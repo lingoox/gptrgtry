@@ -74,7 +74,8 @@ type options struct {
 
 // validate 校验参数组合。
 func (o options) validate() error {
-	if strings.TrimSpace(o.email) == "" {
+	// refresh 动作不需要邮箱:它只拿 refresh_token 去换 token。
+	if strings.TrimSpace(o.email) == "" && o.refreshToken == "" {
 		return errors.New("-email is required")
 	}
 	if o.doLogin && o.doRegister {

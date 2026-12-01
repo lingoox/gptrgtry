@@ -743,6 +743,7 @@ access_token `expires_in=864000`（**10 天**）、id_token **14 天**（JWT `ex
 | 4 | **≤ 70 分钟** |
 | 5 | **≤ 6 小时** |
 | 2 | 数小时（具体时间未测） |
+| 7 / 8 / 9 | 约 **1.5 小时 / 约 1 小时 / 约 35 分钟**（补了密码 + MFA + chat 激活仍不延长，详见 §11.6） |
 
 ⇒ **单 IP 上连着建的号，一个一个被烧掉**，和「同一个 IP 连续注册会被封」的假设一致，
 而且**间隔拉长并不解决问题**（index 5 隔了 6 小时照样死）。
@@ -859,3 +860,139 @@ so collector_dx/snapshot_dx），**只是发生在 chatgpt.com 域**。
    （已完整激活）若能比纯协议注册的号（index 1~5）活得久，假设成立。
 4. **顺带白捡两个接口**：`accounts/optimized/check`（带 `deactivated` 字段）
    比 refresh 探针更直接；`/api/auth/session` 能拿到 chat 域的 access token。
+
+---
+
+## 11. 补抓（2026-12-01）：**MFA（身份验证器应用）与 refresh 授权**
+
+§10 补上了 chatgpt.com 侧的注册链路，但还有一个洞：**带 MFA 的账号怎么登录**。
+§9.x 那批纯协议注册的号都没绑过 MFA，触达不到 `mfa/*` 端点。
+这一轮在**浏览器里给账号绑上身份验证器应用**，再把整条登录链路抓下来，
+最后用纯协议（Go 端）复现 —— **全部跑通**。
+
+### 11.1 MFA 是「建号之后在设置里单独绑」的
+
+注册流程里**没有** MFA 这一步。MFA 是在账号建好之后，
+到 chatgpt.com 的「设置 → 账户安全与登录 → 多因素身份验证 (MFA) → 身份验证器应用」里单独绑的。
+
+绑完之后，**以后每次走密码登录（auth.openai.com 域）都会多两步**：
+`password/verify` 通过 → `mfa/issue_challenge` → `mfa/verify`。
+
+### 11.2 chatgpt.com 域：绑定 MFA 的三个端点
+
+| 端点 | 请求体 | 响应 |
+|---|---|---|
+| `POST /backend-api/accounts/mfa/enroll` | `{"factor_type":"totp","source":"settings"}` | `{"secret":"<Base32>","email":null,"session_id":"…","factor":{"id":"…","factor_type":"totp","is_recovery":false,"metadata":null}}` |
+| `POST /backend-api/accounts/mfa/user/activate_enrollment` | `{"factor_type":"totp","session_id":"…","code":"<6 位>","source":"settings"}` | 200 |
+| `POST /backend-api/accounts/mfa/factor_decision` | `{"entrypoint":"post_totp"}` | `{"recommended_factors":["sms"]}` |
+| `GET /backend-api/accounts/mfa_info` | — | `{"mfa_enabled":false,…,"factors":{"totp":[],"sms":[],"passkeys":[]}}` |
+
+- `enroll` 返回的 `secret` 就是**身份验证器的 Base32 密钥**（RFC 6238 的种子）；
+  `factor.id` 是这个因子的标识，后面登录时要用。
+- 这三个端点都在 **chatgpt.com 域**，带的是 chat 会话的 Bearer token，**不走 sentinel**。
+- `factor_decision` 会推荐补一个备用因子（`sms`）。本项目**不处理手机短信验证码**，
+  界面上点「以后再说」跳过即可 —— 跳过不影响 TOTP 登录。
+
+### 11.3 auth.openai.com 域：带 MFA 登录时的两步（我们实现了这两个）
+
+**① `POST /api/accounts/mfa/issue_challenge`**
+
+```json
+{"id": "<factor id>", "type": "totp", "force_fresh_challenge": false}
+```
+
+- 头：`origin` / `referer` / `content-type` / `x-access-flow-invocation-id` /
+  `x-openai-document-navigation-id` / **`openai-auth-page`**
+- ⚠️ **不带 `openai-sentinel-token`** —— 它和其它账号端点不一样（抓包确认：请求头里确实没有）
+- 响应里带因子：
+  ```json
+  {"oai-client-auth-session": {
+     "mfa_challenge_factors": [{"factor_type":"totp","id":"…","is_recovery":false,"metadata":null}],
+     "mfa_factors":           [{"factor_type":"totp","id":"…","is_recovery":false,"metadata":{"challenge_issue_count":1}}],
+     "openai_client_id": "app_2SKx67EdpoN0G6j64rFvigXD", "totp_ux_enabled": true, …}}
+  ```
+
+**② `POST /api/accounts/mfa/verify`**
+
+```json
+{"id": "<factor id>", "type": "totp", "code": "<6 位 TOTP>"}
+```
+
+- 头：同上一套 + **`openai-sentinel-token`**
+- ⚠️ sentinel 的 flow 是 **`verify_mfa`**，**不是** `password_verify`（抓包确认）
+
+**因子 id 从哪来**：`password/verify` 的响应里就带着（`page.payload` 或
+`oai-client-auth-session` 的 `mfa_challenge_factors` / `mfa_factors`）；
+拿不到时可以用 `issue_challenge` 拿（服务端按账号列出因子）。
+
+**我们的实现**：`internal/auth/mfa.go`（`IssueMFAChallenge` / `VerifyMFA` / `MFAFactorID`）
++ `internal/register` 里 `password/verify` 之后的 MFA 分支；
+`internal/sentinel` 新增 `FlowVerifyMFA = "verify_mfa"`。
+
+### 11.4 refresh 授权：端点、轮换语义、`earliest_refresh_at`
+
+```
+POST https://auth.openai.com/api/accounts/oauth/token
+Origin: https://auth.openai.com
+{"client_id":"app_2SKx67EdpoN0G6j64rFvigXD","grant_type":"refresh_token",
+ "refresh_token":"<rt>","scope":"openid profile email offline_access"}
+```
+
+200 响应：`{"access_token":…,"refresh_token":…,"id_token":…,"token_type":"Bearer",
+"expires_in":864000,"scope":…,"earliest_refresh_at":…}`
+
+- ⚠️ **refresh_token 会被轮换**：响应里的那个是**新的**，旧的立刻失效
+  （继续用旧的会拿到 `400 invalid_grant` / `refresh_token_invalidated`）。
+- `earliest_refresh_at` = **服务端 now + 9 天**（实测两次刷新间隔 14 秒，差值精确吻合 14 秒）。
+- **提前刷新是允许的**（服务端照给 200），只是没必要。
+- 两种失败要分清：
+  - `403 {"error":{"code":"account_deactivated"}}` → **账号被停用**
+  - `400 {"error":"invalid_grant","error_reason":"refresh_token_invalidated"}` → **这个 refresh token 被吊销**
+
+⇒ refresh 是一个**不需要邮箱验证码**的可靠存活探针，我们的 CLI 直接支持：
+`regtest -refresh-token <rt>`（也认 `OPENAI_REFRESH_TOKEN`）。
+
+### 11.5 第六轮实测（池 index 9）：**chat 注册 + 密码 + TOTP → 纯协议 Platform 登录 → refresh，全通**
+
+| 时刻（UTC） | 事件 | 结果 |
+|---|---|---|
+| 01:28 | 浏览器 chat 注册（`chatgpt.com` → NextAuth → auth.openai.com 建号） | ✅ 进到聊天窗口 |
+| 01:33 | 设置里加密码（12 位以上），中途要**再验一次邮箱验证码** | ✅ |
+| 01:36 | 绑定身份验证器应用（`enroll` → `activate_enrollment` → `factor_decision`） | ✅ 拿到 Base32 密钥 |
+| 01:40 | **纯协议 Platform 登录**：`authorize` → `authorize/continue` → `password/verify` → `issue_challenge` → `mfa/verify`（TOTP）→ `oauth/token` | ✅ **stage=done，拿到 access/refresh/id token**（id_token 里 `mfa.required=yes`） |
+| 01:47 | 第二次纯协议登录 | ✅（**但它把第一次的 token 顶掉了**，见 §11.6） |
+| 01:50 / 01:56 | refresh 授权 ×2 | ✅ 200，refresh_token 轮换，`earliest_refresh_at` = now+9d |
+| 02:05 | 再次纯协议登录 | ❌ **403 `account_deactivated`** |
+
+⇒ **纯协议 MFA 登录这条路是通的**（authorize → 密码 → 因子 → 挑战 → TOTP → code → token），
+和浏览器抓到的流程逐字段对齐。
+
+### 11.6 账号寿命：index 9 只活了约 **35 分钟**
+
+| 池 index | 建号方式 | 加固措施 | 存活时长 |
+|---|---|---|---|
+| 1 | 纯协议 | — | 约 **2 分钟** |
+| 3 | 纯协议 | — | 约 **40 分钟** |
+| 4 | 纯协议 | — | ≤ 70 分钟 |
+| 7 | 浏览器 chat | — | 约 **1.5 小时** |
+| 8 | 浏览器 chat | 密码 + TOTP + 完整 chat 激活 | 约 **1 小时** |
+| 5 | 纯协议 | — | ≤ **6 小时** |
+| **9** | 浏览器 chat | **密码 + TOTP + 完整 chat 激活 + 3 次纯协议登录 + 2 次 refresh** | 约 **35 分钟** |
+
+⇒ **密码 + MFA + 完整 chat 激活 + 纯协议登录，一个都没延长寿命** ——
+index 9 反而是加固最全、却最短命的一个。
+⇒ **停用是账号级的，不是单个 token 的问题**：index 9 停用后，
+浏览器里也是「登录会话已过期 / 无法加载你的账户」。
+⇒ **出口 IP 是主因**（同一台美国机房出口 `156.229.165.170`）。
+
+**顺带一条实测（新发现，对存活巡检很重要）**：
+**同一账号第二次登录会把上一次登录拿到的 token 吊销掉** ——
+index 9 第一次登录的 access_token 在第二次登录后打 `/v1/models` 得
+`401 token_invalidated`，打 `/v1/me` 与 `chatgpt.com/backend-api/me` 得 `401 token_revoked`。
+⇒ **存活巡检不能用「反复登录」来做**（会把好 token 弄坏），
+要用 **refresh 探针**（它会轮换 token，自己把新值存下来即可）。
+
+⇒ **P2 的硬需求不变，而且更明确了**：**出口 IP 池（住宅/移动段）+ 一号一出口**。
+本机 Clash 订阅里只有两个节点：`Misaka-Hysteria2`（香港，ChatGPT 不支持该地区）
+和 `Misaka-Hysteria2-US`（**一直在用的这台机房 IP**）——
+**没有第三个美国出口**，因此「换 IP 能不能救」这条实验在当前订阅下**做不了**。
