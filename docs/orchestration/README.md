@@ -177,14 +177,14 @@ acceptance:
 | P0 | gptrgtry 注册/代理底座 | 6 | 0 | 1 | 0 | 1 | 8 |
 | P1 | v6-proxy（独立仓库） | 0 | 0 | 3 | 0 | 0 | 3 |
 | P2 | imgapi 纯协议生图核心 | 6 | 0 | 3 | 0 | 2 | 11 |
-| P3 | 账号池 | 1 | 0 | 9 | 0 | 0 | 10 |
+| P3 | 账号池 | 1 | 1 | 8 | 0 | 0 | 10 |
 | P4 | 网关 | 0 | 0 | 7 | 0 | 0 | 7 |
 | P5 | 分布式控制面 | 0 | 0 | 3 | 0 | 0 | 3 |
 | X | 横切 | 0 | 0 | 2 | 0 | 1 | 3 |
 
-**合计 45 张卡片**：✅ done 13 · 🔄 doing 0 · ⬜ todo 28 · ⚠️ blocked 0 · 👤 human 4
+**合计 45 张卡片**：✅ done 13 · 🔄 doing 1 · ⬜ todo 27 · ⚠️ blocked 0 · 👤 human 4
 
-**正在做（loop 优先处理）**：无
+**正在做（loop 优先处理）**：`P3-2`
 
 **下一个该干的任务**：`P3-2`
 
@@ -206,7 +206,7 @@ acceptance:
 | [`P2-6`](tasks/P2-6.md) | 🔴 now | -image 动作 + 端到端 + 删临时探针 | ✅ done | P2-5 | 给 cmd/regtest 加 -image 动作串起全链路，并清掉临时探针 cmd/im… |
 | [`P1-3`](tasks/P1-3.md) | 🟡 next | 与 gptrgtry proxy 源对接（粘性身份） | ⬜ todo | P1-1, P1-2 | 把 v6-proxy 接进 internal/proxy 的代理源抽象，身份与账号绑定。 |
 | [`P3-1`](tasks/P3-1.md) | 🟡 next | 存储接口与 SQLite 实现 | ✅ done | P2-3 | 定义账号池存储接口（预留分布式租约的位置），并给出 SQLite 实现。 |
-| [`P3-2`](tasks/P3-2.md) | 🟡 next | 账号表结构（fingerprint_id + device_id + 出口 IP） | ⬜ todo | P3-1, P2-1 | 窄账号表补齐身份字段（session_id），并提供「账号 → 身份」的装配入口。 |
+| [`P3-2`](tasks/P3-2.md) | 🟡 next | 账号表结构（fingerprint_id + device_id + 出口 IP） | 🔄 doing | P3-1, P2-1 | 窄账号表补齐身份字段（session_id），并提供「账号 → 身份」的装配入口。 |
 | [`P3-3`](tasks/P3-3.md) | 🟡 next | 账号状态机（9 态） | ⬜ todo | P3-2 | 定义账号的 9 个状态与合法迁移，含额度用尽、429 冷却、401 待续期、403 隔离等。 |
 | [`P3-4`](tasks/P3-4.md) | 🟡 next | 租约 / 取号 / 归还（单节点） | ⬜ todo | P3-3 | 实现一请求一账号的取号与用完归还。 |
 | [`P3-5`](tasks/P3-5.md) | 🟡 next | 指纹 + IP 绑定与批量导入 | ⬜ todo | P3-2, P0-4 | 导入账号时把模板 id、device id、出口 IP 一次性固定下来。 |

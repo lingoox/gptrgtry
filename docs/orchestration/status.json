@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-02 00:44:35",
+  "generated_at": "2026-12-02 01:13:42",
   "counts": {
     "done": 13,
-    "doing": 0,
-    "todo": 28,
+    "doing": 1,
+    "todo": 27,
     "blocked": 0,
     "human": 4
   },
   "next": "P3-2",
-  "next_todo": "P3-2",
-  "in_flight": [],
+  "next_todo": null,
+  "in_flight": [
+    "P3-2"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -277,17 +279,17 @@
       "title": "账号表结构（fingerprint_id + device_id + 出口 IP）",
       "phase": "P3",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P3-1",
         "P2-1"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "窄账号表补齐身份字段（session_id），并提供「账号 → 身份」的装配入口。",
       "result": "账号表能表达「绑了哪个指纹模板、哪个 device id、哪个 session id、哪个出口 IP」，且能装配出 Identity。",
       "human_only": false,
-      "agent": "",
+      "agent": "impl=subagent(afa6463cff8662b9c)",
       "updated": "2026-12-02",
       "commit": "",
       "file": "docs/orchestration/tasks/P3-2.md"
