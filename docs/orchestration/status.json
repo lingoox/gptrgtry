@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-01 19:54:47",
+  "generated_at": "2026-12-01 19:58:35",
   "counts": {
-    "done": 9,
-    "doing": 1,
+    "done": 10,
+    "doing": 0,
     "todo": 31,
     "blocked": 0,
     "human": 4
   },
-  "next": "P2-4",
-  "next_todo": "P3-1",
-  "in_flight": [
-    "P2-4"
-  ],
+  "next": "P2-5",
+  "next_todo": "P2-5",
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -183,18 +181,18 @@
       "title": "internal/imgapi 的会话 + SSE + 资产两跳下载",
       "phase": "P2",
       "tier": "now",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P2-3"
       ],
-      "stage": "review",
+      "stage": "",
       "fix_round": "1/5",
       "goal": "打通生图主链：prepare → finalize → conversation(prepare) → conversation(SSE) → files/download → estuary。",
       "result": "能拿到一张真实生成的图片字节（PNG）；账号额度由 Client.Quota() 单独查（规格 §9.2 实测：SSE 尾部本次没看到额度信息）。",
       "human_only": false,
-      "agent": "subagent(a74ba9b8cabe528ec)",
+      "agent": "impl=subagent(ad32ef56b9600330d); fix1=subagent(ad32ef56b9600330d); review=subagent(a5621ad6f5cb1111c); re-review=subagent(a74ba9b8cabe528ec)",
       "updated": "2026-12-01",
-      "commit": "",
+      "commit": "e1f0221",
       "file": "docs/orchestration/tasks/P2-4.md"
     },
     {

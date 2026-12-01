@@ -365,7 +365,13 @@
   （spec §11「403 的响应体形状(有没有可判定的封禁信号)」也还没勾）。
 - **建议**：等真实样本到手再定 —— 如果上游 4xx 的 body 里确实会带凭据，
   那 `Message` 要改成「按错误码归一化 + 只留可判定的信号」，不能原样回显。
-- **状态**：todo（**等实测样本**，与 P2-7 联动）
+- **补充（P2-4 scoped re-review 的范围外观察 1）**：这条在 P2-4 的复审里被**再次独立指出**，
+  并且给出了更具体的触发路径 ——
+  `internal/imgapi/conversation.go:204` 的 `f/conversation` 非 200 响应**也走 `httpError`**，
+  与 `assets.go` 的 estuary 是同一个源头。
+  若上游在错误 body 里回显带 `sig=` 的 `download_url` 或 token，会原样进错误文本。
+  **仍未实测**（上游 4xx 的 body 形状未知）—— 结论不变，**但这条现在有两个独立来源，应优先处理**。
+- **状态**：todo（**等实测样本**，与 P2-7 联动；**已被两轮评审独立指出，优先度上调**）
 
 ---
 
@@ -546,8 +552,17 @@
   而那条路径一定带完整 URL，第一道 `strings.ReplaceAll(text, rawURL, redactURL(rawURL))`
   就已经把它抹掉了。裸 `sig=` 只可能来自上游**自己**在错误文本里回显 ——
   那需要上游先自己泄漏，不是本仓引入的。
+- **⚠️ P2-4 scoped re-review 实测：这条比上面写的更宽。**
+  复审用临时探针实测出**两条**漏网路径：
+  1. **不走 `*url.Error` 的路径**：`upstream said: sig=SUPERSECRET is invalid`
+     → 原样保留（兜底正则只认完整 URL）。
+  2. **走 `*url.Error` 分支的路径**：该分支只丢**外层** URL、不做键值对兜底，
+     所以**内层**错误里的裸 `sig=` 同样保留（`Get sig=SUPERSECRET expired`）。
+  内层错误带**完整 URL** 时会被正确抹掉（实测 → `Get failed on http://127.0.0.1:1/backend-api/estuary/content`）。
+  **即：当前的实际泄漏面 = 上游自己在错误文本里回显裸 `sig=`。**
 - **将来怎么修**：在 `transportErrText` 末尾加一条针对 `sig=` / `token=` / `key=`
-  这类**键名**的兜底替换（只抹键值对，不动其余文本）。
+  这类**键名**的兜底替换（只抹键值对，不动其余文本）——
+  两条漏网路径都要被这一条兜住。
 - **状态**：todo
 
 ---
@@ -599,5 +614,75 @@
 - **对下游的影响**：**无**。P2-5 的 `classifyText` 按**规则优先级**判
   （额度先于策略），不靠 part 先后 —— 这正是修复轮 1 修 M-1 的原因。
 - **状态**：todo（若 P2-7 的真实样本显示 part 顺序有语义，再回来对齐）
+
+---
+
+---
+
+## M40 · `safeErr` 不再实现 `net.Error` —— `Timeout()` / `Temporary()` 丢了
+
+- **来源卡**：[P2-4](tasks/P2-4.md) scoped re-review 的「新问题」1
+- **位置**：`internal/imgapi/assets.go` 的 `safeErr`
+- **问题**：`safeErr` 只实现了 `Error()` 与 `Unwrap()`。
+  原来的 `*url.Error` **实现了 `net.Error`**（`Timeout()` / `Temporary()`），
+  包一层之后，`err.(net.Error)` 这种**类型断言**（不是 `errors.As`）会**失效**。
+- **影响**：`errors.As(err, &netErr)` 仍然能取到内层的 `*url.Error`（因为 `Unwrap` 交回了它），
+  所以 `errors.As` 路径**没坏**。坏的是**直接类型断言**那条路。
+  当前仓内 `internal/imgapi` **没有**这种用法，也没有包外引用（复审已 grep 确认），**暂无实际影响**。
+- **将来怎么修**：给 `safeErr` 加两个转发方法：
+  ```go
+  func (e *safeErr) Timeout() bool { var ne net.Error; return errors.As(e.err, &ne) && ne.Timeout() }
+  func (e *safeErr) Temporary() bool { ... }
+  ```
+  —— 转发到内层，语义不变。
+- **状态**：todo
+
+---
+
+## M41 · `*url.Error` 分支把**外层 URL 整个丢掉** —— TLS/证书类失败时 host 可能不在文本里
+
+- **来源卡**：[P2-4](tasks/P2-4.md) scoped re-review 的「新问题」2
+- **位置**：`internal/imgapi/assets.go` 的 `transportErrText`
+- **问题**：`errors.As(err, &ue)` 分支取的是 `ue.Op + " " + ue.Err.Error()` ——
+  **外层 URL 被整个丢掉**。`dial tcp` / DNS 失败时 host 还在**内层**错误里，
+  但 **TLS 握手 / 证书类失败时，内层错误未必带 host** ——
+  于是「连的是哪个主机」这条诊断线索就没了。
+- **为什么是 Minor**：修复轮 1 的 finding 要求「诊断信息必须留着」，
+  而测试覆盖的是 `dial tcp` 形态（host 在内层），所以 **finding 要求的形态已达标**；
+  这只是**比修复前少一截**的诊断信息（修复前整个 URL 都在）。
+- **将来怎么修**：把**脱敏后的** host 也带上，例如
+  `ue.Op + " " + redactURL(ue.URL) + ": " + ue.Err.Error()` ——
+  **注意不能用未脱敏的 `ue.URL`**（那会把 `sig=` 带回来，正是本轮要修的东西）。
+- **状态**：todo
+
+---
+
+## M42 · `urlInTextRe` 的匹配把 URL 后面的标点一并吞掉
+
+- **来源卡**：[P2-4](tasks/P2-4.md) scoped re-review 的「新问题」3
+- **位置**：`internal/imgapi/assets.go` 的 `urlInTextRe` + `ReplaceAllStringFunc`
+- **问题**：正则 `[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]+` 会把 URL 后面紧跟的
+  `)` / `,` / `]` 一并吃进匹配，然后 `ReplaceAllStringFunc` 用整个重写 ——
+  于是那个标点也**消失了**。
+- **影响**：**只影响错误文本的美观**，不影响信息完整性（标点不是信息）。
+- **将来怎么修**：正则改成排除结尾的标点：
+  `[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]*[^\s"'<>.,;:!?)\]}]`
+  —— 或者重写时把尾部标点找回来。
+- **状态**：todo
+
+---
+
+## M43 · `read estuary` 的 `io.ReadAll` 错误未经 `safeTransportError` 处理
+
+- **来源卡**：[P2-4](tasks/P2-4.md) scoped re-review 的范围外观察 4
+- **位置**：`internal/imgapi/assets.go` 的 estuary 读取（`io.ReadAll(resp.Body)`）
+- **问题**：这一处的错误**直接**进了错误文本，没走 `safeTransportError`。
+  与 M37（`postJSON` 同样问题）同源 —— **「凡是把 transport 错误拼进文本的地方
+  一律走 `safeTransportError`」这条规则目前只落实了一半。**
+- **为什么是 Minor**：`io.ReadAll` 的错误是**读取 body 时**的错（连接被重置、超时），
+  **不含 URL**，所以**没有实际泄漏**。纯粹是规则不统一。
+- **将来怎么修**：跟 M37 一起改 —— 在 `internal/imgapi` 放一条包级注释说明这条规则，
+  然后把剩下两处（`postJSON`、`io.ReadAll`）补齐。
+- **状态**：todo
 
 ---
