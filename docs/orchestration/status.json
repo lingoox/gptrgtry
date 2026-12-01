@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-02 02:14:26",
+  "generated_at": "2026-12-02 02:29:24",
   "counts": {
     "done": 14,
     "doing": 1,
@@ -304,11 +304,11 @@
         "P3-2"
       ],
       "stage": "impl",
-      "fix_round": "",
+      "fix_round": "1/5",
       "goal": "定义账号的 9 个状态与合法迁移，含额度用尽、429 冷却、401 待续期、403 隔离等。",
       "result": "状态机实现完备，非法迁移有测试覆盖。",
       "human_only": false,
-      "agent": "impl=subagent(a180e18d184d9a75b)",
+      "agent": "impl=subagent(a180e18d184d9a75b); review=subagent(aede955d044ddec4b); fix1=subagent(a180e18d184d9a75b)",
       "updated": "2026-12-02",
       "commit": "",
       "file": "docs/orchestration/tasks/P3-3.md"

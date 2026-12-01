@@ -191,12 +191,25 @@ else:
 
 | current | trigger | 条件 | Next | Reason |
 |---|---|---|---|---|
-| `cooldown` | TimeElapsed | `until <= now` | `fresh` | `cooldown_done` |
-| `cooldown` | TimeElapsed | `until > now` 或 `until` 零值 | `cooldown`（**不变**） | `cooldown_not_elapsed` |
-| `quota_exhausted` | TimeElapsed | `until <= now` | `fresh` | `quota_ready` |
-| `quota_exhausted` | TimeElapsed | 未到期 | `quota_exhausted`（不变） | `quota_not_ready` |
-| `suspect` | TimeElapsed | `until <= now` | `fresh`（**`forbidden_count` 保留**） | `suspect_expired` |
-| `suspect` | TimeElapsed | 未到期 | `suspect`（不变） | `suspect_not_expired` |
+| `cooldown` | TimeElapsed | `until` 零值 **或** `until <= now` | `fresh` | `cooldown_done` |
+| `cooldown` | TimeElapsed | `until > now` | `cooldown`（**不变**） | `cooldown_not_elapsed` |
+| `quota_exhausted` | TimeElapsed | `until` 零值 **或** `until <= now` | `fresh` | `quota_ready` |
+| `quota_exhausted` | TimeElapsed | `until > now` | `quota_exhausted`（不变） | `quota_not_ready` |
+| `suspect` | TimeElapsed | `until` 零值 **或** `until <= now` | `fresh`（**`forbidden_count` 保留**） | `suspect_expired` |
+| `suspect` | TimeElapsed | `until > now` | `suspect`（不变） | `suspect_not_expired` |
+
+> ⚠️ **裁定（2026-12-02，任务评审提请协调方拍板）**：
+> **`status_until` 是零值 ⇒ 视为「已经到期」⇒ 立刻回 `fresh`。**
+>
+> 为什么这么定：
+> 零值只可能出现在两种情况 —— ① 撕裂写 / 历史脏数据；② 调用方把「不限时」写成了零时间。
+> 若按另一种读法（零值 ⇒ 未到期 ⇒ 停在 `cooldown`），一个 `status='cooldown'` 但
+> `status_until` 为 NULL 的号会**永远不会被自动恢复路径捞回池** ⇒ **容量永久损失**。
+> 而「提前回池」的最坏代价只是**多失败一次请求**。
+> ⇒ **宁可多失败一次，不要永久少一个号。**
+>
+> ⚠️ 正常路径不会产生零值：进 `cooldown` / `quota_exhausted` / `suspect` 时 `Until` 一定非零。
+> （`Transition.Until` 零值 ⇒ 调用方把 `status_until` 写成 NULL —— 这条义务在 [P3-4](tasks/P3-4.md) 卡片里。）
 
 **「续期类」信号**
 
@@ -218,15 +231,28 @@ else:
 > 其余迁移里 `RefreshSucceeded`/`RefreshFailed`/`ManualEnable`/`TimeElapsed` 都**不可能**从 `in_use` 出发
 > （那些状态下 `in_use` 都是非法迁移），所以它们的 `ReleaseLease` 恒为 `false`。
 
-**非法迁移**（返回 `pool.ErrIllegalTransition`）：
+**非法迁移**（返回 `pool.ErrIllegalTransition`）—— **逐状态穷举，漏一格就是漏洞**：
 
-- `fresh` / `in_use` 收到 `RefreshSucceeded` / `RefreshFailed` / `TimeElapsed` / `ManualEnable`
-- `need_refresh` 收到任何**请求结果类**信号（它不是 `fresh`/`in_use` ⇒ 违反 R2）
-- `cooldown` / `quota_exhausted` / `suspect` 收到任何**请求结果类**信号（违反 R2）
-- `cooldown` / `quota_exhausted` / `suspect` / `fresh` / `in_use` 收到 `RefreshSucceeded` / `RefreshFailed`
-- `in_use` 收到 `Leased`（一个号不能被领两次）
-- `disabled` 收到 `ManualDisable`（已经禁用了）
-- 任何非终态收到 `TimeElapsed`（没有到期语义）
+| current | 非法收到的 trigger |
+|---|---|
+| `fresh` | `RefreshSucceeded` / `RefreshFailed` / `TimeElapsed` / `ManualEnable` |
+| `in_use` | `RefreshSucceeded` / `RefreshFailed` / `TimeElapsed` / `ManualEnable` / `Leased` |
+| `need_refresh` | 任何**请求结果类**信号 / `TimeElapsed` / `ManualEnable` |
+| `cooldown` | 任何**请求结果类**信号 / `RefreshSucceeded` / `RefreshFailed` / `ManualEnable` |
+| `quota_exhausted` | 同 `cooldown` |
+| `suspect` | 同 `cooldown` |
+| `banned` | `TimeElapsed` / `RefreshSucceeded` / `RefreshFailed` / `ManualDisable` |
+| `dead` | 同 `banned` |
+| `disabled` | 同 `banned` |
+
+**两条人工触发的边界**（别搞混）：
+
+- `ManualEnable` **只接受** `disabled` / `banned` / `dead` 三种 current ——
+  给一个「等续期」(`need_refresh`) 或「在冷却」的号发人工启用**没有意义** ⇒ 非法。
+- `ManualDisable` 接受**任何非终态**（含 `in_use`，此时必须释放租约），
+  但**拒绝**已经是终态的 `banned` / `dead` / `disabled`（没得再禁）⇒ 非法。
+
+⚠️ 终态收到**请求结果类**信号**不是**非法 —— 那是 R3 的**吸收**（原地不动）。
 
 **终态吸收**（R3）：`banned` / `dead` / `disabled` 收到任何**请求结果类**信号 ⇒ **原地不动**（`Next = current`，
 `ReleaseLease = false`，`Reason` 记 `terminal_ignored`）。**不是错误。**
@@ -373,7 +399,7 @@ type Transition struct {
 // Step 算出从账号当前状态出发、遇到某个触发信号之后的迁移。
 //
 // ⚠️ 这是**纯函数**:不读数据库、不改数据库、不发网络请求。
-//    调用方负责把 Transition 执行到存储层。
+// 调用方负责把 Transition 执行到存储层。
 func (a Account) Step(t Trigger, p Params) (Transition, error) {
 	now := p.Now
 	if now.IsZero() {
@@ -528,13 +554,13 @@ func (a Account) stepTimeElapsed(now time.Time) (Transition, error) {
 | T4 | `TestStep_SuccessFromFreshKeepsFresh` | `fresh` + `Success` | `fresh`；`ReleaseLease=false` |
 | T5 | `TestStep_UnauthorizedGoesNeedRefresh` | `in_use` + `Unauthorized` | `need_refresh`；`ReleaseLease=true`；`Until` 零值 |
 | T6 | `TestStep_RateLimitedUsesRetryAfter` | `in_use` + `RateLimited`，`RetryAfter=90s` | `cooldown`；`Until = now+90s` |
-| T7 | `TestStep_RateLimitedFallsBackToDefault` | `fresh` + `RateLimited`，`RetryAfter=0` | `cooldown`；`Until = now+DefaultCooldown` |
+| T7 | `TestStep_RateLimitedFallsBackToDefault` | `fresh` + `RateLimited`，`RetryAfter=0` | `cooldown`；`Until = now+60*time.Second`（**断字面值，不断常量**） |
 | T8 | `TestStep_ForbiddenCountsAndSuspects` | `in_use`，`ForbiddenCount=0`，阈值 3 + `Forbidden` | `suspect`；`CountForbidden=true`；`Until = now+窗口` |
 | T9 | `TestStep_ForbiddenAtThresholdBans` | `in_use`，`ForbiddenCount=2`，阈值 3 + `Forbidden` | **`banned`**；`CountForbidden=true`；`Until` 零值 |
 | T10 | `TestStep_ForbiddenOverThresholdBans` | `in_use`，`ForbiddenCount=5`，阈值 3 + `Forbidden` | `banned`；`CountForbidden=true` |
-| T11 | `TestStep_ForbiddenWithoutThresholdOnlyCounts` | `ForbiddenThreshold=0` + `Forbidden` | `suspect`；`CountForbidden=true`（**不封**） |
+| T11 | `TestStep_ForbiddenWithoutThresholdOnlyCounts` | `ForbiddenThreshold=0` + `SuspectWindow=0` + `Forbidden` | `suspect`；`CountForbidden=true`（**不封**）；`Until = now+30*time.Minute`（**断字面值，不断常量**） |
 | T12 | `TestStep_QuotaExhaustedUsesResetAt` | `in_use` + `QuotaExhausted`，`ResetAt=某时刻` | `quota_exhausted`；`Until = ResetAt` |
-| T13 | `TestStep_QuotaExhaustedFallsBackToSixHours` | `ResetAt` 零值 | `quota_exhausted`；`Until = now+DefaultQuotaCooldown` |
+| T13 | `TestStep_QuotaExhaustedFallsBackToSixHours` | `ResetAt` 零值 | `quota_exhausted`；`Until = now+6*time.Hour`（**断字面值，不断常量**） |
 | T14 | `TestStep_ContentPolicyKeepsAccountUsable` | `in_use` + `ContentPolicy` | `fresh`；`ReleaseLease=true`；**不 CountForbidden** |
 | T15 | `TestStep_TransientKeepsAccountUsable` | `in_use` + `Transient` | `fresh`；`ReleaseLease=true` |
 | T16 | `TestStep_CooldownElapsesToFresh` | `cooldown`，`StatusUntil <= now` + `TimeElapsed` | `fresh` |
@@ -561,11 +587,26 @@ func (a Account) stepTimeElapsed(now time.Time) (Transition, error) {
 | T37 | `TestTrigger_String` | 每个 Trigger | 返回**非空且互不相同**的短名（`Trigger(999)` 返回 `"unknown"`） |
 | T38 | `TestStep_ManualDisableFromInUseReleasesLease` | `in_use` + `ManualDisable` | `disabled`；**`ReleaseLease=true`** |
 | T39 | `TestStep_ManualEnableFromInUseIsIllegal` | `in_use` + `ManualEnable` | `ErrIllegalTransition` |
+| T40 | `TestStep_CooldownWithZeroUntilIsTreatedAsElapsed` | `cooldown`，`StatusUntil` **零值** + `TimeElapsed` | `fresh`；`Reason="cooldown_done"` |
+| T41 | `TestStep_QuotaWithZeroUntilIsTreatedAsElapsed` | `quota_exhausted`，`StatusUntil` 零值 + `TimeElapsed` | `fresh`；`Reason="quota_ready"` |
+| T42 | `TestStep_SuspectWithZeroUntilIsTreatedAsElapsed` | `suspect`，`StatusUntil` 零值 + `TimeElapsed` | `fresh`；`Reason="suspect_expired"` |
+| T43 | `TestStep_RefreshSucceededOnInUseIsIllegal` | `in_use` + `RefreshSucceeded` | `ErrIllegalTransition` |
+| T44 | `TestStep_RefreshFailedOnInUseIsIllegal` | `in_use` + `RefreshFailed` | `ErrIllegalTransition` |
+| T45 | `TestStep_TimeElapsedOnInUseIsIllegal` | `in_use` + `TimeElapsed` | `ErrIllegalTransition` |
+| T46 | `TestStep_TimeElapsedOnNeedRefreshIsIllegal` | `need_refresh` + `TimeElapsed` | `ErrIllegalTransition` |
+| T47 | `TestStep_ManualEnableOnNeedRefreshIsIllegal` | `need_refresh` + `ManualEnable` | `ErrIllegalTransition` |
+| T48 | `TestStep_ManualDisableOnBannedIsIllegal` | `banned` + `ManualDisable` | `ErrIllegalTransition` |
+| T49 | `TestStep_ManualDisableOnDeadIsIllegal` | `dead` + `ManualDisable` | `ErrIllegalTransition` |
+| T50 | `TestStep_TimeElapsedOnTerminalIsIllegal` | `banned` / `dead` / `disabled` + `TimeElapsed` | `ErrIllegalTransition`（**三种终态各测一遍**） |
+| T51 | `TestStep_UnknownTriggerIsIllegal` | `Trigger(999)` | `ErrIllegalTransition` |
 
 **额外要求**：
 
 - 全部**离线**，不碰数据库、不碰网络。
 - 断言要**断具体值**，不要只断「非 nil」。
+- ⚠️ **默认值要断字面值**（60 秒 / 6 小时 / 30 分钟），**不要断常量自己** ——
+  断常量等于恒真：把常量改掉测试照样绿。断字面值时**顺手写一句注释**说明
+  「这是规格值，改它要先改规格」，免得后人「好心」改回断常量。
 - T28 要**三种终态各测一遍**。
 - T35 断言 `Reason` 里**不含** `test@example.com` / `token` / `password` 这类字样 —— 但**不要**断言「一定出现 `***`」（那是恒真断言）。
 
@@ -581,8 +622,15 @@ func (a Account) stepTimeElapsed(now time.Time) (Transition, error) {
 | **M2** | `stepRequestOutcome` 里删掉 R3 的终态分支（`case StatusBanned, StatusDead, StatusDisabled:`） | T28 |
 | **M3** | 403 分支里把 `count >= p.ForbiddenThreshold` 改成 `count > p.ForbiddenThreshold` | T9（阈值恰好等于时不该封，却封了 ⇒ 变红） |
 | **M4** | `release := a.Status == StatusInUse` 改成 `release := false` | T3 / T5 |
-| **M5** | `stepTimeElapsed` 里 `case StatusSuspect:` 的**整个 `if` 守卫删掉**（让 suspect 无论到期没到期都直接回 `fresh`） —— ⚠️ 只删 `&& a.StatusUntil.After(now)` **不会**变红（`IsZero()` 那一半仍会挡住） | **T21**（T17 也一起红，属预期） |
+| **M5** | `stepTimeElapsed` 里 `case StatusSuspect:` 的**整个 `if` 守卫删掉**（让 suspect 无论到期没到期都直接回 `fresh`） —— ⚠️ 只删 `&& a.StatusUntil.After(now)` **不会**变红（`IsZero()` 那一半仍会挡住） | **T21**（`T17` **不受影响** —— M5 只动 `suspect` 分支，`cooldown` 分支没碰） |
 | **M6** | `TriggerQuotaExhausted` 分支里把 `if p.ResetAt.IsZero() { … } else { … }` **整块删掉**（`Until` 保持零值） | **T13**（T12 也一起红，属预期） |
+| **M7** | `DefaultCooldown` 的 `60 * time.Second` 改成 `5 * time.Minute` | **T7** |
+| **M8** | `DefaultQuotaCooldown` 的 `6 * time.Hour` 改成 `1 * time.Hour` | **T13** |
+| **M9** | `DefaultSuspectWindow` 的 `30 * time.Minute` 改成 `1 * time.Hour` | **T11** |
+| **M10** | `TriggerManualDisable` 里拒绝终态的 `case StatusBanned, StatusDead, StatusDisabled:` **整块删掉** | **T48 / T49** |
+| **M11** | `TriggerManualEnable` 的守卫放宽成「任何 current 都接受」（`switch a.Status` 的三个 case 删掉，直接返回 `fresh`） | **T47**（T29/T30/T31 也会红，属预期） |
+| **M12** | 把「零值 `status_until` ⇒ 已到期」改成「零值 ⇒ 未到期」：三处 `!a.StatusUntil.IsZero() && a.StatusUntil.After(now)` 改成 `a.StatusUntil.After(now) || a.StatusUntil.IsZero()` | **T40 / T41 / T42** |
+| **M13** | `TriggerRefreshSucceeded` 的守卫改成 `if a.Status != StatusNeedRefresh && a.Status != StatusInUse` | **T43** |
 
 **临时探针跑完立刻 `git checkout --` 还原**，还原后 `go test ./internal/pool/... -count=1` 必须仍然全绿。
 
@@ -638,7 +686,7 @@ func (a Account) stepTimeElapsed(now time.Time) (Transition, error) {
 
 - [ ] **Step 1: 写失败的测试**
 
-按上面「七、测试用例表」的 39 条，写 `internal/pool/state_test.go`（包名 `pool`）。
+按上面「七、测试用例表」的 **51 条**，写 `internal/pool/state_test.go`（包名 `pool`）。
 
 - [ ] **Step 2: 跑测试确认失败**
 
@@ -658,7 +706,7 @@ Expected: **编译失败** —— `a.Step undefined`、`Trigger undefined`、`Tr
 go test ./internal/pool/... -count=1
 ```
 
-Expected: 全绿。**注意**：`internal/pool/sqlite` 的既有 39 条测试**不能受影响**（本卡不改存储层）。
+Expected: 全绿。**注意**：`internal/pool/sqlite` 的既有 **41** 条测试**不能受影响**（本卡不改存储层）。
 
 - [ ] **Step 5: 跑六条变异自证**
 
