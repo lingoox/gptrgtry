@@ -237,13 +237,16 @@ else:
 |---|---|
 | `fresh` | `RefreshSucceeded` / `RefreshFailed` / `TimeElapsed` / `ManualEnable` |
 | `in_use` | `RefreshSucceeded` / `RefreshFailed` / `TimeElapsed` / `ManualEnable` / `Leased` |
-| `need_refresh` | 任何**请求结果类**信号 / `TimeElapsed` / `ManualEnable` |
-| `cooldown` | 任何**请求结果类**信号 / `RefreshSucceeded` / `RefreshFailed` / `ManualEnable` |
+| `need_refresh` | 任何**请求结果类**信号 / `TimeElapsed` / `ManualEnable` / `Leased` |
+| `cooldown` | 任何**请求结果类**信号 / `RefreshSucceeded` / `RefreshFailed` / `ManualEnable` / `Leased` |
 | `quota_exhausted` | 同 `cooldown` |
 | `suspect` | 同 `cooldown` |
-| `banned` | `TimeElapsed` / `RefreshSucceeded` / `RefreshFailed` / `ManualDisable` |
+| `banned` | `TimeElapsed` / `RefreshSucceeded` / `RefreshFailed` / `ManualDisable` / `Leased` |
 | `dead` | 同 `banned` |
 | `disabled` | 同 `banned` |
+
+⚠️ **`Leased` 只有 `fresh` 合法**（R1）—— 一个号不能被领两次。
+（实现对**任何**非 `fresh` 状态都判非法，比这张表更严；表里逐行写全是为了让下游看得懂。）
 
 **两条人工触发的边界**（别搞混）：
 

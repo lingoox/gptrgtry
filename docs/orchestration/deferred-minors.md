@@ -1885,3 +1885,42 @@
   而「提前回池」的最坏代价只是多失败一次请求。**宁可多失败一次，不要永久少一个号。**
 - **状态**：**已修**（2026-12-02 协调方改了卡片 §五：补上裁定说明 + 非法迁移改成逐状态穷举表；
   新增 T40~T51 把零值语义与漏掉的非法格钉死）
+
+---
+
+## M110 · `Transition.Until` 的注释自相矛盾（「零值 = 不限时」 vs 「零值 ⇒ 写 NULL」）
+
+- **来源卡**：[P3-3](tasks/P3-3.md) 修复轮 1 的 scoped 复审（New Breakage 里的 Minor）
+- **位置**：`internal/pool/state.go` 的 `Transition.Until` 字段注释
+- **问题**：老注释写「零值 = **不限时**」，本轮新加的那行写「零值 ⇒ 调用方把 `status_until` 写成 NULL」。
+  而协调方的裁定与实现（`stepTimeElapsed`）说明：零值在**到期判断**里 = **已到期** ⇒ 回 `fresh`，
+  **不是**「不限时」。两半句放在一起会误导人。
+- **可能的修法**：把「零值 = 不限时」改成「零值 ⇒ **已到期**（见下方裁定）」或直接删掉那半句。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M111 · 仍有若干「非法迁移」格子没有测试钉住
+
+- **来源卡**：[P3-3](tasks/P3-3.md) 修复轮 1 的 scoped 复审（Out-of-Scope Observation 2）
+- **位置**：`internal/pool/state_test.go`（卡片 §五 列了、但 §七 没排对应用例的格子）
+- **未覆盖的格子**：`fresh`+`RefreshFailed`、`fresh`+`ManualEnable`、
+  三种终态 + `RefreshSucceeded` / `RefreshFailed`、非 `fresh` 状态 + `Leased`、
+  `quota_exhausted` + 请求结果类信号。
+- **问题**：这些格子实现是**对的**（复审逐行核对过：卡片标非法的每一格实现都返回
+  `ErrIllegalTransition`），但**没有测试证明**。
+  复审实测：把 `TriggerRefreshSucceeded` 的守卫放宽成「允许 `banned`」这样的变异，57 条测试**全绿**。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M112 · 卡片 §五 的非法迁移表漏了 `Leased` 行（7 个状态）
+
+- **来源卡**：[P3-3](tasks/P3-3.md) 修复轮 1 的 scoped 复审（Out-of-Scope Observation 1）
+- **位置**：`docs/orchestration/tasks/P3-3.md` 的「非法迁移」逐状态表
+- **问题**：表自称「逐状态穷举，漏一格就是漏洞」，但只在 `in_use` 行写了 `Leased`，
+  `need_refresh` / `cooldown` / `quota_exhausted` / `suspect` / `banned` / `dead` / `disabled` + `Leased` 没列。
+  实现（`state.go:143`）对**任何**非 `fresh` 状态都判非法 ⇒ **实现比表更严，不是代码缺陷**，
+  但表会误导下游。
+- **状态**：**已修**（2026-12-02 协调方给所有非 `fresh` 行补上 `Leased`，并加了一句说明
+  「`Leased` 只有 `fresh` 合法（R1）」）

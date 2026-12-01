@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-02 02:29:24",
+  "generated_at": "2026-12-02 02:37:10",
   "counts": {
-    "done": 14,
-    "doing": 1,
+    "done": 15,
+    "doing": 0,
     "todo": 26,
     "blocked": 0,
     "human": 4
   },
-  "next": "P3-3",
-  "next_todo": "P3-5",
-  "in_flight": [
-    "P3-3"
-  ],
+  "next": "P3-4",
+  "next_todo": "P3-4",
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -299,18 +297,18 @@
       "title": "账号状态机（9 态）",
       "phase": "P3",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P3-2"
       ],
-      "stage": "impl",
+      "stage": "",
       "fix_round": "1/5",
       "goal": "定义账号的 9 个状态与合法迁移，含额度用尽、429 冷却、401 待续期、403 隔离等。",
       "result": "状态机实现完备，非法迁移有测试覆盖。",
       "human_only": false,
-      "agent": "impl=subagent(a180e18d184d9a75b); review=subagent(aede955d044ddec4b); fix1=subagent(a180e18d184d9a75b)",
+      "agent": "impl=subagent(a180e18d184d9a75b); review=subagent(aede955d044ddec4b); fix1=subagent(a180e18d184d9a75b); re-review1=subagent(abe8491c32fadfc23)",
       "updated": "2026-12-02",
-      "commit": "",
+      "commit": "f2c909c,d3e9783",
       "file": "docs/orchestration/tasks/P3-3.md"
     },
     {
