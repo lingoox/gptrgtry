@@ -526,7 +526,9 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>
 - [ ] `go build ./... && go vet ./... && go test ./... -count=1` 全绿
 - [ ] `CGO_ENABLED=0 go build ./...` 通过
 - [ ] `git show :internal/pool/model.go | gofmt -d` 无输出；`store.go` / `sqlite.go` / `sqlite_test.go` 同样
-- [ ] `internal/pool` **没有** import `internal/imgapi`（`grep -rn "internal/imgapi" internal/pool/` 应无输出）
+- [ ] `internal/pool` **没有** import `internal/imgapi`
+      —— 查** import 语句**：`grep -rn '"gptrgtry/internal/imgapi"' internal/pool/` 应无输出。
+      ⚠️ 不要用 `grep -rn "internal/imgapi" internal/pool/` —— 那会命中 `model.go` 里提到这个包的**注释文字**（那是需求的一部分，不是 import）。
 - [ ] 没有 import 环：`go build ./...` 通过即证明（`internal/browserfp` 不 import 任何 internal 包）
 - [ ] `pool.Store` **接口的签名一个字都没改**（`git diff` 里 `store.go` 只多了一个字段 + 一个新文件）
 - [ ] 新增/修改的错误文本里**没有邮箱、没有 token、没有代理口令**
