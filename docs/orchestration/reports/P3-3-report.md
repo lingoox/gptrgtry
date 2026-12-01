@@ -214,3 +214,217 @@ FAIL	gptrgtry/internal/pool	0.660s
 - 六条变异自证全部跑过，**六条都能交出预期的 RED**（M5 的 T21 红、T17 绿，原因见「六、顾虑」1）。
 - `go build ./...` / `go vet ./...` / `CGO_ENABLED=0 go build ./...` / `go test ./... -count=1` 全绿；工作区干净；提交只含两个交付文件。
 - **状态：DONE_WITH_CONCERNS**（顾虑仅为 M5 括注与卡片表述不符，不影响实现正确性）。
+
+---
+
+# 修复轮 1（2026-12-02）
+
+任务评审提了 3 条 Important，协调方裁定：**两条进修复轮（只改测试，不改状态机语义）**，
+一条（Important 3，卡片清单不完整）协调方已自己改完卡片、代码不用动。
+
+- **提交**：`d3e9783 test(pool): 钉住默认值字面值与非法迁移格子`
+- **BASE**：修复轮开始时的 HEAD 是 `76d8fb2 docs(pool): P3-3 任务评审裁定…`（协调方先落的那笔）
+- **执行者**：实现 agent（Claude Code）
+
+## 一、这一轮改了什么
+
+### 1. Important 1 —— 三个默认时长断**字面值**（不断常量）
+
+| 用例 | 改前 | 改后 |
+|---|---|---|
+| T7 | `base.Add(DefaultCooldown)` | `base.Add(60 * time.Second)` |
+| T11 | 无 `Until` 断言 | 补 `base.Add(30 * time.Minute)`，输入显式写成 `SuspectWindow: 0`（走兜底路径） |
+| T13 | `base.Add(DefaultQuotaCooldown)` | `base.Add(6 * time.Hour)` |
+
+三处都加了注释：「**断字面值**不断常量 —— 断常量等于恒真（把常量改掉测试照样绿）；这是**规格值**，要改它先改规格」。
+这样把 `60s→5min`、`6h→1h`、`30min→1h` 三条变异变成**可证伪**的（M7 / M8 / M9 见下）。
+
+### 2. Important 2 —— 补 T40~T51（12 条），把非法迁移的格子钉死
+
+按卡片「七、测试用例表」逐字照抄：
+
+| # | 测试名 | 钉住什么 |
+|---|---|---|
+| T40 | `TestStep_CooldownWithZeroUntilIsTreatedAsElapsed` | 零值 `status_until` ⇒ 视为已到期 ⇒ `fresh` / `cooldown_done` |
+| T41 | `TestStep_QuotaWithZeroUntilIsTreatedAsElapsed` | 同上 ⇒ `fresh` / `quota_ready` |
+| T42 | `TestStep_SuspectWithZeroUntilIsTreatedAsElapsed` | 同上 ⇒ `fresh` / `suspect_expired`，且 `CountForbidden=false` |
+| T43 | `TestStep_RefreshSucceededOnInUseIsIllegal` | `in_use` + `RefreshSucceeded` 非法 |
+| T44 | `TestStep_RefreshFailedOnInUseIsIllegal` | `in_use` + `RefreshFailed` 非法 |
+| T45 | `TestStep_TimeElapsedOnInUseIsIllegal` | `in_use` + `TimeElapsed` 非法 |
+| T46 | `TestStep_TimeElapsedOnNeedRefreshIsIllegal` | `need_refresh` + `TimeElapsed` 非法 |
+| T47 | `TestStep_ManualEnableOnNeedRefreshIsIllegal` | `need_refresh` + `ManualEnable` 非法 |
+| T48 | `TestStep_ManualDisableOnBannedIsIllegal` | `banned` + `ManualDisable` 非法 |
+| T49 | `TestStep_ManualDisableOnDeadIsIllegal` | `dead` + `ManualDisable` 非法 |
+| T50 | `TestStep_TimeElapsedOnTerminalIsIllegal` | 三种终态 + `TimeElapsed` 非法（**各测一遍**） |
+| T51 | `TestStep_UnknownTriggerIsIllegal` | `Trigger(999)` 非法 |
+
+### 3. `internal/pool/state.go` —— **只加注释，零逻辑改动**
+
+`Transition.Until` 字段注释补一句「⚠️ 零值 ⇒ 调用方把 `status_until` 写成 NULL（见 P3-4 卡片）」。
+**状态机语义一个字没动**（零值 `status_until` ⇒ 视为已到期 ⇒ 回 `fresh`，保持协调方裁定的现状）。
+
+## 二、覆盖它的测试（谁钉住哪条变异）
+
+| 变异 | 被哪条测试钉住 |
+|---|---|
+| M7 `DefaultCooldown` 改值 | T7 |
+| M8 `DefaultQuotaCooldown` 改值 | T13 |
+| M9 `DefaultSuspectWindow` 改值 | T11 |
+| M10 删 `ManualDisable` 的终态守卫 | T48 / T49（外加 T33） |
+| M11 `ManualEnable` 守卫放宽 | T47（外加 T29 / T30 / T31 / T39 / T35） |
+| M12 零值 `status_until` 语义反转 | T40 / T41 / T42 |
+| M13 `RefreshSucceeded` 守卫放宽 | T43 |
+
+## 三、测试命令与输出
+
+```
+$ go build ./...            # 通过
+$ go vet ./...              # 通过
+$ CGO_ENABLED=0 go build ./...  # 通过
+$ go test ./... -count=1    # 全绿（18 个包 ok，0 FAIL）
+
+$ go test ./internal/pool/ -count=1 -v | grep -c "^--- PASS"
+57                            # 45 → 57（新增 T40~T51 共 12 条）
+
+$ go test ./internal/pool/sqlite/ -count=1 -v | grep -c "^--- PASS"
+41                            # 未受影响（本卡不改存储层）
+```
+
+格式：`gofmt -l internal/pool/state.go internal/pool/state_test.go` 无输出；
+`git show :internal/pool/state.go | gofmt -d` 与 `git show :internal/pool/state_test.go | gofmt -d` 均无输出（索引版本干净）。
+工作区：`git status --short` 空。
+
+## 四、变异自证 M7~M13（逐条真实 RED 输出）
+
+方法同上一轮：改坏 → 跑测试拿 RED → `git checkout -- internal/pool/state.go` 还原 → 复跑确认全绿。
+**每条还原后工作区都干净**（最后一次还原后只剩 `state.go` 的 CRLF/LF 归一化噪音，
+`git diff` 为空、`git add` 后即消失，**内容与 HEAD 逐字一致**），**没有任何改坏的代码进入提交**。
+
+### M7 · `DefaultCooldown`：`60 * time.Second` → `5 * time.Minute`
+
+```
+=== RUN   TestStep_RateLimitedFallsBackToDefault
+    state_test.go:115: Until = 2026-12-02 10:05:00 +0000 UTC,期望 2026-12-02 10:01:00 +0000 UTC
+--- FAIL: TestStep_RateLimitedFallsBackToDefault (0.00s)
+FAIL	gptrgtry/internal/pool	0.627s
+```
+
+### M8 · `DefaultQuotaCooldown`：`6 * time.Hour` → `1 * time.Hour`
+
+```
+=== RUN   TestStep_QuotaExhaustedFallsBackToSixHours
+    state_test.go:203: Until = 2026-12-02 11:00:00 +0000 UTC,期望 2026-12-02 16:00:00 +0000 UTC
+--- FAIL: TestStep_QuotaExhaustedFallsBackToSixHours (0.00s)
+FAIL	gptrgtry/internal/pool	0.672s
+```
+
+### M9 · `DefaultSuspectWindow`：`30 * time.Minute` → `1 * time.Hour`
+
+```
+=== RUN   TestStep_ForbiddenWithoutThresholdOnlyCounts
+    state_test.go:178: Until = 2026-12-02 11:00:00 +0000 UTC,期望 2026-12-02 10:30:00 +0000 UTC
+--- FAIL: TestStep_ForbiddenWithoutThresholdOnlyCounts (0.00s)
+FAIL	gptrgtry/internal/pool	0.742s
+```
+
+### M10 · `TriggerManualDisable` 里拒绝终态的 `case StatusBanned, StatusDead, StatusDisabled:` 整块删掉
+
+```
+    state_test.go:429: 状态 "disabled" + 触发 manual_disable 应当返回 ErrIllegalTransition,实际 err=<nil>
+--- FAIL: TestStep_ManualDisableFromDisabledIsIllegal (0.00s)
+    state_test.go:626: 状态 "banned" + 触发 manual_disable 应当返回 ErrIllegalTransition,实际 err=<nil>
+--- FAIL: TestStep_ManualDisableOnBannedIsIllegal (0.00s)
+    state_test.go:631: 状态 "dead" + 触发 manual_disable 应当返回 ErrIllegalTransition,实际 err=<nil>
+--- FAIL: TestStep_ManualDisableOnDeadIsIllegal (0.00s)
+```
+
+（T48 / T49 按卡片点名红；T33 一并红，属预期。）
+
+### M11 · `TriggerManualEnable` 的守卫放宽成「任何 current 都接受」（删掉三个 case，直接返回 `fresh`）
+
+```
+--- FAIL: TestStep_ManualEnableFromDisabled (0.00s)
+--- FAIL: TestStep_ManualEnableFromBanned (0.00s)
+--- FAIL: TestStep_ManualEnableFromDead (0.00s)
+--- FAIL: TestStep_ReasonNeverCarriesUpstreamText (0.00s)
+--- FAIL: TestStep_ManualEnableFromInUseIsIllegal (0.00s)
+--- FAIL: TestStep_ManualEnableOnNeedRefreshIsIllegal (0.00s)
+```
+
+（T47 按卡片点名红；T29/T30/T31 按卡片属预期；另有两条**额外**红：T39（`in_use`+`ManualEnable` 现在被放行）
+与 T35（`Reason` 变空串，不在短标签白名单里）—— 都是这条变异的合理后果，说明这两格也有牙齿。）
+
+### M12 · 零值 `status_until` 语义反转：三处 `!a.StatusUntil.IsZero() && a.StatusUntil.After(now)` → `a.StatusUntil.After(now) || a.StatusUntil.IsZero()`
+
+```
+    state_test.go:560: Next = "cooldown",期望 "fresh"
+    state_test.go:563: Reason = "cooldown_not_elapsed",期望 "cooldown_done"
+--- FAIL: TestStep_CooldownWithZeroUntilIsTreatedAsElapsed (0.00s)
+    state_test.go:573: Next = "quota_exhausted",期望 "fresh"
+    state_test.go:576: Reason = "quota_not_ready",期望 "quota_ready"
+--- FAIL: TestStep_QuotaWithZeroUntilIsTreatedAsElapsed (0.00s)
+    state_test.go:587: Next = "suspect",期望 "fresh"
+    state_test.go:590: Reason = "suspect_not_expired",期望 "suspect_expired"
+--- FAIL: TestStep_SuspectWithZeroUntilIsTreatedAsElapsed (0.00s)
+```
+
+（T40 / T41 / T42 三条全红，与卡片一致。）
+
+### M13 · `TriggerRefreshSucceeded` 的守卫改成 `if a.Status != StatusNeedRefresh && a.Status != StatusInUse`
+
+```
+    state_test.go:601: 状态 "in_use" + 触发 refresh_succeeded 应当返回 ErrIllegalTransition,实际 err=<nil>
+--- FAIL: TestStep_RefreshSucceededOnInUseIsIllegal (0.00s)
+```
+
+### 还原后的最终确认
+
+```
+$ go test ./internal/pool/... -count=1
+ok  	gptrgtry/internal/pool        	0.731s
+ok  	gptrgtry/internal/pool/sqlite 	3.662s
+
+$ go build ./... && go vet ./... && CGO_ENABLED=0 go build ./... && go test ./... -count=1
+# 全绿，0 FAIL
+```
+
+## 五、改动文件
+
+| 文件 | 动作 |
+|---|---|
+| `internal/pool/state_test.go` | 改 T7 / T11 / T13 的断言（断字面值）；新增 T40~T51（12 条） |
+| `internal/pool/state.go` | **仅注释**：`Transition.Until` 补一句「零值 ⇒ 调用方把 `status_until` 写成 NULL（见 P3-4 卡片）」；逻辑零改动 |
+| `docs/orchestration/reports/P3-3-report.md` | 追加本节 |
+
+未改：卡片状态字段（`status` / `stage` / `agent` / `commit` / `fix_round`）、`docs/orchestration/` 下的其它文件、
+`internal/pool/store.go`、`internal/pool/model.go`、`internal/pool/sqlite/**`。
+
+## 六、顾虑
+
+1. **Important 1 / 2 两条已闭环**：评审实测存活的三条变异（`60s→5min`、`6h→1h`、`30min→1h`）
+   与三条守卫放行（`in_use`+`RefreshSucceeded`、`in_use`+`TimeElapsed`、`banned`+`ManualDisable`）
+   现在**全部被测试钉死**（M7~M13 逐条 RED 为证）。**没有为凑证据改任何状态机语义。**
+
+2. **M11 的额外 RED（T35 / T39）**：卡片只点了 T47 与「T29/T30/T31 也会红，属预期」，
+   实测还有 T35（`Reason` 空串不在白名单）与 T39（`in_use`+`ManualEnable` 被放行）两条红。
+   这是该变异的自然后果，**不是误报**，如实记录。
+
+3. **零值 `status_until` 的语义本轮只做「钉死」，不做「改动」**：
+   实现维持协调方裁定的「零值 ⇒ 视为已到期 ⇒ 回 `fresh`」，由 T40/T41/T42 钉住。
+   ⚠️ 由此带来一条**下游约束**：调用方若想把一个号停在 `cooldown`/`suspect`/`quota_exhausted`，
+   **必须写出非零的 `status_until`** —— 否则那个号会被巡检立刻捞回池。
+   这条约束建议协调方在 P3-4 卡片里也写一句（目前 P3-4 只写了「零值 ⇒ 写 NULL」）。
+
+4. **`git checkout --` 还原后 `git status` 偶发显示 ` M internal/pool/state.go`**：
+   这是 `core.autocrlf=true` 的老噪音（工作区 LF、索引 LF，但 git 认为需要 CRLF 归一化），
+   `git diff` 为空、`git add` 后即消失，**内容与 HEAD 逐字一致**。提交前已确认 index blob 未变。
+
+5. **状态机语义一个字没动**：`state.go` 本轮只加了一行注释。
+   协调方裁定的「零值 `status_until` ⇒ 视为已到期」与 Important 3 的清单补全都**不需要改代码**。
+
+## 七、结论
+
+- `internal/pool` 45 → **57** 条（T40~T51 新增 12 条），全绿；`internal/pool/sqlite` 41 条不受影响。
+- M7~M13 共 7 条新变异全部跑过，**七条都能交出预期的 RED**。
+- `go build ./...` / `go vet ./...` / `CGO_ENABLED=0 go build ./...` / `go test ./... -count=1` 全绿；工作区干净。
+- **状态：DONE**（仅剩第 3 条给 P3-4 的建议，不影响本卡验收）。
