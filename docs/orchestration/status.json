@@ -1,16 +1,16 @@
 {
-  "generated_at": "2026-12-01 18:14:13",
+  "generated_at": "2026-12-01 18:23:50",
   "counts": {
-    "done": 7,
+    "done": 8,
     "doing": 1,
-    "todo": 33,
+    "todo": 32,
     "blocked": 0,
     "human": 4
   },
-  "next": "P2-2",
+  "next": "P2-3",
   "next_todo": null,
   "in_flight": [
-    "P2-2"
+    "P2-3"
   ],
   "tasks": [
     {
@@ -145,18 +145,18 @@
       "title": "指纹「同一份」喂两处（prooftoken + turnstile）",
       "phase": "P2",
       "tier": "now",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P2-1"
       ],
-      "stage": "review",
+      "stage": "",
       "fix_round": "2/5",
       "goal": "让 prooftoken 与 turnstile 使用模板库给出的同一份画像，而不是各自读全局随机值。",
       "result": "两处产出的画像与模板 id 严格对应，同一账号多次运行画像不变。",
       "human_only": false,
-      "agent": "impl=subagent(a1cd077d1af8b0040); review=subagent(a6c226dada1d29ef4)",
+      "agent": "impl=subagent(a1cd077d1af8b0040); review=subagent(af8f9644684bb0fe2)",
       "updated": "2026-12-01",
-      "commit": "",
+      "commit": "4b73ca0,9ee5522,2d9d506",
       "file": "docs/orchestration/tasks/P2-2.md"
     },
     {
@@ -164,16 +164,16 @@
       "title": "internal/imgapi 骨架 —— Config / Client / 头 / sentinel / 额度",
       "phase": "P2",
       "tier": "now",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P2-2"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel 求解、额度查询。",
       "result": "能拿到账号的 image_gen 剩余额度（remaining / reset_after），不消耗额度。",
       "human_only": false,
-      "agent": "",
+      "agent": "impl=subagent(ace8407e2a810715e)",
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P2-3.md"
@@ -711,8 +711,8 @@
       ],
       "stage": "",
       "fix_round": "",
-      "goal": "让 internal/turnstile 的 window/document mock 覆盖 browserfp.DocumentKeys / WindowKeys 池里那些真实浏览器属性（cookie / referrer / head / documentElement / currentScript 等），使 P2-2 修复轮 2 的「键在不在」规则命中它们时给出真实值而不是 nil；并处置全仓零调用且语义错误的 browserfp.VendorForPlatform。",
-      "result": "池里每一个名字在 mock 上要么有真实值、要么语义正确地不存在；不存在「真实浏览器有值、mock 只给 nil」的成员。VendorForPlatform 要么删掉、要么改成正确语义。",
+      "goal": "让 internal/turnstile 的 window/document mock 对 browserfp.DocumentKeys / WindowKeys 池里的每个名字，都能给出与真浏览器一致的值；并处置全仓零调用且语义错误的 browserfp.VendorForPlatform。",
+      "result": "池里每一个名字在 mock 上读出来的值都与真浏览器一致（不是「一律 nil」）；VendorForPlatform 要么删掉、要么改成正确语义。",
       "human_only": false,
       "agent": "",
       "updated": "2026-12-01",

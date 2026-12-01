@@ -141,8 +141,13 @@ acceptance:
 - 入口：`status.json` 的 `next` 字段（正在做的卡优先；否则取 `next_todo`）。
 - 每次迭代**只做一张卡**。
 - 每轮开始和结束都要往 `logs/YYYY-MM-DD.md` 追加记录（落盘入档）。
-- 检测执行者失联：先看 `git log` 里该卡的提交在不在（在 → 只差收尾），
-  再用 `ListAgents` 看执行者是否还活着（不在 → 接管重派）。
+- 检测执行者失联：**先看 `stage`**（`impl` / `review` / `archive` 决定了该接管哪一步），
+  再看 `git log` 里该卡的提交在不在，最后用 `ListAgents` 看执行者是否还活着。
+  - `stage: review` 且评审者还活着 → **跳过这张卡**，不重新派发、不抢先归档。
+  - `stage: review` 且评审者已不在 → **重派评审者**，不要重新实现。
+- **`agent` 字段记的是「当前阶段的执行者」，派发新执行者时必须覆盖它。**
+  留着旧 id 会让下一轮拿一个已结束的 id 去查存活，查不到就误判成「评审者失联」，
+  在真评审者还活着时重复派一个。历史执行者记在卡片的「执行记录」表里。
 
 ## 硬护栏（所有自动执行都必须遵守）
 
@@ -162,17 +167,17 @@ acceptance:
 |---|---|---|---|---|---|---|---|
 | P0 | gptrgtry 注册/代理底座 | 6 | 0 | 1 | 0 | 1 | 8 |
 | P1 | v6-proxy（独立仓库） | 0 | 0 | 3 | 0 | 0 | 3 |
-| P2 | imgapi 纯协议生图核心 | 1 | 1 | 7 | 0 | 2 | 11 |
+| P2 | imgapi 纯协议生图核心 | 2 | 1 | 6 | 0 | 2 | 11 |
 | P3 | 账号池 | 0 | 0 | 10 | 0 | 0 | 10 |
 | P4 | 网关 | 0 | 0 | 7 | 0 | 0 | 7 |
 | P5 | 分布式控制面 | 0 | 0 | 3 | 0 | 0 | 3 |
 | X | 横切 | 0 | 0 | 2 | 0 | 1 | 3 |
 
-**合计 45 张卡片**：✅ done 7 · 🔄 doing 1 · ⬜ todo 33 · ⚠️ blocked 0 · 👤 human 4
+**合计 45 张卡片**：✅ done 8 · 🔄 doing 1 · ⬜ todo 32 · ⚠️ blocked 0 · 👤 human 4
 
-**正在做（loop 优先处理）**：`P2-2`
+**正在做（loop 优先处理）**：`P2-3`
 
-**下一个该干的任务**：`P2-2`
+**下一个该干的任务**：`P2-3`
 
 ## 全量任务表
 
@@ -185,8 +190,8 @@ acceptance:
 | [`P0-5`](tasks/P0-5.md) | 🔴 now | 配置文件入口（-config） | ✅ done | P0-4 | 让注册/登录/代理的运行参数走配置文件而不是散落的命令行参数。 |
 | [`P0-6`](tasks/P0-6.md) | 🔴 now | 浏览器画像与令牌底座（browserfp / fingerprint / prooftoken / turnstile / sentinel / so / pkce / totp） | ✅ done | — | 把注册登录所需的全部底层件造齐：指纹画像、proof token、turnstile 求解… |
 | [`P2-1`](tasks/P2-1.md) | 🔴 now | 指纹模板库（append-only，账号绑模板 id） | ✅ done | P0-6 | 建立指纹模板库：账号只存模板下标，不存画像大串；模板库 append-only，id 不复… |
-| [`P2-2`](tasks/P2-2.md) | 🔴 now | 指纹「同一份」喂两处（prooftoken + turnstile） | 🔄 doing | P2-1 | 让 prooftoken 与 turnstile 使用模板库给出的同一份画像，而不是各自读… |
-| [`P2-3`](tasks/P2-3.md) | 🔴 now | internal/imgapi 骨架 —— Config / Client / 头 / sentinel / 额度 | ⬜ todo | P2-2 | 搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel … |
+| [`P2-2`](tasks/P2-2.md) | 🔴 now | 指纹「同一份」喂两处（prooftoken + turnstile） | ✅ done | P2-1 | 让 prooftoken 与 turnstile 使用模板库给出的同一份画像，而不是各自读… |
+| [`P2-3`](tasks/P2-3.md) | 🔴 now | internal/imgapi 骨架 —— Config / Client / 头 / sentinel / 额度 | 🔄 doing | P2-2 | 搭起 internal/imgapi 的骨架：配置、客户端、公共请求头、sentinel … |
 | [`P2-4`](tasks/P2-4.md) | 🔴 now | internal/imgapi 的会话 + SSE + 资产两跳下载 | ⬜ todo | P2-3 | 打通生图主链：prepare → finalize → conversation(prep… |
 | [`P2-5`](tasks/P2-5.md) | 🔴 now | 错误分类 —— 正文文案与重试时间 | ⬜ todo | P2-4 | 把上游响应分类成：额度用尽 / 内容策略拒绝 / 429 限流 / 401 token 失… |
 | [`P2-6`](tasks/P2-6.md) | 🔴 now | -image 动作 + 端到端 + 删临时探针 | ⬜ todo | P2-5 | 给 cmd/regtest 加 -image 动作串起全链路，并删掉临时探针 cmd/im… |
@@ -214,7 +219,7 @@ acceptance:
 | [`P0-7`](tasks/P0-7.md) | ⚪ later | 浏览器画像池修正（DeviceMemory 与 Platform/UA 矛盾） | ⬜ todo | P0-6 | 修掉既有画像池里真实 Chrome 不存在的字段，以及 UA 池与 navigator.p… |
 | [`P2-8`](tasks/P2-8.md) | ⚪ later | 改图 / 图生图（参考图上传） | ⬜ todo | P2-4 | 支持上传参考图并做改图/图生图。 |
 | [`P2-9`](tasks/P2-9.md) | ⚪ later | 注册/登录链路也走模板画像（sentinel/client.go） | ⬜ todo | P2-2 | 让 internal/sentinel/client.go 与 internal/so/s… |
-| [`P2-10`](tasks/P2-10.md) | ⚪ later | turnstile 的 window/document mock 补齐真实浏览器成员值 | ⬜ todo | P2-2 | 让 internal/turnstile 的 window/document mock 覆… |
+| [`P2-10`](tasks/P2-10.md) | ⚪ later | turnstile 的 window/document mock 补齐真实浏览器成员值 | ⬜ todo | P2-2 | 让 internal/turnstile 的 window/document mock 对… |
 | [`X-2`](tasks/X-2.md) | ⚪ later | 可观测性（日志 / 指标） | ⬜ todo | P4-1 | 网关与账号池的运行状态可观测：错误率、取号等待时长、账号可用率。 |
 | [`X-3`](tasks/X-3.md) | ⚪ later | 多 VPS 部署编排 | ⬜ todo | P4-4, P5-1 | 支持多 VPS 部署，配置与白名单统一下发。 |
 | [`P1-2`](tasks/P1-2.md) | 🔵 other | IPv6 段代理服务实现 | ⬜ todo | P1-1 | 实现从 IPv6 段里为每个身份分配并绑定一个 IPv6 的代理服务。 |

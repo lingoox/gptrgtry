@@ -239,15 +239,25 @@ platform := "Win32"
 
 | platform | platformName | platformVersion | architecture |
 |---|---|---|---|
-| `Win32`（及未知平台） | `Windows` | `10.0.0` | `x86_64` |
-| `MacIntel` | `macOS` | 从 UA 的 `Mac OS X 10_15_7` 取 → `10.15.7` | `x86_64` |
-| `Linux *` | `Linux` | `""`（真实 Chrome 在 Linux 上报空） | `x86_64` |
+| `Win32`（及未知平台） | `Windows` | `10.0.0` | ~~`x86_64`~~ → **`x86`**（见修复轮 2） |
+| `MacIntel` | `macOS` | 从 UA 的 `Mac OS X 10_15_7` 取 → `10.15.7` | ~~`x86_64`~~ → **`arm`**（见修复轮 2） |
+| `Linux *` | `Linux` | `""`（真实 Chrome 在 Linux 上报空） | ~~`x86_64`~~ → **`x86`**（见修复轮 2） |
 
 新增辅助函数 `macOSVersionFromUA(ua)`（`Mac OS X 10_15_7` → `10.15.7`）。
 
-**架构为什么固定 `x86_64`**：Chrome 的 UA 出于兼容性，在 Apple Silicon 上也写
-`Intel Mac OS X`，从 UA 判断不出真实架构 —— 只能取与 UA 一致的 `x86_64`。
+**架构为什么固定 ~~`x86_64`~~**：（修复轮 1 的原文，**已作废**）
+Chrome 的 UA 出于兼容性，在 Apple Silicon 上也写 `Intel Mac OS X`，
+从 UA 判断不出真实架构 —— 只能取与 UA 一致的 `x86_64`。
 代码注释里写明了这个取舍。
+
+> **修复轮 2 的更正**：`Sec-CH-UA-Architecture` 的合法取值只有 `x86` / `arm`，
+> **没有 `x86_64`**。Win32 / Linux → `x86`；MacIntel → `arm`
+> （Chrome 在 Apple Silicon 上 `navigator.platform` 仍报 `MacIntel`、
+> `Sec-CH-UA-Architecture` 报 `arm`，两者不矛盾）。
+> 取 `arm` 的依据是模板机型：模板库里 3 条 Mac 的 WebGL 都是
+> `ANGLE (Apple, ANGLE Metal Renderer: Apple M2 / M3 / M1)`，即 Apple Silicon。
+> 这是**自洽的近似**，不是真机原样（真机的 `platformVersion` 是真实 OS 版本，
+> UA 冻结在 10_15_7 而 client hints 不冻结）。
 
 ## 3. Minor：嵌套挑战（opcode 0）要用同一个画像 **和** 同一个平台
 
@@ -306,7 +316,7 @@ if p == nil {
 | `TestBuildWindow_DevicePixelRatioFromExplicitProfile` | window mock 的 `devicePixelRatio` 取自显式画像（用 `3.5` 这个全局池里没有的值做哨兵） |
 | `TestNestedChallenge_UsesSameProfile` | **用 VM 字节码真的走一遍嵌套路径**：嵌套挑战读嵌套 window mock 的 `devicePixelRatio`，只有嵌套求解器用了同一份画像才会等于哨兵值 `3.5` |
 | `TestNewConfigForTemplate_TokenIdentityStableAcrossRuns` | 卡片「结果」的直接断言：同一账号两次产出的 token，**身份字段**（[0][2][4][6][7][8][14][16]）完全一样（时间/随机探测键不比） |
-| `TestBuildWindow_ExplicitMacProfileReportsMac` | 显式 Mac 画像：`navigator.platform == "MacIntel"`、`userAgentData.platform == "macOS"`、高熵值 `platformVersion == "10.15.7"`、`architecture == "x86_64"`、`vendor == "Google Inc."` |
+| `TestBuildWindow_ExplicitMacProfileReportsMac` | 显式 Mac 画像：`navigator.platform == "MacIntel"`、`userAgentData.platform == "macOS"`、高熵值 `platformVersion == "10.15.7"`、~~`architecture == "x86_64"`~~ → **`architecture == "arm"`**（修复轮 2 改）、`vendor == "Google Inc."` |
 | `TestBuildWindow_GlobalFallbackStaysWindows` | 全局回退路径仍是 `Win32` / `Windows`（守住 golden 的前提） |
 | `TestBuildWindow_ProbeKeyDoesNotNukeCoreObjects` | 见 §8（这条是本轮顺带发现的一个真 bug 的回归测试） |
 | `TestNewConfigForTemplate_EmptyDeviceIDFallsBackToNonEmpty` | 空 device id 必须兜底成非空（25 字段 [14] 不能是空的） |
@@ -475,9 +485,14 @@ $ gofmt -l /tmp/fmtchk3/
    按评审指示**没动**，也在 P2-9。
    ⚠️ 注意：P2-9 里 `so` 的 window mock 也要按模板走，否则同一请求里
    turnstile 报 Mac、`so` 报 Win32，又是一组矛盾。
-4. **架构固定 `x86_64`**：Chrome 的 UA 在 Apple Silicon 上也写 `Intel Mac OS X`，
-   真要区分 arm64 就得看别的信号 —— 但现实中 Chrome 在 Mac 上确实报 x86_64，
-   所以现在的取值与真机一致。
+4. **架构固定 ~~`x86_64`~~**：（修复轮 1 的原文，**已作废**）Chrome 的 UA 在 Apple Silicon 上也写 `Intel Mac OS X`，
+   真要区分 arm64 就得看别的信号 —— 但~~现实中 Chrome 在 Mac 上确实报 x86_64，
+   所以现在的取值与真机一致~~。
+
+   > **修复轮 2 的更正**：取值改成 `arm`（Apple Silicon 的真实取值），
+   > Win32 / Linux 改成 `x86`。**「与真机一致」这句作废** ——
+   > 现在的取值是**自洽的近似**：架构按模板机型推断，不是从 UA 推出来的
+   > （UA 判断不出架构）。理由与依据见修复轮 2 的 §2。
 5. **探测键抹核心对象的 bug 修在了 turnstile 侧**，根因在
    `internal/browserfp` 的 `WindowKeys` / `DocumentKeys` 池里混着核心对象名。
    本卡在 turnstile 侧做了保护（不改 browserfp）—— 如果以后有人从别的角度
@@ -588,8 +603,12 @@ Mac（2560x1600 / 2880x1800 / 1440x900）都是 2020 年后的现代 Retina 机�
 版本（UA 冻结在 `10_15_7`，client hints 不冻结），这里取的是 UA 里的版本。
 代码注释里写明了这一点。
 
-> **更正上文**：修复轮 1 的 §2 表格（architecture 列全写 `x86_64`）与
-> §12 第 4 条（「现在的取值与真机一致」）**都是错的**，以本节为准。
+> **更正上文**：修复轮 1 的 §2 表格（architecture 列全写 `x86_64`）、
+> §2 的「架构为什么固定 x86_64」段落、§7 测试清单里
+> `TestBuildWindow_ExplicitMacProfileReportsMac` 那行的 `architecture == "x86_64"`、
+> 以及 §12 第 4 条（「现在的取值与真机一致」）**都是错的**，以本节为准。
+> （scoped re-review 指出后，修复轮 2 汇报时由协调方把这几处原文就地划掉并标注，
+> 而不是只在末尾追加更正 —— 顺序读文件的人不该先读到错的再读到对的。）
 > 原文的推理（「从 UA 判断不出真实架构 —— 只能取与 UA 一致的 `x86_64`」）
 > 把「UA 里的架构串」当成了 client hints 的取值依据；这两者不是一回事：
 > UA 里的 `Intel` / `x64` 是兼容性冻结，client hints 报的是真实架构。
