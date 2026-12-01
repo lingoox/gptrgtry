@@ -1177,3 +1177,40 @@
 - **状态**：accepted（卡片已决定；风险是「重建探针被误提交」，实际发生概率低）
 
 ---
+
+---
+## M64 · `filepath.Base` 之后仍可能撞上 Windows 保留名（`CON`/`NUL`/`PRN`…）
+
+- **来源卡**：[P2-6](tasks/P2-6.md) 修复轮 1（实施者顾虑 4）
+- **位置**：`cmd/regtest/image.go` 的 `writeImageFiles`
+- **问题**：`filepath.Base` 挡住了目录穿越，但**保留设备名挡不住** ——
+  上游若返回 `CON` / `NUL` / `PRN` / `COM1`，Windows 上 `os.WriteFile` 会失败
+  （或更糟，写进设备而不是文件）。报错的形态是「写 …: 设备名无效」，
+  而**图已经生成、额度已经花掉** —— 与 F1 修掉的「子目录文件名」是同一类后果。
+- **为什么记**：属**上游给名的极端情况**（真实上游返回的是 `image_*.png` 这类），
+  概率极低；但后果与 F1 同级，所以不忽略。
+- **可能的修法**（留给最终整枝评审 triage）：
+  - 在 `writeImageFiles` 里对 base 名做一遍保留名检查，命中就退回 `image_%d.png`；
+  - 或统一「文件名只允许 `[A-Za-z0-9._-]`」，其余字符替换掉。
+- **状态**：todo（最终整枝评审 triage）
+
+---
+
+## M65 · 共享切片的互斥保护未经竞态检测器验证（本机无 gcc，`-race` 跑不起来）
+
+- **来源卡**：[P2-6](tasks/P2-6.md) 修复轮 1（实施者顾虑 5）
+- **位置**：`cmd/regtest/image_test.go` 的 `TestRunImage_EndToEndOffline`
+  （假服务器 handler 往共享切片 `seen` 里 append，用 `sync.Mutex` 包着）
+- **问题**：`-race` 需要 cgo + gcc，**本机没有 gcc**，所以
+  `go test -race ./...` 跑不起来 ⇒ 那把 `sync.Mutex` 有没有被正确用上，
+  **没有任何工具验证过**。
+- **为什么记**：这是**测试代码**里的问题，不是生产代码 ——
+  生产路径 `cmd/regtest/image.go` 里没有共享可变状态。
+  但「用 `-race` 跑一遍」是本项目该做而没做的事（构建环境缺 gcc）。
+- **可能的修法**（留给最终整枝评审 triage）：
+  - 在有 gcc 的机器/CI 上跑一次 `go test -race ./...`；
+  - 或把那个共享切片换成 `httptest` 的请求记录器（`httptest.Server` 自带 `ConnState`）
+    / 干脆用 `sync.Map`。
+- **状态**：todo（最终整枝评审 triage）
+
+---
