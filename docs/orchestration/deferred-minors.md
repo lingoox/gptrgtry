@@ -947,7 +947,8 @@
 - **为什么重要**：这与 F4/M44（`bearerSecretRe` 零覆盖）、F5/M45（「违反」零覆盖）
   是**同一类**覆盖缺口 —— 上一次就是靠这种缺口漏掉的。
 - **处置**：**P2-5 修复轮 3** 补一条 `{"session_cookie":"..."}` 断言。
-- **状态**：todo（**在 P2-5 修复轮 3 里**）
+- **状态**：**fixed**（P2-5 修复轮 3，commit `e6746c4` —— 补了断言；
+  协调方**亲自做的变异**（去掉 `cookieSecretRe` 的前缀组）确认会变红）
 
 ---
 
@@ -981,7 +982,14 @@
 - **处置**：**P2-5 修复轮 3** 补一条用例：
   凭据在**顶层字段**的 body + `retry_after` 字段 ⇒ 断言 `RetryAfter == 30s`
   **且**凭据不在 `Message` 里。（这条用例会让上面那个变异变红。）
-- **状态**：todo（**在 P2-5 修复轮 3 里**）
+- **状态**：**fixed**（P2-5 修复轮 3，commit `e6746c4`）——
+  协调方**亲自做了那个核心变异**（`retryAfter(header, raw)` →
+  `retryAfter(header, []byte(redactSecrets(string(raw))))`），
+  `TestHTTPError_RetryAfterNotAffectedByRedaction` **变红**
+  （`RetryAfter=0s,想要 30s(脱敏后的 body 不是合法 JSON,解析会失败)`）。
+  `httpError` 的注释也已加强，写明了「脱敏只能发生在要塞进 `Message` 的那一刻」。
+  **残留**：这条用例证明的是「**脱敏不破坏 JSON 解析**」，
+  **不是**「上游真的会给这样的 body」⇒ 另记 **M59**。
 
 ---
 
@@ -994,7 +1002,8 @@
   此时 `token: ab/cd+ef=` 只抹掉 `ab`，**`/cd+ef=` 残留** ——
   而 **base64 凭据含 `/` 和 `+` 是常态**（标准 base64 的 `+/`，base64url 的 `-_`）。
 - **处置**：**P2-5 修复轮 3** 补一条含 `/` `+` `=` 的 base64 形态值级断言。
-- **状态**：todo（**在 P2-5 修复轮 3 里**）
+- **状态**：**fixed**（P2-5 修复轮 3，commit `e6746c4`）—— 补了断言；
+  实现者的变异自证「从值字符集去掉 `/` `+` `=`」确认变红
 
 ---
 
@@ -1018,7 +1027,13 @@
 - **处置**：**P2-5 修复轮 3** 把 `sig` / `signature` 加进标签集
   （扩表会多抹一点 —— 沿用已定的取舍）。
 - **关联**：M38（`redactURL` 保留 host/path，资产 id 仍在 —— **accepted**）。
-- **状态**：todo（**在 P2-5 修复轮 3 里**）
+- **状态**：**fixed**（P2-5 修复轮 3，commit `e6746c4`）——
+  `sig` / `signature` 已进 `secretLabelPattern`；
+  协调方**亲自做的变异**（去掉 `sig`）确认 `TestHTTPError_RedactsSignatureLabels`
+  三条全红（含 estuary URL 那条：`id=***&sig=ABCDEF123456`）。
+  **反向也验了**：`design` / `signal` / `signature_of` **未被误当成标签**（词边界生效）。
+  **残留**：扩表让 estuary URL 同时丢掉 `id` 与 `sig` 两个信息 ⇒
+  与 M38 一起留给最终整枝评审
 
 ---
 
@@ -1038,5 +1053,39 @@
 - **处置**：等 P2-7 拿到真实样本后回看；在此之前**明确知道这条边界存在**
   （不要误以为「脱敏做完了就安全了」）。
 - **状态**：todo（**等 P2-7 实测**；与 M23 的大改一起做）
+
+---
+
+## M59 · 「429 的冷却时长能被解析出来」**依赖上游 body 的形状**，而形状未实测
+
+- **来源卡**：[P2-5](tasks/P2-5.md) 修复轮 3 —— 实现者顾虑 ①，协调方裁定成立
+- **位置**：`internal/imgapi/errors.go` 的 `httpError`（`RetryAfter: retryAfter(header, raw)`）
+  与 `internal/imgapi/retry.go` 的 `parseRetryAfterBody`（`retry.go:66-75`）
+- **问题**：修复轮 3 的 M55 用例
+  （`{"token":"sk-abcdef123456","retry_after":30}` ⇒ `RetryAfter == 30s`）
+  是**回归夹具** —— 它证明的是「**脱敏不会破坏 JSON 解析**」，
+  **不是**「上游真的会给这样的 body」。
+  上游真实 429 body 如果：
+  - **不是合法 JSON**（比如纯文本、或 HTML 错误页）⇒ `json.Unmarshal` 失败 ⇒ `RetryAfter == 0`；
+  - **`retry_after` 不在顶层**（比如嵌在 `{"error":{"retry_after":30}}` 里）⇒ 同样解析不到；
+  - 用的是**别的字段名**（`retryAfter` / `backoff` / `wait` …）⇒ 同样解析不到；
+  ⇒ **`RetryAfter` 一律是 0**，而且**不报错、不降级**。
+- **为什么重要**：**整个项目的账号轮换机制**都建立在「429 的冷却时长能被解析出来」之上。
+  `RetryAfter == 0` ⇒ **额度耗尽的号 0 秒后又被拉起来** ——
+  正是卡片「坑」段点名的最坏误判。
+  **在 P2-7 实测之前，429 的冷却时长不能当可靠信号。**
+- **现在的兜底在哪**：`retryAfter(header, raw)` **先看响应头**
+  （`Retry-After` 头，`retry.go` 的 `parseRetryAfterHeader` 支持 delta-seconds 与 HTTP-date），
+  body 只是**补充**。所以只要上游肯发 `Retry-After` 头，冷却时长就有着落 ——
+  **头是比 body 可靠得多的来源**，这一点要写进 P3 的规格。
+- **处置**：
+  1. **P2-7 实测**时专门抓 429 的**完整响应头与 body 样本**
+     （含 `Retry-After` 头有没有、body 是不是 JSON、时长字段叫什么、在不在顶层）；
+  2. P3 账号池的规格要写明「**冷却时长的来源优先级**：响应头 > body；
+     两者都解析不到时用**保守兜底**（不要用 0 = 立刻重试）」；
+  3. `retryAfterFields`（`retry.go` 里那张字段名表）可能要按实测结果扩充 ——
+     **现在它是猜的**。
+- **关联**：P2-7、P3-8（分级动作）、P3-10（额度用尽标记与恢复时间）。
+- **状态**：todo（**等 P2-7 实测**；P3 落地时**必须**带这条约束）
 
 ---
