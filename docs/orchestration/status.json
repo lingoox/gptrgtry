@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-01 19:58:35",
+  "generated_at": "2026-12-01 20:00:18",
   "counts": {
     "done": 10,
-    "doing": 0,
-    "todo": 31,
+    "doing": 1,
+    "todo": 30,
     "blocked": 0,
     "human": 4
   },
   "next": "P2-5",
-  "next_todo": "P2-5",
-  "in_flight": [],
+  "next_todo": "P3-1",
+  "in_flight": [
+    "P2-5"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -200,16 +202,16 @@
       "title": "错误分类 —— 正文文案与重试时间",
       "phase": "P2",
       "tier": "now",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P2-4"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "把上游响应分类成：额度用尽 / 内容策略拒绝 / 429 限流 / 401 token 失效 / 403 账号侧 / 上游错误。",
       "result": "每类错误有稳定的判定函数与建议重试时间，测试覆盖真实文案样本。",
       "human_only": false,
-      "agent": "",
+      "agent": "subagent(ae1d02acedd42e3ac)",
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P2-5.md"
