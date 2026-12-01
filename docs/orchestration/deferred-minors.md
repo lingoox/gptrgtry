@@ -889,3 +889,40 @@
 - **状态**：todo（**等 P2-7 实测**）
 
 ---
+
+## M53 · `redactSecrets` 认不出 **JSON 形态**的错误体（上游最可能的形状）
+
+- **来源卡**：[P2-5](tasks/P2-5.md) 修复轮 2（协调方在派发后、实现者工作期间实测发现）
+- **位置**：`internal/imgapi/errors.go` 的 `labelledSecretRe` / `cookieSecretRe`
+- **问题**：协调方用**正则副本**（独立小程序，不动包内代码）实测 9 条用例 —— **漏 7 条**：
+
+  | body | 结果 |
+  |---|---|
+  | `{"token":"sk-abcdef123456"}` | ❌ 泄漏 |
+  | `{"access_token":"abc123def456"}` | ❌ 泄漏 |
+  | `{"cookie":"sessionvalue123"}` | ❌ 泄漏 |
+  | `{"password":"hunter2"}` | ❌ 泄漏 |
+  | `{"set-cookie":"sid=abc123; path=/"}` | ❌ 泄漏 |
+  | `{"secret":"shhh-9f8e7d"}` | ❌ 泄漏 |
+  | `{"api_key":"AKIAIOSFODNN7EXAMPLE"}` | ❌ 泄漏 |
+  | `{"error":"Authorization: Bearer s3cr3tvalue123"}` | ✅（靠 scheme 规则） |
+  | `{"message":"contact user@example.com"}` | ✅（靠邮箱规则） |
+
+- **两个根因**：
+  1. **JSON 的闭引号**卡在标签与冒号之间 —— `\b(token)\b\s*[:=]` 匹配不上 `"token":`。
+     （值那边的 `["']?` 只管「冒号**后**带引号」，**标签后**的闭引号没有容错。）
+  2. **下划线前缀**让词边界失效 —— `access_token` 的 `token` 前面是 `_`（单词字符）⇒
+     `\btoken\b` 压根匹配不到。`refresh_token` / `id_token` / `client_secret` 同理。
+- **为什么重要**：上游 `/backend-api/*` 的错误体**最可能就是 JSON**，
+  而 `httpError` 的 **5 处触发路径**（`assets.go:36` / `conversation.go:148` / `:218` /
+  `quota.go:35` / `sentinel.go:49`+`:107`）收的**正是**这些 JSON。
+  不修 ⇒ **修复轮 2「把 body 过一遍脱敏」的成果在真实威胁模型下基本不生效**。
+  `access_token` 恰恰是上游最可能回显的东西 ⇒ 正面违反全局硬约束第 1 条。
+- **取舍（协调方已定）**：扩表会多抹一点散文（「`"token":"please"`」→ `"token":"***"`）——
+  沿用「**宁可丢一点诊断信息，也不能漏凭据**」。**不必再纠结**。
+- **处置**：**P2-5 修复轮 2** 的追加条目
+  （brief = `p2-5-fix2-addendum-json.md`）—— 改 `labelledSecretRe` 与 `cookieSecretRe`
+  两条正则 + 扩标签集合 + 补断言 + 两处变异自证。
+- **状态**：todo（**在 P2-5 修复轮 2 里**；修完记 commit）
+
+---
