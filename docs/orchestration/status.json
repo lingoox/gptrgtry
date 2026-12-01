@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-01 19:13:36",
+  "generated_at": "2026-12-01 19:14:45",
   "counts": {
     "done": 9,
-    "doing": 0,
-    "todo": 32,
+    "doing": 1,
+    "todo": 31,
     "blocked": 0,
     "human": 4
   },
   "next": "P2-4",
-  "next_todo": "P2-4",
-  "in_flight": [],
+  "next_todo": "P3-1",
+  "in_flight": [
+    "P2-4"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -181,16 +183,16 @@
       "title": "internal/imgapi 的会话 + SSE + 资产两跳下载",
       "phase": "P2",
       "tier": "now",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P2-3"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "打通生图主链：prepare → finalize → conversation(prepare) → conversation(SSE) → files/download → estuary。",
       "result": "能拿到一张真实生成的图片字节（PNG），并把 SSE 里的账号额度信息带出来。",
       "human_only": false,
-      "agent": "",
+      "agent": "subagent(ad32ef56b9600330d)",
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P2-4.md"
