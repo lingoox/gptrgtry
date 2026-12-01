@@ -468,9 +468,13 @@ func refreshTokens(o options) error {
 // 反复登录会把好 token 搓坏。refresh 不会。
 //
 // 服务端会轮换 refresh_token,所以每一轮都把新值接下来。
-// 轮询到账号被停用时:
+// 轮询到账号不可用时:
 //   - 403 account_deactivated      -> 账号被停用
-//   - 400 refresh_token_invalidated -> 这个 refresh token 被吊销(账号还在)
+//   - 400 refresh_token_invalidated -> refresh token 被作废
+//
+// ⚠️ 这两种**不是两回事**(2026-12-01 实测,抓包报告 §12.5):账号被停用时,
+// 先看到的是 400(refresh_token 随停用一起作废),再登录才看到 403。
+// ⇒ 看到 400 就按「账号已死」处理。
 func watchAccount(client *auth.Client, o options, first *auth.RefreshResponse) error {
 	rt := first.RefreshToken
 	fmt.Printf("[watch] %s alive\n", time.Now().UTC().Format(time.RFC3339))

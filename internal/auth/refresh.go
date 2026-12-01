@@ -40,6 +40,11 @@ type RefreshResponse struct {
 // 账号被停用时服务端回 403 {"error":{"code":"account_deactivated",...}};
 // refresh_token 本身被吊销时回 400 {"error":"invalid_grant",
 // "error_reason":"refresh_token_invalidated"}。这两种错误都原样带出去。
+//
+// ⚠️ **但这两种错误其实不是「两回事」**（2026-12-01 实测纠正,抓包报告 §12.5）：
+// 账号被停用时,**先**看到的是 400 `refresh_token_invalidated`
+// （refresh_token 随停用一起被作废),**再**去登录才看到 403 `account_deactivated`。
+// ⇒ 存活巡检看到 400 就该按「账号已死」处理,别指望换个 refresh token 还能救。
 func (c *Client) Refresh(refreshToken string) (*RefreshResponse, error) {
 	if strings.TrimSpace(refreshToken) == "" {
 		return nil, fmt.Errorf("auth: refresh token is empty")

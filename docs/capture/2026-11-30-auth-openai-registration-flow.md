@@ -1101,3 +1101,26 @@ POST https://auth.openai.com/api/accounts/password/add
 
 ⇒ 「设密码」只对**还没设成可用密码**的账号有效；
 已经有可用密码的账号要改密码，得走另一条「重置」流程（**本轮没抓，留在 P2**）。
+
+### 12.5 第七轮实测（池 index 15）：新流程的号活了约 **13 分钟**，而且死法纠正了一个旧判断
+
+| 时刻（UTC） | 事件 | 结果 |
+|---|---|---|
+| 02:31 | **两段注册**（`cmd/regtest -register -password`） | ✅ 账号 + 可用密码 + token |
+| 02:34 | 纯协议密码登录 | ✅ 成功 |
+| 02:37 | 再次密码登录（取 refresh token 做巡检） | ✅ 成功 |
+| 02:40 | refresh 探针第 1 轮 | ✅ 200，token 轮换 |
+| 02:45 | refresh 探针第 2 轮 | ❌ **400 `invalid_grant` / `refresh_token_invalidated`** |
+| 02:47 | 密码登录 | ❌ **403 `account_deactivated`** |
+
+⇒ **账号从注册到停用约 13 分钟**（本轮最短的一个号）。
+
+⚠️ **纠正 §11.6 的一个判断**：之前把
+「403 `account_deactivated`」和「400 `refresh_token_invalidated`」当成两件不同的事
+（前者=账号被停用，后者=只是这个 refresh token 被吊销、账号还在）。
+**实测不是这样**：账号被停用时，**先**表现为 refresh token 失效（400），
+**再**在登录时看到 403 `account_deactivated`。
+⇒ **存活巡检看到 400 `refresh_token_invalidated`，就该按「账号已死」处理**，
+不要当成「换个 refresh token 还能救」—— 那个 token 换不回来了。
+⇒ 也解释了 §11.6 里「refresh 救不回被停用的号」：refresh 探针不是心电图，
+它只是在**停用已经发生之后**报信的。
