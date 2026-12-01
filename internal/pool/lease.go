@@ -126,10 +126,14 @@ func (s *Scheduler) acquireOnce(ctx context.Context, candidates []int64) (Lease,
 //
 // ⚠️ 每个候选一次 AcquireLease 调用,都在**同一个事务**里 ⇒ 对外仍是原子的。
 func (s *Scheduler) acquireFrom(ctx context.Context, tx Store, ids []int64) (Lease, error) {
+	// ⚠️ 一次逻辑上的领用只有**一个** now ——
+	// 每个候选各取一次时钟的话,同一批候选的到期时刻会差几毫秒
+	// (存储层会截断到秒,差得少但语义上不干净)。
+	now := s.now()
 	for _, id := range ids {
 		l, err := tx.AcquireLease(ctx, AcquireRequest{
 			Candidates: []int64{id},
-			Now:        s.now(),
+			Now:        now,
 			TTL:        s.ttl,
 		})
 		if err == nil {

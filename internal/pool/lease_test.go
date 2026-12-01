@@ -201,16 +201,13 @@ func TestScheduler_AcquireIncrementsUsedCount(t *testing.T) {
 // ⇒ 「按 id 排」与「按 used_count 排」给出的答案不同,才测得出差异。
 func TestScheduler_AcquirePrefersLeastUsed(t *testing.T) {
 	f := newFixture(t, pool.SchedulerOptions{})
-	id1 := f.insert(t, "a4-1@example.com", acctOpt{used: 1})
+	f.insert(t, "a4-1@example.com", acctOpt{used: 1})
 	id2 := f.insert(t, "a4-2@example.com", acctOpt{used: 0})
-	id3 := f.insert(t, "a4-3@example.com", acctOpt{used: 2})
+	f.insert(t, "a4-3@example.com", acctOpt{used: 2})
 
 	l := f.acquire(t, nil)
 	if l.Account.ID != id2 {
 		t.Fatalf("领到的账号 id = %d,想要 %d(used_count 最少的那个)", l.Account.ID, id2)
-	}
-	if l.Account.ID == id1 || l.Account.ID == id3 {
-		t.Fatalf("不该领到 id=%d", l.Account.ID)
 	}
 }
 
@@ -218,14 +215,11 @@ func TestScheduler_AcquirePrefersLeastUsed(t *testing.T) {
 func TestScheduler_AcquireBreaksTieByID(t *testing.T) {
 	f := newFixture(t, pool.SchedulerOptions{})
 	id1 := f.insert(t, "a5-1@example.com", acctOpt{used: 2})
-	id2 := f.insert(t, "a5-2@example.com", acctOpt{used: 2})
+	f.insert(t, "a5-2@example.com", acctOpt{used: 2})
 
 	l := f.acquire(t, nil)
 	if l.Account.ID != id1 {
 		t.Fatalf("领到的账号 id = %d,想要 %d(id 小的那个)", l.Account.ID, id1)
-	}
-	if l.Account.ID == id2 {
-		t.Fatalf("不该领到 id=%d", l.Account.ID)
 	}
 }
 
@@ -659,6 +653,60 @@ func TestScheduler_ReleaseCallerThresholdOverridesScheduler(t *testing.T) {
 	}
 	if row.forbiddenCount != 1 {
 		t.Fatalf("forbidden_count = %d,想要 1", row.forbiddenCount)
+	}
+}
+
+// D1 403 的嫌疑窗口由**调度器**配(调用方不给)⇒ status_until = base + 调度器配的窗口。
+//
+// ⚠️ 这条是 L19「嫌疑窗口」那一半的鉴别力:
+// 调度器配的窗口(2 分钟)必须与状态机的兜底(DefaultSuspectWindow = 30 分钟)**不同**,
+// 否则「补齐」与「不补齐」行为完全一样,删掉补齐那两行也不会红。
+func TestScheduler_ReleaseForbiddenUsesSchedulerSuspectWindow(t *testing.T) {
+	f := newFixture(t, pool.SchedulerOptions{
+		ForbiddenThreshold: 3,
+		SuspectWindow:      2 * time.Minute,
+	})
+	id := f.insert(t, "d1@example.com", acctOpt{})
+	l := f.acquire(t, nil)
+
+	_, err := f.sch.Release(context.Background(), l, pool.TriggerForbidden, pool.Params{})
+	if err != nil {
+		t.Fatalf("归还: %v", err)
+	}
+	row := f.raw(t, id)
+	if row.status != string(pool.StatusSuspect) {
+		t.Fatalf("库里状态 = %q,想要 suspect", row.status)
+	}
+	want := baseTime.Add(2 * time.Minute).Unix()
+	if !row.statusUntil.Valid || row.statusUntil.Int64 != want {
+		t.Fatalf("status_until = %v,想要 %d(调度器配的嫌疑窗口)", row.statusUntil, want)
+	}
+}
+
+// D2 调度器的阈值是 0 ⇒ **不封号,只累计**(L20)。
+//
+// ⚠️ 这条钉的是「403 会不会封号」这条载荷规则:
+// 阈值 0 时 403 只能把号推进嫌疑窗口并累计 forbidden_count,**不许**直接封号。
+// 夹具特意让 forbidden_count 已经是 2(再 +1 就是 3)——
+// 即便次数到了 3,阈值 0 也不许封号。
+func TestScheduler_ReleaseForbiddenZeroThresholdOnlyCounts(t *testing.T) {
+	f := newFixture(t, pool.SchedulerOptions{ForbiddenThreshold: 0})
+	id := f.insert(t, "d2@example.com", acctOpt{forbidden: 2})
+	l := f.acquire(t, nil)
+
+	tr, err := f.sch.Release(context.Background(), l, pool.TriggerForbidden, pool.Params{})
+	if err != nil {
+		t.Fatalf("归还: %v", err)
+	}
+	if tr.Next != pool.StatusSuspect {
+		t.Fatalf("迁移结果 Next = %q,想要 suspect(阈值 0 ⇒ 不封号)", tr.Next)
+	}
+	row := f.raw(t, id)
+	if row.status != string(pool.StatusSuspect) {
+		t.Fatalf("库里状态 = %q,想要 suspect(阈值 0 ⇒ 不封号)", row.status)
+	}
+	if row.forbiddenCount != 3 {
+		t.Fatalf("forbidden_count = %d,想要 3(只累计,不封号)", row.forbiddenCount)
 	}
 }
 
