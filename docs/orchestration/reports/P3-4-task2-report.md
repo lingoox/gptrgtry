@@ -4,14 +4,21 @@
 - brief：`.superpowers/sdd/2026-12-02-p3-4-lease-scheduler/task-2-brief.md`
 - 交付物：`internal/pool/lease.go`（新建）、`internal/pool/lease_test.go`（新建，包 `pool_test`）
 - 状态：**DONE_WITH_CONCERNS**（功能全绿，但**参考实现与既有存储层对不上**，见 §1.1）
+- 任务评审：**✅ Approved**（无 Critical、无 Important；7 条全判 Minor）
+- 修复轮 1：授权的 4 条 Minor **已全部处理**，见文末「修复轮 1」一节
 
 ---
 
 ## 0. 一句话
 
-`Scheduler` 落地了 L1~L20 全部决定，33 条测试全绿，九条变异全部自证变红；
+`Scheduler` 落地了 L1~L21 全部决定（**L21 是协调方在 2026-12-02 依据本报告 §1.1 的实测发现补上的**），
+35 条测试全绿（33 + 修复轮 1 的 2 条），九条变异全部自证变红；
 但**参考实现的取号写法与已交付的存储层对不上**（存储层会重排候选），
 必须改一处实现才能满足 L2 —— 这是本卡最值得上报的发现。
+
+> ⚠️ **本报告 §1.1 的发现已被 brief 吸收**：协调方已于 2026-12-02 订正 brief 与方案，
+> 参考实现改成与本实现一致的私有 `acquireFrom`（逐个候选领），并补了决定 **L21**。
+> ⇒ **本实现与现行参考实现逐字一致**，不需要为了「对齐参考实现」改任何东西。
 
 ---
 
@@ -98,9 +105,18 @@ func (s *Scheduler) acquireFrom(ctx context.Context, tx Store, ids []int64) (Lea
 代价：最坏情况（候选全部过时）会做 N 次 `AcquireLease`（每次 1 SELECT + 1 UPDATE + 1 SELECT）。
 正常路径第一个候选就中 ⇒ 1 次调用。这条已列入 §7 顾虑。
 
+> ✅ **协调方已于 2026-12-02 采纳本节**：brief 与方案的参考实现已改成这个 `acquireFrom`，
+> 并补了决定 **L21**（「候选按调度器排好的顺序逐个领」）。
+
 ### 1.2 与参考实现的出入之二：`Release` 三步里 `IncrementForbidden` 的位置
 
-- **参考实现**：`ReleaseLease` → `IncrementForbidden` → `SetStatus`
+> ⚠️ **本节已被 brief 订正吸收（2026-12-02）** ——
+> 下文说的「参考实现把 `IncrementForbidden` 放在 `SetStatus` 之前」是**订正前**的 brief；
+> 现行 brief 的参考实现已是 `ReleaseLease → SetStatus → IncrementForbidden`，
+> **与本实现逐字一致**，**不再有任何偏离**。本节保留原文是为了留下决策轨迹，
+> 不要再照着它去追一个不存在的偏差。
+
+- **订正前的参考实现**：`ReleaseLease` → `IncrementForbidden` → `SetStatus`
 - **决定 L5 与卡片「三、归还流程」**：**先 `ReleaseLease`，再 `SetStatus`（只为了写 `last_error`），最后 `IncrementForbidden`**
 
 两者只差后两步的先后。本实现**按 L5 逐字执行**（`IncrementForbidden` 最后），
@@ -120,6 +136,9 @@ func (s *Scheduler) acquireFrom(ctx context.Context, tx Store, ids []int64) (Lea
   `ForbiddenThreshold`≤0 ⇒ **不封号只累计**，L20）、`pickCandidates` 的过滤与排序、
   `Release` 里 `params.Now` 零值补齐（L16）、`SetStatus` 只在 `Next != fresh` 时调（L7）、
   `GetAccount` 现读（L8）、`ErrIllegalTransition` 直接失败（L9）、`ReleaseLease` 失败整体回滚（L10）。
+- **与现行参考实现唯一的差异**：`acquireFrom` 里把 `now := s.now()` **提到循环外**
+  （修复轮 1 的 Minor 3，见 §8.3）—— 现行 brief 的参考实现仍在循环里取时钟。
+  语义更好（一次领用只有一个 now），行为等价（存储层会截断到秒）。
 - **不 import `internal/imgapi`**（L18）；**不按 `image_remaining` 过滤候选**（L17）；
   **不起后台定时器**（L15）。
 
@@ -427,3 +446,223 @@ $ git show :internal/pool/lease_test.go | gofmt -d   # 无输出
 6. **没有并发压力测试**。本卡的 33 条全是单线程确定性测试；
    「两个节点同时抢同一个号」靠的是存储层的 `UPDATE ... WHERE status='fresh'` 守卫（Task 1 已验），
    调度层这一侧没有额外的并发用例 —— **并发验证留给 P4 的网关层**。
+
+---
+
+# 修复轮 1（2026-12-02）
+
+**触发**：Task 2 的任务评审（subagent，sonnet）结论 = ✅ 规格符合、无 Critical、无 Important、**Approved**；
+7 条全部判为 Minor。协调方授权其中 **4 条**进本轮（理由：Minors 1/2 涉及「403 会不会封号」这种
+**载荷规则**，而评审实测把 `lease.go` 的嫌疑窗口补齐整段删掉后 **33 条测试依然全绿** ——
+属于「行为没有鉴别力」，不是「覆盖率可以更广」的泛泛建议）。
+其余 3 条（3/6/7）是极小的清理。
+
+| # | 评审意见 | 本轮处理 | 结果 |
+|---|---|---|---|
+| Minor 1 | `SchedulerOptions.SuspectWindow` 是公开旋钮却零覆盖；L19 的嫌疑窗口补齐行「删了也不会红」 | **加一条测试 D1**（调度器配 2 分钟 ⇒ 断 `status_until == base+2min`） | ✅ 已修，有 RED 证据 |
+| Minor 2 | L20（零阈值 ⇒ 不封号只累计）没有用例钉住 | **加一条测试 D2**（调度器阈值 0 ⇒ 断 `status == suspect` 且 `forbidden_count == 3`） | ✅ 已修，有 RED 证据（**但指定的变异对 D2 是恒等变换，见 §8.4**） |
+| Minor 3 | `acquireFrom` 每个候选重算一次 `s.now()` | 把 `now := s.now()` 提到循环外 | ✅ 已修 |
+| Minor 4 | 测试里有两处不可达的重复断言（A4 / A5） | 删掉两处断言，随之不再需要的 `id1`/`id3`/`id2` 变量一并去掉 | ✅ 已修 |
+| Minor 5 | 报告 §1.2 会误导（说参考实现的 `IncrementForbidden` 在 `SetStatus` 之前）；§0/§1.0 写「L1~L20」 | §1.2 加订正说明；§0/§1.0 改成 **L1~L21**；§1.1 标注已被 brief 吸收 | ✅ 已修 |
+
+> ⚠️ **协调方已订正 brief**（2026-12-02）：参考实现改成与本实现一致的 `acquireFrom`（逐个候选领），
+> 并补了决定 **L21**。⇒ **本实现不需要为了「对齐参考实现」改任何东西** —— 已重读 brief 逐条核对：
+> `Release` 的三步顺序（`ReleaseLease → SetStatus → IncrementForbidden`）、
+> `acquireFrom` 的结构、`L19` 的两段补齐、`L20` 的语义**全部一致**。
+> 唯一的差异是修复轮 1 的 Minor 3（`now` 提到循环外），已在 §1.3 写明。
+
+## 8.1 新增的两条测试
+
+| # | 测试名 | 场景 | 期望 |
+|---|---|---|---|
+| **D1** | `TestScheduler_ReleaseForbiddenUsesSchedulerSuspectWindow` | 调度器配 `SuspectWindow: 2*time.Minute`（**与状态机兜底的 30 分钟不同**），归还 `TriggerForbidden` | `status == suspect`；`status_until == base+2min` |
+| **D2** | `TestScheduler_ReleaseForbiddenZeroThresholdOnlyCounts` | 调度器配 `ForbiddenThreshold: 0`，账号 `forbidden_count` 已是 2，归还 `TriggerForbidden` | `status == suspect`（**不封号**）；`forbidden_count == 3`（**只累计**） |
+
+⚠️ **D1 的夹具要点**：调度器配的窗口必须与 `pool.DefaultSuspectWindow`（30 分钟）**不同**。
+若两者相同，「补齐」与「不补齐」行为完全一样 ⇒ 删掉补齐那两行也不会红 ——
+**这正是评审发现的那个问题**，D1 的夹具专门绕开了它。
+
+⚠️ **D2 的夹具要点**：`forbidden_count` 起点取 **2**（+1 后是 3）——
+即便次数已经到了 3，阈值 0 也不许封号 ⇒ 断的是「封不封」这个决定，不是「加没加」。
+
+## 8.2 测试条数分布（更新）
+
+| 文件 | 包名 | 条数 | 变化 |
+|---|---|---|---|
+| `internal/pool/lease_test.go` | `pool_test` | **35** | +2（D1/D2） |
+| `internal/pool/sqlite/sqlite_test.go` | `sqlite` | 48 | 未动 |
+| `internal/pool` 包合计 | | **92** | 既有 57 + 35 |
+| **`internal/pool/...` 合计** | | **140** | 92 + 48 |
+
+## 8.3 Minor 3 的改动（`now` 提到循环外）
+
+```go
+func (s *Scheduler) acquireFrom(ctx context.Context, tx Store, ids []int64) (Lease, error) {
+	// ⚠️ 一次逻辑上的领用只有**一个** now ——
+	// 每个候选各取一次时钟的话,同一批候选的到期时刻会差几毫秒
+	// (存储层会截断到秒,差得少但语义上不干净)。
+	now := s.now()
+	for _, id := range ids {
+		l, err := tx.AcquireLease(ctx, AcquireRequest{
+			Candidates: []int64{id},
+			Now:        now,
+			TTL:        s.ttl,
+		})
+		...
+```
+
+## 8.4 变异自证（两条新测试，各自真改坏、真变红、真还原）
+
+还原方式同前：`git checkout -- internal/pool/lease.go`（还原自**索引** ——
+每条变异跑前都先 `git add internal/pool/lease.go`，确保索引里是正确版本），
+跑完 `git diff --stat internal/pool/lease.go` 确认**输出为空**。
+
+### 变异 A（对 D1）—— 删掉嫌疑窗口补齐整段 ⇒ **D1 红** ✅
+
+```go
+// 删掉这两行:
+if params.SuspectWindow <= 0 {
+    params.SuspectWindow = s.suspectWindow
+}
+```
+
+```bash
+$ go test ./internal/pool/ -run 'TestScheduler_' -count=1
+--- FAIL: TestScheduler_ReleaseForbiddenUsesSchedulerSuspectWindow (0.11s)
+    lease_test.go:682: status_until = {1796128200 true},想要 1796126520(调度器配的嫌疑窗口)
+FAIL
+FAIL	gptrgtry/internal/pool	4.060s
+FAIL
+```
+
+> `1796128200` = `base + 30min`（状态机的兜底窗口），`1796126520` = `base + 2min`（调度器配的）。
+> ⇒ 补齐被删 ⇒ 退回兜底 ⇒ **D1 立刻变红**。这条正是评审说「删了也不会红」的那一行。
+
+### 变异 B（对 D2）—— ⚠️ **指定的变异对 D2 是恒等变换，删了不会红**（诚实记录）
+
+指定的写法是「把 `lease.go` 的**阈值**补齐整段删掉 ⇒ D2 必须红」。**实测：D2 不红，35 条全绿。**
+
+```bash
+$ go test ./internal/pool/ -run 'TestScheduler_' -count=1 -v | grep -E "^(--- )?(FAIL|ok)"
+--- PASS: TestScheduler_AcquireEmptyPoolReturnsNoAvailable (0.03s)
+--- PASS: TestScheduler_AcquireSetsInUseAndLease (0.09s)
+... (35 条全部 PASS)
+--- PASS: TestScheduler_ReleaseForbiddenZeroThresholdOnlyCounts (0.08s)
+PASS
+ok  	gptrgtry/internal/pool	1.354s
+```
+
+**为什么这是必然的**（不是实现的问题，是数学上的恒等）：
+
+```go
+if params.ForbiddenThreshold <= 0 {
+    params.ForbiddenThreshold = s.forbiddenThreshold   // ← 被删的就是这三行
+}
+```
+
+D2 的调度器配的是 `ForbiddenThreshold: 0` ⇒ `s.forbiddenThreshold == 0`：
+
+| | 补齐在 | 补齐被删 |
+|---|---|---|
+| 补齐前的 `params.ForbiddenThreshold` | 0（调用方没给） | 0（调用方没给） |
+| 补齐后的 `params.ForbiddenThreshold` | `0 → s.forbiddenThreshold = 0` ⇒ **0** | **0**（没补） |
+| 状态机看到的阈值 | 0 ⇒ 不封号 | 0 ⇒ 不封号 |
+
+⇒ **`0 → 0` 的赋值是恒等变换**，两条路径的可观察行为**完全相同**。
+⇒ 只要测试用的是「阈值 0」，删掉补齐那三行**在原理上不可能**让它变红。
+
+**这恰好说明 L19 的两半不是对称的**：
+- **阈值半边**（`ForbiddenThreshold`）：调度器配的值与状态机兜底**不同**（3 ≠ 0）⇒ 有鉴别力
+  （B6/M12 已钉住）。
+- **嫌疑窗口半边**（`SuspectWindow`）：调度器配的值与状态机兜底**也不同**（2min ≠ 30min）⇒ 有鉴别力（变异 A）。
+- **L20 半边**（「阈值 0 ⇒ 不封号只累计」）：它约束的是**「阈值 0 传下去之后会发生什么」**，
+  而不是「阈值有没有被补齐」⇒ 它的鉴别力只能来自**「有人在 `lease.go` 里把 0 变成非 0」**。
+
+⇒ 所以本轮给 D2 补了**一条真正有牙的变异**（在 `lease.go` 内、代表「403 会不会封号」跑偏）。
+
+### 变异 B'（对 D2，实际采用）—— 把「阈值 0」当成「阈值 1」⇒ **D2 红** ✅
+
+```go
+if params.ForbiddenThreshold <= 0 {
+    params.ForbiddenThreshold = s.forbiddenThreshold
+    // ⚠️ 变异:把「阈值 0」当成「阈值 1」⇒ 403 一次就封号。
+    if params.ForbiddenThreshold <= 0 {
+        params.ForbiddenThreshold = 1
+    }
+}
+```
+
+```bash
+$ go test ./internal/pool/ -run 'TestScheduler_' -count=1
+--- FAIL: TestScheduler_ReleaseForbiddenZeroThresholdOnlyCounts (0.03s)
+    lease_test.go:702: 迁移结果 Next = "banned",想要 suspect(阈值 0 ⇒ 不封号)
+FAIL
+FAIL	gptrgtry/internal/pool	2.651s
+FAIL
+```
+
+> 这条变异代表的正是协调方担心的载荷风险：「**403 会不会封号**」跑偏成「403 一次就封号」。
+> D2 立刻抓住它 ⇒ **D2 有牙**。
+> ⚠️ 变异 B' 只存在于本地验证过程，**没有进仓库**（`git diff --stat` 为空即证）。
+
+### 还原后复查
+
+```bash
+$ git diff --stat internal/pool/lease.go     # 空输出 ⇒ 已还原
+$ go test ./internal/pool/... -count=1
+ok  	gptrgtry/internal/pool	2.636s
+ok  	gptrgtry/internal/pool/sqlite	2.489s
+```
+
+## 8.5 修复轮 1 的全绿输出
+
+```bash
+$ go build ./...          # 无输出 ⇒ 通过
+$ go vet ./...            # 无输出 ⇒ 通过
+$ CGO_ENABLED=0 go build ./...   # 无输出 ⇒ 通过
+$ go test ./... -count=1
+ok  	gptrgtry/cmd/regtest	0.461s
+ok  	gptrgtry/internal/auth	0.204s
+ok  	gptrgtry/internal/browserfp	0.593s
+ok  	gptrgtry/internal/fingerprint	0.562s
+ok  	gptrgtry/internal/httpclient	0.833s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.410s
+ok  	gptrgtry/internal/mailbox	1.704s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.564s
+ok  	gptrgtry/internal/pool	2.636s
+ok  	gptrgtry/internal/pool/sqlite	2.489s
+ok  	gptrgtry/internal/prooftoken	0.730s
+ok  	gptrgtry/internal/proxy	0.204s
+ok  	gptrgtry/internal/register	0.257s
+ok  	gptrgtry/internal/sentinel	0.325s
+ok  	gptrgtry/internal/so	0.457s
+ok  	gptrgtry/internal/totp	0.420s
+ok  	gptrgtry/internal/turnstile	0.663s
+ok  	gptrgtry/internal/util	0.601s
+```
+
+`go test ./internal/pool/ -run 'TestScheduler_' -count=1 -v` ⇒ `--- PASS` = **35**。
+
+## 8.6 修复轮 1 的 commit
+
+- **实现 + 测试**（`internal/pool/lease.go`、`internal/pool/lease_test.go`）：
+  `8345edb8709b64e81988dbbcc52f2c2f950a5053`
+  （`test(pool): 补 L19 嫌疑窗口与 L20 零阈值两条载荷用例,清理两处不可达断言`）
+- **报告**（本文件）：单独提交一次（沿用 Task 1 报告的写法：报告里的 SHA 指向**实现 commit**，
+  两者分开，避免「文件里写自己的 SHA」的循环）。
+- 提交用**显式路径**（`git commit -- <路径>`），没有 `git add -A` / `git add .`。
+- 卡片 `docs/orchestration/tasks/P3-4.md` **仍然一个字没改**（含状态）。
+
+## 8.7 修复轮 1 之后的顾虑
+
+1. **D2 的「指定的变异」在原理上不可能让它变红**（§8.4 的表格）——
+   不是实现问题，是「阈值 0 ⇒ 0」的恒等。**建议协调方把这条写进 brief**，
+   免得下一轮实施者再被要求交一份不可能存在的证据。
+2. **L20 的真正护栏在 `internal/pool/state.go` 的守卫**（`p.ForbiddenThreshold > 0 && count >= p.ForbiddenThreshold`），
+   而 `state.go` 是 P3-3 的定稿归档、本卡不改 ⇒ D2 只能在 `lease.go` 这一侧钉。
+   若将来有人改 `state.go` 的守卫，**D2 会红**（这正是我们要的）。
+3. 其余顾虑（`AcquireLease` 候选顺序的契约、`store.go` 注释漂移 M117、
+   `acquireFrom` 的最坏 N 次调用、兜底回收的全表 UPDATE、无并发测试）**不变**，见 §7。
+
