@@ -8,6 +8,12 @@
 //	regtest -login -email user@hotmail.com -password "$OPENAI_PASSWORD"
 //	regtest -login -email user@hotmail.com -mail-file outlook.txt
 //
+// 生图是纯协议跑一次(不需要邮箱):
+//
+//	regtest -image -device-id "$DEVICE_ID" -refresh-token "$REFRESH_TOKEN" -fingerprint-id 1 -out ./out
+//
+// 换 token 用 refresh,不用重新登录 —— 重新登录会吊销该账号其它会话的 token。
+//
 // 登录给了 -password 走密码登录,不给就走邮箱验证码登录(passwordless)。
 //
 // 注册给了 -password 时流程有**两段**:先注册,再设密码 —— 每段各发一次
@@ -52,6 +58,8 @@ const (
 	actionRefresh
 	// actionSetPassword 是给已有账号设/改密码(发一次邮箱验证码)。
 	actionSetPassword
+	// actionImage 是纯协议生图(跑一次)。
+	actionImage
 )
 
 // defaultProxyStateFile 是出口 IP 使用记录文件的默认位置。
@@ -210,14 +218,30 @@ type options struct {
 	birthdate    string
 	skipSO       bool
 	asJSON       bool
+
+	// -image 的参数
+	doImage       bool
+	imageToken    string
+	fingerprintID string
+	deviceID      string
+	prompt        string
+	outDir        string
 }
 
 // validate 校验参数组合。
 func (o options) validate() error {
 	// refresh 动作不需要邮箱:它只拿 refresh_token 去换 token。
 	// -list-proxies 也不需要:它只看代理池。
-	if strings.TrimSpace(o.email) == "" && o.refreshToken == "" && !o.listProxies {
+	// -image 同样不需要:它要的是 access_token,不是邮箱。
+	if strings.TrimSpace(o.email) == "" && o.refreshToken == "" && !o.listProxies && !o.doImage {
 		return errors.New("-email is required")
+	}
+	// -image 只做生图,不建号不登录。
+	if o.doImage && (o.doLogin || o.doRegister || o.doSetPassword) {
+		return errors.New("-image and -login/-register/-set-password are mutually exclusive")
+	}
+	if o.doImage && strings.TrimSpace(o.deviceID) == "" {
+		return errors.New("-image requires -device-id")
 	}
 	if o.doLogin && o.doRegister {
 		return errors.New("-login and -register are mutually exclusive")
@@ -255,8 +279,8 @@ func (o options) validate() error {
 		if o.refreshToken == "" {
 			return errors.New("-watch requires -refresh-token")
 		}
-		if o.doLogin || o.doRegister || o.doSetPassword {
-			return errors.New("-watch and -login/-register/-set-password are mutually exclusive")
+		if o.doLogin || o.doRegister || o.doSetPassword || o.doImage {
+			return errors.New("-watch and -login/-register/-set-password/-image are mutually exclusive")
 		}
 	}
 	return nil
@@ -266,6 +290,11 @@ func (o options) validate() error {
 //
 // 互斥性由 validate 负责检查,这里只做选择。
 func (o options) resolveAction() action {
+	// -image 优先于 -refresh-token:命令行同时给了两个时,
+	// 用户要的是「拿 token 然后生图」,不是「只换 token」。
+	if o.doImage {
+		return actionImage
+	}
 	if o.doLogin {
 		return actionLogin
 	}
@@ -371,6 +400,12 @@ func parseFlags(args []string, out io.Writer) (*options, error) {
 	fs.StringVar(&o.birthdate, "birthdate", "1996-11-30", "建号出生日期 YYYY-MM-DD")
 	fs.BoolVar(&o.skipSO, "skip-so", false, "不发 openai-sentinel-so-token 头")
 	fs.BoolVar(&o.asJSON, "json", false, "以 JSON 输出 token")
+	fs.BoolVar(&o.doImage, "image", false, "纯协议生图(跑一次);配合 -device-id 与 -refresh-token 或 -image-token")
+	fs.StringVar(&o.imageToken, "image-token", os.Getenv("OPENAI_ACCESS_TOKEN"), "生图用的 access_token")
+	fs.StringVar(&o.fingerprintID, "fingerprint-id", "1", "指纹模板 id(见 internal/browserfp 模板库)")
+	fs.StringVar(&o.deviceID, "device-id", os.Getenv("OPENAI_DEVICE_ID"), "账号级唯一的设备 id(每号一个,不要复用)")
+	fs.StringVar(&o.prompt, "prompt", "a red apple on a wooden table", "生图提示词")
+	fs.StringVar(&o.outDir, "out", "", "图片输出目录;留空只打印信息")
 
 	// 配置文件要先读出来:它的参数要排在命令行参数**前面**,
 	// 这样命令行里给的同名开关能覆盖配置文件里的值。
@@ -410,10 +445,19 @@ func run(o options) error {
 	// `-list-proxies` 就会先去跑一次 refresh —— 服务端轮换并作废了旧 token,
 	// 而用户只是想去看看代理池。
 	if o.listProxies {
-		if o.doLogin || o.doRegister || o.doSetPassword || o.refreshToken != "" || o.watchMinutes > 0 {
+		if o.doLogin || o.doRegister || o.doSetPassword || o.doImage || o.refreshToken != "" || o.watchMinutes > 0 {
 			fmt.Fprintln(os.Stderr, "notice: -list-proxies 只列代理池,不跑账号;其它动作参数已忽略")
 		}
 		return listProxyPool(context.Background(), o)
+	}
+
+	// -image 动作:纯协议生图。它也要用 refresh token 换 access token,
+	// 但**不重新登录**(重新登录会吊销该账号其它会话的 token)。
+	//
+	// 放在这里(所有账号动作之前):生图不需要邮箱清单、不需要取码、
+	// 也不要求「清单邮箱要和 -email 对得上」—— 走到下面那段就会先撞上邮箱检查。
+	if o.resolveAction() == actionImage {
+		return runImage(context.Background(), o)
 	}
 
 	// refresh 动作放在最前面:它只拿 refresh_token 换 token,
