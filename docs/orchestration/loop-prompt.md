@@ -151,7 +151,7 @@
 4. **不处理手机短信验证码**；不批量注册；不反复登录同一账号。
 5. **不擅自改写 git 历史**；**不 `git push`**。
 6. **临时探针用完即删**（当前待删：`cmd/imgprobe`，见 P2-6）。
-7. 提交信息末尾带 `Co-Authored-By: Claude Opus 4.8 (1M context) <noreply@anthropic.com>`。
+7. 提交信息末尾带 `Co-Authored-By: Claude Code <noreply@anthropic.com>`。
 8. 卡片的「坑」一节是硬约束，不是建议 —— 违反就是回归。
 
 ---
