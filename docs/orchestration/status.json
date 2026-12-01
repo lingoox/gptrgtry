@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-01 20:41:57",
+  "generated_at": "2026-12-01 20:55:16",
   "counts": {
     "done": 10,
     "doing": 1,
@@ -206,12 +206,12 @@
       "deps": [
         "P2-4"
       ],
-      "stage": "review",
-      "fix_round": "2/5",
+      "stage": "impl",
+      "fix_round": "3/5",
       "goal": "把上游响应分类成：额度用尽 / 内容策略拒绝 / 429 限流 / 401 token 失效 / 403 账号侧 / 上游错误。",
       "result": "每类错误有稳定的判定函数与建议重试时间，测试覆盖真实文案样本。",
       "human_only": false,
-      "agent": "impl=subagent(ae1d02acedd42e3ac); fix1=subagent(ae1d02acedd42e3ac); fix2=subagent(ae1d02acedd42e3ac); re-review=subagent(a87179fdecbdcee71)",
+      "agent": "impl=subagent(ae1d02acedd42e3ac); fix1=subagent(ae1d02acedd42e3ac); fix2=subagent(ae1d02acedd42e3ac); re-review=subagent(a87179fdecbdcee71); fix3=subagent(ae1d02acedd42e3ac)",
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P2-5.md"
