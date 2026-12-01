@@ -624,7 +624,7 @@ WHERE lease_token = ? AND status = 'in_use'`,
 | **P3-8**（错误分级） | 把 `imgapi.Error` 映射成 `pool.Trigger`，然后调 `Scheduler.Release(ctx, lease, trigger, params)` 归还。**映射是 P3-8 的活，本卡不 import imgapi** |
 | **P3-9**（403 阈值） | 阈值通过 `SchedulerOptions.ForbiddenThreshold` 配进去（`<= 0` ⇒ 不封号只累计）；**403 的状态与计数由本卡一次归还搞定**，不需要两步 |
 | **P3-10**（额度恢复） | 额度到期回池用 `TriggerTimeElapsed` + `quota_exhausted` 的 `status_until`（**别自己另存一个恢复时间**） |
-| **P4-1**（网关） | ① 后台定时回收器归 P4（谁拥有进程生命周期谁起定时器）；② **持有者必须在 TTL 内 `Renew`** —— 否则号会被回收并被别人领走；③ 网关层把「策略拒绝 ⇒ 对外 400、不换号」与「账号状态」分开处理 |
+| **P4-1**（网关） | ① 后台定时回收器归 P4（谁拥有进程生命周期谁起定时器）；② **持有者必须在 TTL 内 `Renew`** —— 否则号会被回收并被别人领走；③ 网关层把「策略拒绝 ⇒ 对外 400、不换号」与「账号状态」分开处理；④ ⚠️ `Scheduler.Acquire` 撞空时的兜底回收是**全池范围**且**发生在事务外**（会把与本次请求无关的过期号也刷回 `fresh`）⇒ **P4 决定**是改成「只回收候选集合内」还是挪进定时器（账本 **M137**）；⑤ 归还时传的 `Lease` **必须来自同一次 `Acquire`** —— 调度层不校验 `lease.Account.ID` 与 `lease.Token` 是否同一对（账本 **M136**） |
 
 ---
 

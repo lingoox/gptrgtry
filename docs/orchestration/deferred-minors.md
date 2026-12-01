@@ -2154,6 +2154,96 @@
 
 ---
 
+## M131 · `SchedulerOptions.SuspectWindow` 零覆盖 ⇒ L19 的「嫌疑窗口」半边没有鉴别力
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 2 的任务评审（Minor 1）
+- **位置**：`internal/pool/lease.go` 的 `if params.SuspectWindow <= 0 { params.SuspectWindow = s.suspectWindow }`
+- **问题**：`NewScheduler` 的默认值就是 `DefaultSuspectWindow`（`state.go` 的兜底也是同一个值）
+  ⇒ 调度器补齐与不补齐**行为完全相同** ⇒ **把那两行整段删掉，33 条测试依然全绿**。
+  L19 的阈值半边有牙（B15/B6 钉住了），**嫌疑窗口半边没有**。
+  ⇒ 这是「载荷规则没有鉴别力」，不是泛泛的「覆盖率可以更广」。
+- **修法**：加一条 —— 调度器配 `SuspectWindow: 2*time.Minute`，归还 `TriggerForbidden`
+  ⇒ 断 `status_until == base+2min`。
+- **状态**：todo —— **协调方已授权进 Task 2 修复轮 1**（与 M132/M133/M134/M135 同批）
+
+---
+
+## M132 · L20（零阈值 ⇒ 不封号只累计）没有用例钉住
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 2 的任务评审（Minor 2）
+- **位置**：`internal/pool/lease.go` 的阈值补齐 + `internal/pool/state.go` 的 `threshold > 0` 守卫
+- **问题**：机制是对的（阈值 0 ⇒ 落 `suspect` 不封号），但**没有一条测试直接断**
+  「调度器阈值 0 时 403 只累计不封号」⇒ 这条载荷规则**没有鉴别力**。
+- **修法**：加一条 —— 调度器 `ForbiddenThreshold: 0`，归还 `TriggerForbidden`
+  ⇒ 断 `status == suspect` 且 `forbidden_count == 1`。
+- **状态**：todo —— **协调方已授权进 Task 2 修复轮 1**
+
+---
+
+## M133 · `acquireFrom` 每个候选重算一次 `s.now()`
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 2 的任务评审（Minor 3）
+- **位置**：`internal/pool/lease.go` 的 `acquireFrom` 循环体内
+- **问题**：一次逻辑上的「领用」应当只有一个 now。存储层会 `Truncate(time.Second)`，
+  误差被截断 ⇒ **不是 bug**，但语义不干净（同一批候选可能落在两个不同的秒里）。
+- **修法**：把 `now := s.now()` 提到循环外。
+- **状态**：todo —— **协调方已授权进 Task 2 修复轮 1**
+
+---
+
+## M134 · 测试里有两处不可达的重复断言
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 2 的任务评审（Minor 6）
+- **位置**：`internal/pool/lease_test.go` 的 A4（`l.Account.ID == id1 || == id3`）
+  与 A5（`l.Account.ID == id2`）
+- **问题**：前一行已经用 `!=` 断过相等 ⇒ 这两处**永远不成立** ⇒ 纯噪音。
+- **修法**：删掉这两行。
+- **状态**：todo —— **协调方已授权进 Task 2 修复轮 1**
+
+---
+
+## M135 · Task 2 报告 §1.2 / §0 与**订正后**的 brief 对不上
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 2 的任务评审（Minor 7）
+- **位置**：`docs/orchestration/reports/P3-4-task2-report.md` 的 §1.2（`:152-165`）与 §0/§1.0（`:12`、`:71-76`）
+- **问题**：报告写「本实现偏离了参考实现（归还顺序）」，但**brief 在实施者交回之后已被协调方订正**
+  ⇒ 实施者的代码与现行 brief **完全一致**，**没有任何偏差**。
+  照旧文会让人去追一个不存在的偏差。同样，§0/§1.0 写「L1~L20」，现行 brief 已加 **L21**。
+- **修法**：报告里加一句「brief 已于 2026-12-02 订正，§1.2 所述偏差现已被 brief 吸收」，
+  并把「L1~L20」改成「L1~L21」。
+- **状态**：todo —— **协调方已授权进 Task 2 修复轮 1**
+
+---
+
+## M136 · `Release` 不校验 `lease.Account.ID` 与 `lease.Token` 是同一对
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 2 的任务评审（Minor 4）
+- **位置**：`internal/pool/lease.go` —— `GetAccount` 用 `lease.Account.ID`，
+  `ReleaseLease` 用 `lease.Token`，`SetStatus`/`IncrementForbidden` 又用 `lease.Account.ID`
+- **问题**：手工构造的错配 Lease（ID=A + token=B）会让 `ReleaseLease` 释放 B，
+  而 `SetStatus`/`IncrementForbidden` 写到 **A** 上。
+  正常路径（`Acquire` 返回的那一对）不可达，ABA 场景也被 token 守卫挡住
+  ⇒ **只在调用方编程错误时发生**，故列 Minor；但这一层**没有任何交叉校验**。
+- **可能的修法**：归还时用**库里现读**到的账号 id 去核对 token 所属，或让 `ReleaseLease`
+  返回它实际改动的 id，调度器用**那个 id** 去写状态/计数。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M137 · `Acquire` 撞空后的兜底回收是**全池范围**，且在事务外
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 2 的任务评审（Minor 5）
+- **位置**：`internal/pool/lease.go` 的 `Acquire` → `s.store.ReclaimExpiredLeases(ctx, s.now())`
+- **问题**：调用方只限定了候选 A，`Acquire` 撞空后的兜底回收却会把**全池**过期的 `in_use` 号
+  刷回 `fresh`（**含与本次请求无关的号**）。这是 L4 定的行为、参考实现也如此
+  ⇒ **不算实现缺陷**，但这是**有副作用的机械动作**，且发生在**事务之外**。
+- **可能的修法**：① 改为「只回收候选集合内」；或 ② 挪到后台定时器（P4-1），
+  `Acquire` 只做「撞空 ⇒ 直接报错，让上层重试」。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮** ——
+  已作为**下游义务**写进 P3-4 的方案 §七「交给下游的义务」表 ⇒ **P4-1 决定**）
+
+---
+
 ## M128 · `acquireFrom` 逐个领 ⇒ 最坏 N 次 `AcquireLease` 调用
 
 - **来源卡**：[P3-4](tasks/P3-4.md) 协调方裁定（L21）
