@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -111,13 +113,188 @@ func snippet(b []byte, n int) string {
 	return s
 }
 
+// ─── 正文文案分类 ─────────────────────────────────────────────
+//
+// 上游的失败有两种形态:HTTP 状态码,和「HTTP 200 但正文是拒绝文案」。
+// 这一段负责第二种 —— **额度用完**和**内容策略拒绝**在 ChatGPT 上都是
+// 普通 assistant 消息,不是 HTTP 错误,所以 kindForStatus / httpError 那条
+// 链路根本看不见它们(它们是 200)。
+//
+// ⚠️ **文案形态未实测**,以规格 §3.4 引用的 magpie 观察为准;真实样本见 P2-7。
+//
+// 关于拼接:collectText 把 SSE 里的多个 text part **无分隔符**拼起来
+// ("用量"+"上限" → "用量上限")。这是**刻意**的 —— 上游是流式吐字,
+// 一个词被拆到两个 part 里是常态而不是异常,加了分隔符就再也拼不回来了。
+// 代价是可能把两个无关片段凑成假相邻("额度"+"没问题" → "额度没问题"),
+// 这个代价由下面的关键词表控制:表里只放**成句短语**,不放裸词。
+
+// quotaMarkers 是「额度用完」的文案标记。
+//
+// ⚠️ 这里**不能**放「不能生成」「无法生成」这类笼统短语 ——
+// magpie 踩过:它们会把额度耗尽误判成内容策略拒绝。
+// 额度文案都带「上限」「用量」「额度」这类词,并且必须是**成句的短语**
+// —— 裸词在无分隔符拼接下会与相邻片段凑成假命中。
+var quotaMarkers = []string{
+	"图像生成请求上限",
+	"图像生成上限",
+	"图片生成请求上限",
+	"图片生成上限",
+	"用量上限",
+	"额度已用完",
+	"额度用完",
+	"额度已耗尽",
+	"image generation limit",
+	"reached your image",
+	"image generations left",
+}
+
+// policyMarkers 是「内容策略拒绝」的文案标记。
+//
+// 真·策略拒绝都会带「内容政策」「防护限制」「违反」这类明确的词。
+// ⚠️ 同样不许放笼统短语(见上面的理由)。
+var policyMarkers = []string{
+	"内容政策",
+	"防护限制",
+	"违反",
+	"moderation",
+	"content policy",
+	"safety system",
+	"不能帮助",
+	"无法帮助",
+}
+
+// resetAfterRe 解析「3 小时后重置」这类文案里的重置时长。
+//
+// ⚠️ 「重置」两个字是**必须**的 —— 少了它,任何提到时长的句子都会被
+// 当成重置时长(比如「处理这个请求用了 5 秒」)。
+var resetAfterRe = regexp.MustCompile(`(\d+)\s*(天|周|小时|分钟|秒钟|秒)\s*(?:之后|后|以内|内)?\s*重置`)
+
+// resetAfterEnRe 解析英文形态的重置时长("resets in 3 hours")。
+//
+// ⚠️ 英文文案形态同样**未实测** —— 这条比中文那条宽松
+// (只要正文里出现过 "reset" 就认时长),宁可多给一个时长,也不要漏掉:
+// 漏掉的代价是 ResetAt 留空,账号池会立刻把这个号再拉起来。
+var resetAfterEnRe = regexp.MustCompile(`(\d+)\s*(hours?|minutes?|days?|seconds?)`)
+
 // classifyText 把「HTTP 200 但正文是拒绝文案」的情况分类。
 //
-// Task 5 会把完整的关键词表和顺序规则补齐;这里先给一个
-// 保守实现 —— 认不出就返回 nil(别把正常文本误判成错误)。
+// ⚠️ **判定顺序不能反**:额度识别必须在策略识别之前。
+//
+// 为什么:magpie 踩过这个坑 —— 笼统的文案会把额度耗尽误判成策略拒绝,
+// 后果是「额度耗尽的号被当成策略拒绝,不换号,于是同一个号被反复拉起来再失败」。
+//
+// ⚠️ 判定按**规则优先级**(先查额度表、再查策略表),**绝不**按 part 先后 ——
+// 无分隔符拼接下两个片段可能凑出任意相邻关系,靠位置判定就会在
+// ErrQuotaExhausted 与 ErrContentPolicy 之间随机翻转(规格 §3.4 点名的最坏误判)。
 func classifyText(text string) error {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
+	low := strings.ToLower(text)
+
+	if containsAny(low, quotaMarkers) {
+		e := &Error{Kind: ErrQuotaExhausted, Message: snippet([]byte(redactSecrets(text)), 300)}
+		// ⚠️ 解析不出重置时长时**不要**把 ResetAt 设成 now ——
+		// 那等于告诉账号池「额度现在就好了」,会把这个号立刻拉起来再失败一次。
+		if d := resetAfterDuration(text); d > 0 {
+			e.ResetAt = time.Now().Add(d)
+		}
+		return e
+	}
+	if containsAny(low, policyMarkers) {
+		return &Error{Kind: ErrContentPolicy, Message: snippet([]byte(redactSecrets(text)), 300)}
+	}
 	return nil
+}
+
+// containsAny 判断小写文本里有没有包含其中任意一个标记。
+func containsAny(low string, markers []string) bool {
+	for _, m := range markers {
+		if strings.Contains(low, strings.ToLower(m)) {
+			return true
+		}
+	}
+	return false
+}
+
+// resetAfterDuration 从「X 后重置」的文案里解析时长。
+// 解析不出来返回 0(调用方自己决定兜底)。
+func resetAfterDuration(text string) time.Duration {
+	if m := resetAfterRe.FindStringSubmatch(text); m != nil {
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			return 0
+		}
+		if d := unitDuration(m[2]); d > 0 {
+			return time.Duration(n) * d
+		}
+		return 0
+	}
+	// 英文形态:文案形态未实测,这里要求正文里出现过 "reset"
+	// 才把时长当重置时长 —— 否则「the request took 5 seconds」会被误读。
+	low := strings.ToLower(text)
+	if !strings.Contains(low, "reset") {
+		return 0
+	}
+	m := resetAfterEnRe.FindStringSubmatch(low)
+	if m == nil {
+		return 0
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0
+	}
+	if d := unitDuration(strings.TrimSuffix(m[2], "s")); d > 0 {
+		return time.Duration(n) * d
+	}
+	return 0
+}
+
+// unitDuration 把「小时 / hour」这类单位名换成时长。
+func unitDuration(unit string) time.Duration {
+	switch unit {
+	case "天", "day":
+		return 24 * time.Hour
+	case "周", "week":
+		return 7 * 24 * time.Hour
+	case "小时", "hour":
+		return time.Hour
+	case "分钟", "minute":
+		return time.Minute
+	case "秒", "秒钟", "second":
+		return time.Second
+	}
+	return 0
+}
+
+// ─── 错误文本脱敏 ─────────────────────────────────────────────
+
+// labelledSecretRe 认「带标签的凭据」:token=xxx / cookie: xxx / Bearer xxx。
+//
+// 值只收 ASCII 的凭据字符集,长度至少 6 —— 这样散文里的
+// 「token: 建议重新登录」不会被误抹,排查信息还留得住。
+var labelledSecretRe = regexp.MustCompile(`(?i)\b(bearer|authorization|token|cookie|api[-_ ]?key|secret|password|passwd|session[-_ ]?id)\b\s*[:=]\s*["']?([A-Za-z0-9._\-+/=]{6,})`)
+
+// bearerSecretRe 认「Bearer xxx」这种不带冒号的形态。
+var bearerSecretRe = regexp.MustCompile(`(?i)\b(bearer)\s+([A-Za-z0-9._\-+/=]{8,})`)
+
+// jwtRe 认 JWT(上游的 access token 就是这种形态)。
+var jwtRe = regexp.MustCompile(`eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+`)
+
+// emailRe 认邮箱。
+var emailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+
+// redactSecrets 把正文里「长得像凭据」的东西抹掉。
+//
+// 为什么:**截断不等于脱敏**。Error.Message 是上游正文,而正文是上游可控的 ——
+// 万一上游把 token/cookie/邮箱回显进来,原样进错误文本就等于把它抄进了
+// 账号池日志。所以这里抹一遍。
+//
+// 只抹「像凭据」的形态,散文照留 —— 排查还得看得见原文。
+func redactSecrets(text string) string {
+	text = labelledSecretRe.ReplaceAllString(text, "${1}=***")
+	text = bearerSecretRe.ReplaceAllString(text, "${1} ***")
+	text = jwtRe.ReplaceAllString(text, "***")
+	text = emailRe.ReplaceAllString(text, "***")
+	return text
 }
