@@ -1996,3 +1996,119 @@
   （本卡已在 §2.2 写死，但**其它卡还没写**）。
 - **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮** ——
   当前没有**已知**的参数错位缺陷，只是缺一道防线）
+
+---
+
+## M117 · `store.go` 的接口契约注释与 M82 之后的实现漂移
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 1 的任务评审（Important-1）
+- **位置**：`internal/pool/store.go`
+  - 第 188 行附近（`UpdateAccount` 条目）：「⚠️ **也不改租约字段**(lease_token / lease_expires_at)：
+    **租约只归租约原语管**」—— M82 之后，`SetStatus` **也开始动租约字段**了，
+    这句话从「约定」变成了**事实错误**；
+  - 第 212~213 行附近（`SetStatus` 条目）：**完全没有**提到租约语义。
+- **为什么重要**：Task 2 的实施者如果只读 `store.go`，会以为 `SetStatus` 不碰租约，
+  从而写出「**先 `SetStatus` 后 `ReleaseLease`**」的错误顺序 ——
+  **那正是卡片 §3.2 反复强调会出事的那一段**（M82 会清令牌 ⇒ 后面的 `ReleaseLease` 匹配不到行 ⇒ 归还失败）。
+  ⇒ 协调方已在 **Task 2 的 brief** 里显式警告这一点（临时的对冲），
+  但**根本修法**是把这几条注释改对。
+- **为什么不在本卡改**：Task 1 的 brief 明令「`pool.Store` 接口一个字都不改」，
+  实施者**合规**；评审自己也建议「另开一张小卡修 `store.go` 注释（**本卡不改是对的**）」。
+  ⇒ 沿用 **M113** 的先例（接口契约注释留给最终整枝评审），
+  **M113 与本条一起在最终整枝评审里修**。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M118 · M94 的「fresh 号 + 真令牌」边界无测试钉住
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 1 的任务评审（Important-2）
+- **位置**：`internal/pool/sqlite/sqlite_test.go`
+- **问题**：S4 传的是 `"no-such-token"` —— 这个令牌在库里根本不存在，
+  `WHERE lease_token = ?` 无论加不加 `AND status = 'in_use'` 都匹配不到行
+  ⇒ **S4 在改动前后都是绿的**，对 M94 **完全没有鉴别力**。
+  ⇒「**一个 fresh 的号即使手里有真令牌，也不许归还**」这条 M94 语义**一条测试都没有**。
+- **状态**：**已修**（2026-12-02 修复轮 1 补 **S6**：
+  裸 SQL 给 fresh 号写入真实 `lease_token` ⇒ `ReleaseLease` 必须返回 `ErrLeaseLost`
+  且 `status` 仍是 `fresh`；协调方已独立验证该用例在正确实现下绿、
+  去掉 `AND status = 'in_use'` 后红）
+
+---
+
+## M119 · M82 的判别力有个盲区：残留令牌
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 1 的任务评审（Minor-1）
+- **位置**：`internal/pool/sqlite/sqlite_test.go`
+- **问题**：把 CASE 改成「**只有离开 `in_use` 才清**」
+  （`CASE WHEN ? <> 'in_use' AND status = 'in_use'`，占位符个数不变）时，
+  **五条测试全绿** —— 测试分不清「新状态非 `in_use` 就清」与「只有离开 `in_use` 才清」。
+  ⇒「**非 `in_use` 的号不许留残留令牌**」这条语义没被钉住。
+  （当前实现**是对的** —— 这是**覆盖缺口**，不是缺陷。）
+- **状态**：**已修**（2026-12-02 修复轮 1 补 **S7**：
+  裸 SQL 造「状态是 `suspect` + 残留令牌」的撕裂写 ⇒ `SetStatus` 到另一个非 `in_use` 状态
+  ⇒ **两列**租约字段都必须被清成 NULL；协调方已独立验证该用例在正确实现下绿、
+  叠上述变异后红）
+
+---
+
+## M120 · `SetStatus(id, in_use)` 能造出永远回收不掉的号
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 1 的任务评审（Minor-2）
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `SetStatus`
+- **问题**：`SetStatus` 允许把状态置成 `in_use`。于是可以造出
+  「`status='in_use'` 但 `lease_expires_at IS NULL`」的号 ——
+  `ReclaimExpiredLeases` 要求 `lease_expires_at IS NOT NULL` ⇒ **回收不到**；
+  `candidateIDs` 只挑 `status='fresh'` ⇒ **取不到** ⇒ 该号**永久卡在 `in_use`**。
+  （`SetStatus` 本来就不该用来置 `in_use` —— 领用走 `AcquireLease`。）
+- **为什么重要**：这是**既有洞**（M82 之前 `SetStatus(in_use)` 也允许），本卡未引入也未修。
+- **可能的修法**：存储层直接**挡掉** `SetStatus(id, in_use)`（报错），
+  或者让 `ReclaimExpiredLeases` 也回收「`in_use` 但没有租约到期时刻」的号。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M121 · `RenewLease` 不检查 `status='in_use'`（与 M94 方向不对称）
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 1 的任务评审（Minor-3）
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `RenewLease`（WHERE 只看令牌与过期时间）
+- **问题**：M94 给**归还**补了状态闸，**续租**没补。生产路径下 M82 已让令牌随状态一起消失，
+  窗口很窄；但方向不对称。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M122 · `leaseFields` helper 与既有三处内联查询重复
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 1 的任务评审（Minor-4）
+- **位置**：`internal/pool/sqlite/sqlite_test.go`（新增的 `leaseFields` vs 既有 305/581/616 行的内联 SQL）
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M123 · 报告里「既有 41 条 sqlite 测试都先领用再归还」的表述不准确
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 1 的任务评审（Minor-5）
+- **位置**：`docs/orchestration/reports/P3-4-task1-report.md`
+- **问题**：数字（41 → 46）准确，但「它们都先领用再归还」对**全部** 41 条不成立
+  （`TestSetStatus*` 系列根本不领用）。不影响结论。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M124 · M82 × `AcquireLease` 的多进程并发行为未实测
+
+- **来源卡**：[P3-4](tasks/P3-4.md) Task 1 的任务评审（⚠️ 无法从 diff 判定的项 2）
+- **问题**：只能从 SQL 推断「领用时 `status` 与租约字段在**同一个 UPDATE** 里原子落地」，
+  **无法从 diff 判定多进程下的实际行为**。
+- **建议**：Task 2 上线前做一次**真并发压测**（两个进程同时领同一个号 + 归还）。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M125 · 「SQL 变异必须保留占位符个数」这条约定只写进了 P3-4 的方案
+
+- **来源卡**：[P3-4](tasks/P3-4.md) 协调方裁定（方案 §2.2）
+- **问题**：§2.2 的约定**只**在 P3-4 的方案/卡片里。**P3-5 及之后的卡**改 SQL 时看不到它
+  ⇒ 可能重踩「删占位符 ⇒ 红因错位」的坑。
+- **可能的修法**：把这条写进 `docs/orchestration/README.md` 的「硬护栏」一节（一处，全局生效）。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
