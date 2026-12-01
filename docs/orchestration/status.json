@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-01 17:53:20",
+  "generated_at": "2026-12-01 18:12:19",
   "counts": {
     "done": 7,
     "doing": 1,
@@ -149,7 +149,7 @@
       "deps": [
         "P2-1"
       ],
-      "stage": "impl",
+      "stage": "review",
       "fix_round": "2/5",
       "goal": "让 prooftoken 与 turnstile 使用模板库给出的同一份画像，而不是各自读全局随机值。",
       "result": "两处产出的画像与模板 id 严格对应，同一账号多次运行画像不变。",
@@ -688,8 +688,7 @@
       "tier": "later",
       "status": "todo",
       "deps": [
-        "P2-2",
-        "P2-10"
+        "P2-2"
       ],
       "stage": "",
       "fix_round": "",
@@ -703,7 +702,7 @@
     },
     {
       "id": "P2-10",
-      "title": "browserfp 探测键池与核心对象名混在一起（根因）",
+      "title": "turnstile 的 window/document mock 补齐真实浏览器成员值",
       "phase": "P2",
       "tier": "later",
       "status": "todo",
@@ -712,8 +711,8 @@
       ],
       "stage": "",
       "fix_round": "",
-      "goal": "把 browserfp 的「随机探测键池」与「核心对象名」分开，或导出共享的 IsCoreObjectName 判定，让 turnstile / so 统一调用，而不是各处维护黑名单。",
-      "result": "任何用 DocumentKeys / WindowKeys 的调用方都不会把 mock 的核心成员写成 nil；「哪些名字不能被赋值」只有一份实现。",
+      "goal": "让 internal/turnstile 的 window/document mock 覆盖 browserfp.DocumentKeys / WindowKeys 池里那些真实浏览器属性（cookie / referrer / head / documentElement / currentScript 等），使 P2-2 修复轮 2 的「键在不在」规则命中它们时给出真实值而不是 nil；并处置全仓零调用且语义错误的 browserfp.VendorForPlatform。",
+      "result": "池里每一个名字在 mock 上要么有真实值、要么语义正确地不存在；不存在「真实浏览器有值、mock 只给 nil」的成员。VendorForPlatform 要么删掉、要么改成正确语义。",
       "human_only": false,
       "agent": "",
       "updated": "2026-12-01",
