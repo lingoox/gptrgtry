@@ -322,6 +322,7 @@ cmd/regtest -login
 | **P1 auth 域指纹对齐抓包** | ✅ auth 域用自己的 **Chrome/146** UA（与抓包 §2.3/§3 及 TLS profile `profiles.Chrome_146` 同版本），并补上抓包里有的 `sec-ch-ua` 头；`internal/so` 的 mock UA 也改成从指纹 [4] 取，三处不会再对不上版本。线上复验：带新头跑完整注册 + 登录，服务端照收 |
 | **P1 auth 域 UA / client hints 对齐抓包** | ✅ auth 域改用自己的 Chrome/146 UA（`internal/auth.Chrome146UserAgent`）—— 与抓包 §2.3 的浏览器版本、也与 TLS profile `profiles.Chrome_146` 同版本；并补上了抓包里本来就有、代码里漏发的 `sec-ch-ua` 头（`internal/sentinel.secCHUA`）。`util.FixedUserAgent`（Chrome/148）是 chatgpt.com 那条路在用的，按全局约束没有改动 |
 | CloakBrowser 免费 license | ❌ `free/confirm` 返回 `{"state":"review"}`（进人工审核）；**js-reverse 自带 stealth 浏览器已足够完成抓包**，不阻塞 |
+| **2026-12-01 补抓：chatgpt.com 侧完整链路（一直抓到聊天窗口）** | ✅ 浏览器从注册页点进聊天窗口，全程抓包。**建号之后还有一整套 chatgpt.com 域的「激活」步骤，我们一个都没做**：`accounts/check/v4-2023-04-27`、`accounts/optimized/check`（响应含 `deactivated:false`）、**`sentinel/chat-requirements/prepare` + `finalize`**（要解 turnstile/proofofwork/**so** 三件套）、`settings/announcement_viewed?announcement_id=oai/apps/hasSeenOnboardingFlow`、`conversation/init`；中间还有一个**「一切就绪」确认页**要点「继续」。并且 **chat app 用的是另一个 client_id**（`app_X8zY6vW2pQ9tR3dE7nK1jL5gH`，`redirect_uri=chatgpt.com/api/auth/callback/openai`，scope 多 `model.request/model.read/organization.read/organization.write`，`app_name_enum=chat`）⇒ **我们纯协议注册出来的是 Platform 账号，浏览器注册出来的是 chat 账号**。详见抓包报告 §10 |
 
 ---
 
@@ -368,10 +369,14 @@ cmd/regtest -login
 - **登录时的 MFA 端点**（`/api/accounts/mfa/verify` 一类）—— 抓的号没绑 2FA，触达不到
 - **2FA 绑定**端点与载荷（注册时可选绑）
 - `internal/turnstile` 对 `20260810913b` 版 dx 的求解正确性 —— ✅ **已验证可用**（P1 实测：纯协议注册全链路用它解出的 sentinel token 头跑通）
-- `internal/so` 对新版 collector_dx/snapshot_dx 的求解正确性 —— ❌ **仍未解出**，
+- **`internal/so` 对新版 collector_dx/snapshot_dx 的求解正确性** —— ❌ **仍未解出**，
   但 **P1 实测表明它不阻塞注册链路**：少了 `openai-sentinel-so-token` 头服务端照收不误
   ⇒ 按 Task 12 brief 里的条件性条款**推迟到 P2**（连同 `en-US` 语言缝、
   `browserfp.Get()` 的 nil 保护、collector 缺步数上限三项）
+  ⚠️ **2026-12-01 补抓（§10）改变了这条的定位**：`internal/so` 要解的挑战
+  **在 chatgpt.com 域依然要解**（`POST /backend-api/sentinel/chat-requirements/prepare`
+  返回同样的 `turnstile/proofofwork/so` 三件套，`finalize` 换出 chat 域 token），
+  **而且这一步可能正是账号被回溯停用的原因** ⇒ `internal/so` 从「可选优化」升为 **P2 必做**
 - ~~纯协议端（不走浏览器）能否通过 Cloudflare~~ —— ✅ **已解决**（P1 实测：走代理即可，
   `authorize` 302、sentinel 200、账号端点全 200；UA Chrome/148 与 TLS Chrome_146 不一致也**没有**触发 403）
 - ~~`refresh_token` / `id_token` 的实际返回字段名~~ —— ✅ **已解决**（P1 实测：三个字段都拿到了）
@@ -391,5 +396,11 @@ cmd/regtest -login
   **400 `invalid_grant` / `refresh_token_invalidated`**（是**被吊销**，不是过期 ——
   过期能换新、被吊销换不了；对照组：同一个请求形状在**活着的**新号上 200 并换出可用 token）。
   ⇒ 「账号确实被停用，停用时服务端一并吊销了它的会话」；403 不必当成风控噪声，但也**不等于**「token 过期」
+- **「注册后被回溯停用」的根因：是不是漏了激活步骤？** —— ⏳ **进行中**。
+  2026-12-01 补抓（§10）证实**建号之后确实有一整套 chatgpt.com 域的激活调用**，我们纯协议一个都没做，
+  且我们的 client_id 是 **Platform app** 而浏览器是 **chat app** ⇒ 我们注册的是另一类账号。
+  **待验证**：浏览器注册的 index 7 号（已完整激活）是否比纯协议注册的 index 1~5 活得久。
+  ⇒ 若成立，P2 要做的是「**改走 chat app 授权 + 补齐 chat 域激活（含 `internal/so`）**」，
+  而不是继续在 Platform 路上打补丁
 - `oai-sc` cookie 的域与后续步骤是否必须携带
 - 手机号路径（用户明确排除）

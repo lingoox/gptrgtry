@@ -761,3 +761,101 @@ access_token `expires_in=864000`（**10 天**）、id_token **14 天**（JWT `ex
 一个号配一个出口，注册后立刻把 `access_token`/`refresh_token` 落盘，
 并用 **refresh 探针做存活巡检**（200 = 活着；`refresh_token_invalidated` = 已被停用）
 —— refresh 正好是一个不需要邮箱验证码的、可靠的「账号是否还活着」判据。
+
+---
+
+## 10. 补抓（2026-12-01）：**chatgpt.com 侧的完整注册链路 —— 一直走到聊天窗口**
+
+§9.9 的现象（账号建好之后被回溯停用）让人怀疑：**是不是建号之后还有「激活」步骤没做**。
+而 §2~§9 的抓包**全部停在 `oauth/token`** —— 从来没有跟进到 chatgpt.com 的应用里，
+所以那个盲区一直没被看见。本轮把浏览器从注册页一路点到**聊天窗口**，全程抓包。
+
+**工具**：js-reverse MCP 自带浏览器（Patchright + cloak-profile 反检测），出口走系统代理
+`127.0.0.1:7890`（`156.229.165.170`，美国 LA 机房段）。
+**被测账号**：`outlook.txt` 池子 **index 7**（此前从未使用过；index 0 是**旧的、已停用**的账号，
+本轮顺带确认了它走的是「登录」而不是「注册」路径 —— 见 §10.4）。
+
+### 10.1 chatgpt.com 侧的入口是 NextAuth，不是 Platform 的 authorize
+
+注册入口（页面上点「免费注册」）提交的是一个 **GET 表单**：
+
+```
+GET https://chatgpt.com/auth/login_with?callback_path=/&screen_hint=signup&login_hint=<email>
+```
+
+页面里的实际调用是：
+
+| # | 请求 | 结果 |
+|---|---|---|
+| 1 | `GET chatgpt.com/api/auth/providers` | 200 |
+| 2 | `GET chatgpt.com/api/auth/csrf` | 200 |
+| 3 | `POST chatgpt.com/api/auth/signin/openai?prompt=login&screen_hint=signup&auth_session_logging_id=<id>&login_hint=<email>` | 200（返回要去 auth.openai.com 的 URL） |
+| 4 | 跳到 `auth.openai.com/email-verification?auth_page=…` | 验证码页 |
+
+⇒ **chat app 用的是 NextAuth**，它自己生成 PKCE/state 并把 auth.openai.com 的 URL 交回前端。
+
+### 10.2 auth.openai.com 侧：和我们一样，但 client_id / scope 不同
+
+`passwordless/send-otp` → `email-otp/validate` → `create_account` 的**端点完全相同**，
+`create_account` 的载荷也**完全相同**（`{"name":"Test User","birthdate":"1996-12-01"}`）。
+**但客户端身份不同**：
+
+| | 我们纯协议实现的 | 浏览器（chat app） |
+|---|---|---|
+| `client_id` | `app_2SKx67EdpoN0G6j64rFvigXD` | **`app_X8zY6vW2pQ9tR3dE7nK1jL5gH`** |
+| `redirect_uri` | `https://platform.openai.com/auth/callback` | **`https://chatgpt.com/api/auth/callback/openai`** |
+| `scope` | `openid profile email offline_access` | `openid email profile offline_access` **+ `model.request model.read organization.read organization.write`** |
+| `app_name_enum` | `api`（OpenAI Platform） | **`chat`** |
+
+⇒ **我们注册出来的是「Platform 账号」，浏览器注册出来的是「chat 账号」** ——
+两者在服务端是**不同的 app 下的账号**。这是本轮最重要的发现。
+
+`create_account` 的响应 `continue_url`：
+`https://chatgpt.com/api/auth/callback/openai?code=ac.1.…&scope=…&state=…&iss=https%3A%2F%2Fauth.openai.com`
+
+### 10.3 **建号之后还有一整套 chatgpt.com 域的「激活」步骤 —— 我们一个都没做**
+
+`GET /api/auth/callback/openai?code=…` → **302**（NextAuth 服务端用 code 换 token，
+种下 chatgpt.com 的会话 cookie）→ 落到 chatgpt.com 应用页 →
+
+| # | 请求 | 载荷 / 响应 | 说明 |
+|---|---|---|---|
+| A | `GET chatgpt.com/backend-api/accounts/check/v4-2023-04-27` | 200，账号信息 | 账号存在性/状态检查 |
+| B | `GET chatgpt.com/backend-api/accounts/optimized/check` | 200，`{"deactivated":false,…,"features":[…]}` | **账号是否被停用的权威判据**（见下） |
+| C | `POST chatgpt.com/backend-api/sentinel/chat-requirements/prepare` | 请求 `{"p":"<base64 指纹>"}`；响应 **94 KB**：`{"persona":"chatgpt-freeaccount","prepare_token":"gAAAAAB…","turnstile":{"required":true,"dx":…},"proofofwork":{"required":true,"seed":…,"difficulty":…},"so":{"required":true,"collector_dx":…,"snapshot_dx":…}}` | **chatgpt.com 域的 sentinel 挑战** |
+| D | `POST chatgpt.com/backend-api/sentinel/chat-requirements/finalize` | 请求 `{"prepare_token":"gAAAAAB…"}`；响应 `{"persona":"chatgpt-freeaccount","token":"gAAAAAB…"}` | 解完三个挑战后换出 chat 域的 token |
+| E | `POST chatgpt.com/backend-api/settings/announcement_viewed?announcement_id=oai/apps/hasSeenOnboardingFlow` | 无载荷；响应 `{"oai/apps/hasSeenOnboardingFlow":"2026-12-01T01:21:07.169643+00:00"}` | **「已看过引导流程」标记**（本轮出现两次） |
+| F | `POST chatgpt.com/backend-api/conversation/init` | `{"conversation_id":null,…,"timezone":"Asia/Shanghai","timezone_offset_min":-480}`；响应含 `limits_progress` | 建一个空会话 |
+| G | `POST chatgpt.com/backend-api/bazaar/obi/sync-token`、`POST chatgpt.com/backend-api/amphora/clear_settings_cache` | — | 应用侧杂项 |
+
+**中间的 UI**：建号完成后并不是直接进聊天窗口，而是弹一个**「一切就绪」确认页**
+（"ChatGPT 可能会出错。聊天内容可能会被审核并用于训练。了解更多 / 继续 /
+继续即表示你同意我们的条款"）。点「继续」才进聊天窗口 —— **这正是「确认按钮」**。
+
+⇒ **C/D 两步要解的挑战，和 `internal/turnstile` / `internal/prooftoken` / `internal/so`
+三个包在 auth 域解的是同一类东西**（turnstile dx、proofofwork seed/difficulty、
+so collector_dx/snapshot_dx），**只是发生在 chatgpt.com 域**。
+`internal/so` 当初因为「auth 域不用它」被推迟（Task 12）—— 现在看，**它恰恰是 chat 域激活的关键**。
+
+### 10.4 顺带确认：池子里的邮箱**不是干净的**
+
+用 index 0（我们从没碰过）试注册时，验证码页文案是「输入我们刚刚向 … 发送的验证码」
+（**没有**「即可创建你的账户」），结果 `email-otp/validate` → **403 `account_deactivated`**；
+响应的 `oai-client-auth-info` cookie 里带着 `last_login_method.by_user_id`
+（该账号最后一次登录方式是 **password**，不是邮箱验证码 —— 不是我们干的）。
+
+而 index 7 的文案是「输入我们刚刚发送至 … 的验证码，**即可创建你的账户**」
+⇒ 服务端确实把 index 7 判为**无账号**，走的是**注册**路径。
+
+⇒ **池子里的地址里，有一部分本来就带着已停用的 OpenAI 账号**（index 0 就是），
+跑批时会把它们误当成「注册失败」。**判据要靠 mode/文案，不能只看邮箱在不在池子里。**
+
+### 10.5 本轮结论
+
+1. **用户的猜测成立**：建号之后确实有一批「激活」步骤，我们纯协议实现**一个都没做**。
+2. 差异有两层：**① 客户端身份不同**（Platform vs chat app：client_id / redirect_uri / scope / app_name_enum）；
+   **② 域不同**（chatgpt.com 域的 accounts/check、chat-requirements、announcement_viewed、conversation/init）。
+3. **待验证**：这是否**就是**被回溯停用的原因。**判据**：本轮用浏览器注册的 index 7 号
+   （已完整激活）若能比纯协议注册的号（index 1~5）活得久，假设成立。
+4. **顺带白捡两个接口**：`accounts/optimized/check`（带 `deactivated` 字段）
+   比 refresh 探针更直接；`/api/auth/session` 能拿到 chat 域的 access token。
