@@ -4977,3 +4977,117 @@
   ⇒ 没有可优化的地方；③ **T2.5 特意不断言「不含 TEMP B-TREE」** —— 那是 SQLite 的固有形态，
   断言它只会变脆（换个 SQLite 版本就红）。
 - **状态**：**accepted**（记录提醒，不改）
+
+---
+
+## M329 · `pool.ExpiringStatuses` 是**导出的可变切片**（全局可变状态）
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 2 任务评审 **Minor-1**
+- **问题**：`internal/pool/store.go:72` 是 `var ExpiringStatuses = []Status{...}` ⇒ 任何包都能 `append` 或改元素，
+  **静默改变** `ListExpired` 的候选集（`sqlite.go:462` 每次调用现读这个全局 var）。
+  ⚠️ 而 `in_use` 一旦被误加进去，就是 T2.1 专门要挡的那类事故（正在干活的号被当成到期号）。
+  注释里那句「不要改这个切片的内容」只是**约定**，挡不住误用。
+- **裁定**：**accepted（待整枝评审 triage）**，本卡**不改**。理由：
+  ① **实施者没做错** —— 方案 §3.1 的参考实现就是这个形状，brief 又要求「照抄 §3.1」
+  ⇒ 这是**方案拍板的形状**，改它等于改方案；
+  ② Task 3 马上要消费它 ⇒ 现在改形状会让 Task 3 的 brief 与 §3.4 对不上；
+  ③ 风险是**假设性的** —— 全仓没有任何写者。
+  ⇒ 整枝评审时统一处理：改成「未导出数组 + 导出函数返回副本」，或 `ListExpired` 内部只读拷贝。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M330 · 亚秒截断边界 —— Task 3 的 `ExpiryGrace` 必须真的加在 cutoff 上
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 2 任务评审 **Minor-2**
+- **问题**：`sqlite.go:470` 用 `cutoff.Unix()`（整数秒），而 `toDBTime` 也截断到秒
+  ⇒ cutoff = `12:00:00.9` 时被截成 `12:00:00` ⇒ 恰好在 `12:00:00` 解封的号会被判成「已到期」。
+  ⇒ 方案 L5 的 **1 秒保守余量（`ExpiryGrace`）必须加在 cutoff 上**才闭合。
+- **裁定**：**accepted（已核对，无需改）**。协调方已核对方案 §3.4 的参考实现：
+  `cutoff := now.Add(-ExpiryGrace)`（且注释写明「余量加在**候选筛选**上，状态机拿真实 now」）
+  ⇒ **余量确实加在筛选上**，符合 L5。
+  ⇒ 留给 Task 3 实施者的一条提醒：**照抄这一行，别把余量挪到状态机上**。
+- **状态**：**accepted**（记录提醒，实现已符合）
+
+---
+
+## M331 · T2.5 的「不含全表 `SCAN accounts`」判据偏脆
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 2 任务评审 **Minor-3**
+- **问题**：若 SQLite 将来给出 `SCAN accounts USING COVERING INDEX idx_accounts_status_until`
+  （**实际有索引**，但被这条断言判成「全表扫描」误报），或文案再变，测试会因**性能之外**的原因红。
+- **裁定**：**accepted（待整枝评审 triage）**。当前形态可接受（判据方向对，只是文案敏感）。
+  ⇒ 整枝评审时可把判据收窄成「含 `idx_accounts_status_until` 且不含**不带** `USING` 的 `SCAN accounts`」。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M332 · M9 的红因措辞 —— **已在卡片订正**，评审者看到的是订正前的来源
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 2 任务评审 **Minor-4**
+- **问题**：评审者读到的是「候选查询退化成全表 `SCAN accounts`」，
+  实测退化成 `SEARCH accounts USING INDEX idx_accounts_status (status=?)`。
+- **裁定**：**fixed**。协调方在派发 Task 2 评审**之前**就已订正（提交 `78b882b`，账本 **M327**）：
+  方案与卡片 §六 M9 行改成实测形态。
+  ⇒ 评审者之所以仍读到旧措辞，是因为**Task 2 的 brief 不含 §六**（见 **M337**），
+  它交叉核对的是**实施者报告 §7.2**（报告写于订正之前）。
+  ⇒ 不是实现缺陷，也不是遗漏。
+- **状态**：**fixed**
+
+---
+
+## M333 · 两个几乎逐行重复的测试插入 helper
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 2 任务评审 **Minor-5**
+- **问题**：`internal/pool/sqlite/sqlite_test.go:60`（`insertWithStatus`）与 `:2075`（`insertExpiring`）
+  字段、token 占位、`FingerprintID: 1`、`DeviceID` 拼法完全一样，只差 `StatusUntil`。
+- **裁定**：**accepted（待整枝评审 triage）**。纯测试代码的 DRY，不阻塞本卡。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M334 · 包级测试变量 `expiredAt` 命名过泛
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 2 任务评审 **Minor-6**
+- **问题**：`internal/pool/sqlite/sqlite_test.go:2093` 的 `var expiredAt = baseTime.Add(-time.Hour)`
+  落在 `package sqlite` 的**包级**命名空间，后续卡片很容易撞名。
+- **裁定**：**accepted（待整枝评审 triage）**。改成局部变量或函数更稳。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M335 · 永久注释里的临时口径词「本卡」
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 2 任务评审 **Minor-7**
+- **问题**：`internal/pool/store.go:201` 的「额度口径由**本卡**拍板」—— 卡片归档后「本卡」失去指代对象。
+- **裁定**：**accepted（待整枝评审 triage）**。仓库既有风格有 `P3-8` / `M82` 这类**跨卡引用**（可接受），
+  「本卡」宜改成稳定表述。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M336 · 覆盖度两处小缺口
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 2 任务评审 **Minor-8**
+- **问题**：① 没有「零候选」与错误路径用例；
+  ② `status_until IS NOT NULL` 这条过滤（`sqlite.go:470`）**没有独立被钉** ——
+  T2.1 的「不返回」是靠**状态过滤**达成的，
+  「一个 `cooldown` 且 `status_until` 为 NULL 的号不返回」这条语义没有单独断言。
+  ⚠️ 将来有人删掉 `IS NOT NULL` 时，SQLite 里 NULL 比较结果为 NULL（不匹配）**恰好仍安全** ——
+  但那是**巧合**，不是钉住。
+- **裁定**：**accepted（待整枝评审 triage）**。两条都不阻塞本卡。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M337 · ⚠️ **Task 2 的 brief 不含 §六（变异自证表）** —— 工具切段行为
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 2 任务评审过程中的观察
+- **问题**：`scripts/task-brief` 按 `### Task N` 标题切段，而 §六（变异自证）位于 §八 的 Task 划分**之前**
+  ⇒ 只有**最后一个** Task（Task 3）的 brief 含 §六~§八，**Task 2 的 brief 不含 §六**
+  ⇒ 评审者拿不到「M5~M9 的**预期红因**原文」，只能拿实施者报告里的红因做交叉核对。
+- **裁定**：**accepted（工具行为，不改）**。影响有限：M5~M9 的**红**与**还原**仍被独立验证 ——
+  评审者逐条核对了红因，并**独立复算**了工作区三份文件的 md5 与报告的 pristine 基线**逐字节一致**。
+  ⇒ 且 M9 的措辞问题早已订正（**M332**）。
+  ⚠️ **Task 3 的 brief 天然含 §六（M10~M14）+ §七 + §八** ⇒ 不受影响。
+- **状态**：**accepted**（记录提醒，不改）
