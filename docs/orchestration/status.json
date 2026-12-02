@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 06:57:11",
+  "generated_at": "2026-12-03 06:58:23",
   "counts": {
     "done": 27,
     "doing": 1,
@@ -557,7 +557,7 @@
         "P4-1"
       ],
       "stage": "impl",
-      "fix_round": "",
+      "fix_round": "1/5",
       "goal": "对接口做 IP 白名单防护，防刷接口与爆破。",
       "result": "非白名单 IP 的请求被拒；白名单可热更新。",
       "human_only": false,
