@@ -712,7 +712,7 @@ func TestClientAddrIgnoresForwardedFor(t *testing.T) {
 	}
 }
 
-// T44.5 —— defaultRateLimitKey 走 clientAddr;解析失败时退回原始串。
+// T44.5 —— defaultRateLimitKey 走 clientAddr;切不开端口时退回原始串,切得开但 host 不是 IP 时退回不带端口的 host。
 func TestDefaultRateLimitKeyUsesClientAddr(t *testing.T) {
 	if got := defaultRateLimitKey(newAddrReq("192.0.2.7:5555")); got != "192.0.2.7" {
 		t.Fatalf("限流的键 = %q,想要 %q", got, "192.0.2.7")
