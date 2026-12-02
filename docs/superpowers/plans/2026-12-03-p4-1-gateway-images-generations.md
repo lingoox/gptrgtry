@@ -28,7 +28,7 @@
 
 | 事实 | 位置 |
 |---|---|
-| ⚠️ **`internal/gateway` 这个包还不存在** —— 本卡是它第一次出现 | `internal/` 下无该目录 |
+| ✅ **`internal/gateway` 包的协议层已落地**（Task 1，commit `cb9ea5c`+`8dece31`）—— `openai.go` 提供 `ParseImageRequest` / `ImageRequest` / `ImageResponse` / `ErrorResponse` / `BadRequest` 与包内的 `buildImageResponse` / `writeJSON` / `writeError`；**Task 2 要写的是 `server.go` + `scheduler.go`** | `internal/gateway/openai.go`（237 行，与 §三·3.1 **逐字一致**） |
 | 生图客户端的入口已经就位：`Generate(ctx, GenerateOptions) (*Result, error)` | `internal/imgapi/conversation.go:50` |
 | `GenerateOptions` 只有两个字段：**`Prompt`** 与 **`Model`**（空 ⇒ `auto`） | `internal/imgapi/conversation.go:18-26` |
 | `Result{ConversationID, Images []Image, Text}`；`Image{FileID, Filename, MIME, Data []byte}` | `internal/imgapi/conversation.go:28-48` |
