@@ -68,6 +68,10 @@ type Server struct {
 	//
 	// ⚠️ 落定在 generateWithRetry 里(唯一的消费点)⇒ 零值 Server 也能跑。
 	maxAttempts int
+	// limiter 是限流器;nil ⇒ 不限流(L11)。
+	limiter *Limiter
+	// rateLimitKey 决定请求算在哪个桶上;nil ⇒ 用远端 IP(L2)。
+	rateLimitKey RateLimitKeyFunc
 }
 
 // ServerOptions 是网关的可调项;零值即可用。
@@ -80,6 +84,12 @@ type ServerOptions struct {
 	//
 	// ⚠️ 3 = 首发 + 2 次重试(规格 §5.1 的内部重试)。
 	MaxAttempts int
+	// Limiter 是限流器;nil ⇒ **不限流**(P4-1/P4-2 的既有行为,L11)。
+	Limiter *Limiter
+	// RateLimitKey 决定「这个请求算谁头上」;nil ⇒ 用远端 IP。
+	//
+	// ⚠️ **P4-5 会把它换成按 token id** —— 那是「per-token 限流」的接入口(L2/L13)。
+	RateLimitKey RateLimitKeyFunc
 }
 
 // NewServer 构造网关。
@@ -94,12 +104,18 @@ func NewServer(p AccountPool, c ClientFactory, opts ServerOptions) (*Server, err
 	if now == nil {
 		now = time.Now
 	}
+	key := opts.RateLimitKey
+	if key == nil {
+		key = defaultRateLimitKey
+	}
 	return &Server{
-		pool:        p,
-		client:      c,
-		now:         now,
-		logger:      opts.Logger,
-		maxAttempts: opts.MaxAttempts,
+		pool:         p,
+		client:       c,
+		now:          now,
+		logger:       opts.Logger,
+		maxAttempts:  opts.MaxAttempts,
+		limiter:      opts.Limiter,
+		rateLimitKey: key,
 	}, nil
 }
 
@@ -134,6 +150,15 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "请求不合法")
 		return
+	}
+
+	// ⚠️ **限流在取号之前** —— 被限流的请求一个号都不许领(L4)。
+	// ⚠️ **按张数收费** —— n=3 的请求要 3 个令牌(L3)。
+	if s.limiter != nil {
+		if ok, retryAfter := s.limiter.Allow(s.rateLimitKey(r), req.N); !ok {
+			writeRateLimited(w, retryAfter)
+			return
+		}
 	}
 
 	// ⚠️ **n > 1 ⇒ 拆成 n 个单图子请求**(见 images.go);
