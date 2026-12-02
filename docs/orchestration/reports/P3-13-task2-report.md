@@ -92,7 +92,7 @@ func (r *Refresher) newClient(acc pool.Account) (*auth.Client, error)
 ```
 go build ./...      # ✅
 go vet ./...        # ✅
-go test ./... -count=1   # ✅ 22 个包全绿(internal/pool/authrefresh 0.2s)
+go test ./... -count=1   # ✅ 23 个包全绿(internal/pool/authrefresh 0.2s)
 ```
 
 ### 格式(验格式看索引)
@@ -390,7 +390,7 @@ fix 轮 1 的 pristine 副本 md5 = `3cbf8ef0fc87a4c1fd44ac805516d08f`(变异前
 | 用例总数 | **10 条**(原 8 条 + 新增 T2.9 / T2.10) |
 | `go build ./...` | ✅ |
 | `go vet ./...` | ✅ |
-| `go test ./... -count=1` | ✅ 22 个包全绿(`internal/pool/authrefresh` 0.2s) |
+| `go test ./... -count=1` | ✅ 23 个包全绿(`internal/pool/authrefresh` 0.2s) |
 | 索引格式 `git show :<file> \| gofmt -d` | ✅ 两个文件都为空 |
 | 全角标点扫描(逗号 / 冒号 / 分号 / 圆括号) | ✅ 两个文件都是 0 次 |
 | 测试离线 | ✅ 全部指向 httptest;新加的两条用例**连假服务器都不碰**(T2.10 的请求根本不发,T2.9 的假服务器只回一个 200) |
