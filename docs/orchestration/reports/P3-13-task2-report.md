@@ -10,6 +10,9 @@
   —— 实现与 brief 一致、测试全绿、变异自证通过;
   **顾虑集中在「相对参考实现做了两处改动」**(见 §九·1 与 §九·2),请协调方裁决。
 
+> ⚠️ **fix 轮 1 已完成**(评审 I-1 / M-1 / M-3 / M-4),见文末「fix 轮 1」一节;
+> 评审对 §九·1 / §九·2 的裁决都是「保留」⇒ 这两处未改。
+
 ---
 
 ## 一、改了什么
@@ -298,3 +301,122 @@ Task 1 已经把 1/2/4/5/6 步做完了,本卡只提供第 3 步里的 `refreshe
 | 每条变异先打印锚点命中次数,≠1 立即中止 | ✅ 三条都是 1 |
 | 只改允许的三个文件 | ✅ |
 | 卡片 `docs/orchestration/tasks/P3-13.md` 没动 | ✅ |
+
+---
+
+# fix 轮 1(任务评审后的修改)
+
+- **评审**:`docs/orchestration/reports/P3-13-task2-review.md`(规格符合性 ✅ / 代码质量 ❌;
+  Critical **0**、Important **1**、Minor **6**)
+- **协调方的裁决**:顾虑 1(`redactCredentials`)**保留**、顾虑 2(`deadCode` 单一兜底)**保留**
+  ⇒ 这两处**未改**。
+- **fix 轮 1 的 commit**:`1d77d3b` —— `fix(pool): 补两条判死边界用例 + 代理口令脱敏(M-1 / M-3 / M-4)`
+  (本节所在的报告提交是紧随其后的那一个,见 `git log --oneline -3`)
+- **状态**:`DONE`
+
+## 十一、fix 轮 1 改了什么
+
+| 项 | 改法 | 改完后的位置 |
+|---|---|---|
+| **I-1(a)** 新增用例「上游 200 但没给 refresh_token ⇒ 系统级失败」 | 假服务器回 200 + `{"access_token":"AT2","token_type":"Bearer","expires_in":3600}`(真实上游形状,**故意没有** `refresh_token`)⇒ 断言 `err != nil`、`Dead == false`、`outcome.AccessToken == ""` 且 `outcome.RefreshToken == ""`、**错误文本里不含 `AT2` / `RT1` / `AT1` / 邮箱** | `internal/pool/authrefresh/authrefresh_test.go:292-324`(`TestRefresherTreatsMissingRefreshTokenAsSystemFailure`) |
+| **I-1(b)** 新增用例「桥包**不判**『账号没有 refresh_token』」 | `acc.RefreshToken = ""` ⇒ 断言 `err != nil`、`Dead == false`、**错误文本里不含邮箱**、且错误文本含 `refresh token` 这个短语 ⇒ 证明错误来自 `internal/auth` 的 `auth: refresh token is empty`,**桥包没有自己去判死**(判死是池侧的 L11) | `internal/pool/authrefresh/authrefresh_test.go:325-356`(`TestRefresherDoesNotJudgeEmptyRefreshToken`) |
+| **M-1** 代理口令可能进巡检报告 | `redactCredentials` 的凭据清单加上 `acc.ProxyURL` | `internal/pool/authrefresh/authrefresh.go:146` |
+| **M-4** 耦合点没写进代码 | 在 `redactCredentials` 的注释里写明「**T2.7 断言了邮箱也不在错误文本里** —— `internal/auth` 的 `sanitizeBody` 不脱敏 `email` 字段,这一层是唯一的兜底 ⇒ 删本函数必须同步放宽 T2.7」;另补一句「代理地址也在清单里」 | `internal/pool/authrefresh/authrefresh.go:133-137` |
+| **M-3** `cap` 遮蔽内置函数 | 测试里的 `cap := &captured{}` ⇒ `rec := &captured{}`,`cap.record` / `cap.snapshot()` 一并改名 | `internal/pool/authrefresh/authrefresh_test.go:359`、`:374` |
+
+**没有改**:顾虑 1 / 顾虑 2(评审裁决保留)、M-2 / M-5 / M-6(协调方记进账本,明确不改代码)、
+`internal/pool/**`、`internal/auth/**`、`docs/orchestration/tasks/P3-13.md`、brief 与方案文件。
+
+### T2.7 顺带加的两条代理断言(M-1 的落地)
+
+`TestRefresherErrorTextCarriesNoCredentials`(`authrefresh_test.go:229-290`)现在有三段:
+
+1. **原有一段**(不变):假服务器把凭据原样回显 ⇒ `err.Error()` 里不含 `RT1` / `AT2` / 邮箱;
+2. **新增一段**:账号带一个**带口令**的不可达代理 `http://user:pass@127.0.0.1:18080`
+   ⇒ 请求在代理这一步就失败 ⇒ 断言错误文本里既没有 `user:pass`,也没有完整的代理地址;
+3. **再新增一段**:直接调 `redactCredentials`(同包才调得到),喂一条**形状与 `internal/auth`
+   那条 `proxy not applied (want %s, got %q)` 一致**的错误(`got` 是**未脱敏**的代理地址)
+   ⇒ 断言出口处没有 `user:pass`、也没有代理地址。
+
+⚠️ **为什么第 2 段不够**:实测(临时探针,已删)Go 的代理拨号错**只报 host:port**
+(`dial tcp 127.0.0.1:18080: connectex: ...`),**本来就不带口令**
+⇒ 光靠第 2 段,「把 `acc.ProxyURL` 从清单里删掉」这条改动**不会让测试变红**。
+⇒ 第 3 段才是这条改动**承重**的地方:它把「错误文本里真的出现了代理地址」这个前提
+直接造出来,清单里少一项就红。
+
+## 十二、fix 轮 1 的变异自证
+
+⚠️ 与上一轮一样:**全程没用 `git checkout --`**;还原用 **pristine 副本 `cp` 回去 + `md5sum` 校验**;
+每条变异**先打印锚点命中次数**,命中数 ≠ 1 立即中止。
+
+fix 轮 1 的 pristine 副本 md5 = `3cbf8ef0fc87a4c1fd44ac805516d08f`(变异前的工作区文件)。
+
+### P313-M11 —— 把桥包侧的空 token 守卫整段删掉
+
+- **变异描述**:删掉 `authrefresh.go` 里那三行
+  (`if resp.AccessToken == "" || resp.RefreshToken == "" { return pool.RefreshOutcome{}, errors.New("续期响应里没有新 token") }`)。
+- **锚点**:`\tif resp.AccessToken == "" || resp.RefreshToken == "" {` —— **命中次数 = 1**(先打印,再改)。
+- **变红的测试**:`TestRefresherTreatsMissingRefreshTokenAsSystemFailure`(**T2.9**),**只有这一条**。
+- **红因**:守卫没了 ⇒ 桥包把「上游 200 却没给 refresh_token」**当成功返回**
+  ⇒ `RefreshTokens` 返回 `(outcome{AccessToken:"AT2", RefreshToken:""}, nil)`
+  ⇒ 用例要的 `err != nil` 断言失败,报:
+  `RefreshTokens() error = nil, want an error`
+  (用例里「outcome 里没有 token」「错误文本不含 AT2」两条断言也随之失效 —— 因为压根没有错误文本。)
+  ⇒ **红因就是「缺 refresh_token 被当成了成功」**,与 brief 要求的那条守卫直接对应。
+- **还原**:`cp /tmp/p313f/authrefresh.go.pristine internal/pool/authrefresh/authrefresh.go`;
+  还原后 `md5sum` = `3cbf8ef0fc87a4c1fd44ac805516d08f`,与 pristine 一致 ✅。
+
+### 复跑 P313-M9(证明「空 rt 被判死」这个回归现在被守住了)
+
+评审指出:上一轮跑 M9 时,「空 rt 被判死」这个回归**从提交的用例里溜过去了**
+(只有临时探针抓住)。⇒ 本轮**用补完的用例集复跑同一条 M9**:
+
+- **锚点**:`return "", false` —— **命中次数 = 1**。
+- **变红的测试**:`TestRefresherTreatsServerErrorAsTransient`(T2.5)、
+  `TestRefresherTreatsNetworkErrorAsTransient`(T2.6)、
+  `TestRefresherErrorTextCarriesNoCredentials`(T2.7)、
+  **`TestRefresherDoesNotJudgeEmptyRefreshToken`(T2.10)← 本轮新增的那条**。
+- **红因**:M9 让「分不出来的错一律当死」⇒ 空 refresh_token 触发的
+  `auth: refresh token is empty`(它**不是** `APIError`)也被归到「当死」
+  ⇒ `RefreshTokens` 返回 `(Dead=true, err=nil)` ⇒ T2.10 断言的
+  `err != nil` 与 `Dead == false` 双双失败,报 `RefreshTokens() error = nil, want an error`。
+  ⇒ **这条正是评审说的「溜过去的那个回归」,现在被 T2.10 抓住了。**
+- **还原**:`cp` pristine + `md5sum` 校验 ✅。
+
+## 十三、fix 轮 1 的测试与验证
+
+| 项 | 结果 |
+|---|---|
+| 用例总数 | **10 条**(原 8 条 + 新增 T2.9 / T2.10) |
+| `go build ./...` | ✅ |
+| `go vet ./...` | ✅ |
+| `go test ./... -count=1` | ✅ 22 个包全绿(`internal/pool/authrefresh` 0.2s) |
+| 索引格式 `git show :<file> \| gofmt -d` | ✅ 两个文件都为空 |
+| 全角标点扫描(逗号 / 冒号 / 分号 / 圆括号) | ✅ 两个文件都是 0 次 |
+| 测试离线 | ✅ 全部指向 httptest;新加的两条用例**连假服务器都不碰**(T2.10 的请求根本不发,T2.9 的假服务器只回一个 200) |
+| `time.Sleep` | ✅ 没有 |
+| 真实凭据 | ✅ 只有占位值(`x@example.com` / `RT1` / `RT2` / `AT1` / `AT2` / `device-under-test` / `http://user:pass@127.0.0.1:18080`) |
+| 提交 | `git add <两个显式路径>` + `git commit -F <msgfile> -- <两个显式路径>`;**没有 `git add -A`**;带 `Co-Authored-By` |
+
+### 新用例逐条对照
+
+| 编号 | 测试函数 | 断言 |
+|---|---|---|
+| **T2.9** | `TestRefresherTreatsMissingRefreshTokenAsSystemFailure` | ① `err != nil`;② `Dead == false`;③ `outcome.AccessToken == ""` 且 `outcome.RefreshToken == ""`;④ 错误文本里不含 `AT2` / `RT1` / `AT1` / `x@example.com` |
+| **T2.10** | `TestRefresherDoesNotJudgeEmptyRefreshToken` | ① `err != nil`;② `Dead == false`(**不许**替池侧判死);③ 错误文本里不含邮箱;④ 错误文本含 `refresh token` ⇒ 错误来自 `internal/auth` 的「refresh token is empty」;⑤(隐含)假服务器**没收到请求** —— handler 里 `t.Error` 会让用例失败 |
+
+## 十四、fix 轮 1 的顾虑
+
+1. **T2.10 断言「错误文本含 `refresh token`」依赖 `internal/auth` 的英文文案**
+   (`auth: refresh token is empty`)。若将来 `internal/auth` 改了文案,这条断言会红
+   ⇒ 那时该改的是断言的短语,不是桥包的行为(桥包只是把 auth 的错误原样交出去)。
+2. **T2.9 与 T2.10 的红因都是「`err == nil`」** —— 因为坏掉的实现会把空 token 当成功。
+   ⇒ 这两条用例守的是「**不许把上游没给全当成成功**」与「**不许越权判死**」两条边界,
+   而**不是**某个具体错误文案。
+3. **M-1 的第 2 段断言目前是「预防性」的**(Go 的代理拨号错本来就不带口令,见 §十一·T2.7 的说明)
+   ⇒ 真正承重的是第 3 段(直接喂一条含代理地址的错误)。这是**已知**的测试强度分布,写在这里免得
+   后人以为第 2 段能抓住「清单里少了 `acc.ProxyURL`」。
+4. **`acc.ProxyURL` 现在也进脱敏清单**:如果上游错误文本里**恰好**出现了与代理地址相同的字符串,
+   它会被抹成 `***` —— 这是有意的(宁可多抹),但要知道它不是「只抹代理口令」。
+5. **M-2 / M-5 / M-6 仍未处理**(协调方明确记进账本、不在本轮范围)——
+   特别是 M-2:脱敏仍是「按值抹」,上游把凭据拆开回显仍挡不住,权威修法在 `internal/auth` 那一层(另开一张卡)。
