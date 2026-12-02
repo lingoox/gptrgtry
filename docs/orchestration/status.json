@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 05:51:01",
+  "generated_at": "2026-12-03 06:03:31",
   "counts": {
     "done": 26,
     "doing": 1,
@@ -537,13 +537,13 @@
       "deps": [
         "P4-1"
       ],
-      "stage": "impl",
+      "stage": "review",
       "fix_round": "1/5",
       "goal": "对 gpt-img2 网关接口做基础限流。",
       "result": "超过速率的请求被拒且返回可识别的错误；突发与持续速率都可配。",
       "human_only": false,
-      "agent": "subagent(aa08a6a6537dd0c29)",
-      "updated": "2026-12-03 05:52",
+      "agent": "subagent(a55e0a51c9723a3ba)",
+      "updated": "2026-12-03 06:14",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-3.md"
     },
