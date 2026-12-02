@@ -3786,3 +3786,89 @@
   要真出问题会表现为「返回全部」而不是错 ⇒ T1.3/T1.4 已经钉住了 limit 的语义边界）。
   ⇒ 登记，最终整枝评审 triage。
 - **状态**：**accepted**（判定接受，不修；理由见上）
+
+---
+
+## M246 · EXPLAIN 的证据用的是**投影查询**，报告却称它是「ListCandidates 的那条 SQL」
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 修复轮 1 的定向复审 Minor 2（协调方独立抽验时**也**发现）
+- **位置**：`docs/orchestration/reports/P3-7-task1-report.md` 的修复轮 1 §一
+- **问题**：证据跑的是 `SELECT id FROM accounts WHERE status='fresh' ORDER BY used_count, id LIMIT 5`，
+  而 `ListCandidates` 选的是 `accountColumns` **21 列全选** ⇒ 真实查询的计划是
+  `SEARCH accounts USING INDEX ...`（**不是** COVERING，索引不含那些列）。
+  报告写「查询就是 `ListCandidates` 的那条 SQL」**不准确**。
+  ⚠️ **结论本身是对的**（排序不再需要临时 B 树，与选哪些列无关）——
+  错的是**证据的表述**，这类事最容易被误读成「查错了/没查真东西」。
+- **裁定**：**协调方已用真实 21 列查询独立复验**（临时探针跑真实表 + `PRAGMA table_info` 取列，
+  跑完即删）：计划 = `SEARCH accounts USING INDEX idx_accounts_status_used (status=?)`，
+  **无 TEMP B-TREE** ⇒ 结论成立。
+  ⇒ 登记（**证据表述精度**问题；与账本 M234「anchor 命中 0 的空跑看起来跟 GREEN 一样」同类，
+  下次评审要盯住「证据是在真东西上跑的吗」）。
+- **状态**：**accepted**（判定接受，不修；结论已被协调方独立复验）
+  —— 报告是过程产物，最终整枝评审 triage。
+
+---
+
+## M247 · 报告的 md5 汇总对 `sqlite_test.go` **过度概括**
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 修复轮 1 的定向复审 Minor 3
+- **位置**：报告修复轮 1 的 §八 汇总表
+- **问题**：该表把 M1~M4b 五条统一标成「md5 一致 ✓」，但其中 `sqlite_test.go` 的 md5 与其
+  pristine 快照**不相等**（那份快照是更早的版本：写 T1.7 / 换 `slices.Equal` 之前）。
+  ⚠️ **不构成「变异没还原」**：该文件**从来不是变异目标**，
+  被变异的 `sqlite.go` / `schema_index.sql` 两个文件复审已核为**逐字一致**。
+- **裁定**：**不改代码**（代码没问题，是汇总表的措辞过度概括）。
+  ⇒ 登记，最终整枝评审 triage。
+- **状态**：**accepted**（判定接受，不修；理由见上）
+
+---
+
+## M248 · T1.7 的 `sqlite_master` 查询未限定 `tbl_name='accounts'`
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 修复轮 1 的定向复审 Minor 1
+- **位置**：`internal/pool/sqlite/sqlite_test.go` 的 `TestListCandidates_CompositeIndexExists`
+- **问题**：只按 `type='index' AND name='idx_accounts_status_used'` 查。
+  SQLite 的索引名在 schema 内唯一 ⇒ 误命中别的表的概率极低；再加上「列顺序」断言，残余误判空间可忽略。
+- **裁定**：**不改**（加严只是锦上添花；本卡已有一条「列顺序」的强断言兜着）。
+  ⇒ 登记，最终整枝评审 triage。
+- **状态**：**accepted**（判定接受，不修；理由见上）
+
+---
+
+## M249 · 报告里**修复前的事实**还留在 §五-3 / §六-1（与修复轮 1 矛盾）
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 修复轮 1 的定向复审 Out-of-Scope
+- **问题**：那两段写的是「照抄了 brief 的不实注释」「建议补复合索引」—— 修复轮 1 之后已**不成立**。
+  实施者在报告 §十-4 显式说明了「按评审要求只改那一处，事实以修复轮 1 为准」。
+- **裁定**：**不改**（实施者的处理方式是对的：报告是**追加式**的过程记录，历史段落保留原文是惯例，
+  由后面的章节说明「事实以哪一节为准」即可）。
+  ⇒ 登记，最终整枝评审 triage。
+- **状态**：**accepted**（判定接受，不修；理由见上）
+
+---
+
+## M250 · `idx_accounts_status` 与复合索引的**最左列冗余**
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 修复轮 1 的定向复审 Out-of-Scope（实施者自己也登记了）
+- **问题**：复合索引 `(status, used_count, id)` 的最左列就是 `status`
+  ⇒ `idx_accounts_status(status)` 已被复合索引**覆盖**，多占写入与空间。
+- **裁定**：**不改**（`schema_index.sql` 只有 `CREATE INDEX IF NOT EXISTS`（**只增不删**）——
+  从 schema 文件里删掉这一行，**只影响新库**，既有库里的旧索引还在 ⇒ 反而制造「新旧库不一致」。
+  真要清理得写迁移，属存储层演进（P5-1 换 Postgres 时一并处理）。
+  ⇒ 登记，**P5-1 接手**时认这条。
+- **状态**：todo（P5-1 接手；**Minor，不进修复轮**）
+
+---
+
+## M251 · M240 的收敛路线让 **60 处调用点变啰嗦**（取舍，已接受）
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 修复轮 1 的定向复审 F4（Minor nit）
+- **问题**：实施者按 brief 字面（「只留一个插号 helper」）**删掉** `insertFresh`，
+  把 58~60 处调用点全改成 `insertWithStatus(t, st, X, pool.StatusFresh)`
+  ⇒ 重复的代码体确实只剩一份，但**每个调用点多了一个显式参数**，
+  测试文件本次 213 行变更里绝大多数是这批机械改名。
+  另一条路是「保留 `insertFresh` 作一行转发」—— 调用点不动，改动量小得多。
+- **裁定**：**接受现状**。理由：(a) 字面满足 brief；(b) 行为零变化、代码仍是单实现；
+  (c) 造非 fresh 号时显式写状态更直白。
+  ⇒ 登记，最终整枝评审 triage（若将来要更干净，改成一行转发即可）。
+- **状态**：**accepted**（判定接受，不修；理由见上）
