@@ -214,7 +214,7 @@ accounts 表:status / status_until / forbidden_count
 | T2.5 | `TestDefaultPolicyBansOnThirdForbidden` | 用 `DefaultForbiddenPolicy()` 接线（`Apply` 到 `SchedulerOptions`）⇒ 第 3 次 403 ⇒ `banned` —— **证明默认值真的接上了**（不是只写在常量里） |
 | T2.6 | `TestBannedAccountIsNotPicked` | 封禁后：`Acquire` **拿不到**这个号（拿的是别的号）；`ListCandidates` 的结果**不含**它 |
 | T2.7 | `TestBannedAccountRecoversOnlyManually` | `banned` ⇒ `Step(TriggerManualEnable)` ⇒ `fresh`；而 `Step(TriggerTimeElapsed)` 对 `banned` ⇒ **报错**（没有自动回池的路，L12） |
-| T2.8 | `TestQuotaRecoveryIndependentFromForbiddenThreshold` | ⚠️ **钉住 L8**：额度用完的账号走 `quota_exhausted` + 自己的恢复时刻，**403 阈值不影响它**；反过来，额度到期回 `fresh` 也**不清** `forbidden_count` |
+| T2.8 | `TestQuotaRecoveryIndependentFromForbiddenThreshold` | ⚠️ **钉住 L8**：额度用完的账号走 `quota_exhausted` + 自己的恢复时刻，**403 阈值不影响它**；反过来，额度到期回 `fresh` 也**不清** `forbidden_count`。⚠️ 实施时把 `forbidden_count` **预置成 5**（> 阈值 3）—— 预置 0/1 时额度路径与 suspect 路径的差别看不出来 ⇒ 强于方案字面要求 |
 
 ---
 
@@ -227,9 +227,9 @@ accounts 表:status / status_until / forbidden_count
 | **M2** | `Validate` 里把**负数检查改成恒假**（如 `if false { ... }`）| T1.2 | 负阈值不再报错 ⇒ 静默封号（L5）。⚠️ **不要字面「删掉那几行」** —— 删了 `fmt` 就变成未使用导入 ⇒ 红因是**编译错误**，与本表写的「负阈值不再报错」**红因错位**（硬约束 #13）⇒ 改成恒假即可 |
 | **M3** | `DefaultForbiddenThreshold` 改成 2 | T1.1、T2.5 | 默认值变了（T2.5 会提前一次封号） |
 | **M4** | `Apply` 不写窗口（只写阈值） | **T1.3**（Task 2 落地后 **T2.1** 也会红）| 窗口变成兜底的 30 分钟而不是策略给的值。⚠️ T2.1 属 **Task 2**（端到端），**Task 1 阶段**抓住它的是 T1.3（红因同根：窗口没进 `SchedulerOptions`）|
-| **M5** | `state.go` 里 `count >= p.ForbiddenThreshold` 改成 `count > p.ForbiddenThreshold` | T2.2、T2.5 | 恰好等于阈值时不该封却封了 ⇒ 提前一次 |
-| **M6** | `state.go` 的 `stepTimeElapsed` 里 `suspect` → `fresh` 时清零 `forbidden_count` | T2.3 | 跨窗口累计失效 ⇒ 永远攒不到阈值（L9） |
-| **M7** | `sqlite.ListCandidates` 的 SQL 去掉 `WHERE status = 'fresh'` | T2.6 | `banned` 号被取走（L11） |
+| **M5** | `state.go` 里 `count >= p.ForbiddenThreshold` 改成 `count > p.ForbiddenThreshold` | T2.2、T2.5 | 恰好等于阈值时**没封** ⇒ **晚一次**触发。⚠️ 原措辞「不该封却封了 ⇒ 提前一次」**方向写反了**（实施者实测后订正，`state.go:218` 是 `count >= 阈值`）|
+| **M6** | ⚠️ **落点已订正**：`sqlite.SetStatus` 在 suspect → fresh 时**顺带清零** `forbidden_count` | T2.3 | 跨窗口累计失效 ⇒ 永远攒不到阈值（L9）。⚠️ 原落点写的是「`state.go` 的 `stepTimeElapsed` 里清零」—— **不可执行**：`Transition` 只有 `Next/Until/CountForbidden/ReleaseLease/Reason`（`state.go:117` 只有「+1」的 `CountForbidden`），**没有字段能表达「清零」**；状态机只产出迁移、**不写库**；`sqlite.SetStatus` / `sqlite.UpdateAccount` 都**明确不碰** `forbidden_count`（`sqlite.go:342`）⇒ 落点改到 `sqlite.SetStatus`，**失败模式与原落点相同**（到期清零计数）|
+| **M7** | `sqlite.ListCandidates` 的 SQL 去掉 `WHERE status = 'fresh'` | T2.6 | `banned` 号被取走（L11）。⚠️ 该 SQL 只在**候选源(loader)路径**上被调用；`Scheduler.pickCandidates` 的**默认路径**（`lease.go:176`）走 `ListAccounts` + Go 侧 `Status != StatusFresh` 过滤⇒ L11 由**两处**各自保证 ⇒ T2.6 要**两路都断言** |
 | **M8** | `Scheduler.Release` 里删掉 `params.ForbiddenThreshold` 的回落 | T2.5、T2.2 | 调度器配的阈值传不进去 ⇒ 永远不封 |
 
 （合计 **八条**。）
