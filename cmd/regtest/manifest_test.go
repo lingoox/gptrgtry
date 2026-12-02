@@ -64,3 +64,57 @@ func TestManifestErrorDoesNotLeakPath(t *testing.T) {
 		t.Errorf("error = %q, want it to not leak the path at all", err.Error())
 	}
 }
+
+// TestWriteManifestWritesOneLineWithoutTokens writeManifest 自己也要有测试 ——
+// T2.4/T2.5 测的是 appendManifest,而「注册成功 ⇒ 清单里有一行」这条
+// 本卡的核心交付走的是 writeManifest。
+//
+// 断言两半:
+//   - 路径为空 ⇒ 空操作(不报错、不建文件);
+//   - 路径非空 ⇒ 追加**一行**「邮箱 + 设备 id」,**不含 token**。
+func TestWriteManifestWritesOneLineWithoutTokens(t *testing.T) {
+	dir := t.TempDir()
+
+	// 路径为空 ⇒ 空操作。
+	o := options{email: "alice@example.com"}
+	if err := writeManifest(o, "dev-1"); err != nil {
+		t.Fatalf("writeManifest() error = %v, want nil when no manifest path is given", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("dir has %d entries, want none (an empty manifest path must not create a file)", len(entries))
+	}
+
+	// 路径非空 ⇒ 一行「邮箱 + 设备 id」。
+	path := filepath.Join(dir, "accounts-test.jsonl")
+	o.manifestPath = path
+	if err := writeManifest(o, "dev-1"); err != nil {
+		t.Fatalf("writeManifest() error = %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("manifest has %d lines, want 1: %q", len(lines), string(raw))
+	}
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
+		t.Fatalf("line = %q, want valid JSON: %v", lines[0], err)
+	}
+	if rec["email"] != "alice@example.com" {
+		t.Errorf("email = %v, want %q", rec["email"], "alice@example.com")
+	}
+	if rec["device_id"] != "dev-1" {
+		t.Errorf("device_id = %v, want %q", rec["device_id"], "dev-1")
+	}
+	for _, key := range []string{"access_token", "refresh_token", "id_token"} {
+		if _, ok := rec[key]; ok {
+			t.Errorf("line = %q, want no %q in the manifest (tokens must never hit the disk)", lines[0], key)
+		}
+	}
+}

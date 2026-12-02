@@ -26,7 +26,12 @@
 // 同一个账号固定一个身份,也就固定一个出口。
 // -list-proxies 只打印池子与出口 IP,不跑账号 —— 换代理时先用它验收。
 //
-// 凭据只从命令行、邮箱清单或环境变量来;本工具不写任何凭据到磁盘。
+// 凭据只从命令行、邮箱清单或环境变量来;**token / 口令不落盘**。
+//
+// ⚠️ 但**账号邮箱会落盘**:注册时给了 -manifest,清单里每行是
+// 「邮箱 + 这次注册真正用的设备 id」(不含 token)。
+// 清单文件权限 0600,文件名建议用 accounts*.jsonl(.gitignore 已覆盖同款约定),
+// **别提交** —— 里面有账号邮箱。
 package main
 
 import (
@@ -324,6 +329,12 @@ func (o options) validate() error {
 	if o.manifestPath != "" && o.resolveAction() != actionRegister {
 		return errors.New("-manifest only applies to the register action")
 	}
+	// ⚠️ **-list-proxies 要单独拒** —— 它落到 resolveAction() 的默认分支
+	// (actionRegister),但 run() 里它是**最先返回**的分支 ⇒ 清单永远不会被写
+	// ⇒ 给了 -manifest 却什么都没发生,正是 L13 要避免的「静默忽略」。
+	if o.manifestPath != "" && o.listProxies {
+		return errors.New("-manifest does not apply to -list-proxies")
+	}
 	// 代理池:一个池子一个来源。给了 -proxy 又给池子,到底走哪条代理
 	// 全靠猜 —— 这种时候直接报错,让人把话说清楚。
 	//
@@ -470,7 +481,7 @@ func parseFlags(args []string, out io.Writer) (*options, error) {
 	fs.StringVar(&o.imageToken, "image-token", os.Getenv("OPENAI_ACCESS_TOKEN"), "生图用的 access_token")
 	fs.StringVar(&o.fingerprintID, "fingerprint-id", "", "指纹模板 id(见 internal/browserfp 模板库);-image 时必填(指纹按账号绑定)")
 	fs.StringVar(&o.deviceID, "device-id", os.Getenv("OPENAI_DEVICE_ID"), "账号级唯一的设备 id(每号一个,不要复用)")
-	fs.StringVar(&o.manifestPath, "manifest", "", "注册结果清单(JSONL,每行一个账号的 email 与 device_id);留空不落盘")
+	fs.StringVar(&o.manifestPath, "manifest", "", "注册结果清单(JSONL,每行一个账号的 email 与 device_id,不含 token);只对 -register 有效,留空不落盘")
 	fs.StringVar(&o.prompt, "prompt", "a red apple on a wooden table", "生图提示词")
 	fs.StringVar(&o.outDir, "out", "", "图片输出目录;留空只打印信息")
 

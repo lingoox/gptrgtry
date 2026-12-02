@@ -303,3 +303,333 @@ git commit -- cmd/regtest/main.go cmd/regtest/main_test.go cmd/regtest/manifest.
 
 **没有用 `git add -A` / `git add .`。**
 **没有改** `docs/orchestration/tasks/P3-11.md`、`docs/orchestration/status.json`、`docs/orchestration/README.md`、`docs/orchestration/deferred-minors.md`（卡片状态由协调方统一改写）。
+
+---
+
+# 修复轮 1（评审回来：规格 X / 质量 不通过）
+
+> **评审结论**：1 条 Critical + 1 条 Important（评审者判的），
+> 外加协调方把 2 条 Minor 升级成 Important 一并要修。
+> 本轮**没有碰** `internal/register/` 与 `internal/pool/`。
+
+## 0. 本轮改动一览
+
+| 文件 | 新增 | 删除 | 说明 |
+|---|---|---|---|
+| `cmd/regtest/main.go` | 13 | 2 | 包注释订正（I2）+ `validate` 补 `-list-proxies` 检查（I1）+ `-manifest` 旗标帮助文本 |
+| `cmd/regtest/main_test.go` | 142 | 18 | 环境隔离辅助函数 + T2.6/T2.8/T2.9 改写 + 新增 T2.10 / T2.12 + 既有 `parseFlags` 测试去环境化 |
+| `cmd/regtest/manifest_test.go` | 54 | 0 | 新增 T2.11（`writeManifest` 自己的测试） |
+| `cmd/regtest/proxy_test.go` | 5 | 0 | 超出本轮给的文件清单（见 §5 说明）：审计发现的同类暴露 |
+
+`cmd/regtest/manifest.go` **一行没动**（`git diff --cached HEAD -- cmd/regtest/manifest.go` 为空）。
+
+---
+
+## 1. C1（Critical）—— 测试在运营机器上会真的打到 `auth.openai.com`
+
+### 1.1 成因复现（修复前，HEAD 版测试文件）
+
+```
+$ git show HEAD:cmd/regtest/main_test.go > cmd/regtest/main_test.go
+$ git show HEAD:cmd/regtest/proxy_test.go > cmd/regtest/proxy_test.go
+$ OPENAI_REFRESH_TOKEN=rt-fake-from-operator-env \
+  OPENAI_PROXY_FILE=/tmp/no-such-pool.txt \
+  OPENAI_PROXY_API=http://127.0.0.1:1/api \
+  OPENAI_PROXY_STICKY=http://127.0.0.1:1/ \
+  go test ./cmd/regtest/ -count=1
+--- FAIL: TestParseFlags_Defaults (0.00s)
+    main_test.go:576: resolveAction() = 2, want actionRegister
+--- FAIL: TestRunPassesDeviceIDToRegister (0.00s)
+    main_test.go:792: register.Start called 0 times, want 1
+--- FAIL: TestRunIgnoresEnvDeviceIDForRegister (0.00s)
+    main_test.go:814: register.Start called 0 times, want 1
+--- FAIL: TestListProxies_DoesNotRunRefresh (0.00s)
+    proxy_test.go:226: stderr = "error: -proxy-file and -proxy-api are mutually exclusive\n", want 提到代理
+FAIL	gptrgtry/cmd/regtest	0.513s
+```
+
+⇒ **评审者说的那条链被实测坐实**：`resolveAction() = 2` 就是 `actionRefresh`
+⇒ `run()` 走 refresh 分支，**根本没进注册链路**（`register.Start called 0 times`）
+⇒ 它拿 `OPENAI_REFRESH_TOKEN` 去 `auth.openai.com` **真的**换 token
+⇒ 服务端会**轮换并作废**旧的 refresh_token ⇒ 运营的号就废了。
+（本机跑的时候这一步因为网络不通而快速失败返回，但**请求已经发出去了**。）
+
+### 1.2 修法
+
+在 `cmd/regtest/main_test.go` 里加两个辅助函数：
+
+- `networkEnvVars` —— 一张**会让 `run()` 发出真实网络请求**的环境变量表
+  （`OPENAI_REFRESH_TOKEN` / `OPENAI_ACCESS_TOKEN` / `OPENAI_PROXY` / `OPENAI_MAIL_PROXY` /
+  `OPENAI_PROXY_FILE` / `OPENAI_PROXY_API` / `OPENAI_PROXY_API_TOKEN` /
+  `OPENAI_PROXY_STICKY` / `OPENAI_PROXY_TOKEN` / `OPENAI_PASSWORD` / `OPENAI_TOTP_SECRET`）。
+  `OPENAI_DEVICE_ID` **不在表里** —— 它是 T2.9 要测的对象，而且它只服务 `-image`。
+- `clearNetworkEnv(t)` —— 逐个 `t.Setenv(key, "")`。
+  `t.Setenv` 不能用在 parallel 测试里 ⇒ 本包没有一个测试是 parallel 的（已核）。
+- `parseFlagsOffline(t, args)` —— **先**清环境变量、**再**调 `parseFlags`
+  （旗标的默认值是在**注册旗标那一刻**读的环境变量，清晚了来不及），
+  解析完还有一道**自证**：`refreshToken` 必须为空、代理池四项必须全空、
+  `resolveAction()` 必须是 `actionRegister` ⇒ 以后有人新加一个 env 默认值忘了清，**当场红**。
+
+**改写的测试**：T2.6 / T2.8 / T2.9 从裸 `parseFlags` 改成 `parseFlagsOffline`。
+（`parseFlagsOffline` 里必须**先**清环境变量再调 `parseFlags` —— 旗标的默认值是
+在**注册旗标那一刻**读的环境变量。）
+
+### 1.3 新增 T2.12 `TestRunOfflineEnvNeutralized` —— 那道**自证**
+
+断言分两半，**两半都要**：
+
+1. **先证明坑是真的**：裸 `parseFlags` 在 `OPENAI_REFRESH_TOKEN=rt-from-env` 下
+   **确实**拿到 `refreshToken == "rt-from-env"`，且 `resolveAction()` **确实**变成
+   `actionRefresh`（**不是** `actionRegister`）⇒ 证明这不是假想。
+2. **再证明被隔离了**：`parseFlagsOffline` 之后 `refreshToken == ""`、
+   `resolveAction() == actionRegister`、代理池四项全空。
+
+### 1.4 修复后的验收（同一个「运营机器」环境）
+
+```
+$ OPENAI_REFRESH_TOKEN=rt-fake-from-operator-env \
+  OPENAI_PROXY_FILE=/tmp/no-such-pool.txt \
+  OPENAI_PROXY_API=http://127.0.0.1:1/api \
+  OPENAI_PROXY_STICKY=http://127.0.0.1:1/ \
+  OPENAI_PASSWORD=pw-from-env OPENAI_TOTP_SECRET=totp-from-env \
+  go test ./cmd/regtest/ -count=1
+ok  	gptrgtry/cmd/regtest	0.499s
+EXIT=0
+```
+
+⇒ **整个测试包在运营环境下全绿，且没有任何一条走 refresh / 代理池**（耗时 0.5s，
+若有真实网络往返会是秒级以上的失败）。
+
+---
+
+## 2. I1（Important）—— `-manifest` 配 `-list-proxies` 静默无效（L13）
+
+### 2.1 修法（`cmd/regtest/main.go` 的 `validate()`）
+
+照订正后的方案 §3.2(c) 加了一条：
+
+```go
+	// ⚠️ **-list-proxies 要单独拒** —— 它落到 resolveAction() 的默认分支
+	// (actionRegister),但 run() 里它是**最先返回**的分支 ⇒ 清单永远不会被写
+	// ⇒ 给了 -manifest 却什么都没发生,正是 L13 要避免的「静默忽略」。
+	if o.manifestPath != "" && o.listProxies {
+		return errors.New("-manifest does not apply to -list-proxies")
+	}
+```
+
+### 2.2 新增 T2.10 `TestValidateManifestRejectedWithListProxies`
+
+- `-manifest` 配 `-list-proxies` ⇒ `validate()` **报错**，且错误文本里提到 `-manifest`；
+- 只给 `-list-proxies`（不给清单）⇒ `validate()` 返回 `nil`（不误伤既有用法）。
+
+---
+
+## 3. I2（Important）—— 包注释不准确（`cmd/regtest/main.go:33`）
+
+**改前**：
+
+```go
+// 凭据只从命令行、邮箱清单或环境变量来;本工具不写任何凭据到磁盘。
+```
+
+**改后**：
+
+```go
+// 凭据只从命令行、邮箱清单或环境变量来;**token / 口令不落盘**。
+//
+// ⚠️ 但**账号邮箱会落盘**:注册时给了 -manifest,清单里每行是
+// 「邮箱 + 这次注册真正用的设备 id」(不含 token)。
+// 清单文件权限 0600,文件名建议用 accounts*.jsonl(.gitignore 已覆盖同款约定),
+// **别提交** —— 里面有账号邮箱。
+```
+
+顺带把 `-manifest` 的旗标帮助文本也订准了（操作者读 `-h` 就能看到）：
+
+```
+- 注册结果清单(JSONL,每行一个账号的 email 与 device_id,不含 token);只对 -register 有效,留空不落盘
+```
+
+（原文是 `...每行一个账号的 email 与 device_id);留空不落盘` —— 既没说「不含 token」，
+也没说「只对 -register 有效」。）
+
+---
+
+## 4. I3（Important）—— `writeManifest` 一条测试都没有
+
+### 4.1 新增 T2.11 `TestWriteManifestWritesOneLineWithoutTokens`（`cmd/regtest/manifest_test.go`）
+
+断言两半：
+
+1. **路径为空** ⇒ `writeManifest` 返回 `nil`，且**一个文件都不建**（断言临时目录仍是空的）；
+2. **路径非空** ⇒ 追加**一行** `{"email":"alice@example.com","device_id":"dev-1"}`，
+   含 `email` 与 `device_id`，且**不含** `access_token` / `refresh_token` / `id_token` 键。
+
+### 4.2 「`run()` → `writeManifest` 的接线」端到端断言：**本轮不做**
+
+评审者说得对：把 `main.go` 里两处 `writeManifest(...)` 调用删掉，测试仍然全绿。
+协调方判定**成本不成比例、本轮不做**（要端到端断言得在 `cmd/regtest` 里另搭一个
+能跑完**两段式注册**的假账号创建服务器 —— 现有的 `fakeAuthServer` 只覆盖 passwordless 登录链路），
+已登记进账本留给整枝评审。**本轮按协调方要求只补 `writeManifest` 本身。**
+
+本轮**没有**用「源码 grep 式」的假断言去凑数 —— 那种断言会在代码挪个位置时误报，
+比没有断言更坏。
+
+---
+
+## 5. 审计：整个 `cmd/regtest` 测试包
+
+协调方要求：「还有没有别的测试是『`parseFlags` 造 options 然后喂给 `run()`』的？
+（`config_test.go` / `image_test.go` / `main_test.go` 都查一遍）有的话一并处理。」
+
+**判据**：一条测试只要能走到 `run()`（含 `exitCode()` ⇒ `run()`），
+它就**必须**与运营的环境无关。
+
+| 文件 | 用到 `parseFlags`？ | 能走到 `run()` 吗？ | 处置 |
+|---|---|---|---|
+| `main_test.go`（既有） | 是（`:513` / `:543` / `:554` / `:584` / `:593` + 三个 `exitCode`） | `:513` / `:543` / `:554` 只调 `validate()`，**走不到** `run()`；三个 `exitCode` 走得到 | 本轮给 `:513` / `:543` / `:554` 与三个 `exitCode` 测试都加了 `clearNetworkEnv(t)` ⇒ 整个包与运营环境无关 |
+| `main_test.go`（本卡的 T2.6 / T2.8 / T2.9） | 是 | **走得到**（T2.8/T2.9 直接 `run(*opts)`） | 改用 `parseFlagsOffline` |
+| `proxy_test.go` | 是（`exitCode`） | **走得到** ⇒ `run()` 的 `-list-proxies` 分支 ⇒ `listProxyPool` 会**真的**去拉代理池（`OPENAI_PROXY_API` ⇒ 一次 HTTP 请求；`OPENAI_PROXY_FILE` ⇒ 读本地的凭据文件） | 加了 `clearNetworkEnv(t)` —— **这超出了本轮给的文件清单**，见 §5.1 |
+| `config_test.go` | 是（8 处） | **都走不到** `run()`（只 `parseFlags` + 看字段） | **没改**（不在本轮文件清单里）：环境依赖只影响「测试在运营机器上会不会失败」，**不会**发网络请求 |
+| `image_test.go` | 是（`:517`，只查 `-fingerprint-id` 的默认值） | 走不到 `run()`；`runImage` 的测试是**手搓 `options{}`**（`imageTestEnv`）⇒ `resolveProxy` 看到四项全空 ⇒ 不探活 | **没改**（同上）：无网络暴露 |
+
+### 5.1 越界的部分：`cmd/regtest/proxy_test.go`（请评审拍板）
+
+本轮给的文件清单是 `main.go` / `main_test.go` / `manifest.go` / `manifest_test.go`。
+但审计发现的**那一条同类暴露**在 `proxy_test.go` 里
+（`TestListProxies_DoesNotRunRefresh` → `exitCode()` → `parseFlags` → `run()` →
+`listProxyPool` ⇒ 运营机器上的 `OPENAI_PROXY_API` 会让 `go test` **真的**发一次 HTTP 请求）。
+协调方的原话是「有的话一并处理」，所以**本轮改了它**（+5 行，含注释）：
+
+```go
+func TestListProxies_DoesNotRunRefresh(t *testing.T) {
+	clearNetworkEnv(t)
+	_, stderr := captureStdoutStderr(t, func() {
+		exitCode([]string{"-list-proxies", "-refresh-token", "rt-token"}, os.Stderr)
+	})
+```
+
+**如果评审认为不该越界，请让我把这一处回退**（回退那个文件即可，
+其余改动不依赖它 —— `clearNetworkEnv` 定义在 `main_test.go` 里，
+`proxy_test.go` 不用它也能编译）。
+
+---
+
+## 6. 本轮的测试清单（新增 3 条 + 改写 3 条 + 去环境化 7 条）
+
+| 编号 | 测试名 | 状态 | 断言了什么 |
+|---|---|---|---|
+| T2.10 | `TestValidateManifestRejectedWithListProxies` | **新增** | `-manifest` 配 `-list-proxies` ⇒ `validate()` 报错且提到 `-manifest`；只给 `-list-proxies` ⇒ 不报错 |
+| T2.11 | `TestWriteManifestWritesOneLineWithoutTokens` | **新增** | `writeManifest` 路径为空 ⇒ 不报错且不建文件；路径非空 ⇒ 一行 `email`+`device_id`，**不含** `access_token`/`refresh_token`/`id_token` |
+| T2.12 | `TestRunOfflineEnvNeutralized` | **新增** | 裸 `parseFlags` **确实**继承 `OPENAI_REFRESH_TOKEN` 且动作变成 refresh（证明坑是真的）；`parseFlagsOffline` 之后 refreshToken 为空、动作是注册、代理池全空 |
+| T2.6 | `TestParseFlagsDeviceIDExplicit` | **改写** | 换成 `parseFlagsOffline`；断言内容不变 |
+| T2.8 | `TestRunPassesDeviceIDToRegister` | **改写** | 换成 `parseFlagsOffline`；断言内容不变（注册入口收到的 `Config.DeviceID == "dev-1"`） |
+| T2.9 | `TestRunIgnoresEnvDeviceIDForRegister` | **改写** | 换成 `parseFlagsOffline`；断言内容不变（环境变量里的设备 id **不进**注册链路） |
+| — | `TestParseFlags_MailIndexWithoutMailFile` / `TestParseFlags_LoginAndRegisterRejected` / `TestParseFlags_Defaults` / `TestExitCode_UnknownFlagPrintedOnce` / `TestExitCode_HelpExitsWithTwo` / `TestExitCode_ValidationError` | **去环境化** | 各加一行 `clearNetworkEnv(t)`（前三条在运营环境下本来就会失败） |
+| — | `TestListProxies_DoesNotRunRefresh` | **去环境化** | 加一行 `clearNetworkEnv(t)`（越界文件，见 §5.1） |
+
+### 6.1 变异自证：**本轮不需要重跑 M5~M9**
+
+协调方说了：「如果你改了 `appendManifest` / `printTokens` / `printTokensTo` 的**行为**，
+那就要重跑对应的变异并贴证据。」
+
+**本轮没有改这三个函数的任何一个字节** —— 证据：
+
+```
+$ git diff --cached HEAD -- cmd/regtest/manifest.go
+（空 = manifest.go 一行没动 ⇒ appendManifest / manifestError / writeManifest 全都没动）
+```
+
+`main.go` 的改动只有三处（包注释、一条 `validate` 检查、旗标帮助文本），
+**没有一处落在 `printTokens` / `printTokensTo` 上**：
+
+```
+$ git diff --cached HEAD -- cmd/regtest/main.go
++ // 凭据只从命令行、邮箱清单或环境变量来;**token / 口令不落盘**。   ← I2 包注释
++ if o.manifestPath != "" && o.listProxies { ... }                  ← I1 validate
+- fs.StringVar(&o.manifestPath, "manifest", "", "...;留空不落盘")
++ fs.StringVar(&o.manifestPath, "manifest", "", "...;只对 -register 有效,留空不落盘")
+```
+
+⇒ M5（`registerDeviceID` 那一行）、M6（`printTokens`/`printTokensTo` 的打印）、
+M7/M8/M9（`manifest.go` 的三个函数）**全部未被触碰** ⇒ 上轮那五条变异的证据继续有效。
+
+---
+
+## 7. 本轮的验收输出
+
+```
+$ go build ./...
+build OK
+$ go vet ./...
+vet OK
+$ go test ./... -count=1
+ok  	gptrgtry/cmd/regtest	0.562s
+ok  	gptrgtry/internal/auth	0.278s
+ok  	gptrgtry/internal/browserfp	0.644s
+ok  	gptrgtry/internal/fingerprint	0.639s
+ok  	gptrgtry/internal/httpclient	0.911s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.442s
+ok  	gptrgtry/internal/mailbox	1.371s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.637s
+ok  	gptrgtry/internal/pool	4.227s
+ok  	gptrgtry/internal/pool/errmap	0.625s
+ok  	gptrgtry/internal/pool/imgquota	0.226s
+ok  	gptrgtry/internal/pool/sqlite	3.430s
+ok  	gptrgtry/internal/prooftoken	0.800s
+ok  	gptrgtry/internal/proxy	0.255s
+ok  	gptrgtry/internal/register	0.333s
+ok  	gptrgtry/internal/sentinel	0.340s
+ok  	gptrgtry/internal/so	0.552s
+ok  	gptrgtry/internal/totp	0.478s
+ok  	gptrgtry/internal/turnstile	0.726s
+ok  	gptrgtry/internal/util	0.617s
+```
+
+### 7.1 索引版 gofmt 检查（`core.autocrlf=true` ⇒ 验索引）
+
+```
+$ for f in cmd/regtest/main.go cmd/regtest/main_test.go cmd/regtest/manifest.go \
+           cmd/regtest/manifest_test.go cmd/regtest/proxy_test.go; do
+      git show ":$f" | gofmt -d
+  done
+（五个文件均无输出 = 干净）
+```
+
+顺带一提：`gofmt -l cmd/regtest/` 在**工作区**会把 `config.go` / `image.go` / `proxy.go`
+这些**本轮没碰的**文件也列出来 —— 那是 CRLF 工作区的已知假象（LF 的索引才是准的）。
+
+---
+
+## 8. 修复轮 1 的顾虑
+
+1. **本轮越界改了 `cmd/regtest/proxy_test.go`（+5 行）** —— 见 §5.1。
+   理由是它有**同类**的真实网络暴露，且协调方要求「有的话一并处理」。
+   **如果评审认为不该越界，请让我回退那一个文件**（其余改动不依赖它）。
+
+2. **`config_test.go` / `image_test.go` 仍然依赖运营的环境**（只是**不会**发网络请求）。
+   在运营机器上，`config_test.go` 的 `TestParseFlags_ConfigFile` 等**有可能**因为环境里的
+   `OPENAI_PROXY_API` 而拿到非预期的字段值（当前断言只看 `proxyFile`/`proxyPlatform`/`configPath`，
+   所以**现在**不会红）。**本轮没改**（不在文件清单里）—— 建议整枝评审时统一处理。
+
+3. **`parseFlagsOffline` 断言「动作必须是 register」** —— 它是个**只适合注册链路**的辅助函数。
+   以后要写登录/生图链路的测试，得另开一个（或者把这条断言放宽）。**这是刻意的**：
+   宁可让辅助函数用不了，也不要它放过一个会发请求的 options。
+
+4. **`clearNetworkEnv` 把 `OPENAI_PASSWORD` 也清了** —— 它不导致网络请求，
+   但清掉能让「两段式 vs 一段式」在测试里是确定的。副作用：将来想测「给了 -password 走两段式」
+   的测试**必须显式** `t.Setenv("OPENAI_PASSWORD", ...)`，而 `t.Setenv` 写在
+   `clearNetworkEnv` **之后**才会生效 —— **顺序敏感**，已在辅助函数的注释里点明。
+
+5. **T2.12 的第一半断言依赖 `parseFlags` 的默认行为**（环境变量真的会被继承）。
+   这是**故意**的：它把「那个坑是真的」钉成了一条断言。
+   但如果将来有人把 `parseFlags` 改成**不**读环境变量默认值（那本身是个大改），
+   T2.12 会红 —— 那时它是在提醒「C1 的前提变了，请重新评估」。
+
+6. **「`run()` → `writeManifest` 的接线」仍然没有端到端断言**（协调方判定本轮不做）。
+   ⇒ **把 `main.go` 里两处 `writeManifest(...)` 调用删掉，测试仍然全绿** ——
+   这个洞**还开着**，已登记进账本留给整枝评审。
+
+7. **`-manifest` 与 `-list-proxies` 的组合现在报错**，但 `-list-proxies` **本身**仍然
+   会带着「其它动作参数已忽略」的 notice 跑（既有行为，未改）。

@@ -217,7 +217,12 @@ func TestListProxyPool_WithCredentials(t *testing.T) {
 // TestListProxies_DoesNotRunRefresh -list-proxies 不能顺带跑一次 refresh。
 //
 // refresh 会让服务端轮换并作废旧的 refresh_token —— 用户只是想去看看代理池。
+//
+// ⚠️ 这条走的是 exitCode() ⇒ parseFlags ⇒ run(),
+// 而旗标的默认值来自环境变量 ⇒ 运营机器上的 OPENAI_PROXY_API / OPENAI_PROXY_FILE
+// 会让 run() 去**真的**拉代理池(网络请求)。⇒ 先把环境变量清干净。
 func TestListProxies_DoesNotRunRefresh(t *testing.T) {
+	clearNetworkEnv(t)
 	_, stderr := captureStdoutStderr(t, func() {
 		exitCode([]string{"-list-proxies", "-refresh-token", "rt-token"}, os.Stderr)
 	})

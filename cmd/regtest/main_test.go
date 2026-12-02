@@ -510,6 +510,7 @@ func TestValidate_MailIndexRequiresMailFile(t *testing.T) {
 
 // TestParseFlags_MailIndexWithoutMailFile 命令行层同样要拒绝。
 func TestParseFlags_MailIndexWithoutMailFile(t *testing.T) {
+	clearNetworkEnv(t)
 	opts, err := parseFlags([]string{"-email", "user@example.com", "-mail-index", "3"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags() error = %v", err)
@@ -540,6 +541,7 @@ func TestResolveAction_Login(t *testing.T) {
 
 // TestParseFlags_LoginAndRegisterRejected 命令行层也要拒绝 -login 与 -register 同时给。
 func TestParseFlags_LoginAndRegisterRejected(t *testing.T) {
+	clearNetworkEnv(t)
 	opts, err := parseFlags([]string{"-login", "-register", "-email", "user@example.com"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags() error = %v", err)
@@ -551,6 +553,9 @@ func TestParseFlags_LoginAndRegisterRejected(t *testing.T) {
 
 // TestParseFlags_Defaults 确认 flag 的默认值与名字都对得上。
 func TestParseFlags_Defaults(t *testing.T) {
+	// ⚠️ 旗标的默认值来自环境变量 ⇒ 运营机器上的 OPENAI_REFRESH_TOKEN
+	// 会让默认动作从「注册」变成「refresh」⇒ 这条测试要跟环境无关。
+	clearNetworkEnv(t)
 	opts, err := parseFlags([]string{"-email", "user@example.com"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags() error = %v", err)
@@ -601,6 +606,7 @@ func TestParseFlags_ProxyDefaultsToEnv(t *testing.T) {
 
 // TestExitCode_UnknownFlagPrintedOnce 未知的 flag 只报一次错。
 func TestExitCode_UnknownFlagPrintedOnce(t *testing.T) {
+	clearNetworkEnv(t)
 	var buf bytes.Buffer
 
 	code := exitCode([]string{"-nope"}, &buf)
@@ -614,6 +620,7 @@ func TestExitCode_UnknownFlagPrintedOnce(t *testing.T) {
 
 // TestExitCode_HelpExitsWithTwo -h 打印用法后退出码是 2。
 func TestExitCode_HelpExitsWithTwo(t *testing.T) {
+	clearNetworkEnv(t)
 	var buf bytes.Buffer
 
 	code := exitCode([]string{"-h"}, &buf)
@@ -627,6 +634,7 @@ func TestExitCode_HelpExitsWithTwo(t *testing.T) {
 
 // TestExitCode_ValidationError 校验失败时退出码是 1,错误只报一次。
 func TestExitCode_ValidationError(t *testing.T) {
+	clearNetworkEnv(t)
 	var buf bytes.Buffer
 
 	code := exitCode([]string{"-login", "-register", "-email", "user@example.com"}, &buf)
@@ -645,6 +653,67 @@ func testToken() *auth.TokenResponse {
 		RefreshToken: "test-refresh-token",
 		IDToken:      "test-id-token",
 	}
+}
+
+// networkEnvVars 是**会让 run() 发出真实网络请求**的环境变量。
+//
+// ⚠️ 为什么要有这张表:旗标的默认值来自环境变量(见 parseFlags),
+// 而 run() 拿到非空的 refreshToken 就走 refresh 分支 —— **真的**拿它去
+// auth.openai.com 换 token(服务端会**轮换并作废**旧的 ⇒ 那个号就废了);
+// 代理池(OPENAI_PROXY_FILE / OPENAI_PROXY_API)还会让 resolveProxy 去
+// **探活出口 IP** ⇒ 在运营机器上跑一次 go test 就可能把人家的号搞掉。
+//
+// ⚠️ OPENAI_DEVICE_ID **不在这张表里** —— 它是 T2.9 要测的对象,
+// 而且它只服务 -image,注册链路根本不看它。
+var networkEnvVars = []string{
+	"OPENAI_REFRESH_TOKEN",
+	"OPENAI_ACCESS_TOKEN",
+	"OPENAI_PROXY",
+	"OPENAI_MAIL_PROXY",
+	"OPENAI_PROXY_FILE",
+	"OPENAI_PROXY_API",
+	"OPENAI_PROXY_API_TOKEN",
+	"OPENAI_PROXY_STICKY",
+	"OPENAI_PROXY_TOKEN",
+	"OPENAI_PASSWORD",
+	"OPENAI_TOTP_SECRET",
+}
+
+// clearNetworkEnv 把会让 run() 发出真实网络请求的环境变量清空。
+//
+// ⚠️ t.Setenv 不能用在 parallel 测试里 —— 本包没有一个测试是 parallel 的。
+func clearNetworkEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range networkEnvVars {
+		t.Setenv(key, "")
+	}
+}
+
+// parseFlagsOffline 解析命令行参数,并保证解析出来的 options **不会**发网络请求。
+//
+// ⚠️ 必须**先**清环境变量再调 parseFlags:旗标的默认值是在
+// **注册旗标那一刻**读的环境变量,清晚了就来不及了。
+//
+// ⚠️ 解析完还有一道自证(refresh token / 代理池必须是空的):
+// 以后有人新加一个 env 默认值、忘了加进 networkEnvVars,这里当场红。
+func parseFlagsOffline(t *testing.T, args []string) *options {
+	t.Helper()
+	clearNetworkEnv(t)
+	opts, err := parseFlags(args, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags() error = %v", err)
+	}
+	if opts.refreshToken != "" {
+		t.Fatalf("opts.refreshToken = %q, want empty (the env must not leak into the tests)", opts.refreshToken)
+	}
+	if opts.proxyFile != "" || opts.proxyAPI != "" || opts.proxySticky != "" || opts.proxy != "" {
+		t.Fatalf("proxy sources = %q/%q/%q/%q, want all empty (the env must not leak into the tests)",
+			opts.proxyFile, opts.proxyAPI, opts.proxySticky, opts.proxy)
+	}
+	if got := opts.resolveAction(); got != actionRegister {
+		t.Fatalf("resolveAction() = %v, want actionRegister (the env must not leak into the tests)", got)
+	}
+	return opts
 }
 
 // TestPrintTokensTextIncludesDeviceID 文本输出里要有一行设备 id,
@@ -729,10 +798,7 @@ func TestPrintTokensOmitsDeviceIDWhenEmpty(t *testing.T) {
 func TestParseFlagsDeviceIDExplicit(t *testing.T) {
 	t.Setenv("OPENAI_DEVICE_ID", "env-device-id")
 
-	opts, err := parseFlags([]string{"-email", "user@example.com", "-device-id", "flag-device-id"}, io.Discard)
-	if err != nil {
-		t.Fatalf("parseFlags() error = %v", err)
-	}
+	opts := parseFlagsOffline(t, []string{"-email", "user@example.com", "-device-id", "flag-device-id"})
 	if !opts.deviceIDSet {
 		t.Error("opts.deviceIDSet = false, want true for an explicit -device-id")
 	}
@@ -744,10 +810,7 @@ func TestParseFlagsDeviceIDExplicit(t *testing.T) {
 	}
 
 	// 没给 -device-id:哪怕环境变量里有值,也不算数。
-	opts, err = parseFlags([]string{"-email", "user@example.com"}, io.Discard)
-	if err != nil {
-		t.Fatalf("parseFlags() error = %v", err)
-	}
+	opts = parseFlagsOffline(t, []string{"-email", "user@example.com"})
 	if opts.deviceIDSet {
 		t.Error("opts.deviceIDSet = true, want false when -device-id is not given")
 	}
@@ -777,12 +840,12 @@ func TestValidateManifestOnlyWithRegister(t *testing.T) {
 
 // TestRunPassesDeviceIDToRegister 命令行显式给了 -device-id 时,
 // 注册入口收到的 register.Config.DeviceID 就是它。
+//
+// ⚠️ 走 parseFlagsOffline 而不是裸 parseFlags:旗标的默认值来自环境变量,
+// 裸 parseFlags 会把 OPENAI_REFRESH_TOKEN 带进来 ⇒ run() 走 refresh 分支
+// **真的**去换 token(服务端会作废旧的)⇒ 测试就不是离线了。
 func TestRunPassesDeviceIDToRegister(t *testing.T) {
-	t.Setenv("OPENAI_PASSWORD", "")
-	opts, err := parseFlags([]string{"-email", "user@example.com", "-device-id", "dev-1"}, io.Discard)
-	if err != nil {
-		t.Fatalf("parseFlags() error = %v", err)
-	}
+	opts := parseFlagsOffline(t, []string{"-email", "user@example.com", "-device-id", "dev-1"})
 	calls := stubEntryPoints(t)
 
 	if err := run(*opts); err == nil {
@@ -799,12 +862,8 @@ func TestRunPassesDeviceIDToRegister(t *testing.T) {
 // TestRunIgnoresEnvDeviceIDForRegister 环境变量里的设备 id **不许**进注册链路
 // ⇒ 批量注册时每个账号仍然各有各的设备 id(每号一个)。
 func TestRunIgnoresEnvDeviceIDForRegister(t *testing.T) {
-	t.Setenv("OPENAI_PASSWORD", "")
 	t.Setenv("OPENAI_DEVICE_ID", "env-device-id")
-	opts, err := parseFlags([]string{"-email", "user@example.com"}, io.Discard)
-	if err != nil {
-		t.Fatalf("parseFlags() error = %v", err)
-	}
+	opts := parseFlagsOffline(t, []string{"-email", "user@example.com"})
 	calls := stubEntryPoints(t)
 
 	if err := run(*opts); err == nil {
@@ -816,5 +875,70 @@ func TestRunIgnoresEnvDeviceIDForRegister(t *testing.T) {
 	if calls.startCfg.DeviceID != "" {
 		t.Errorf("register config device id = %q, want empty (the env var only serves -image)",
 			calls.startCfg.DeviceID)
+	}
+}
+
+// TestValidateManifestRejectedWithListProxies -manifest 配 -list-proxies 要报错。
+//
+// ⚠️ 为什么要单独拒:-list-proxies 落到 resolveAction() 的**默认**分支
+// (actionRegister)⇒ 只判 resolveAction() 会放行;
+// 但 run() 里 -list-proxies 是**最先返回**的分支 ⇒ 清单永远不会被写
+// ⇒ 「给了 -manifest 却什么都没发生」,正是 L13 要避免的静默忽略。
+func TestValidateManifestRejectedWithListProxies(t *testing.T) {
+	o := options{listProxies: true, manifestPath: "accounts-test.jsonl"}
+	err := o.validate()
+	if err == nil {
+		t.Fatal("validate() error = nil, want an error for -manifest with -list-proxies")
+	}
+	if !strings.Contains(err.Error(), "-manifest") {
+		t.Errorf("validate() error = %v, want it to mention -manifest", err)
+	}
+
+	// 只给 -list-proxies(不给清单)不该报错。
+	o = options{listProxies: true}
+	if err := o.validate(); err != nil {
+		t.Errorf("validate() error = %v, want nil for -list-proxies alone", err)
+	}
+}
+
+// TestRunOfflineEnvNeutralized 测试**不许**继承能发网络请求的环境变量。
+//
+// ⚠️ 这条是「测试全部离线」这条硬约束的自证:
+// parseFlags 把 OPENAI_REFRESH_TOKEN 当 -refresh-token 的默认值
+// ⇒ run() 一看到 refreshToken 非空就走 refresh 分支,
+// **真的**拿它去 auth.openai.com 换 token(服务端会**轮换并作废**旧的)
+// ⇒ 在运营机器上跑一次 go test ./... 就可能把人家的号搞掉。
+//
+// 断言分两半:
+//   - 裸 parseFlags **确实**会继承 ⇒ 证明这个坑是真的(不是假想);
+//   - parseFlagsOffline 之后 refreshToken 为空、动作是注册 ⇒ 证明它被隔离了。
+func TestRunOfflineEnvNeutralized(t *testing.T) {
+	t.Setenv("OPENAI_REFRESH_TOKEN", "rt-from-env")
+	t.Setenv("OPENAI_PROXY_FILE", "pool-from-env.txt")
+
+	// 先证明「环境变量默认值」是真的会被继承(这就是那个坑的根因)。
+	raw, err := parseFlags([]string{"-email", "user@example.com"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags() error = %v", err)
+	}
+	if raw.refreshToken != "rt-from-env" {
+		t.Fatalf("raw.refreshToken = %q, want %q (the env default does leak into a raw parseFlags)",
+			raw.refreshToken, "rt-from-env")
+	}
+	if raw.resolveAction() == actionRegister {
+		t.Fatalf("raw.resolveAction() = %v, want the refresh action (this is exactly the hazard)", raw.resolveAction())
+	}
+
+	// 隔离之后:refresh token 与代理池都不许在 ⇒ run() 不会发网络请求。
+	opts := parseFlagsOffline(t, []string{"-email", "user@example.com"})
+	if opts.refreshToken != "" {
+		t.Errorf("opts.refreshToken = %q, want empty", opts.refreshToken)
+	}
+	if got := opts.resolveAction(); got != actionRegister {
+		t.Errorf("resolveAction() = %v, want actionRegister", got)
+	}
+	if opts.proxyFile != "" || opts.proxyAPI != "" || opts.proxySticky != "" || opts.proxy != "" {
+		t.Errorf("proxy sources = %q/%q/%q/%q, want all empty",
+			opts.proxyFile, opts.proxyAPI, opts.proxySticky, opts.proxy)
 	}
 }
