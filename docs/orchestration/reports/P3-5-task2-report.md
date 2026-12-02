@@ -1,0 +1,365 @@
+# P3-5 · Task 2「批量导入器」实施报告
+
+> 实施者：Task 2 实施者（Claude Code）
+> 日期：2026-12-02
+> 状态：**DONE_WITH_CONCERNS**（实现与验收全绿；有 3 处与方案文字的差异与 2 处风险，已在 §六 逐条列出，等协调方裁定）
+
+---
+
+## 一、结论摘要
+
+| 项 | 结果 |
+|---|---|
+| 新增文件 | `internal/pool/import.go`（生产代码）、`internal/pool/import_test.go`（测试） |
+| 改动文件 | **无**（未碰 `internal/pool/sqlite/sqlite.go`、未碰 `internal/proxy` 任何文件） |
+| 测试条数 | 方案要求的 T2.1~T2.23 共 **23 条** + 实施时自加的 **2 条**硬约束守卫（§五 末尾说明） |
+| 变异自证 | M3~M15 共 **13 条**，逐条红/绿证据见 §四 |
+| 验收命令 | `go build ./... && go vet ./... && go test ./... -count=1` ⇒ **全绿** |
+| import 边界 | `internal/pool` 生产代码只 import `internal/browserfp` + `internal/util`；`internal/proxy` 不 import `internal/pool`（`go list -deps` 已核） |
+| 离线 | 全部测试用假分配器替身，**没有任何测试发过网络请求**（连 `httptest` 都不需要） |
+
+---
+
+## 二、改了哪些文件、每一处改动的**为什么**
+
+### 2.1 `internal/pool/import.go`（新增，package `pool`）
+
+方案 §4.1 已给出参考实现；本实施**按方案照抄 API 全文**（导出面一字不差），只在**注释**上按本仓库风格重写（中文、说「为什么」）。落地的东西：
+
+| 导出物 | 为什么有它 |
+|---|---|
+| `ImportRecord` | JSONL 一行的结构（L1：字段名固定 `email`/`access_token`/`refresh_token`/`device_id`/`fingerprint_id`/`proxy_url`/`proxy_identity`）。**里面带凭据**，所以解析失败时绝不能把原始行拼进错误文本。 |
+| `ProxyAllocator` | 代理绑定的注入点（L3）：接口方法**只用基本类型** `(ctx, email) (string, string, error)` ⇒ `internal/proxy` 侧的实现**不需要 import `internal/pool`** 就能满足它（Go 的结构化接口）⇒ 两边都不新增 import 边。 |
+| `ImportOptions` | 两个可注入点：`UUID`（生成 `device_id`/`session_id`，测试用替身）与 `Templates`（模板候选，nil = `browserfp.Templates()`）。零值即可用。 |
+| `ImportResult` | `Imported`（写了几条）+ `IDs`（写入顺序的账号 id）。 |
+| `Importer` / `NewImporter(store, allocator, opts)` | 导入器本体。 |
+| `(*Importer).Import(ctx, r) (ImportResult, error)` | 吃 `io.Reader`（L16：库只吃 `io.Reader` ⇒ 它自己永远碰不到磁盘上的文件 ⇒「文件本身不入库」由结构保证）。 |
+
+流程（§三，顺序**不可颠倒**）：
+
+```
+读 JSONL ──► 逐条 prepare(模板 id / 设备 id / 会话 id / 代理绑定) ──► 批内重复预检 ──► 一个事务批量写
+              ▲(可能探活:有网络)                    ▲(事务之外 —— 绝不放进事务,M91)
+```
+
+- **`parseRecords`**：`bufio.Scanner` 逐行读，单行上限 1MB（够放一个账号，又不至于让恶意行吃光内存）；空行跳过（不算一条记录）；JSON 解析失败时**只报行号**，不用 `err` 的文本（json 的报错可能带上原始片段）。
+- **`prepare`**：算模板 id（记录给了就校验存在，没给就按**批次内序号轮询** `browserfp.Templates()[i % len]`——轮询比随机均衡且可复现）、设备 id（记录给了就用，没给就 `util.NewUUID()`）、会话 id（**永远新生成**且必须与设备 id 不同）、代理绑定（记录手工指定就用它，否则向分配器要）。
+- **`newSessionID`**：生成后与 `device_id` 比较，相同就再生成，最多 5 次（L7 / P3-2-D3）。
+- **`checkBatchDuplicates`**：批内 `device_id` / `session_id` 唯一性预检，错误文本**同时给出两条的行号**（L8）——数据库的 UNIQUE 也能兜住，但那只说「哪一列撞了」，不说「和第几行撞的」。
+- **`Import`**：prepare 全部在**事务之外**（L11：`Allocate` 可能探活要走网络，事务里绝不能有网络调用）；批内预检之后**开一个事务**写完全部（L10：任一条失败 ⇒ 全批回滚，不留半批状态）。
+
+### 2.2 `internal/pool/import_test.go`（新增，**包名 `pool_test`**）
+
+- ⚠️ 必须是 `pool_test`：`internal/pool/sqlite` 依赖 `internal/pool`，同包测试再 import sqlite 会 **import cycle**；而 `package pool_test` import `internal/proxy` **不产生循环**（`internal/proxy` 不 import `internal/pool`）。
+- **跨包编译期断言**（账本 **M152**）写在文件顶部：
+
+  ```go
+  var (
+      _ pool.ProxyAllocator = (*proxy.EmailAllocator)(nil)
+      _ pool.ProxyAllocator = (*proxy.PoolAllocator)(nil)
+  )
+  ```
+
+  `internal/proxy/alloc.go` 里那份**镜像**接口只能锁住 proxy 侧的签名，锁不住 pool 侧；这里才是真正的跨包护栏——少一个方法或改了参数类型，`go build` 立刻红。**本轮没有改动 proxy 侧**，该断言当场就通过（绿灯 = 两侧签名当前一致）。
+
+### 2.3 没有改的东西（按硬性约束）
+
+- `internal/pool/sqlite/sqlite.go`（Task 1 改过）—— **未碰**。
+- `internal/proxy/**`（Task 1 产物）—— **未碰**。
+- `pool.Store` 接口 —— 未改（导入只用已有的 `InsertAccount` / `WithTx`）。
+- 账号表结构 —— 未加 `exit_ip`（L15），未加任何新列。
+
+---
+
+## 三、每条测试：**测试名 + 断言的是什么**
+
+方案 §五 给的是「测试名 + 断言什么」，**测试代码全部由本实施自己写**。下面逐条列出断言内容（含方案未写明、但实现里必须体现的细节）。
+
+### 方案要求的 23 条（T2.1~T2.23）
+
+| # | 测试名 | 断言的是什么 |
+|---|---|---|
+| T2.1 | `TestImport_InitialStateIsFresh` | 导入 1 条 ⇒ 库里那条：`Status == pool.StatusFresh`、`StatusUntil.IsZero()`（存 NULL）、`UsedCount == 0`、`ForbiddenCount == 0`、`ImageRemaining == nil`（额度**未知**不是 0）。 |
+| T2.2 | `TestImport_SessionIDDiffersFromDeviceID` | 注入固定序列的 uuid 生成器 ⇒ 落库 `device_id` = 第 1 个值、`session_id` = 第 3 个值，且**两者不相等**。⚠️ 生成器的形状被刻意设计过（见 §六-1）：前两次吐同一个值、第三次才吐另一个值。 |
+| T2.3 | `TestImport_SessionIDAlwaysEqual_FailsAndWritesNothing` | 生成器永远吐同一个值 ⇒ 导入**报错**（文案含「会话 id」），且 `ListAccounts` **为空**（失败发生在写库之前）。 |
+| T2.4 | `TestImport_DeviceIDUniquePerAccount` | 默认生成器（真 `util.NewUUID`）⇒ 两条记录的 `device_id` 不同，且都非空串。 |
+| T2.5 | `TestImport_SessionIDUniquePerAccount` | 两条记录的 `session_id` 不同，且都非空串。 |
+| T2.6 | `TestImport_TemplateRoundRobin` | 3 条记录都没给 `fingerprint_id` ⇒ 落库的模板 id **依次**是 `browserfp.Templates()[0].ID / [1].ID / [2].ID`（断言「依次」，不是「随便三条」—— 轮询的意义就是可复现）。 |
+| T2.7 | `TestImport_RecordFingerprintIDHonored` | 记录给 `fingerprint_id: 5` ⇒ 落库是 **5**（不是轮询结果）。 |
+| T2.8 | `TestImport_UnknownFingerprintIDRejected` | 记录给 `fingerprint_id: 999` ⇒ 报错**同时含 `999` 与「不存在」**，且 `ListAccounts` **为空**。 |
+| T2.9 | `TestImport_RecordDeviceIDHonored` | 记录给 `device_id: "fixed-device-1"` ⇒ 落库就是这个值。 |
+| T2.10 | `TestImport_UsesAllocatorForProxy` | 假分配器返回 `("http://proxy.local:8080", "acct-xyz")` ⇒ 分配器被调 **1** 次，落库的 `proxy_url` / `proxy_identity` 就是它们。 |
+| T2.11 | `TestImport_RecordProxyOverridesAllocator` | 记录里带了 `proxy_url` + `proxy_identity` ⇒ **分配器调用次数 == 0**，落库用的是记录里的那两个值。 |
+| T2.12 | `TestImport_AllocatorFailureAbortsEverything` | 分配器返回错误 ⇒ 导入报错（文案含「分配代理失败」），且 `ListAccounts` **为空**。 |
+| T2.13 | `TestImport_DuplicateEmailInDB_RollsBackWholeBatch` | 先插一条邮箱 X ⇒ 再导入 2 条（含 X）⇒ 报错含「邮箱已存在」，且 `ListAccounts` **数量不变**（整批回滚，不只是「第二条没写进去」）。 |
+| T2.14 | `TestImport_DuplicateDeviceInBatch_NamesBothLines` | 两条记录给了同一个 `device_id` ⇒ 报错文本**同时含「第 1 条」与「第 2 条」**且含「设备 id」，且什么都没写。 |
+| T2.15 | `TestImport_DuplicateSessionInBatch_NamesBothLines` | 同上（会话 id 撞车）：报错文本同时含两条行号，且含「会话 id」。⚠️ 会话 id 永远新生成，所以要让它撞车得注入「设备 id 各不相同、会话 id 却重复」的生成器（`dev-1, sess-1, dev-2, sess-1`）。 |
+| T2.16 | `TestImport_MalformedJSONLine_ReportsLineNumber` | 第 2 行是垃圾 ⇒ 报错含「第 2 行」，且**不含**那一行的原文（原文里可能有 access_token）。 |
+| T2.17 | `TestImport_MissingEmail_ReportsLineNumber` | 记录没有邮箱 ⇒ 报错含「第 1 条」与「缺少邮箱」。 |
+| T2.18 | `TestImport_ErrorTextNeverContainsCredentials` | 两个子用例：`解析失败`（坏 JSON 行里带着邮箱与 token）与 `准备失败`（合法 JSON 但模板 999 不存在）⇒ 两种错误文本里**既不含邮箱也不含 token**。 |
+| T2.19 | `TestImport_EmptyInput_Errors` | 空输入 ⇒ 报错，且什么都没写。 |
+| T2.20 | `TestImport_BlankLinesSkipped` | 文件里有空行与全空格行 ⇒ 空行**不算记录**（`Imported == 2`，库里 2 条）。 |
+| T2.21 | `TestImport_ResultReportsIDs` | `Imported == n`，`IDs` 长度 n 且**互不相同**，每个 id 都能 `GetAccount` 取回来且 `a.ID == id`。 |
+| T2.22 | `TestImport_StoredIdentityResolvesTemplate` | 导入后取账号调 `Identity()` ⇒ `Identity().Template.ID == 落库的 fingerprint_id`，且模板的 `Name` 与 `browserfp.TemplateByID(5)` 一致；`Identity()` 的设备/会话 id 与落库一致。 |
+| T2.23 | `TestImport_DefaultAllocatorNil_IsRejected` | 分配器为 nil 且记录没给 `proxy_url` ⇒ 报错含「没有代理绑定」，且什么都没写。 |
+
+### 方案外自加的 2 条（硬约束的自动化守卫）
+
+| 测试名 | 断言的是什么 | 为什么加 |
+|---|---|---|
+| `TestImport_ProxyAllocationHappensOutsideTransaction` | 分配器被调用时**不在事务里**（用一个只重写 `WithTx` 的 Store 包装记录事务边界）。 | **L11**「代理分配全部在事务之外」此前**没有任何自动化守卫**——只有注释里的承诺。同源于账本 M163 的判断：*注释里的承诺不能只靠人读*。 |
+| `TestImport_UsesExactlyOneTransaction` | 整批导入只开 **1** 个事务（`WithTx` 调用次数 == 1）。 | **L10**「整批一个事务」同上。每条记录开一个事务 = 半批状态可见，正是「要么全进要么全不进」要防的东西。 |
+
+这两条**有牙**（额外自证，见 §四-末尾）：把 prepare 挪进事务 ⇒ 两条一起红。
+
+---
+
+## 四、变异自证（M3~M15，逐条证据）
+
+做法（临时脚本，**用完即删、未提交**）：把 `internal/pool/import.go` 复制一份 pristine 到临时目录 → 用脚本按方案 §六 的描述**精确替换**代码片段 → 跑目标测试 → **还原**（`cp` 回 pristine）→ 再跑一次确认变绿。
+
+> ⚠️ **还原方式与方案写的不同**：方案 Step 5 写「跑完 `git checkout -- internal/pool/import.go` 还原」——但本轮 `import.go` 是**尚未入库的新文件**（Step 7 才提交），`git checkout --` 对未跟踪文件是**空操作** ⇒ 实际用 pristine 副本 `cp` 还原，并用 `md5sum` 校验一致（还原后 `b304d6e0b792eff9722ade74770a5e21`，与 pristine 相同）。
+
+### M3 · `newSessionID` 去掉「与 device id 比较」
+
+- **怎么改的**：`if s != "" && s != deviceID {` ⇒ `if s != "" {`（直接返回第一次生成的值）。
+- **红**：T2.2
+  ```
+      import_test.go:278: SessionID = "same-value", 期望 "second-value"
+      import_test.go:281: SessionID 与 DeviceID 相同("same-value")—— 会话 id 必须与设备 id 不同
+  --- FAIL: TestImport_SessionIDDiffersFromDeviceID (0.05s)
+  FAIL	gptrgtry/internal/pool	0.247s
+  ```
+- **红因**：`session_id == device_id` —— 与方案表一致。
+- **还原后**：`ok  gptrgtry/internal/pool  0.275s` ✅ 绿。
+
+### M4 · 连续相同时不报错，直接返回最后一个候选
+
+- **怎么改的**：整个循环改成「记下最后一个非空候选，循环完直接返回它」，删掉那句 `连续 %d 次生成的会话 id 都与设备 id 相同` 的报错。
+- **红**：T2.3
+  ```
+      import_test.go:300: 导入应当失败(会话 id 与设备 id 永远相同), 却成功了
+  --- FAIL: TestImport_SessionIDAlwaysEqual_FailsAndWritesNothing (0.02s)
+  FAIL	gptrgtry/internal/pool	0.206s
+  ```
+- **红因**：不再报错，且会话 id 与设备 id 相同 —— 与方案表一致。
+- **还原后**：`ok  gptrgtry/internal/pool  0.267s` ✅ 绿。
+
+### M5 · 模板轮询改成「永远取第一条」
+
+- **怎么改的**：`fpID = tpls[idx%len(tpls)].ID` ⇒ `fpID = tpls[0].ID`。
+- **红**：T2.6
+  ```
+      import_test.go:401: 第 2 条的 fingerprint_id = 1, 期望 2
+      import_test.go:401: 第 3 条的 fingerprint_id = 1, 期望 3
+  --- FAIL: TestImport_TemplateRoundRobin (0.06s)
+  FAIL	gptrgtry/internal/pool	0.311s
+  ```
+- **红因**：第 2、3 条的模板 id 不再是 `Templates()[1]`/`[2]` —— 与方案表一致。
+- **还原后**：`ok  gptrgtry/internal/pool  0.277s` ✅ 绿。
+
+### M6 · 忽略记录里的 `fingerprint_id`（总是轮询）
+
+- **怎么改的**：`if fpID == 0 {` ⇒ `if true {`（记录里给的模板 id 被轮询结果覆盖）。
+- **红**：T2.7
+  ```
+      import_test.go:426: FingerprintID = 1, 期望 5(记录里指定的)
+  --- FAIL: TestImport_RecordFingerprintIDHonored (0.06s)
+  FAIL	gptrgtry/internal/pool	0.271s
+  ```
+- **红因**：落库的模板 id 不是 5 —— 与方案表一致。
+- **还原后**：`ok  gptrgtry/internal/pool  0.288s` ✅ 绿。
+
+### M7 · 忽略记录里的 `device_id`（总是新生成）
+
+- **怎么改的**：`deviceID := strings.TrimSpace(p.rec.DeviceID); if deviceID == "" { deviceID = im.newUUID() ... }` ⇒ `deviceID := im.newUUID()`。
+- **红**：T2.9
+  ```
+      import_test.go:479: DeviceID = "7875904b-59e8-42d7-b9a9-42fce6a1bbe2", 期望 "fixed-device-1"
+  --- FAIL: TestImport_RecordDeviceIDHonored (0.06s)
+  FAIL	gptrgtry/internal/pool	0.272s
+  ```
+- **红因**：落库的不是 `fixed-device-1` —— 与方案表一致。
+- **还原后**：`ok  gptrgtry/internal/pool  0.262s` ✅ 绿。
+
+### M8 · 即使记录里带了 `proxy_url` 也去调分配器
+
+- **怎么改的**：`if proxyURL == "" {` ⇒ `if true {`。
+- **红**：T2.11
+  ```
+      import_test.go:536: 分配器被调用 1 次, 期望 0(记录里已经给了代理绑定)
+      import_test.go:546: ProxyURL = "http://proxy.local:8080", 期望记录里给的值
+      import_test.go:549: ProxyIdentity = "acct-xyz", 期望 "acct-record"
+  --- FAIL: TestImport_RecordProxyOverridesAllocator (0.02s)
+  FAIL	gptrgtry/internal/pool	0.225s
+  ```
+- **红因**：分配器调用次数变成 1（且落库被覆盖成分配器的值）—— 与方案表一致。
+- **还原后**：`ok  gptrgtry/internal/pool  0.216s` ✅ 绿。
+
+### M9 · 吞掉分配器的错误（用空 url 继续往下走）
+
+- **怎么改的**：`Allocate` 出错时把 `err` 吞掉、`u, id = "", ""`，继续往下走。
+- **红**：T2.12
+  ```
+      import_test.go:566: 导入应当失败(分配器报错), 却成功了
+  --- FAIL: TestImport_AllocatorFailureAbortsEverything (0.02s)
+  FAIL	gptrgtry/internal/pool	0.210s
+  ```
+- **红因**：不再报错（并且有账号被写进去了）—— 与方案表一致。
+- **还原后**：`ok  gptrgtry/internal/pool  0.193s` ✅ 绿。
+
+### M10 · 去掉批内重复预检 `checkBatchDuplicates`
+
+- **怎么改的**：删掉 `Import` 里那段 `if err := checkBatchDuplicates(items); err != nil { return ImportResult{}, err }`。
+- **红**：T2.14 + T2.15
+  ```
+      import_test.go:640: 错误文本 = "第 2 条记录写入失败: 设备 id 已被占用", 期望同时含「第 1 条」与「第 2 条」
+  --- FAIL: TestImport_DuplicateDeviceInBatch_NamesBothLines (0.06s)
+      import_test.go:681: 错误文本 = "第 2 条记录写入失败: 会话 id 已被占用", 期望同时含「第 1 条」与「第 2 条」
+  --- FAIL: TestImport_DuplicateSessionInBatch_NamesBothLines (0.06s)
+  FAIL	gptrgtry/internal/pool	0.337s
+  ```
+- **红因**：错误文本从「第 N 条与第 M 条…」变成数据库的 `设备 id 已被占用` / `会话 id 已被占用`。
+  ⚠️ **与方案表的措辞有一处出入**（见 §六-3）：方案写「**行号消失**」，实测是「**先撞的那条的行号消失**」—— 失败行自己的行号仍在（「第 2 条记录写入失败」是导入器的包裹文案），消失的是**与它相撞的那一条**的行号。测试断言的是「同时含两条行号」，照样红。
+- **还原后**：`ok  gptrgtry/internal/pool  0.320s` ✅ 绿。
+
+### M11 · `WithTx` 的回调里忽略 `InsertAccount` 的错误并继续
+
+- **怎么改的**：`if err != nil { return fmt.Errorf(...) }` ⇒ `if err != nil { continue }`。
+- **红**：T2.13
+  ```
+      import_test.go:607: 导入应当失败(邮箱已存在), 却成功了
+  --- FAIL: TestImport_DuplicateEmailInDB_RollsBackWholeBatch (0.06s)
+  FAIL	gptrgtry/internal/pool	0.269s
+  ```
+- **红因**：半批状态 —— 邮箱那条没写进去，但**另一条写进去了**（且导入还「成功」了）—— 与方案表一致。
+- **还原后**：`ok  gptrgtry/internal/pool  0.270s` ✅ 绿。
+
+### M12 · 导入时把 `status` 写成 `in_use`
+
+- **怎么改的**：`Status: StatusFresh,` ⇒ `Status: StatusInUse,`。
+- **红**：T2.1
+  ```
+      import_test.go:220: Status = "in_use", 期望 "fresh"
+  --- FAIL: TestImport_InitialStateIsFresh (0.06s)
+  FAIL	gptrgtry/internal/pool	0.298s
+  ```
+- **红因**：`status` 不是 `fresh` —— 与方案表一致。
+- **还原后**：`ok  gptrgtry/internal/pool  0.218s` ✅ 绿。
+
+### M13 · 导入时把 `used_count` 写成 1
+
+- **怎么改的**：`Account{…}` 里加 `UsedCount: 1,`。
+- **红**：T2.1
+  ```
+      import_test.go:226: UsedCount = 1, 期望 0
+  --- FAIL: TestImport_InitialStateIsFresh (0.06s)
+  FAIL	gptrgtry/internal/pool	0.272s
+  ```
+- **红因**：`used_count != 0` —— 与方案表一致。
+- **还原后**：`ok  gptrgtry/internal/pool  0.261s` ✅ 绿。
+
+### M14 · 解析失败时把原始行内容拼进错误文本
+
+- **怎么改的**：`fmt.Errorf("第 %d 行不是合法的 JSON", line)` ⇒ `fmt.Errorf("第 %d 行不是合法的 JSON: %s", line, text)`。
+- **红**：T2.16 + T2.18
+  ```
+      import_test.go:718: 错误文本 = "第 2 行不是合法的 JSON: <<<not-json-at-all>>>", 不该含那一行的原文
+  --- FAIL: TestImport_MalformedJSONLine_ReportsLineNumber (0.02s)
+      import_test.go:785: 错误文本里出现了邮箱: "第 1 行不是合法的 JSON: {\"email\":\"leaky@example.invalid\",\"access_token\":\"SUPER-SECRET-TOKEN\""
+      import_test.go:788: 错误文本里出现了 token: "第 1 行不是合法的 JSON: {\"email\":\"leaky@example.invalid\",\"access_token\":\"SUPER-SECRET-TOKEN\""
+  --- FAIL: TestImport_ErrorTextNeverContainsCredentials (0.03s)
+  FAIL	gptrgtry/internal/pool	0.247s
+  ```
+- **红因**：错误文本里出现了那一行的原文（含 token 与邮箱）—— 与方案表一致。
+- **还原后**：`ok  gptrgtry/internal/pool  0.351s` ✅ 绿。
+
+### M15 · 去掉空行过滤（空行当成一条记录）
+
+- **怎么改的**：删掉 `if text == "" { continue }`。
+- **红**：T2.20
+  ```
+      import_test.go:831: 导入: 第 1 行不是合法的 JSON
+  --- FAIL: TestImport_BlankLinesSkipped (0.06s)
+  FAIL	gptrgtry/internal/pool	0.284s
+  ```
+- **红因**：⚠️ **与方案表写的红因不同**（见 §六-4）：方案预期是「`Imported` 多了 1，或报『缺少邮箱』」，实测是**空行在 JSON 解析那一步就炸了**（空串不是合法 JSON）⇒ 报「第 1 行不是合法的 JSON」。仍然是红、仍然说明「空行被当成记录」这个缺陷，只是拦在更早的一步。
+- **还原后**：`ok  gptrgtry/internal/pool  0.218s` ✅ 绿。
+
+### 额外：方案外自加的 2 条守卫也有牙
+
+把 `prepare` 挪进事务里（一次「事务内探活」的假想重构）⇒ 两条一起红：
+
+```
+    import_test.go:147: 分配器是在事务里被调用的 —— 探活(网络)绝不能进事务(_txlock=immediate 会长时间持写锁)
+--- FAIL: TestImport_ProxyAllocationHappensOutsideTransaction (0.06s)
+    import_test.go:186: WithTx 被调用 2 次, 期望 1(整批一个事务)
+--- FAIL: TestImport_UsesExactlyOneTransaction (0.06s)
+```
+
+还原后 md5 与 pristine 一致（`b304d6e0b792eff9722ade74770a5e21`）。
+
+---
+
+## 五、与方案**不一致**的地方（不自拍板，交协调方裁定）
+
+### 1. T2.2 的 uuid 生成器形状被**加强**（判别力所迫）
+
+- **方案原文**：「注入一个返回**固定两个不同值**的 UUID 生成器 ⇒ 落库的 `session_id != device_id`，且 `session_id` 是第二个值」。
+- **实测**：照字面写（交替返回 A、B）⇒ **M3 测不出来** —— 因为设备 id 取到 A、会话 id 取到 B，两者在 M3 下**依然不相等** ⇒ 测试照样绿 ⇒ M3 这条变异白跑。
+- **本实施的做法**：生成器吐固定序列 `["same-value", "same-value", "second-value"]` ⇒ 设备 id = 第 1 个值；会话 id 的候选依次是第 2、第 3 个值 ⇒ 正确实现取第 3 个（因为第 2 个与设备 id 相同被拒），M3 下取第 2 个（= 设备 id）⇒ **红**。
+- **影响**：只改**测试数据**，不改被测契约；断言仍是「`session_id != device_id`」且「`session_id` 是第二个（不同的）值」。依据账本 **M138**。
+- **裁定请求**：认可这条加强，还是要求回退到字面写法（M3 将变成一条「测不出来」的变异）。
+
+### 2. 自加了 2 条测试（超出方案 §五 的 23 条）
+
+`TestImport_ProxyAllocationHappensOutsideTransaction`（守 L11）与 `TestImport_UsesExactlyOneTransaction`（守 L10）—— 见 §三末尾。理由：**这两条硬约束此前只有注释里的承诺，没有任何自动化守卫**（与账本 M163 同源）。若协调方认为超范围，删掉即可，不影响其余 23 条。
+
+### 3. M10 的红因措辞与方案表不同（见 §四 M10）
+
+方案写「行号消失」；实测是「**与失败行相撞的那条的行号**消失，失败行自己的行号仍在（导入器的包裹文案『第 N 条记录写入失败: …』）」。测试断言「同时含两条行号」，照样红。**不是实现问题，是方案对红因的措辞不准。**
+
+### 4. M15 的红因与方案表不同（见 §四 M15）
+
+方案写「`Imported` 多了 1，或报『缺少邮箱』」；实测空行在 **JSON 解析**那一步就炸了 ⇒ 报「第 1 行不是合法的 JSON」。同样是「红」，拦在更早的一步。
+
+### 5. 方案 Step 5 的还原命令对本轮无效
+
+方案写「跑完 `git checkout -- internal/pool/import.go` 还原」—— 但 Step 5 在 Step 7（提交）**之前**，`import.go` 此时是**未跟踪文件**，`git checkout --` 对它是空操作。本实施改用 pristine 副本 `cp` 还原 + `md5sum` 校验。**后续卡若沿用这个 Step 顺序，建议改成「先提交再变异」或改用 `cp` 还原。**
+
+### 6. 未与方案冲突、但值得记一笔的实现细节
+
+`ImportOptions.Templates` 注入自定义模板候选时，**记录里指定的 `fingerprint_id` 仍然拿全局 `browserfp.TemplateByID` 校验**（方案 §4.1 的代码就是这么写的）。⇒ 自定义模板列表与「记录指定的模板 id」两套坐标系可能对不上。本轮**照方案实现、未擅自改动**（该选项目前只有测试会用，生产路径走 `browserfp.Templates()`）。
+
+---
+
+## 六、没有验证、但我认为有风险的地方
+
+1. **真实分配器的运行时行为**：`proxy.EmailAllocator` / `proxy.PoolAllocator` 只做了**编译期断言**（M152），**没有运行时测试** —— 它们要真代理/真出口（`PoolAllocator` 会探活、要网络）。本轮测试全部用假分配器替身 ⇒ 「导入器对真分配器的行为假设」未被运行时验证（例如：`PoolAllocator` 返回的 `proxy_identity` 是空串 ⇒ 落库 `proxy_identity` 为空 ⇒ 是否影响下游建客户端？由 P3-7/P4-1 负责）。
+2. **大批量 / 长文件的导入**：没有压测（例如 1 万条 JSONL）。已知边界：单行上限 1MB（超了会走 `sc.Err()` ⇒ 报「读取导入文件」——**这条路径没有测试**）；事务内逐条 `InsertAccount`（每条一次 INSERT）在 SQLite 上够用，但大批量下的耗时/锁持有时间未测。
+3. **`Import` 返回值在失败路径的形状**：失败时返回**零值** `ImportResult{}`（不含部分成功的 id）。已由 T2.12/T2.13 间接覆盖（库里没东西），但「`IDs` 为空」这一点没有单独断言。
+4. **邮箱归一化**：导入器**不做**批内邮箱预检（L8 注：归一化函数在 `internal/pool/sqlite` 里是私有的，不复制一份到 `internal/pool`）⇒ 批内两个「大小写不同的同一邮箱」要等数据库的 UNIQUE 报错（`ErrEmailExists`）⇒ 那时**报错里只有邮箱已存在，没有行号**（行号只在包裹文案里）。这是方案的既定取舍，但**批内邮箱撞车时用户体验较差**（看不出是哪两条撞的）—— 与 L8「邮箱不预检」一致，仅作登记。
+5. **`AccessToken` / `RefreshToken` 空串 vs NULL**：导入器原样传空串给 `InsertAccount`，存储层 `nullString` 把空串转成 NULL。往返一致，但**导入过的号与「后来手工插的号」在 NULL/空串上无差别** —— 符合预期，只是记一笔。
+6. **未做真实账号演练**（按方案范围外处理）：没有拿真账号跑一遍导入 ⇒ 「导入 → 建客户端 → 发请求」的端到端链路未验证。
+
+---
+
+## 七、自检清单（方案 Global Constraints 逐条）
+
+| 项 | 结果 |
+|---|---|
+| 没有真实凭据进代码 / 测试 / 文档 / 提交信息 | ✅ 测试里全是占位值（`test-access-token`、`SUPER-SECRET-TOKEN`、`acct-xyz`、`http://proxy.local:8080`、`*.example.invalid`） |
+| 测试全部离线，不访问真实域名 | ✅ 无任何网络调用（连 `httptest` 都不需要） |
+| 错误文本里没有邮箱 / token / 原始行内容，也没有**带口令的**代理 URL | ✅ T2.16 / T2.17 / T2.18 三条守着；分配器错误用 `%w` 透传（契约 L4 保证其已脱敏） |
+| `internal/pool` 没有 import `internal/proxy` | ✅ `go list -deps ./internal/pool` 无 `internal/proxy`；生产代码只 import `browserfp` + `util` |
+| `internal/proxy` 没有 import `internal/pool` | ✅ `go list -deps ./internal/proxy` 无 `internal/pool` |
+| 没有给 `accounts` 表加 `exit_ip` 列 | ✅ 未碰 schema |
+| 导入的账号 `status=fresh` / `status_until` NULL / `used_count=0` / `forbidden_count=0` / `image_remaining` NULL | ✅ T2.1 断言 |
+| 每个账号 `session_id` 非空、每批唯一、且与自己的 `device_id` 不同 | ✅ T2.2 / T2.3 / T2.5 / T2.15 |
+| 每个账号 `device_id` 非空、每批唯一 | ✅ T2.4 / T2.9 / T2.14 |
+| `go build ./... && go vet ./... && go test ./... -count=1` 全绿 | ✅ |
+| 索引里的 .go 文件 `gofmt -d` 为空 | ✅ `git show :internal/pool/import.go \| gofmt -d` 与 `git show :internal/pool/import_test.go \| gofmt -d` 均为空 |
+| 提交用显式路径、提交信息末尾带 Co-Authored-By | ✅ `git add internal/pool/import.go internal/pool/import_test.go docs/orchestration/reports/P3-5-task2-report.md`（无 `git add -A`） |
+| 临时辅助工具用完即删、不提交 | ✅ 变异脚本与日志在系统临时目录，**未进仓库**；已在结束时删除 |
+| 不碰 `internal/pool/sqlite/sqlite.go`、不碰 `internal/proxy` | ✅ `git status` 只有 3 个新文件 |
+| 不改卡片状态 | ✅ 未改 `docs/orchestration/tasks/P3-5.md`、未改 `status.json` |
