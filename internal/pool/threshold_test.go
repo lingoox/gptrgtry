@@ -66,7 +66,8 @@ func TestForbiddenPolicy_Validate(t *testing.T) {
 		t.Fatalf("错误文本应带上出错的窗口时长（-1m0s）；实际得到 %q", err.Error())
 	}
 
-	// 0 都合法:阈值 0 = 「不封号,只累计」;窗口 0 = 「用兜底」。
+	// 0 都合法:阈值 0 = 「不封号,只累计」;窗口 0 = 「不动调用方已设的窗口」
+	// (调用方没设过时,由 NewScheduler 兜底为 DefaultSuspectWindow)。
 	if err := (pool.ForbiddenPolicy{}).Validate(); err != nil {
 		t.Fatalf("零值策略必须合法；实际报错 %v", err)
 	}
@@ -109,7 +110,8 @@ func TestForbiddenPolicy_Apply(t *testing.T) {
 			opts2.ForbiddenThreshold, opts2.SuspectWindow)
 	}
 
-	// 窗口为 0 ⇒ 不覆盖已有窗口(0 的含义是「用兜底」,不是「窗口为零」)。
+	// 窗口为 0 ⇒ 不动调用方已设的窗口(0 的含义是「不动」,不是「窗口为零」;
+	// 调用方没设过时,由 NewScheduler 兜底为 DefaultSuspectWindow)。
 	opts3 := pool.SchedulerOptions{SuspectWindow: 12 * time.Minute}
 	zeroWindow := pool.ForbiddenPolicy{Threshold: 2, Window: 0}
 	if err := zeroWindow.Apply(&opts3); err != nil {
