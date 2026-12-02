@@ -5990,3 +5990,24 @@
   与「`c.Cfg.Proxy` == 账号的代理 URL」；真端到端验证要等有真环境的验收卡（P2-7）。
 - **状态**：**accepted（测试边界）**
 
+---
+
+## M402 · 脱敏清单里的代理 URL 是**原始形态**，规范形态抹不掉
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 2 scoped re-review · 顾虑 5 / Minor①）
+- **问题**：`redactCredentials` 抹的是 `acc.ProxyURL` 的**原始字符串**，
+  而 `internal/auth` 走的是 `proxy.Normalize` 的**规范形态** ⇒
+  两边形态不一致时（四段式 / 含 `@` / 含 `:` 的口令），规范形态里的口令抹不掉。
+- **裁定**：**deferred（加固建议）** ⇒ 修法：清单里同时加 `proxy.Normalize(acc.ProxyURL)` 的结果。
+- **状态**：**deferred（加固建议）**
+
+---
+
+## M403 · T2.10 只断言「文本含 refresh token」，分不出错误来自哪一层
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 2 scoped re-review · Minor②）
+- **问题**：T2.10 断言错误文本里含 `refresh token` 这个短语 ⇒
+  分不出「错误来自 `internal/auth`」与「桥包自己短路返回了同短语的错误」。
+- **裁定**：**deferred** ⇒ 生产不可达（池侧 `internal/pool/refresh.go` 已先判空 rt 并判死，桥包拿不到空 rt）。
+- **状态**：**deferred**
+

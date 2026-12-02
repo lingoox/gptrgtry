@@ -1,14 +1,14 @@
 {
-  "generated_at": "2026-12-03 00:01:28",
+  "generated_at": "2026-12-03 01:40:22",
   "counts": {
-    "done": 23,
+    "done": 24,
     "doing": 0,
-    "todo": 21,
+    "todo": 20,
     "blocked": 0,
     "human": 4
   },
-  "next": "P3-13",
-  "next_todo": "P3-13",
+  "next": "P4-1",
+  "next_todo": "P4-1",
   "in_flight": [],
   "tasks": [
     {
@@ -472,19 +472,19 @@
       "title": "后台续期工作者（need_refresh → fresh / dead）",
       "phase": "P3",
       "tier": "next",
-      "status": "todo",
+      "status": "done",
       "deps": [
         "P3-8",
         "P0-2"
       ],
-      "stage": "",
+      "stage": "archive",
       "fix_round": "",
       "goal": "把 need_refresh 的账号用 refresh_token 续期：成功回池，失败打 dead 标签退池。",
       "result": "401 之后的号能自动回到可用池里；续期失败的号被标记退出，不再被取号。",
       "human_only": false,
-      "agent": "",
-      "updated": "2026-12-03 00:12",
-      "commit": "",
+      "agent": "impl1=subagent(a04454c3cd5cd2cb9); review1=subagent(a8ce87e91dc72ec92); fix1=impl1(resumed); rereview1=subagent(a1057246109559bf8); impl2=subagent(af463bc6312cbd6c6); review2=subagent(a3ce1a021a3b26a33); fix2=impl2(resumed); rereview2=subagent(acb0a5f887d0e8b0e)",
+      "updated": "2026-12-03 01:31",
+      "commit": "8aa0f26,3faddc2,0d96000,f4611f3,746d534,ff01f9d,46a4cc1,1d77d3b,686e0d9",
       "file": "docs/orchestration/tasks/P3-13.md"
     },
     {
