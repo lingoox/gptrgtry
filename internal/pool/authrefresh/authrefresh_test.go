@@ -3,6 +3,7 @@ package authrefresh
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -251,13 +252,113 @@ func TestRefresherErrorTextCarriesNoCredentials(t *testing.T) {
 			t.Fatalf("error text leaks %q: %s", secret, text)
 		}
 	}
+
+	// ⚠️ **代理口令也不许进错误文本** —— acc.ProxyURL 里可能带口令,
+	// 而 internal/auth 的代理错误分支有一处 `got %q` 打的是**未脱敏**的地址。
+	//
+	// 这一段用**带口令**的不可达代理:请求会在代理这一步就失败(连不上),
+	// 错误文本里不该出现代理口令,也不该出现完整的代理地址。
+	accProxy := testAccount()
+	accProxy.ProxyURL = "http://user:pass@127.0.0.1:18080"
+	_, err = r.RefreshTokens(context.Background(), accProxy)
+	if err == nil {
+		t.Fatal("RefreshTokens() error = nil, want an error")
+	}
+	text = err.Error()
+	for _, secret := range []string{"user:pass", accProxy.ProxyURL} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("error text leaks proxy secret %q: %s", secret, text)
+		}
+	}
+
+	// ⚠️ 再钉一道:internal/auth 那条 `proxy not applied (want %s, got %q)`
+	// 的 `got` 是**未脱敏**的代理地址 —— 直接把它喂给 redactCredentials,
+	// 断言出口处没有它。
+	//
+	// ⚠️ 这一段是**直接调** redactCredentials(同包才调得到):
+	// 上面那段的网络错**本来就不带凭据**(Go 的代理拨号错只报 host:port),
+	// 光靠它守不住「代理地址进错误文本」这条。
+	leaky := errors.New(`auth: proxy not applied (want http://user:xxxxx@127.0.0.1:18080, ` +
+		`got "http://user:pass@127.0.0.1:18080")`)
+	got := redactCredentials(leaky, accProxy).Error()
+	if strings.Contains(got, "user:pass") {
+		t.Fatalf("error text leaks proxy password: %s", got)
+	}
+	if strings.Contains(got, accProxy.ProxyURL) {
+		t.Fatalf("error text leaks proxy url: %s", got)
+	}
+}
+
+// T2.9 上游 200 却**没给**新的 refresh_token ⇒ 系统级失败,**不许**当成账号死了。
+//
+// ⚠️ internal/auth 只校验 access_token 非空(见 internal/auth/refresh.go)
+// ⇒ 「200 但缺 refresh_token」它**不报错** ⇒ 桥包这一侧必须自己挡一道
+// (brief 补充说明第 8 条)。
+func TestRefresherTreatsMissingRefreshTokenAsSystemFailure(t *testing.T) {
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// ⚠️ 真实上游的形状:有 access_token,**没有** refresh_token。
+		io.WriteString(w, `{"access_token":"AT2","token_type":"Bearer","expires_in":3600}`)
+	})
+
+	r := NewRefresher()
+	r.BaseURL = srv.URL
+
+	out, err := r.RefreshTokens(context.Background(), testAccount())
+	if err == nil {
+		t.Fatal("RefreshTokens() error = nil, want an error")
+	}
+	if out.Dead {
+		t.Fatal("Dead = true, want false —— 上游没给全是上游的毛病,不是号的毛病")
+	}
+	if out.AccessToken != "" || out.RefreshToken != "" {
+		t.Fatalf("outcome = %+v, want no tokens", out)
+	}
+	text := err.Error()
+	for _, secret := range []string{"AT2", "RT1", "AT1", "x@example.com"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("error text leaks %q: %s", secret, text)
+		}
+	}
+}
+
+// T2.10 桥包**不许**替池侧判「账号没有 refresh_token」。
+//
+// ⚠️ 空 refresh_token 判死是**池侧**的决策(L11)—— 桥包只管「拿着凭据去换」,
+// 凭据是空的就把请求交给 internal/auth 让它报错,**不许**自己判死。
+func TestRefresherDoesNotJudgeEmptyRefreshToken(t *testing.T) {
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("空 refresh_token 不该发请求")
+	})
+
+	r := NewRefresher()
+	r.BaseURL = srv.URL
+
+	acc := testAccount()
+	acc.RefreshToken = ""
+	out, err := r.RefreshTokens(context.Background(), acc)
+	if err == nil {
+		t.Fatal("RefreshTokens() error = nil, want an error")
+	}
+	if out.Dead {
+		t.Fatal("Dead = true, want false —— 判「没有 refresh_token」是池侧的决策,桥包不许越权")
+	}
+	text := err.Error()
+	if strings.Contains(text, "x@example.com") {
+		t.Fatalf("error text leaks email: %s", text)
+	}
+	// ⚠️ 错误必须来自 internal/auth 的「refresh token is empty」——
+	// 这证明**桥包没有自己去判死**,而是把请求交给 auth 让它报错。
+	if !strings.Contains(text, "refresh token") {
+		t.Fatalf("error = %v, want it to mention refresh token", err)
+	}
 }
 
 // T2.8 请求必须打到**假服务器**上(证明 BaseURL 覆盖生效 ⇒ 测不到真服务器)。
 func TestRefresherHitsFakeServerOnly(t *testing.T) {
-	cap := &captured{}
+	rec := &captured{}
 	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
-		cap.record(r)
+		rec.record(r)
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"access_token":"AT2","refresh_token":"RT2"}`)
 	})
@@ -270,7 +371,7 @@ func TestRefresherHitsFakeServerOnly(t *testing.T) {
 	if _, err := r.RefreshTokens(context.Background(), acc); err != nil {
 		t.Fatalf("RefreshTokens() error = %v", err)
 	}
-	path, method, body := cap.snapshot()
+	path, method, body := rec.snapshot()
 	if method != http.MethodPost {
 		t.Fatalf("method = %q, want POST", method)
 	}

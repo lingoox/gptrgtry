@@ -130,6 +130,12 @@ func deadCode(err error) (string, bool) {
 // 做脱敏(见 auth.sanitizeBody)⇒ 上游把邮箱或 token 值塞进 message
 // 这类自由文本时,原样就会躺在错误里,而错误最终会进巡检报告。
 //
+// ⚠️ **代理地址也在清单里**:acc.ProxyURL 里可能带代理口令,
+// 而 internal/auth 的代理错误分支有一处 `got %q` 打的是**未脱敏**的地址。
+//
+// ⚠️ **T2.7 断言了邮箱也不在错误文本里** —— internal/auth 的 sanitizeBody
+// **不脱敏 email 字段**,这一层是唯一的兜底 ⇒ 删本函数必须同步放宽 T2.7。
+//
 // ⚠️ **没有要抹的东西就原样返回** —— 保住错误的类型(errors.As 还能用)。
 func redactCredentials(err error, acc pool.Account) error {
 	if err == nil {
@@ -137,7 +143,7 @@ func redactCredentials(err error, acc pool.Account) error {
 	}
 	text := err.Error()
 	clean := text
-	for _, secret := range []string{acc.Email, acc.RefreshToken, acc.AccessToken} {
+	for _, secret := range []string{acc.Email, acc.RefreshToken, acc.AccessToken, acc.ProxyURL} {
 		// ⚠️ 空串不能进 ReplaceAll —— 那会把每个字符之间都塞上 "***"。
 		if secret == "" {
 			continue
