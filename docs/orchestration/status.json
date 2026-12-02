@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-03 04:30:39",
+  "generated_at": "2026-12-03 04:36:42",
   "counts": {
-    "done": 25,
-    "doing": 1,
+    "done": 26,
+    "doing": 0,
     "todo": 18,
     "blocked": 0,
     "human": 4
   },
-  "next": "P4-2",
+  "next": "P4-3",
   "next_todo": "P4-3",
-  "in_flight": [
-    "P4-2"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -514,17 +512,17 @@
       "title": "多图拆分（n 次单请求）",
       "phase": "P4",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P4-1"
       ],
-      "stage": "review",
+      "stage": "archive",
       "fix_round": "",
       "goal": "用户一次要 n 张图时，拆成 n 次单请求打到下游再聚合。",
       "result": "n>1 的请求能正确拆分与聚合，单次失败可单独重试。",
       "human_only": false,
-      "agent": "subagent(abae9ad72eb674be4)",
-      "updated": "2026-12-03 04:50",
+      "agent": "impl1=subagent(a01159f9a5d006626); review1=subagent(abae9ad72eb674be4)",
+      "updated": "2026-12-03 05:05",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-2.md"
     },
