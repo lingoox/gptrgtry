@@ -536,6 +536,8 @@ func (s *ExpiryScanner) Run(ctx context.Context, report func(ExpirySweepReport, 
    本卡也**不**改它的状态 ⇒ 它冷却结束后会回到 `fresh` 并被取一次（撞 429 ⇒ 请求路径再标）。
    ⇒ **最坏浪费一次请求，不是风暴**；但「在池外时就提前标」这条更好的做法**留给后续卡**。
 5. **P4-1（网关）**：⚠️ **`SchedulerOptions.MaxCandidates` 必须有界**（P3-9 账本 M317）。
+6. ⚠️ **整枝评审前要补的断言**（Task 1 评审的 Minor 汇总，账本 **M320~M324**）：① 「额度还有（`remaining > 0`）⇒ **不下架**」的反向护栏；② `in_use` 的号 + `remaining = 0` ⇒ 不下架（守卫在 `in_use` 上才真正承重）；③ `Refresh` 路径上的「额度事实仍落库」；④ `remaining < 0` 的行为钉死。⇒ 这四条都是**测试断言**缺口（**不是实现缺陷**），整枝评审时统一补。
+7. ⚠️ **`image_reset_at` 与 `status_until` 会随轮次分叉**（账本 **M325**）：号被标成 `quota_exhausted` 之后，后续每一轮巡检仍会覆写 `image_reset_at`，而 `status_until` 保持**首次标记**时的取值 ⇒ 上游若改了 `reset_at`，库里两处恢复时刻不再同源。⇒ **Task 3 的扫描器按 `status_until` 放号**（L3）⇒ 可能早于上游实际恢复。⚠️ 这是 **L3 + L11 的直接推论**，**本卡不改**（要改就得让下架时刷新 `status_until`）。
 
 ---
 

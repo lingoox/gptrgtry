@@ -4858,3 +4858,77 @@
   就得**u6539措辞**，不得**u5f3a凑**；③ 实施者**没有**为了迎合措辞绕开状态机
   （那会违反「`state.go` 一个字不许改」的硬约束）。
 - **状态**：**fixed**（措辞已订正；实现保持不变）
+
+---
+
+## M320 · 「额度还有（`remaining > 0`）⇒ 不下架」这条**反向护栏零断言**
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 1 任务评审 **Minor-1**
+- **问题**：`internal/pool/quota.go` 里的 `*q.Remaining == 0` 是本次新增行为的**唯一触发点**，
+  但全仓**没有任何一条用例断言「`remaining > 0` ⇒ 状态仍是 fresh」**。
+  把它改成 `>= 0`（过度下架）⇒ **全仓全绿**。
+- **裁定**：**accepted（当小正的补强项，留给整枝评审）**。理由：① 实现本身正确（评审已确认代码逻辑对），缺的是**测试断言**；
+  ② 卡片 §五 未要求这条（T1.5 覆盖的是 `nil`，不是 `> 0`）；③ 项目体例不把 Minor 推进修复循环（评审结论是 Approved，无 Critical/Important）。
+  ⇒ 已写进卡片 §七 第 6 条，**整枝评审时统一补**。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M321 · `in_use` 的号 + `remaining = 0` 零断言 ⇒ 守卫在 `in_use` 上才真正承重
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 1 任务评审 **Minor-2**
+- **问题**：`applyQuota` 里的 `cur.Status != StatusFresh` 守卫，在 `cooldown` / `suspect` 上是**冗余**的
+  （状态机的 R2 本来就会拒它们），**只有在 `in_use` 上守卫才真正承重**：R2 是允许 `in_use → quota_exhausted` 的。
+  一旦有人误以为「R2 放行 ⇒ in_use 也该下架」而放宽守卫，
+  `SetStatus` 会把在飞号的 `lease_token` 置空（`sqlite.go` 的 SetStatus 离开 `in_use` 时清租约字段）
+  ⇒ **没有任何用例会红**。`quota_test.go` 全文没有出现过 `StatusInUse`。
+- **裁定**：**accepted**（待整枝评审 triage）。实现本身正确，缺的是测试断言。
+  ⇒ 已写进卡片 §七 第 6 条。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M322 · T2.14 的用例名与失败文案还是旧口径
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 1 任务评审 **Minor-3**
+- **问题**：`TestQuotaChecker_RefreshDoesNotChangeStatus` 现在只对**非 fresh** 成立（同批的 T2.23 已改名为
+  `..._SweepDoesNotChangeNonFreshStatus`），但用例名与失败文案仍写「巡检不改状态」。
+  注释已改对、名字与文案没跟上 ⇒ 后来人读测试名会得到错误结论。
+- **裁定**：**accepted**（一个名字 + 一句文案，便宜，留给整枝评审）。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M323 · T2.14（`Refresh` 路径）没断言「额度事实仍落库」
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 1 任务评审 **Minor-4**
+- **问题**：T2.14 只查 status 与 status_until，没查 `image_remaining == 0`。
+  T1.3 在 **Sweep** 路径上钉住了「非 fresh 的号，额度事实仍照旧落库」，
+  但 **Refresh** 路径上的同一事实没有用例钉住。
+- **裁定**：**accepted**（补一行断言，留给整枝评审）。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M324 · `remaining < 0` 的行为与 §3.3 参考实现不一致，且零用例钉住
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 1 任务评审 **Minor-5**
+- **问题**：方案 §3.3 的参考实现写的是 `*q.Remaining > 0` 的否定形式
+  ⇒ **负数也会被当下架处理**；实际实现用的是 `*q.Remaining == 0` ⇒ 负数不下架。
+  实现的选择更稳（负数不是有意义的上游取值），但这是一处**对参考实现的行为偏离**，并未被任何测试钉住。
+- **裁定**：**accepted**（用一行断言或一行注释固定它，留给整枝评审）。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M325 · `image_reset_at` 与 `status_until` 会随轮次分叉（设计使然，但要知道）
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 1 任务评审 **Minor-6**
+- **问题**：号被标成 `quota_exhausted` 之后，后续每一轮 `applyQuota` 仍会 `SetQuota` 覆写 `image_reset_at`，
+  而守卫（只对 fresh 下架）使 `status_until` 保持**首次标记**时的取值
+  ⇒ 上游若之后改了 `reset_at`，库里**两处恢复时刻不再同源**。
+  而 Task 3 的扫描器按 `status_until` 放号（方案 L3）⇒ 可能早于上游实际恢复。
+- **裁定**：**accepted（设计使然，不改）**。理由：① 它是 **L3（到期只看 `status_until`）+ L11（只对 fresh 下架）** 的直接推论，
+  修它就要让下架时刷新 `status_until` ⇒ 需要新增一条「重新标记」的路径，超出本卡范围；
+  ② 本卡的方案已把它写进 §七 第 7 条，不会丢。
+- **状态**：**accepted**（记录提醒，不改）
