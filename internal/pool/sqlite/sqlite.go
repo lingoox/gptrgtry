@@ -349,6 +349,12 @@ func (s *Store) GetAccountByEmail(ctx context.Context, email string) (pool.Accou
 //
 // ⚠️ **不改 created_at**:那是入库时间,不可变。
 //
+// ⚠️ **不改额度字段**(image_remaining / image_reset_at / quota_checked_at):
+// 额度**只归 SetQuota 管**。原因:「读-改-写」天然带回**过期快照** ——
+// 调用方读到账号之后,额度巡检可能刚好把额度写成 0;
+// 调用方再 UpdateAccount 就把额度**盖回旧值** ⇒ 额度事实丢失
+// ⇒ 好号被当成额度未知。
+//
 // ⚠️ **调用方必须带上非空 device_id**:空的(或全是空格的)device_id
 // 会被守卫挡下,报「设备 id 不能为空」——
 // 「只想改 token」的调用方也得把 device_id 原样带回来。
@@ -365,13 +371,11 @@ func (s *Store) UpdateAccount(ctx context.Context, a pool.Account) error {
 UPDATE accounts SET
   access_token = ?, refresh_token = ?,
   fingerprint_id = ?, device_id = ?, session_id = ?,
-  image_remaining = ?, image_reset_at = ?, quota_checked_at = ?,
   last_error = ?, proxy_url = ?, proxy_identity = ?,
   updated_at = ?
 WHERE id = ?`,
 		nullString(a.AccessToken), nullString(a.RefreshToken),
 		a.FingerprintID, a.DeviceID, nullString(a.SessionID),
-		nullInt(a.ImageRemaining), toDBTime(a.ImageResetAt), toDBTime(a.QuotaCheckedAt),
 		nullString(a.LastError), nullString(a.ProxyURL), nullString(a.ProxyIdentity),
 		toDBTime(now),
 		a.ID,
@@ -440,6 +444,42 @@ func (s *Store) ListCandidates(ctx context.Context, limit int) ([]pool.Account, 
 	}
 	defer rows.Close()
 	return scanAccountRows(rows, "候选账号")
+}
+
+// ListExpired 列出「状态自带到期时间且已经到期」的账号。
+//
+// ⚠️ **候选集只有三种状态**(pool.ExpiringStatuses)——
+// ⚠️ **in_use 不在其中**:in_use 的 status_until 是**租约到期时间**,
+// 把它算进来 ⇒ 正在干活的号会被当成到期号。
+//
+// ⚠️ **有界**:limit > 0 时 SQL 里带 LIMIT ⇒ Go 侧只有 limit 行进内存。
+//
+// ⚠️ **DB 侧要靠索引**:schema_index.sql 里有复合索引 **(status, status_until)** ——
+// 没有它,SQLite 要把符合 status 的全部行取出来再过滤 status_until。
+//
+// ⚠️ **排序按 (status_until, id)**:先到期的先回池,避免有一批号永远排在后面。
+func (s *Store) ListExpired(ctx context.Context, cutoff time.Time, limit int) ([]pool.Account, error) {
+	statuses := pool.ExpiringStatuses
+	holders := make([]string, len(statuses))
+	args := make([]any, 0, len(statuses)+2)
+	for i, st := range statuses {
+		holders[i] = "?"
+		args = append(args, string(st))
+	}
+	query := `SELECT ` + accountColumns + ` FROM accounts WHERE status IN (` +
+		strings.Join(holders, ",") + `) AND status_until IS NOT NULL AND status_until <= ?`
+	args = append(args, cutoff.Unix())
+	query += ` ORDER BY status_until ASC, id ASC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("列到期账号: %w", err)
+	}
+	defer rows.Close()
+	return scanAccountRows(rows, "到期账号")
 }
 
 // ---- 租约原语 ----

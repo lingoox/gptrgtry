@@ -2063,3 +2063,398 @@ func TestListCandidates_CompositeIndexExists(t *testing.T) {
 		t.Errorf("索引 %s 的列 = %v,想要 %v", wantIndex, cols, want)
 	}
 }
+
+// ---- P3-10 Task 2:到期候选查询与额度写入口径 ----
+
+// insertExpiring 插一个**指定状态 + 指定解除时间**的账号,返回它的 id。
+//
+// ⚠️ 为什么要有这个 helper:到期候选的判定同时看「状态」与「status_until」——
+// 只用 insertWithStatus(它不写 status_until)的话,到期与未到期两种账号根本造不出来。
+//
+// ⚠️ **status_until 故意可以落在过去**:到期候选测试要的正是「状态自带的时间已经过了」。
+func insertExpiring(t *testing.T, st *Store, email string, status pool.Status, until time.Time) int64 {
+	t.Helper()
+	id, err := st.InsertAccount(context.Background(), pool.Account{
+		Email:         email,
+		AccessToken:   "test-access-token",
+		RefreshToken:  "test-refresh-token",
+		Status:        status,
+		StatusUntil:   until,
+		FingerprintID: 1,
+		DeviceID:      "test-device-" + email,
+	})
+	if err != nil {
+		t.Fatalf("插入账号: %v", err)
+	}
+	return id
+}
+
+// expiredAt 是「已经到期」的基准时刻(比 baseTime 早一小时)。
+var expiredAt = baseTime.Add(-time.Hour)
+
+// T2.1 只有三种「自带到期时间」的状态会被列出来。
+//
+// ⚠️ **in_use 单独钉住**:它的 status_until 是**租约到期时间**(非空!)——
+// 把 in_use 混进候选集 ⇒ 正在干活的号会被误当成到期号。
+//
+// ⚠️ 其余状态(fresh / banned / need_refresh / dead / disabled)也**故意给一个非空的、
+// 已经过去的 status_until** —— 只给它们非空值,才能证明「不返回」的理由是
+// **状态不在候选集**,而不是「status_until 恰好是 NULL」。
+func TestListExpiredOnlyReturnsExpiringStatuses(t *testing.T) {
+	st, clock := newStoreClocked(t)
+	ctx := context.Background()
+
+	// 到期的三种状态 ⇒ 应当返回。
+	want := map[int64]bool{}
+	for _, c := range []struct {
+		email  string
+		status pool.Status
+	}{
+		{"cooldown@example.com", pool.StatusCooldown},
+		{"quota@example.com", pool.StatusQuotaExhausted},
+		{"suspect@example.com", pool.StatusSuspect},
+	} {
+		want[insertExpiring(t, st, c.email, c.status, expiredAt)] = true
+	}
+
+	// 不该返回的几种状态 —— 全部带上**已经过去的** status_until。
+	for _, c := range []struct {
+		email  string
+		status pool.Status
+	}{
+		{"fresh@example.com", pool.StatusFresh},
+		{"inuse@example.com", pool.StatusInUse},
+		{"banned@example.com", pool.StatusBanned},
+		{"needrefresh@example.com", pool.StatusNeedRefresh},
+		{"dead@example.com", pool.StatusDead},
+		{"disabled@example.com", pool.StatusDisabled},
+	} {
+		insertExpiring(t, st, c.email, c.status, expiredAt)
+	}
+
+	// ⚠️ **再来一个「真的租约过期了但还没被回收」的 in_use 号** ——
+	// 这才是 in_use 最危险的样子:status_until 是**租约到期时间**,
+	// 它已经过去,但号的状态仍然是 in_use(租约回收是另一条线,ReclaimExpiredLeases)。
+	// 把 in_use 放进候选集 ⇒ 这个号会被当成「状态到期」⇒ 恢复路径会去动它。
+	leaseID := insertWithStatus(t, st, "leased@example.com", pool.StatusFresh)
+	if _, err := st.AcquireLease(ctx, pool.AcquireRequest{
+		Candidates: []int64{leaseID},
+		Now:        baseTime,
+		TTL:        time.Minute,
+	}); err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+	*clock = baseTime.Add(2 * time.Minute) // 租约已过期,但没人回收
+	leased, err := st.GetAccount(ctx, leaseID)
+	if err != nil {
+		t.Fatalf("GetAccount(租约号): %v", err)
+	}
+	if leased.Status != pool.StatusInUse {
+		t.Fatalf("前置条件不成立:租约号的状态 = %q,想要 %q", leased.Status, pool.StatusInUse)
+	}
+	if leased.StatusUntil.IsZero() {
+		t.Fatal("前置条件不成立:租约号的 status_until 是空的")
+	}
+
+	got, err := st.ListExpired(ctx, *clock, 0)
+	if err != nil {
+		t.Fatalf("ListExpired: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Errorf("到期账号数 = %d,想要 %d", len(got), len(want))
+	}
+	for _, a := range got {
+		if !want[a.ID] {
+			t.Errorf("不该出现的账号 id=%d status=%q 出现在到期候选里", a.ID, a.Status)
+		}
+		switch a.Status {
+		case pool.StatusCooldown, pool.StatusQuotaExhausted, pool.StatusSuspect:
+		default:
+			t.Errorf("到期候选里出现非到期状态 %q(id=%d)", a.Status, a.ID)
+		}
+	}
+	for id := range want {
+		found := false
+		for _, a := range got {
+			if a.ID == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("该到期却没被列出的账号 id=%d", id)
+		}
+	}
+}
+
+// T2.2 cutoff 之前的到期账号返回,cutoff 之后的**不返回**。
+//
+// ⚠️ cutoff 与库里的 status_until 都是**整数秒**对齐 ⇒ 边界值(恰好等于 cutoff)算到期。
+func TestListExpiredRespectsCutoff(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	before := insertExpiring(t, st, "before@example.com", pool.StatusCooldown, baseTime.Add(-time.Hour))
+	exact := insertExpiring(t, st, "exact@example.com", pool.StatusQuotaExhausted, baseTime)
+	after := insertExpiring(t, st, "after@example.com", pool.StatusSuspect, baseTime.Add(time.Hour))
+
+	got, err := st.ListExpired(ctx, baseTime, 0)
+	if err != nil {
+		t.Fatalf("ListExpired: %v", err)
+	}
+	ids := map[int64]bool{}
+	for _, a := range got {
+		ids[a.ID] = true
+	}
+	if !ids[before] {
+		t.Error("cutoff 之前的到期账号没有被列出")
+	}
+	if !ids[exact] {
+		t.Error("status_until 恰好等于 cutoff 的账号没有被列出")
+	}
+	if ids[after] {
+		t.Error("cutoff 之后的账号被列出来了(方向反了)")
+	}
+	if len(got) != 2 {
+		t.Errorf("到期账号数 = %d,想要 2", len(got))
+	}
+}
+
+// recordedQuery 是记下来的一次查询。
+type recordedQuery struct {
+	text string
+	args []any
+}
+
+// recordingQuerier 记下发出去的 SQL 文本与参数,再委托给真正的执行者。
+//
+// ⚠️ 为什么要它:光断言「返回条数」的话,把 LIMIT 从 SQL 挪到 Go 侧截断照样绿
+// ⇒ 必须**白盒**断言查询串里带 `LIMIT ?`、参数里带着 limit。
+type recordingQuerier struct {
+	inner querier
+
+	queries []recordedQuery
+}
+
+// ExecContext 委托给内层,并记下这次调用。
+func (r *recordingQuerier) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	r.queries = append(r.queries, recordedQuery{text: query, args: args})
+	return r.inner.ExecContext(ctx, query, args...)
+}
+
+// QueryContext 委托给内层,并记下这次调用。
+func (r *recordingQuerier) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	r.queries = append(r.queries, recordedQuery{text: query, args: args})
+	return r.inner.QueryContext(ctx, query, args...)
+}
+
+// QueryRowContext 委托给内层,并记下这次调用。
+func (r *recordingQuerier) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	r.queries = append(r.queries, recordedQuery{text: query, args: args})
+	return r.inner.QueryRowContext(ctx, query, args...)
+}
+
+// lastQuery 返回最后一次记录的查询。
+func (r *recordingQuerier) lastQuery(t *testing.T) recordedQuery {
+	t.Helper()
+	if len(r.queries) == 0 {
+		t.Fatal("没有记录到任何查询")
+	}
+	return r.queries[len(r.queries)-1]
+}
+
+// containsArg 判断参数里有没有某个值(限 int)。
+func containsArg(args []any, want int) bool {
+	for _, a := range args {
+		if v, ok := a.(int); ok && v == want {
+			return true
+		}
+	}
+	return false
+}
+
+// T2.3 limit 必须在**存储侧**生效(SQL 里带 LIMIT)。
+//
+// ⚠️ 白盒断言是这条测试的关键:只断言「返回条数」的话,
+// 把 limit 挪到 Go 侧截断照样绿 ⇒ 钉不住「不许把全表读进内存再截」。
+func TestListExpiredRespectsLimit(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	for i := 0; i < 5; i++ {
+		insertExpiring(t, st, string(rune('a'+i))+"@example.com", pool.StatusCooldown, expiredAt)
+	}
+
+	// ① limit = 2 ⇒ 只返回 2 条,且 SQL 里带 `LIMIT ?`、参数里带着 2。
+	rec := &recordingQuerier{inner: st.db}
+	st.q = rec
+	got, err := st.ListExpired(ctx, baseTime, 2)
+	if err != nil {
+		t.Fatalf("ListExpired: %v", err)
+	}
+	if len(got) != 2 {
+		t.Errorf("limit=2 时返回条数 = %d,想要 2", len(got))
+	}
+	q := rec.lastQuery(t)
+	if !strings.Contains(q.text, "LIMIT ?") {
+		t.Errorf("查询串里没有 `LIMIT ?`:%s", q.text)
+	}
+	if !containsArg(q.args, 2) {
+		t.Errorf("查询参数里没有 limit=2:%v", q.args)
+	}
+
+	// ② limit <= 0 ⇒ 不限(全部返回),且 SQL 里**不带** LIMIT。
+	rec2 := &recordingQuerier{inner: st.db}
+	st.q = rec2
+	got, err = st.ListExpired(ctx, baseTime, 0)
+	if err != nil {
+		t.Fatalf("ListExpired: %v", err)
+	}
+	if len(got) != 5 {
+		t.Errorf("limit=0 时返回条数 = %d,想要 5(<=0 表示不限)", len(got))
+	}
+	if q2 := rec2.lastQuery(t); strings.Contains(q2.text, "LIMIT") {
+		t.Errorf("limit<=0 时不该带 LIMIT:%s", q2.text)
+	}
+}
+
+// T2.4 到期账号按 status_until 升序(先到期的先回池)。
+//
+// ⚠️ 插入顺序故意与期望顺序**相反** —— 插进去的顺序不是排序依据。
+func TestListExpiredOrdersByStatusUntil(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	late := insertExpiring(t, st, "late@example.com", pool.StatusCooldown, baseTime.Add(-time.Minute))
+	mid := insertExpiring(t, st, "mid@example.com", pool.StatusQuotaExhausted, baseTime.Add(-2*time.Minute))
+	early := insertExpiring(t, st, "early@example.com", pool.StatusSuspect, baseTime.Add(-3*time.Minute))
+
+	got, err := st.ListExpired(ctx, baseTime, 0)
+	if err != nil {
+		t.Fatalf("ListExpired: %v", err)
+	}
+	want := []int64{early, mid, late}
+	if len(got) != len(want) {
+		t.Fatalf("到期账号数 = %d,想要 %d", len(got), len(want))
+	}
+	for i, a := range got {
+		if a.ID != want[i] {
+			t.Errorf("第 %d 个到期账号 id = %d,想要 %d(按 status_until 升序)", i, a.ID, want[i])
+		}
+	}
+}
+
+// T2.5 到期候选查询必须走复合索引 (status, status_until)。
+//
+// ⚠️ **断言的是查询计划,不是「索引存在」**:索引存在但查询没走它,
+// DB 侧照样是 O(账号数) ⇒ 「有界」只兑现了一半。
+//
+// ⚠️ **同时断言「不含全表 SCAN accounts」** —— 光看到索引名字还不够:
+// 没有那个复合索引时,SQLite 会退化成按 status 走 idx_accounts_status,
+// 那一行是 `SEARCH accounts USING INDEX idx_accounts_status (status=?)`,
+// 只有**全表 SCAN** 才是真正没兜住的那种形态。
+func TestListExpiredUsesStatusUntilIndex(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	for i := 0; i < 5; i++ {
+		insertExpiring(t, st, string(rune('a'+i))+"@example.com", pool.StatusCooldown, expiredAt)
+	}
+
+	// 用**实现自己发的那条 SQL** 去看查询计划 ——
+	// 免得测试里另抄一份 SQL,抄的那份与实现跑偏了也看不出来。
+	rec := &recordingQuerier{inner: st.db}
+	st.q = rec
+	if _, err := st.ListExpired(ctx, baseTime, 10); err != nil {
+		t.Fatalf("ListExpired: %v", err)
+	}
+	q := rec.lastQuery(t)
+
+	rows, err := st.db.Query("EXPLAIN QUERY PLAN "+q.text, q.args...)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+
+	var details []string
+	for rows.Next() {
+		var (
+			id, parent, notused int
+			detail              string
+		)
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("扫描查询计划: %v", err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历查询计划: %v", err)
+	}
+	if len(details) == 0 {
+		t.Fatal("查询计划是空的")
+	}
+
+	joined := strings.Join(details, " | ")
+	if !strings.Contains(joined, "idx_accounts_status_until") {
+		t.Errorf("查询计划里没有用到 idx_accounts_status_until:%s", joined)
+	}
+	if strings.Contains(joined, "SCAN accounts") {
+		t.Errorf("查询计划里有全表扫描:%s", joined)
+	}
+}
+
+// T2.6 UpdateAccount **不许盖回额度**。
+//
+// ⚠️ 这是口径拍板的那条:额度**只归 SetQuota 管**。
+// 「读-改-写」天然带回过期快照 —— 调用方读到账号之后,
+// 额度巡检可能刚好把额度写成 0;调用方再 UpdateAccount
+// 就把额度盖回旧值 ⇒ 额度事实丢失 ⇒ 好号被当成额度未知。
+func TestUpdateAccountDoesNotOverwriteQuota(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertWithStatus(t, st, "quota@example.com", pool.StatusFresh)
+
+	// ① 先拿一份**过期快照**(那时还没查过额度,额度字段是空的)。
+	stale, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if stale.ImageRemaining != nil {
+		t.Fatalf("前置条件不成立:快照里的额度不是未知,而是 %v", *stale.ImageRemaining)
+	}
+
+	// ② 额度巡检查到「额度用完了」,恢复时刻是 T。
+	resetAt := baseTime.Add(2 * time.Hour)
+	zero := 0
+	if err := st.SetQuota(ctx, id, &zero, resetAt); err != nil {
+		t.Fatalf("SetQuota: %v", err)
+	}
+
+	// ③ 调用方拿着那份**过期快照**去 UpdateAccount。
+	stale.AccessToken = "test-access-token-2"
+	if err := st.UpdateAccount(ctx, stale); err != nil {
+		t.Fatalf("UpdateAccount: %v", err)
+	}
+
+	// ④ 额度必须**原样保留**。
+	got, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount(改后): %v", err)
+	}
+	if got.ImageRemaining == nil {
+		t.Error("image_remaining 变成了 NULL(额度事实被盖掉了)")
+	} else if *got.ImageRemaining != 0 {
+		t.Errorf("image_remaining = %d,想要 0(额度没被盖回旧值)", *got.ImageRemaining)
+	}
+	if !got.ImageResetAt.Equal(resetAt) {
+		t.Errorf("image_reset_at = %v,想要 %v(额度没被盖回旧值)", got.ImageResetAt, resetAt)
+	}
+	if got.QuotaCheckedAt.IsZero() {
+		t.Error("quota_checked_at 变成了零值(额度巡检时间被盖掉了)")
+	}
+	// 资料字段照常改掉了(这条不是「UpdateAccount 不干活了」)。
+	if got.AccessToken != "test-access-token-2" {
+		t.Errorf("access_token = %q,想要改后的值", got.AccessToken)
+	}
+}

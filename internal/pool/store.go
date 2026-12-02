@@ -60,6 +60,17 @@ func (s Status) Valid() bool {
 	return false
 }
 
+// ExpiringStatuses 是「自带到期时间」的状态集合。
+//
+// ⚠️ 这三种状态的 status_until 是**状态的解除时间**:到了就回 fresh。
+//
+// ⚠️ **in_use 不在里面** —— in_use 的 status_until 是**租约到期时间**。
+// ⚠️ **banned / dead / disabled 也不在里面** —— 它们没有到期时间,只能人工处理。
+//
+// ⚠️ **单一来源**:存储层的候选查询照着它拼,别在 SQL 里另抄一份状态字面量。
+// ⚠️ **不要改这个切片的内容**。
+var ExpiringStatuses = []Status{StatusCooldown, StatusQuotaExhausted, StatusSuspect}
+
 // DefaultLeaseTTL 是租约的默认时长。
 //
 // ⚠️ 5 分钟是拍的:一次生图请求正常在几十秒内跑完,
@@ -186,6 +197,12 @@ type Store interface {
 	// 要换邮箱应该删除后重新插入。
 	// ⚠️ **不改 created_at** —— 那是入库时间,不可变。
 	// ⚠️ **也不改租约字段**(lease_token / lease_expires_at):租约只归租约原语管。
+	// ⚠️ **不改额度字段**(image_remaining / image_reset_at / quota_checked_at):
+	// 额度**只归 SetQuota 管**。原因:「读-改-写」天然带回**过期快照** ——
+	// 调用方读到账号之后,额度巡检可能刚好把额度写成 0;
+	// 调用方再 UpdateAccount 就把额度**盖回旧值** ⇒ 额度事实丢失。
+	// (另一条选项是「调用方必须带最新额度字段」—— 那是把正确性外包给每个调用方,
+	// 迟早有人忘。额度口径由本卡拍板,见实现层注释。)
 	UpdateAccount(ctx context.Context, a Account) error
 	// ListAccounts 列出全部账号,按 id 升序。
 	ListAccounts(ctx context.Context) ([]Account, error)
@@ -217,6 +234,21 @@ type Store interface {
 	// 返回改了几条。
 	// ⚠️ 这是**机械动作**,不判断「该不该回收」—— 什么时候回收由上层(P3-4)决定。
 	ReclaimExpiredLeases(ctx context.Context, now time.Time) (int64, error)
+
+	// ListExpired 列出「状态自带到期时间且已经到期」的账号,最多 limit 条。
+	//
+	// ⚠️ **到期依据是 status_until**(状态自带的解除时间)——
+	// **不是** image_reset_at(那是额度巡检写的事实字段)。两条时间线不许串。
+	//
+	// ⚠️ **候选集只含 ExpiringStatuses 那三种状态**:
+	// cooldown / quota_exhausted / suspect。
+	// ⚠️ **in_use 的 status_until 是「租约到期时间」,不是「状态解除时间」** ——
+	// 把 in_use 也放进候选集 ⇒ 正在干活的号会被误当成到期号。
+	// (租约过期由 ReclaimExpiredLeases 管,不是本方法。)
+	//
+	// ⚠️ limit <= 0 表示不限;limit > 0 时只取这么多条,
+	// 且**上限必须在存储侧生效**(不许把全表读进内存再截)。
+	ListExpired(ctx context.Context, cutoff time.Time, limit int) ([]Account, error)
 
 	// ---- 状态与计数 ----
 
