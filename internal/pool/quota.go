@@ -1,0 +1,246 @@
+package pool
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// QuotaInfo 是一个账号的生图额度。
+type QuotaInfo struct {
+	// Remaining 是剩余可生成次数。
+	//
+	// ⚠️ **nil = 未知**(还没查过,或上游没报限额)——
+	// 与 0(额度用完了)必须能分开,理由见 Account.ImageRemaining 的注释。
+	Remaining *int
+	// ResetAt 是额度重置时刻;零值 = 未知。
+	ResetAt time.Time
+}
+
+// QuotaProber 查一个账号的生图额度。
+//
+// ⚠️ **实现方必须保证返回的 error 里不含 token / cookie / 邮箱** ——
+// 调用方会把它写进巡检报告。
+type QuotaProber interface {
+	// ProbeQuota 查这个账号的额度。
+	ProbeQuota(ctx context.Context, acc Account) (QuotaInfo, error)
+}
+
+// QuotaFailure 是一次失败的探测。
+type QuotaFailure struct {
+	// ID 是账号 id。
+	//
+	// ⚠️ **不是邮箱** —— 邮箱是凭据,一律不进报告。
+	ID int64
+	// Reason 是**已脱敏**的短描述。
+	Reason string
+}
+
+// QuotaSweepReport 是一次巡检的结果。
+type QuotaSweepReport struct {
+	// Checked 是成功查到并落库的账号数。
+	Checked int
+	// Skipped 是因为「刚查过」或「人工排除」而跳过的账号数。
+	Skipped int
+	// Failed 是探测失败(网络/鉴权/写库失败)的账号数。
+	Failed int
+	// Failures 是失败的明细。
+	Failures []QuotaFailure
+}
+
+// QuotaChecker 是额度巡检器。
+type QuotaChecker struct {
+	store    Store
+	prober   QuotaProber
+	now      func() time.Time
+	sleep    func(ctx context.Context, d time.Duration) error
+	interval time.Duration
+	delay    time.Duration
+}
+
+// QuotaCheckerOptions 是巡检器的可调项;零值即可用。
+type QuotaCheckerOptions struct {
+	// Interval 是同一个账号两次巡检之间的最小间隔,
+	// 也是 Run 的巡检周期。默认 DefaultQuotaInterval(30 分钟)。
+	//
+	// ⚠️ 这是「轮询频率不能太高」这条约束的落点:
+	// 靠 quota_checked_at(上次查成功的时刻)判断,不是靠调用方自觉。
+	Interval time.Duration
+	// PerAccountDelay 是一轮里两个**探测**之间的间隔;
+	// 默认 DefaultQuotaDelay(1 秒)。
+	//
+	// ⚠️ **置 0 不等于「不延迟」**:NewQuotaChecker 把 <= 0 一律换成 1 秒。
+	// 想在测试里断言「sleep 了多久」,就设一个**非零**的值(如 5ms);
+	// 想真的不延迟,靠**注入的假 Sleep** —— 假实现不真等,时长只是个记录值。
+	PerAccountDelay time.Duration
+	// Now 是时钟;nil = time.Now。
+	Now func() time.Time
+	// Sleep 是等待函数;nil = 默认实现(可被 ctx 打断)。
+	//
+	// ⚠️ 测试注入一个计数用的假实现,不要 time.Sleep —— sleep 是 flaky 的根源。
+	Sleep func(ctx context.Context, d time.Duration) error
+}
+
+const (
+	// DefaultQuotaInterval 是默认的巡检间隔。
+	DefaultQuotaInterval = 30 * time.Minute
+	// DefaultQuotaDelay 是一轮里两个探测之间的默认间隔。
+	DefaultQuotaDelay = 1 * time.Second
+)
+
+// NewQuotaChecker 构造巡检器。
+func NewQuotaChecker(store Store, prober QuotaProber, opts QuotaCheckerOptions) *QuotaChecker {
+	interval := opts.Interval
+	if interval <= 0 {
+		interval = DefaultQuotaInterval
+	}
+	delay := opts.PerAccountDelay
+	if delay <= 0 {
+		delay = DefaultQuotaDelay
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	sleep := opts.Sleep
+	if sleep == nil {
+		sleep = sleepCtx
+	}
+	return &QuotaChecker{
+		store: store, prober: prober,
+		now: now, sleep: sleep,
+		interval: interval, delay: delay,
+	}
+}
+
+// Refresh 查一个账号的额度并落库。
+//
+// ⚠️ 探测失败 ⇒ **不写库**(quota_checked_at 保持旧值 ⇒ 下轮还会再查)。
+func (c *QuotaChecker) Refresh(ctx context.Context, id int64) (QuotaInfo, error) {
+	if c.store == nil {
+		return QuotaInfo{}, errors.New("巡检器没有存储层")
+	}
+	if c.prober == nil {
+		return QuotaInfo{}, errors.New("巡检器没有额度查询器")
+	}
+	acc, err := c.store.GetAccount(ctx, id)
+	if err != nil {
+		return QuotaInfo{}, err
+	}
+	q, err := c.prober.ProbeQuota(ctx, acc)
+	if err != nil {
+		return QuotaInfo{}, err
+	}
+	if err := c.store.SetQuota(ctx, id, q.Remaining, q.ResetAt); err != nil {
+		return QuotaInfo{}, err
+	}
+	return q, nil
+}
+
+// Sweep 巡检所有「该查」的账号。
+//
+// ⚠️ **一个账号失败不会中断整轮** —— 一个坏号不该毁掉整轮巡检。
+// ⚠️ **探测失败不写库** —— 见 §三 3.1。
+func (c *QuotaChecker) Sweep(ctx context.Context) (QuotaSweepReport, error) {
+	var rep QuotaSweepReport
+	if c.store == nil {
+		return rep, errors.New("巡检器没有存储层")
+	}
+	if c.prober == nil {
+		return rep, errors.New("巡检器没有额度查询器")
+	}
+	accs, err := c.store.ListAccounts(ctx)
+	if err != nil {
+		return rep, err
+	}
+	now := c.now()
+	probed := 0
+	for _, acc := range accs {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+		if c.skip(acc, now) {
+			rep.Skipped++
+			continue
+		}
+		// 账号之间的间隔:只在**探测**之间等,跳过的账号不占时间。
+		if probed > 0 && c.delay > 0 {
+			if err := c.sleep(ctx, c.delay); err != nil {
+				return rep, err
+			}
+		}
+		probed++
+		q, err := c.prober.ProbeQuota(ctx, acc)
+		if err != nil {
+			rep.failed(acc, err)
+			continue
+		}
+		if err := c.store.SetQuota(ctx, acc.ID, q.Remaining, q.ResetAt); err != nil {
+			rep.failed(acc, err)
+			continue
+		}
+		rep.Checked++
+	}
+	return rep, nil
+}
+
+// failed 记一次失败(不写库)。
+func (r *QuotaSweepReport) failed(acc Account, err error) {
+	r.Failed++
+	r.Failures = append(r.Failures, QuotaFailure{
+		ID:     acc.ID,
+		Reason: err.Error(),
+	})
+}
+
+// skip 判断这个账号这次要不要查。
+func (c *QuotaChecker) skip(acc Account, now time.Time) bool {
+	// 人工排除的号查了也没用(而且不该消耗上游额度)。
+	switch acc.Status {
+	case StatusBanned, StatusDead, StatusDisabled:
+		return true
+	}
+	// 刚查过就别再查 —— 「轮询频率不能太高」这条约束的落点。
+	if !acc.QuotaCheckedAt.IsZero() && now.Sub(acc.QuotaCheckedAt) < c.interval {
+		return true
+	}
+	return false
+}
+
+// Run 周期性地巡检,直到 ctx 结束。
+//
+// ⚠️ **它自己不起 goroutine** —— 谁需要谁 `go checker.Run(ctx)`。
+// 进程生命周期归 P4(P3-4 的 L15 已定)。
+//
+// ⚠️ 每一轮的结果通过 report 回调交出去(report 可以是 nil)。
+// 巡检本身的错误**不让循环停下** —— 下一轮再试。
+func (c *QuotaChecker) Run(ctx context.Context, report func(QuotaSweepReport, error)) error {
+	t := time.NewTicker(c.interval)
+	defer t.Stop()
+	for {
+		rep, err := c.Sweep(ctx)
+		if report != nil {
+			report(rep, err)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// sleepCtx 是默认的等待实现:可被 ctx 打断。
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
