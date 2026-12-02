@@ -328,7 +328,7 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- internal/pool/store.go i
 3. **实现注释里「内存与 I/O 都与账号总数无关」这句话，**只在 Go 侧成立**，DB 侧不成立**（见 §六-1）。
    - 我**照抄了 brief §二 的原注释**，没有自行改写；这里如实登记，由协调方裁定要不要改文案或补索引。
 
-4. **`internal/pool/deferred-minors.md`（账本）我没动。**
+4. **`docs/orchestration/deferred-minors.md`（账本）我没动。**
    - 理由：账本 M181 的裁定写明「**账本是协调方的职责，实施者不该去改**」；
      brief §七 第 4 条也把登记放在「交给下游的义务」里，且 Task 1 的 Files 只列了三个代码文件。
    - 本 Task **没有发现新的 Minor**（没有踩到 brief 之外的坑），所以也没有可登记项。
@@ -389,3 +389,347 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- internal/pool/store.go i
   ```
 - 语义备忘：`limit <= 0` ⇒ **不限**（不是「不要」）；返回**只有 fresh**；按 `(used_count ASC, id ASC)` 排。
 - Task 2 的 `Loader` 只取结果里的 `a.ID`；候选顺序即领用顺序（被用得最少的先出去）。
+
+---
+---
+
+# 修复轮 1（评审 5 条 + 新要求 2 条）
+
+- **提交 SHA**：`9ff4fb6`（`fix(pool): 候选查询补复合索引 + 扫描代码去重 —— DB 侧才真正有界`）
+- **改动文件**：`internal/pool/sqlite/sqlite.go`、`internal/pool/sqlite/sqlite_test.go`、
+  `internal/pool/sqlite/schema_index.sql`
+  ⚠️ **`internal/pool/store.go` 本轮一个字没动**（接口签名不变，Task 2 依赖它）。
+- **未碰**：`internal/pool/loader.go`、`internal/pool/lease.go`、`internal/pool/quota.go`、`internal/pool/import.go`。
+
+---
+
+## 一、M237 —— 补复合索引（**最重要的一条**）
+
+**位置**：`internal/pool/sqlite/schema_index.sql`
+
+**怎么改的**：在原有的 `idx_accounts_status` 之后**追加**（照抄 brief §2.1 的原文，含注释）：
+
+```sql
+-- 取号时按 status 过滤 —— 没有这个索引,账号池一大就退化成全表扫。
+CREATE INDEX IF NOT EXISTS idx_accounts_status ON accounts(status);
+
+-- 候选查询要「按 (used_count, id) 排」—— 光有 idx_accounts_status 仍要先把所有 fresh 行
+-- 排一遍(temp b-tree)再截 LIMIT,DB 侧还是 O(账号数)。
+CREATE INDEX IF NOT EXISTS idx_accounts_status_used ON accounts(status, used_count, id);
+```
+
+**为什么这样就够**：`CREATE INDEX IF NOT EXISTS` 是**幂等**的，而 `Open` **每次都会执行** `schema_index.sql`
+⇒ **既有库下次 `Open` 就自动补上索引**，不需要迁移脚本。
+
+### 验证：`EXPLAIN QUERY PLAN`（**证据，不是断言**）
+
+用**临时**测试跑一次，跑完即删（文件不进仓库）。查询就是 `ListCandidates` 的那条 SQL：
+
+```sql
+EXPLAIN QUERY PLAN
+SELECT id FROM accounts WHERE status = 'fresh' ORDER BY used_count ASC, id ASC LIMIT 5
+```
+
+**改之前**（只有 `idx_accounts_status`）：
+
+```
+plan: SEARCH accounts USING INDEX idx_accounts_status (status=?)
+plan: USE TEMP B-TREE FOR ORDER BY
+```
+
+**改之后**（补了复合索引）：
+
+```
+plan: SEARCH accounts USING COVERING INDEX idx_accounts_status_used (status=?)
+```
+
+⇒ **`USE TEMP B-TREE FOR ORDER BY` 不再出现**，而且变成了 **COVERING INDEX**
+（索引自带 `(status, used_count, id)` 的顺序 ⇒ ORDER BY 直接走索引，SQLite 连临时 B 树都不用建）。
+这正是原报告 §六-1 指出的风险点，本轮**已修掉**。
+
+⚠️ 按 brief §2.1，这条**没有写成断言**（SQLite 各版本的查询计划文本会变）——
+只当**证据**贴在这里；测试里只断言「索引存在且列顺序对」（T1.7）。
+
+---
+
+## 二、M238 —— 改准那句**不实**的注释
+
+**位置**：`internal/pool/sqlite/sqlite.go` 的 `ListCandidates` 注释。
+
+**怎么改的**：照抄 brief §二 的**新代码块**里的注释，把「Go 侧」与「DB 侧」分开，并写明**依赖复合索引**：
+
+```go
+// ⚠️ **有界**:limit > 0 时 SQL 里带 LIMIT ⇒ **Go 侧**只有 limit 行进内存,
+// 与账号总数无关。
+//
+// ⚠️ **DB 侧要靠索引**:只有 `idx_accounts_status(status)` 的话,SQLite 会把
+// **所有 fresh 行**取出来做**临时 B 树排序**再截 LIMIT ⇒ DB 侧仍是 O(账号数)。
+// 所以 schema_index.sql 里必须有复合索引 **(status, used_count, id)** ——
+// 有了它,ORDER BY 直接走索引,不用临时 B 树,读取量也只到 limit 行。
+// (实测证据:EXPLAIN QUERY PLAN 里 **不该再出现** `USE TEMP B-TREE FOR ORDER BY`)
+```
+
+**为什么**：原注释写的是「**内存与 I/O 都与账号总数无关**」——
+「I/O」那半句在 DB 侧是**假的**（SQLite 仍要把所有 fresh 行取出来排），
+会误导后来人以为加个 `LIMIT` 就够了。
+
+---
+
+## 三、M239 —— 扫描代码去重（抽 `scanAccountRows`）
+
+**位置**：`internal/pool/sqlite/sqlite.go`
+
+**怎么改的**：`ListAccounts` 与 `ListCandidates` 里那段
+`rows.Next() → scanAccount → rows.Err() → append` **逐字相同** ⇒ 抽成包内 helper
+（照抄 brief §二 的新代码块）：
+
+```go
+func scanAccountRows(rows *sql.Rows, errPrefix string) ([]pool.Account, error) {
+	out := make([]pool.Account, 0, 8)
+	for rows.Next() {
+		a, err := scanAccount(rows)
+		if err != nil {
+			return nil, fmt.Errorf("扫描%s行: %w", errPrefix, err)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历%s行: %w", errPrefix, err)
+	}
+	return out, nil
+}
+```
+
+两个方法共用，`defer rows.Close()` **留在调用方**：
+
+```go
+// ListAccounts
+	defer rows.Close()
+	return scanAccountRows(rows, "账号")
+
+// ListCandidates
+	defer rows.Close()
+	return scanAccountRows(rows, "候选账号")
+```
+
+**错误文案与改之前**逐字一致（`fmt.Errorf("扫描%s行: %w", errPrefix, err)` 正好还原它们）：
+
+| 调用方 | errPrefix | 扫描失败文案 | 遍历失败文案 | 查询失败文案 |
+|---|---|---|---|---|
+| `ListAccounts` | 「账号」 | `扫描账号行: …` | `遍历账号行: …` | `列账号: …` |
+| `ListCandidates` | 「候选账号」 | `扫描候选账号行: …` | `遍历候选账号行: …` | `列候选账号: …` |
+
+⇒ **错误文本里仍然只有动作名，没有邮箱/token/任何行内容**（L11 不变）。
+
+---
+
+## 四、M240 —— 测试里两个插号 helper 重复
+
+**位置**：`internal/pool/sqlite/sqlite_test.go`
+
+**问题**：`insertFresh` 与 `insertWithStatus` 除了 `Status` 之外**逐字相同**。
+
+**怎么改的**：**只留一个插号 helper** —— 删掉 `insertFresh`，
+保留 `insertWithStatus(t, st, email string, status pool.Status)`（状态是**参数**），
+并把文件里**全部 58 个** `insertFresh(t, st, X)` 调用点改成
+`insertWithStatus(t, st, X, pool.StatusFresh)`。
+
+- 脚本化替换（正则 `insertFresh\(t, st, ([^)]*)\)`），命中 58 处、替换后残留 0 处；
+- 替换完 `go build` / `go vet` / `go test ./... -count=1` **全绿**（全文件 58 个调用点都验过）。
+
+**顺带自查发现并修掉的同类问题**（本轮我自己引入的）：
+我先前为 T1.7 写了 `idsEqualStrings`，它与已有的 `idsEqual` **又是逐字重复** ⇒
+一并删掉两个 helper，改用**标准库** `slices.Equal`（Go 1.21+），零重复。
+
+---
+
+## 五、M241 —— 报告里的账本路径写错了
+
+**位置**：本报告 §五-4
+
+**怎么改的**：`internal/pool/deferred-minors.md` ⇒ **`docs/orchestration/deferred-minors.md`**（只改这一处）。
+
+---
+
+## 六、新要求：T1.7 `TestListCandidates_CompositeIndexExists`
+
+**断言的是什么**：
+
+1. `sqlite_master` 里存在 `type='index' AND name='idx_accounts_status_used'` 的索引；
+2. 该索引的**列顺序**是 `(status, used_count, id)`（用 `PRAGMA index_info` 查）。
+
+**为什么要有这条**：索引一没，**DB 侧就退回 O(账号数)**，而**查询结果完全一样**
+（只是慢一点）⇒ 索引没了**不会**让任何现有测试变红 ⇒ 必须有这条**专门**钉住它。
+列顺序也一起钉：顺序错了 `ORDER BY` 就走不上索引（名字对、列错 ⇒ 等于没建）。
+
+⚠️ 按 brief §2.1，**不断言查询计划**（版本间文本会变）—— 只断言「索引存在且列对」。
+
+**结果**：绿。
+
+---
+
+## 七、新要求：M4b 变异（删掉复合索引 ⇒ T1.7 必须红）
+
+**怎么改的**：把 `schema_index.sql` 里的
+`CREATE INDEX IF NOT EXISTS idx_accounts_status_used ON accounts(status, used_count, id);`
+整行删掉。
+
+```
+[M4b] M4b 删掉 schema_index.sql 里的复合索引 idx_accounts_status_used
+[M4b] target = ...\internal\pool\sqlite\schema_index.sql
+[M4b] anchor = 'CREATE INDEX IF NOT EXISTS idx_accounts_status_used ON accounts(status, used_count, id);'
+[M4b] anchor hit count = 1
+[M4b] mutation written: ...\internal\pool\sqlite\schema_index.sql
+```
+
+**哪个测试红了**：`TestListCandidates_CompositeIndexExists`（**只有它**红）。
+
+**红因**（索引不存在）：
+
+```
+    sqlite_test.go:2034: 查 sqlite_master 里的复合索引 idx_accounts_status_used: sql: no rows in result set
+--- FAIL: TestListCandidates_CompositeIndexExists (0.05s)
+FAIL	gptrgtry/internal/pool/sqlite	1.386s
+```
+
+**整包全量**（证明只打红该打红的）：
+
+```
+--- PASS: TestListCandidates_OnlyFresh (0.02s)
+--- PASS: TestListCandidates_OrdersByUsedCountThenID (0.03s)
+--- PASS: TestListCandidates_RespectsLimit (0.03s)
+--- PASS: TestListCandidates_LimitNonPositiveMeansUnlimited (0.03s)
+--- PASS: TestListCandidates_EmptyPool (0.02s)
+--- PASS: TestListCandidates_ExcludesLeasedAccounts (0.03s)
+--- FAIL: TestListCandidates_CompositeIndexExists (0.02s)
+FAIL	gptrgtry/internal/pool/sqlite	3.485s
+```
+
+**怎么确认还原到位**（pristine 副本 + `cp` 回去 + md5 校验，**不用 `git checkout --`**）：
+
+```
+[restore] internal/pool/store.go                   pristine=deed25b1a46b5b993bc7e17bca65d5ad worktree=deed25b1a46b5b993bc7e17bca65d5ad OK
+[restore] internal/pool/sqlite/sqlite.go           pristine=bd57dea36988efc592102e35d01ce668 worktree=bd57dea36988efc592102e35d01ce668 OK
+[restore] internal/pool/sqlite/sqlite_test.go      pristine=49aeebe4e82fd476d9393efa2e2ed5e5 worktree=49aeebe4e82fd476d9393efa2e2ed5e5 OK
+[restore] internal/pool/sqlite/schema_index.sql    pristine=c2a51f0ab44322fc4d0d78bb105d2bab worktree=c2a51f0ab44322fc4d0d78bb105d2bab OK
+[restore] all restored (md5 matches)
+```
+
+---
+
+## 八、修复轮 1 的变异自证汇总（M1~M4b 五条，**全部重跑**）
+
+⚠️ 本轮 `sqlite.go` 变了（抽了 helper），所以 **M1~M4 全部重跑**，不是沿用上一轮的证据。
+
+| 变异 | anchor 命中次数 | 变红的测试 | 红因（关键输出） | 还原 |
+|---|---|---|---|---|
+| M1 | 1 | T1.1、T1.6 | `候选 id = [1 2 3 4 5],想要 [1 2 3]`；`已领走的账号 id=1 出现在候选里` | md5 一致 ✓ |
+| M2 | 1 | T1.2 | `候选 id = [1 2 3 4],想要 [4 2 3 1]` | md5 一致 ✓ |
+| M3 | 1 | T1.3 | `候选数 = 5,想要 2(limit=2)` | md5 一致 ✓ |
+| M4 | 1 | T1.4 | `limit=0 时候选数 = 0,想要 5(<=0 表示不限)` | md5 一致 ✓ |
+| M4b | 1 | T1.7 | `查 sqlite_master 里的复合索引 idx_accounts_status_used: sql: no rows in result set` | md5 一致 ✓ |
+
+**每条变异的整包全量结果**（证明只打红该打红的那条，其余仍绿）：
+
+- M1：`--- FAIL: TestListCandidates_OnlyFresh` + `--- FAIL: TestListCandidates_ExcludesLeasedAccounts`，其余 5 条 `--- PASS`
+- M2：只有 `--- FAIL: TestListCandidates_OrdersByUsedCountThenID`，其余 6 条 `--- PASS`
+- M3：只有 `--- FAIL: TestListCandidates_RespectsLimit`，其余 6 条 `--- PASS`
+- M4：只有 `--- FAIL: TestListCandidates_LimitNonPositiveMeansUnlimited`，其余 6 条 `--- PASS`
+- M4b：只有 `--- FAIL: TestListCandidates_CompositeIndexExists`，其余 6 条 `--- PASS`
+
+**做法与上一轮完全一致**（账本 M234 / M173 的坑位都还在）：
+anchor **不带行尾**、用 `\r?\n` 匹配（工作区 CRLF / 索引 LF 都命中 1 次）、
+每次都**打印 anchor 命中次数**、≠1 立即中止、
+**每条变异都从 pristine 副本出发**（变异之间互不污染）、
+还原用 **pristine + `cp` 回去 + `md5sum` 校验**，**绝不用 `git checkout --`**。
+
+---
+
+## 九、修复轮 1 的验收
+
+```
+$ go build ./...            # BUILD OK
+$ go vet ./...              # VET OK
+$ go test ./... -count=1    # 22 个包全 ok，无 FAIL
+```
+
+Task 1 自己的 7 条测试：
+
+```
+--- PASS: TestListCandidates_OnlyFresh (0.07s)
+--- PASS: TestListCandidates_OrdersByUsedCountThenID (0.10s)
+--- PASS: TestListCandidates_RespectsLimit (0.07s)
+--- PASS: TestListCandidates_LimitNonPositiveMeansUnlimited (0.07s)
+--- PASS: TestListCandidates_EmptyPool (0.05s)
+--- PASS: TestListCandidates_ExcludesLeasedAccounts (0.07s)
+--- PASS: TestListCandidates_CompositeIndexExists (0.06s)
+```
+
+格式（**看索引**）：
+
+```
+$ git show :internal/pool/sqlite/sqlite.go      | gofmt -d   # 空
+$ git show :internal/pool/sqlite/sqlite_test.go | gofmt -d   # 空
+```
+
+提交（**显式路径spec**，没有 `git add -A`）：
+
+```
+$ git add internal/pool/sqlite/sqlite.go internal/pool/sqlite/sqlite_test.go internal/pool/sqlite/schema_index.sql
+$ git commit -m "fix(pool): 候选查询补复合索引 + 扫描代码去重 —— DB 侧才真正有界
+...
+Co-Authored-By: Claude Code <noreply@anthropic.com>" -- internal/pool/sqlite/sqlite.go internal/pool/sqlite/sqlite_test.go internal/pool/sqlite/schema_index.sql
+[worktree-feature+p2-imgapi-fingerprint-templates 9ff4fb6] ...
+ 3 files changed, 154 insertions(+), 114 deletions(-)
+```
+
+临时工具（`mutate.py` / `restore.py` / pristine 副本 / 查查询计划的临时测试）
+**全部放在仓库外或用完即删**，**没有进仓库、没有提交**。
+
+---
+
+## 十、修复轮 1：与方案**不一致**的地方
+
+1. **M240 我按「只留一个插号 helper」的字面执行** ⇒ 删掉 `insertFresh`、
+   把文件里**全部 58 个**调用点改成 `insertWithStatus(..., pool.StatusFresh)`。
+   - 这是**改动面较大**的一种做法（另一种是保留 `insertFresh` 作一行转发）。
+   - 选它的理由：评审意见的原话是「**只留一个插号 helper**」；一行转发仍然算两个 helper。
+   - 代价：测试文件里 58 行机械改动（该文件本次 diff `213` 行变更，绝大多数来自这批调用点改名）。
+   - **如果协调方更想要「保留 `insertFresh` 作一行转发」的最小改动版**，我可以再改回去（一个 commit 的事）。
+
+2. **T1.7 我比 brief 多断言了一条**：除了「索引存在」，还断言**列顺序**是 `(status, used_count, id)`。
+   - 理由：只断言「名字存在」的话，把索引建成 `(id, status, used_count)` 也能过测，
+     而那样 `ORDER BY` **依然走不上索引** ⇒ 等于没钉住。
+   - brief §五 只写了「存在」，这一条是**加严**，不是放松。若协调方认为超出范围，可去掉列顺序那半段。
+
+3. **`slices.Equal` 取代了我自己写的两个比较 helper**（`idsEqual` / `idsEqualStrings`）。
+   - 这两个 helper **逐字重复**，正是评审要清理的那类问题 ⇒ 用标准库 `slices.Equal` 一并清掉。
+
+4. **原报告 §五-3、§六-1 的内容已过时**（说「照抄了 brief 的不实注释」「建议补复合索引」）。
+   按评审要求「只改那一处路径」，我**没有回头改**这两段；
+   事实以本「修复轮 1」一节为准（M238 已改注释、M237 已补索引）。
+
+---
+
+## 十一、修复轮 1：**没有验证**但仍有风险的地方
+
+1. **复合索引的写入代价没有实测**：多维护一个 `(status, used_count, id)` 索引 ⇒
+   INSERT/UPDATE 账号表会慢一点（brief §2.1 判定「账号表写入极少，换来的取号加速值」）。
+   我**没有**跑 INSERT/UPDATE 的基准测试 ⇒ 若是「批量导入上千个号」的场景，
+   导入时间的变化没有数据。**未验证项。**
+
+2. **`idx_accounts_status` 现在有点冗余**：复合索引 `(status, used_count, id)` 的最左列就是 `status`
+   ⇒ 单列索引的很多查询也能走复合索引。删不删属于**取舍**（删了能让写入更便宜），
+   本轮**没动**它（brief §2.1 只要求「追加」，没说删）。
+
+3. **EXPLAIN QUERY PLAN 的结论只在本机这版 SQLite（modernc.org/sqlite v1.38.2）上验过**：
+   别的 SQLite 版本（尤其是将来换 Postgres 走 P5-1 时）查询计划文本会变 ⇒
+   「不再有 TEMP B-TREE」这个结论**不可外推**。
+
+4. **并发场景下的取号没测**：T1.x 全是单线程；`ListCandidates` 在事务里被调
+   （Task 2 的 `Loader` 会在 `WithTx` 回调里调它）能不能**不挂死**，仍是 Task 2 的 L4 硬约束。
+   **本轮未验。**
+
+5. **`ListCandidates` 用的仍是字面量 `status = 'fresh'`**（沿用包里 `candidateIDs` / `claimAccount` 的写法）。
+   与 `pool.StatusFresh` 常量脱钩这件事，本轮仍然**没动**（属于存储层一致性重构，超范围）。
+
