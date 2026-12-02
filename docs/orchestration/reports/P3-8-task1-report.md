@@ -211,4 +211,98 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 ```
 
 提交 SHA:**`8379465d4ad985d4c65948b66133b80d7ead0f13`**(`feat(pool): 上游失败的池侧词表与映射规则 —— 429/401/403/额度/策略各走各的`),
-提交里**只有** `internal/pool/errors.go` 与 `internal/pool/errors_test.go` 两个文件(323 行新增),本报告文件未进索引。
+提交里**只有** `internal/pool/errors.go` 与 `internal/pool/errors_test.go` 两个文件(323 行新增)。
+(本报告文件当时未进索引;修复轮 1 后由**单独一个提交**收录 —— 见 §九。)
+
+---
+
+## 九、修复轮 1(评审 Approved / Critical 0 / Important 0 / Minor 7)
+
+评审结论:**Approved**(Critical 0 / Important 0 / Minor 7),并由评审者**独立复现**了本报告 §四 的 M1~M7(7/7 全红、红因与 brief §六 表三方一致、无恒真变异、还原 md5 一致)。
+
+协调方授权改其中 **3 条 Minor**(账本 M269 / M270 / M271),其余 4 条登记进账本、不改。
+**约束:只改 `internal/pool/errors.go` 与 `internal/pool/errors_test.go`;行为一个字都不许变**(映射结果、签名、API 面全部原样)。
+
+### M269 —— 删掉 `TestClassify_ContentPolicy` 里那条恒假的断言
+
+- 删掉:
+
+  ```go
+  	if tr == pool.TriggerForbidden {
+  		t.Fatal("策略拒绝绝不能映射成 TriggerForbidden(那会进 403 计数)")
+  	}
+  ```
+
+  它永远进不去(前一条断言已把 `tr` 钉死在 `TriggerContentPolicy`,两者是不同常量)⇒ 不增加任何检出能力,却占着「证据」的位置。
+- **理由没有一起删掉**,改成一条注释留在原处:
+
+  ```go
+  	// ⚠️ 为什么策略拒绝**不能**等于 TriggerForbidden:
+  	//	Forbidden 那条路会 forbidden_count +1,超阈值封号 —— 一句违禁 prompt 就烧掉一个好号。
+  	//	(策略拒绝 ⇒ TriggerContentPolicy 这条断言本身就钉住了它;这里不再写一条恒假的断言。)
+  ```
+
+- **检出能力未变**:M4(策略 ⇒ `TriggerForbidden`)仍然让 `TestClassify_ContentPolicy` 变红 —— 见下面 §十 的重跑证据。
+
+### M270 —— `Classify` 的 `default` 分支注释点一句「`FailureTransient` 也走这里」
+
+```go
+	default:
+		// ⚠️ 分不出来的一律按「瞬时故障」:换号,但账号无罪(规格 §5.1 最后一行)。
+		//	**FailureTransient 也走这里**(它与 default 同义,不必单开 case)。
+		//	⚠️ default **不能删**:只留 case 的话,越界的 Kind 会落回**零值 TriggerLeased** ⇒ 静默出错。
+		return TriggerTransient, p
+```
+
+- **没有**加显式 `case FailureTransient:`(会和 `default` 重复);
+- **没有**删 `default`(只留 case 的话,越界的 `Kind` 会落回**零值 `TriggerLeased`** ⇒ 静默出错,比现在更糟);
+- 只是注释,`return TriggerTransient, p` 一个字没动 ⇒ **行为不变**。
+
+### M271 —— 基准时刻变量改名 `errBase` ⇒ `errBaseTime`
+
+- 与同包 `internal/pool/quota_test.go` 的 `quotaBaseTime` 命名对齐(同包 `pool_test` 里避免「两个不同用途的 base」观感)。
+- 文件内**全部 7 处**引用都改了(变量声明 1 处 + 使用 6 处:`T1.4`、`T1.7` 三处、`T1.9` 一处):
+  `errBase` → `errBaseTime`(改名由脚本按词边界 `\berrBase\b` 全量替换,共 7 处,改完 grep 确认无残留 `errBase`)。
+- 纯改名,断的仍是同一批断言 ⇒ **行为不变**。
+
+### 本轮验收
+
+```
+$ gofmt -l internal/pool/errors.go internal/pool/errors_test.go   ⇒ (无输出 = 干净)
+$ git show :internal/pool/errors.go     | gofmt -d               ⇒ (无输出 = 干净)
+$ git show :internal/pool/errors_test.go | gofmt -d               ⇒ (无输出 = 干净)
+$ go build ./...                      ⇒ OK
+$ go vet ./...                        ⇒ OK
+$ go test ./... -count=1              ⇒ 19 个包全 ok
+$ go test ./internal/pool/ -count=1 -run 'TestClassify_|TestSwitchAccount_|TestFailureKind_' -v
+                                      ⇒ 10 条新测试全 PASS
+```
+
+提交(显式路径 spec,无 `git add -A`;只含那两个文件):
+
+```
+3f5db5a5af41ca1782f4161199b15a590966cbe2
+style(pool): 评审 Minor 三条 —— 去掉恒假断言、点明 Transient 走 default、基准时刻改名
+ internal/pool/errors.go      |  2 ++
+ internal/pool/errors_test.go | 20 ++++++++++----------
+```
+
+---
+
+## 十、修复轮 1 的变异重跑(M1~M7 检出能力复核)
+
+因为 M269 动了一条测试的断言,本轮**重跑了全部 7 条变异**,确认检出能力没变。
+纪律同前(pristine 副本 + md5 校验 + anchor 命中次数 ≠1 即中止;临时脚本用完即删、不提交):
+
+| 变异 | anchor(命中次数) | 变红的测试 | 结果 |
+|---|---|---|---|
+| M1 | `return TriggerRateLimited, p`(1) | `TestClassify_RateLimitedCarriesRetryAfter` | RED |
+| M2 | `p.RetryAfter = f.RetryAfter`(1) | `TestClassify_TwoTimelinesNeverCross` | RED |
+| M3 | `return TriggerQuotaExhausted, p`(1) | `TestClassify_QuotaExhaustedCarriesResetAt` | RED |
+| M4 | `return TriggerContentPolicy, p`(1) | `TestClassify_ContentPolicy` | RED |
+| M5 | `return TriggerTransient, p`(1) | `TestClassify_TransientAndUnknown` | RED |
+| M6 | `return TriggerUnauthorized, p`(1) | `TestClassify_Unauthorized` | RED |
+| M7 | `return k != FailureContentPolicy`(1) | `TestSwitchAccount_OnlyContentPolicyKeepsAccount` | RED |
+
+关键一条:**M4 仍然让 `TestClassify_ContentPolicy` 变红** ⇒ 被删掉的那条断言确实是恒假的、没有承担任何检出职责(删它不损失任何检出能力)。
+每条变异前后都从 pristine 还原并校验 md5 一致(`b15fd27132e1c158769605a46e4c1a92` = `b15fd27132e1c158769605a46e4c1a92`),收尾再还原一次仍一致。全程未用 `git checkout --`。
