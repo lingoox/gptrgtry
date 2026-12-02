@@ -4100,3 +4100,98 @@
   `kindForStatus` 只认 401/403/429 ⇒ **5xx 时 `Kind` 为 `nil`** ⇒ brief §三 与 L8 的说法**属实**。
   ⇒ 顾虑解除；Task 2 直接按这个形状写即可。
 - **状态**：**accepted**（协调方已核实，无需改动）
+
+---
+
+## M269 · T1.5 的第二条断言是**恒假死分支**（`tr == pool.TriggerForbidden` 永远不成立）
+
+- **来源卡**：[P3-8](tasks/P3-8.md) Task 1 任务评审 Minor 1
+- **位置**：`internal/pool/errors_test.go` 的 `TestClassify_ContentPolicy`
+- **问题**：前一条断言已把 `tr` 钉死在 `TriggerContentPolicy`，而两者是**不同的常量**
+  ⇒ 这条 `if` **永远进不去**，它**不增加任何检出能力**（M4 由前一条断言抓）。
+  留着无害，但会让人误以为「策略 ≠ 403」有**两条独立证据**。
+- **裁定**：**授权进修复轮 1**（删掉那三行，把「为什么不等于 Forbidden」的理由留成注释）。
+  理由：一条**恒假的断言比没有断言更误导** —— 它占着「证据」的位置却什么都不验。
+- **状态**：todo（修复轮 1 执行）
+
+---
+
+## M270 · `Classify` 的 `default` 分支没有**显式**点出 `FailureTransient`
+
+- **来源卡**：[P3-8](tasks/P3-8.md) Task 1 任务评审 Minor 2
+- **位置**：`internal/pool/errors.go` 的 `Classify` 的 `default` 分支
+- **问题**：语义正确（L8：分不出来的一律瞬时），但读者要做一次「Transient 也走 default」的推断。
+  ⚠️ 将来若有人把 `default` 改成「未知 ⇒ 报错」，**瞬时故障会静默改变行为**。
+- **裁定**：**授权进修复轮 1**（在 `default` 的注释里点一句「`FailureTransient` 也走这里」）——
+  **不加显式 `case`**：加了会与 `default` 重复（YAGNI），
+  而只留 `case` 不留 `default` 更糟（越界的 `Kind` 会落回**零值 `TriggerLeased`**，静默出错）。
+- **状态**：todo（修复轮 1 执行）
+
+---
+
+## M271 · 测试基准时刻的变量名 `errBase` 与仓库既有命名不一致
+
+- **来源卡**：[P3-8](tasks/P3-8.md) Task 1 任务评审 Minor 3
+- **位置**：`internal/pool/errors_test.go`
+- **问题**：同包既有命名是 `baseTime`（lease_test.go）/ `quotaBaseTime`（quota_test.go）/ `base`（state_test.go），
+  本文件用 `errBase`；且它的取值与 `state_test.go` 的 `base` **完全相同**
+  ⇒ 将来若把文件挪进 `package pool`，两个同值不同名的基准会让人误以为是同一个。
+- **裁定**：**授权进修复轮 1**（改名 `errBaseTime`，与 `quotaBaseTime` 对齐）。纯风格，一行。
+- **状态**：todo（修复轮 1 执行）
+
+---
+
+## M272 · 工作区残留空目录 `internal/pool/errmap/`
+
+- **来源卡**：[P3-8](tasks/P3-8.md) Task 1 任务评审 Minor 4
+- **裁定**：**无需处理**（git 看不见空目录；Task 2 会把它填上）。
+- **状态**：**accepted**（不做）
+
+---
+
+## M273 · 两个新文件在工作区是 **LF**，仓库其它跟踪文件是 CRLF
+
+- **来源卡**：[P3-8](tasks/P3-8.md) Task 1 任务评审 Minor 5
+- **问题**：纯现象。**不影响提交**（索引是 LF，`git show :file | gofmt -d` 干净，评审者已验）。
+- **裁定**：**无需处理**。但**记住这条规矩**：验格式一律**看索引**，别在工作区直接 `gofmt -w`。
+- **状态**：**accepted**（不做）
+
+---
+
+## M274 · 实施者报告 §六 第 1、5 条**已过时**（协调方订正方案后）
+
+- **来源卡**：[P3-8](tasks/P3-8.md) Task 1 任务评审 Minor 6
+- **问题**：报告写的时候，brief §二 与实现还有排版差异；协调方订正后两者已逐字一致。
+- **裁定**：**无需处理**（历史报告不必回改；报告本身已提交进仓）。
+  ⇒ 但**记住**：实施者的报告是**当时的快照**，评审要以**当前**的 brief 与实现为准。
+- **状态**：**accepted**（不做）
+
+---
+
+## M275 · 方案 **L2 的措辞**「6 个值」与实现（7 个）不符
+
+- **来源卡**：[P3-8](tasks/P3-8.md) Task 1 任务评审 Minor 7
+- **问题**：`FailureKind` 实际是 **6 个实义分类 + 1 个零值 `FailureUnknown`** = 7 个值；
+  L2 写「6 个值」，实施者按 §二/§八 做了 7 个（**对的**）。
+- **裁定**：**已修**（L2 改成「6 个实义分类 + 1 个零值 `FailureUnknown`」）。
+- **状态**：**fixed**（方案已订正）
+
+---
+
+## M276 · ⚠️ `pool.Trigger` 的**零值是 `TriggerLeased`** ⇒ `errmap.Map(nil)` 返回的 `0` 就是它
+
+- **来源卡**：[P3-8](tasks/P3-8.md) Task 1 任务评审 §4.2（跨卡风险）
+- **位置**：`internal/pool/state.go:20`（`TriggerLeased Trigger = iota` ← **iota 从 0 起**）
+  与方案 §三 的 `errmap.Map`（`err == nil` ⇒ 返回 `(0, pool.Params{}, false)`）
+- **问题**：调用方若**忽略第三个返回值**（`ok`），拿到的 `0` 就是 `TriggerLeased`
+  ⇒ 等于对账号发一次「领用」信号，而不是「没有失败」。
+  ⚠️ 与 L5「做成结构上不可能混」的思路相反：这里靠的是**纪律**（先看 `ok`）。
+  （实际后果：账号是 `in_use` 时 `Step(TriggerLeased)` 会返回 `ErrIllegalTransition` ⇒ 归还**响亮地失败**，
+  不是静默改状态 —— 但仍是「靠调用方记得」。）
+- **裁定**：**授权进 Task 2**（不是修复轮）：
+  - 补 **T2.17**：把 `Map(nil)` 的返回值喂给 `Account.Step`，**必须报错**（不许静默迁移）
+    ⇒ 把「误用」钉成**响亮地失败**，而不是靠注释提醒；
+  - §七 补一条 **P4-1 的义务**：`Map` 的第三个返回值**必须**先看。
+  ⇒ **不改 API 形状**（改成返回指针会让「忽略 ok」变成 nil 解引用 panic ——
+  那更响，但**改签名是 P4-1 之前就要定的契约**，不值得为一条纪律改）。
+- **状态**：todo（Task 2 执行；**已写进方案与 brief**）

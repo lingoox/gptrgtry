@@ -63,7 +63,7 @@
 | # | 决定 | 为什么 |
 |---|---|---|
 | **L1** | 映射分**两层**：**池侧词表与规则**（`internal/pool/errors.go`）+ **桥包识别上游 sentinel**（`internal/pool/errmap/`）。 | `internal/pool` 不能 import `internal/imgapi`（规格 §12.3 / P3-2 决定 D5），而「上游 sentinel ⇒ 池的分类」这份对应关系又必须**只有一份**。⇒ 只能拆成「池侧讲规则」+「桥包讲认谁」。**先例**：P3-6 的 `internal/pool/imgquota` 就是同一个形状的桥包。 |
-| **L2** | 池侧词表 `pool.FailureKind`（6 个值）与 `imgapi` 的 5 个 sentinel **一一对应，但不是同一个类型**。 | 池侧不认上游的 sentinel 身份（那要 import），只认**自己**的词表。桥包负责两边的对应关系。 |
+| **L2** | 池侧词表 `pool.FailureKind`（**6 个实义分类 + 1 个零值 `FailureUnknown`** = 7 个值）与 `imgapi` 的 5 个 sentinel **一一对应，但不是同一个类型**。 | 池侧不认上游的 sentinel 身份（那要 import），只认**自己**的词表。桥包负责两边的对应关系。 |
 | **L3** | `pool.Failure` 只带 `{Kind, Status, RetryAfter, ResetAt}` —— **不含上游原文、不含任何凭据**。 | 上游原文已被 `internal/imgapi` 脱敏过，但**本卡不搬运它**：搬运就多一份「原文会不会带凭据」的风险面，而池侧只需要「什么错 + 冷却多久 + 额度什么时候恢复」。 |
 | **L4** | 映射入口是**方法**：`func (f Failure) Classify() (Trigger, Params)`。 | 规则跟着数据走，调用方一行拿到 `(Trigger, Params)`。 |
 | **L5** | ⚠️ **两套时间线互不赋值**（规格 §4.1）：429 ⇒ **只**设 `Params.RetryAfter`；额度用完 ⇒ **只**设 `Params.ResetAt`；**另一种一律不设**（哪怕 `Failure` 里带着它）。 | 混用会把「额度耗尽的号」提前拉起来再失败 —— 正是卡片「坑」段点名的最坏误判。做成**结构上不可能混**（而不是靠调用方记得别传错）。 |
@@ -351,6 +351,7 @@ Scheduler.Release(ctx, lease, trigger, params)   ← P3-4：状态/租约/last_e
 | T2.14 | `TestEndToEnd_TransientKeepsAccount` | 瞬时 ⇒ 落库 `fresh` |
 | T2.15 | `TestMap_CombinesFromAndClassify` | `Map` 返回的 `(Trigger, Params)` 与 `From`+`Classify` 一致；`Map(nil)` ⇒ `ok == false` |
 | T2.16 | `TestPoolPackageDoesNotImportImgapi` | **扫 `internal/pool/*.go`（不含子目录）的 import 段**，断言**没有** `gptrgtry/internal/imgapi` —— 钉住「池不依赖协议客户端」这条最容易被破的边界 |
+| T2.17 | `TestMap_NilErrorTriggerCannotSilentlyTransition` | 把 `Map(nil)` 返回的 `(Trigger, Params)` 喂给 `Account.Step` ⇒ **必须报错**（不许静默迁移）—— ⚠️ `pool.Trigger` 的**零值是 `TriggerLeased`**（iota 从 0 起），所以「忽略 `Map` 的第三个返回值」会变成一次「领用」信号 ⇒ 把这条误用钉成**响亮地失败**（评审 §4.2） |
 
 ---
 
@@ -390,6 +391,9 @@ Scheduler.Release(ctx, lease, trigger, params)   ← P3-4：状态/租约/last_e
 3. **P4-1（网关）**：拿到 `imgapi.Generate` 的错误后 ⇒ `errmap.Map(err)` 拿 `(Trigger, Params)`
    ⇒ `Scheduler.Release(ctx, lease, trigger, params)`；**要不要换号**问 `pool.SwitchAccount(kind)`。
    ⚠️ 网关**不要**自己写第二份映射。
+   ⚠️ **`Map` 的第三个返回值必须先看** —— `pool.Trigger` 的**零值是 `TriggerLeased`**
+   （`internal/pool/state.go` 的 iota 从 0 起）⇒ 忽略 `ok` 会把「没有失败」变成一次「领用」信号。
+   （Task 2 的 T2.17 会钉住：这种误用喂给 `Account.Step` 必须**报错**，不是静默迁移。）
 4. **P4-7（对外错误码）**：对外 HTTP 码按 `Kind` 映射：额度用完 ⇒ 429；策略拒绝 ⇒ 400；其余 ⇒ 502。
    ⚠️ 对外码与内部 `forbidden_count` **必须解耦**（规格 §4.2）。
 5. **P3-13（后台续期工作者，本轮新建）**：401 → `need_refresh` 之后的**续期**归它 ——
