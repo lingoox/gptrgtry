@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-03 06:03:31",
+  "generated_at": "2026-12-03 06:09:32",
   "counts": {
-    "done": 26,
-    "doing": 1,
+    "done": 27,
+    "doing": 0,
     "todo": 17,
     "blocked": 0,
     "human": 4
   },
-  "next": "P4-3",
+  "next": "P4-4",
   "next_todo": "P4-4",
-  "in_flight": [
-    "P4-3"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -533,18 +531,18 @@
       "title": "令牌桶限流",
       "phase": "P4",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P4-1"
       ],
-      "stage": "review",
+      "stage": "archive",
       "fix_round": "1/5",
       "goal": "对 gpt-img2 网关接口做基础限流。",
       "result": "超过速率的请求被拒且返回可识别的错误；突发与持续速率都可配。",
       "human_only": false,
-      "agent": "subagent(a55e0a51c9723a3ba)",
-      "updated": "2026-12-03 06:14",
-      "commit": "",
+      "agent": "impl1=subagent(aa08a6a6537dd0c29); review1=subagent(ac9e1cea9fb9cd640); fix1=subagent(aa08a6a6537dd0c29); re-review1=subagent(a55e0a51c9723a3ba)",
+      "updated": "2026-12-03 06:25",
+      "commit": "3739e5b, 10d6396",
       "file": "docs/orchestration/tasks/P4-3.md"
     },
     {
