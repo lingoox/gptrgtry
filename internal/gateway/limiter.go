@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 	"strconv"
 	"sync"
@@ -293,13 +292,16 @@ func (l *Limiter) SetConfig(cfg LimiterConfig) error {
 // defaultRateLimitKey 用远端 IP 当桶的键。
 //
 // ⚠️ **不认 X-Forwarded-For** —— 那是个可伪造的头,认它等于把限流白送出去。
+// ⚠️ **和白名单共用 clientAddr** —— 两边看的是同一个地址(L2)。
 // ⚠️ **同一个 NAT 后面的多个客户端会共用一个桶** —— P4-5 的 token 落地后应尽快切到按 token 分桶。
 func defaultRateLimitKey(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	addr, err := clientAddr(r)
 	if err != nil {
+		// ⚠️ **认不出地址就用原始串当 key** —— 限流是 fail-open 的,
+		// 行为与 P4-3 落地前一致(退化成「一坨共享一个桶」)。
 		return r.RemoteAddr
 	}
-	return host
+	return addr.String()
 }
 
 // writeRateLimited 写一个 429 响应。
