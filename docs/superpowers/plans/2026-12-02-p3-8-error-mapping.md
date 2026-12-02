@@ -290,9 +290,6 @@ func Map(err error) (pool.Trigger, pool.Params, bool) {
 	return tr, p, true
 }
 ```
-```
-```
-```
 
 ---
 
