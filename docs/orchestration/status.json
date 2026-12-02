@@ -1,9 +1,9 @@
 {
-  "generated_at": "2026-12-02 16:26:58",
+  "generated_at": "2026-12-02 16:42:40",
   "counts": {
     "done": 19,
     "doing": 0,
-    "todo": 24,
+    "todo": 25,
     "blocked": 0,
     "human": 4
   },
@@ -466,6 +466,26 @@
       "updated": "2026-12-02",
       "commit": "",
       "file": "docs/orchestration/tasks/P3-11.md"
+    },
+    {
+      "id": "P3-13",
+      "title": "后台续期工作者（need_refresh → fresh / dead）",
+      "phase": "P3",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-8",
+        "P0-2"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "把 need_refresh 的账号用 refresh_token 续期：成功回池，失败打 dead 标签退池。",
+      "result": "401 之后的号能自动回到可用池里；续期失败的号被标记退出，不再被取号。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-02",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P3-13.md"
     },
     {
       "id": "P4-1",
