@@ -68,14 +68,14 @@ func From(err error) (pool.Failure, bool) {
 
 // Map 是 From + Classify 的合体 —— 上层（网关）最常用的入口。
 //
-// ⚠️ err == nil ⇒ (零 Trigger, 零 Params, false)；
+// ⚠️ err == nil ⇒ (零 Trigger，零 Params，false)；
 //
 //	调用方**必须**先看第三个返回值，别拿零 Trigger 去调状态机。
 func Map(err error) (pool.Trigger, pool.Params, bool) {
 	f, ok := From(err)
 	if !ok {
-		// ⚠️ **写具名常量,不写字面量 0** ——
-		//	state.go 的 iota 顺序一变,字面量 0 就悄悄变成另一个触发信号,
+		// ⚠️ **写具名常量，不写字面量 0** ——
+		//	state.go 的 iota 顺序一变，字面量 0 就悄悄变成另一个触发信号，
 		//	而「零值 = TriggerLeased」这句话也就失真了。
 		return pool.TriggerLeased, pool.Params{}, false
 	}
