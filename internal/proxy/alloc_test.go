@@ -115,6 +115,12 @@ func TestEmailAllocator_DefaultIdentityIsHashed(t *testing.T) {
 // 「口令泄漏这条路验过了」的错觉(账本 M153)。
 // 这里让口令**真的进过**那条会报错的路:地址里带 user:口令@,
 // 再让端口非法 ⇒ url.Parse 失败 ⇒ 走的是「剥掉地址」的 parseReason。
+//
+// ⚠️ 断言守的是「**带口令的那一整段**」(user:<token>)不许出现,
+// **不是**「用户名不许出现」—— 契约(L4)允许**已脱敏**的 URL
+// (Redact() 把口令抹成 xxxxx,host 与端口原样保留)⇒
+// 「user:xxxxx」按契约是允许的,拿它当违规就守了一条契约之外的规则(账本 M162)。
+// ⚠️ 也**不许**用 "user:" 这种通用子串:将来任何英文错误文本里出现它都会误炸。
 func TestEmailAllocator_ConfigErrorDoesNotLeakToken(t *testing.T) {
 	const token = "test-proxy-token-secret"
 	cfg := StickyConfig{
@@ -131,8 +137,9 @@ func TestEmailAllocator_ConfigErrorDoesNotLeakToken(t *testing.T) {
 	if strings.Contains(err.Error(), token) {
 		t.Errorf("错误文本里出现了口令: %v", err)
 	}
-	if strings.Contains(err.Error(), "user:") {
-		t.Errorf("错误文本里出现了内嵌凭据: %v", err)
+	// 守的是「带口令的那一整段内嵌凭据」,不是「用户名」本身。
+	if strings.Contains(err.Error(), "user:"+token) {
+		t.Errorf("错误文本里出现了带口令的内嵌凭据: %v", err)
 	}
 }
 

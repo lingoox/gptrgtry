@@ -20,6 +20,10 @@ type PoolConfig struct {
 	ProbeTimeout time.Duration
 	// Prober 是自定义的出口探测器,留空用默认的(真的走网络)。
 	// 测试用替身注入。
+	//
+	// ⚠️ **自定义探活器的错误文本也受 ExitProber 的契约约束**:
+	// 不得含任何凭据,要带代理地址必须先 Redact()
+	// (Pool.Next 会把探活器的错误原样带出去,再被下游用 %w 透传)。
 	Prober ExitProber
 	// UsedIPs 是已经用过的出口 IP(从磁盘上的历史记录读进来的)。
 	//

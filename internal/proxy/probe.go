@@ -40,6 +40,14 @@ var DefaultProbeURLs = []string{
 // 测试里没法让一个假代理真的连通,所以测试用替身注入。
 type ExitProber interface {
 	// Probe 走给定代理访问回显服务,返回出口信息。
+	//
+	// ⚠️ **返回的 error 不得含任何凭据** —— 口令、token、邮箱一律不许出现。
+	// ⚠️ **要带代理地址必须先 Redact()**:proxyURL 里通常带口令,
+	// 原样拼进错误文本 = 凭据泄漏。
+	// ✅ 默认的 Prober 已经这么做(见 Prober.Probe:它用 Redact(proxyURL))。
+	// ⚠️ 这条约束同样约束**自定义探活器**:
+	// Pool.Next 会把探活器的错误原样带出去,再被下游(导入器)用 %w 透传
+	// ⇒ 自定义探活器的错误文本也受本契约约束。
 	Probe(ctx context.Context, proxyURL string) (Exit, error)
 }
 

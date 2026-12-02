@@ -8,7 +8,8 @@ import (
 // proxyAllocator 是「按账号分配代理」的契约镜像。
 //
 // ⚠️ **为什么在这里再写一份而不是 import internal/pool**:
-// 账号池那边会定义一个同形状的接口(ProxyAllocator),
+// 账号池那边会定义一个同形状的接口 —— **`pool.ProxyAllocator`**
+// (internal/pool 包里那个**导出**接口;不是本文件里这个**小写**的镜像)。
 // 而 Go 的接口是**结构化**的 —— 只要方法签名一样,谁都不必 import 谁。
 // 这条 import 边界是硬护栏:internal/pool 不许拖着 internal/proxy 的
 // TLS 客户端跑,反过来也一样。
@@ -34,7 +35,12 @@ import (
 type proxyAllocator interface {
 	// Allocate 为 email 分配一条代理绑定。
 	//
-	// ⚠️ 返回的 error **不得含代理 URL 与任何凭据**(代理 URL 里通常带口令)。
+	// ⚠️ 返回的 error **不得含任何凭据** ——
+	// 口令、token、邮箱一律不许出现。
+	// ⚠️ **代理 URL 也不许以「带口令的形态」出现** —— 但**已脱敏**的 URL 是允许的：
+	// `internal/proxy` 的 `Redact()` 会把口令抹成 `xxxxx`（保留 host 与端口），
+	// 那样的文本不含凭据 ⇒ 不违反本契约。
+	// ⚠️ **拿不准就什么都别放**：错误文本里只留一句「为什么失败」就够了。
 	Allocate(ctx context.Context, email string) (proxyURL string, proxyIdentity string, err error)
 }
 

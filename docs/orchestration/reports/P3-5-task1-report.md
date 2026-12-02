@@ -10,10 +10,10 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | **DONE**(修复轮 1 已并入;见 §8) |
-| 改动文件 | `internal/pool/sqlite/sqlite.go`(M98 + M99)、`internal/pool/sqlite/sqlite_test.go`(T1.1~T1.7)、`internal/proxy/alloc.go`(新)、`internal/proxy/alloc_test.go`(新,T1.8~T1.13) |
+| 状态 | **DONE**(修复轮 1、修复轮 2 均已并入;见 §8、§9) |
+| 改动文件 | `internal/pool/sqlite/sqlite.go`(M98 + M99)、`internal/pool/sqlite/sqlite_test.go`(T1.1~T1.7)、`internal/proxy/alloc.go`(新)、`internal/proxy/alloc_test.go`(新,T1.8~T1.13);修复轮 2 另改 `internal/proxy/probe.go` / `internal/proxy/pool.go`(纯注释) |
 | 验收命令 | `go build ./... && go vet ./... && go test ./... -count=1` ⇒ 全绿 |
-| 变异自证 | M1、M2、M16(=方案现称 **M16b**)、M17、M18 全部按预期变红并已还原;另补一条**替代变异**验 T1.9(见 §4.3);**修复轮 1** 追加 **M19** 的变异证据(见 §8.5) |
+| 变异自证 | M1、M2、M16(=方案现称 **M16b**)、M17、M18 全部按预期变红并已还原;另补一条**替代变异**验 T1.9(见 §4.3);**修复轮 1** 追加 **M19** 的变异证据(见 §8.5),**修复轮 2** 复跑 M19 确认收紧后的 T1.11 仍有牙(见 §9.5) |
 | import 边界 | `internal/pool` 依赖 = {browserfp, pool};`internal/proxy` 依赖 = {httpclient, httpclient/bogdanfinn, proxy} ⇒ **两边都没有新增 import 边** |
 
 ---
@@ -128,7 +128,7 @@ Go 的接口是结构化的,两边靠**方法签名**对齐即可。
 | T1.8 | `TestEmailAllocator_SameEmailSameIdentity` | 同一 email 调两次 ⇒ **身份相同**且 **URL 相同**(「每账号一个固定出口」的基础) |
 | T1.9 | `TestEmailAllocator_DifferentEmailDifferentIdentity` | 两个不同 email ⇒ 身份**不同**(否则两个号挤在同一个出口) |
 | T1.10 | `TestEmailAllocator_DefaultIdentityIsHashed` | 默认身份模板下:身份以 `acct-` 开头、**不含原始邮箱**;URL 里也不含原始邮箱(邮箱进了代理认证 = 网关日志里有邮箱) |
-| T1.11 | `TestEmailAllocator_ConfigErrorDoesNotLeakToken` | endpoint 写成**内嵌凭据**且解析失败的形态(`http://user:<token>@127.0.0.1:not-a-port`)⇒ 返回错误,且错误文本**既不含**那个 token、**也不含** `user:` 这一段凭据(代理 URL 通常带口令 ⇒ 错误文本带口令 = 凭据泄漏)。⚠️ **endpoint 必须内嵌凭据**:口令不在这条路径上时「文本不含口令」是**恒真**的断言 ⇒ 验不到任何东西(账本 M153)。判别力由 **M19** 证明(§8.5) |
+| T1.11 | `TestEmailAllocator_ConfigErrorDoesNotLeakToken` | endpoint 写成**内嵌凭据**且解析失败的形态(`http://user:<token>@127.0.0.1:not-a-port`)⇒ 返回错误,且错误文本**既不含**那个 token、**也不含** `user:<token>` 这一整段内嵌凭据(代理 URL 通常带口令 ⇒ 错误文本带口令 = 凭据泄漏)。⚠️ **endpoint 必须内嵌凭据**:口令不在这条路径上时「文本不含口令」是**恒真**的断言 ⇒ 验不到任何东西(账本 M153)。⚠️ 断言里**不许用 `"user:"` 这种通用子串**(会误伤未来的英文错误文本),且契约(L4)允许**已脱敏**的 URL ⇒ 这条只守「带口令的那一段不许出现」,**不**守「用户名不许出现」(账本 M162)。判别力由 **M19** 证明(§8.5,修复轮 2 复跑见 §9.5) |
 | T1.12 | `TestPoolAllocator_ReturnsURLFromPool` | 用假 `Provider` ⇒ `Allocate` 返回池子里那条 URL(`http://127.0.0.1:8080`),且**身份是空串** |
 | T1.13 | `TestPoolAllocator_NilPoolErrors` | `NewPoolAllocator(nil)` ⇒ 返回错误、**不 panic**,且不返回任何绑定 |
 
@@ -525,3 +525,226 @@ $ go build ./... && go vet ./... && go test ./... -count=1
   (**没有** `git add -A`;工作区里别人的 `docs/orchestration/*` 改动一律没碰)。
 - 临时辅助文件(确认错误路径用的 `internal/proxy/zz_tmp_test.go`、备份目录)用完即删、未提交。
 - 卡片 `docs/orchestration/tasks/P3-5.md` **未改动**;`internal/pool/import.go` **仍不存在**(Task 2 未开工)。
+---
+
+## 9. 修复轮 2
+
+> BASE = `e42e96e`(协调方订正方案:账本补 M158~M162)。
+> scoped re-review 判定上一轮的 4 条 finding 全部 ADDRESSED、无新的 Critical/Important;
+> 本轮只处理**遗留的 4 个 Minor**,**没有行为变更** —— 3 处注释 + 1 处测试断言收紧。
+> 本轮改动的文件:`internal/proxy/alloc.go`、`internal/proxy/probe.go`、
+> `internal/proxy/pool.go`、`internal/proxy/alloc_test.go`、本报告。
+
+### 9.1 `internal/proxy/alloc.go` —— 契约注释与实现**字面不一致**(账本 M158)
+
+**问题**:上一轮我按协调方给的措辞把镜像接口的方法注释写成
+
+```go
+		// ⚠️ 返回的 error **不得含代理 URL 与任何凭据**(代理 URL 里通常带口令)。
+```
+
+协调方订正后指出:这个措辞**字面比实现的实际行为更严** ——
+`internal/proxy/probe.go` 的 `Prober.Probe` 结尾是
+
+```go
+	return Exit{}, fmt.Errorf("proxy: probe %s failed: %w", Redact(proxyURL), lastErr)
+```
+
+`Redact()`(= `u.Redacted()`)**只把口令抹成 `xxxxx`**,host 与端口**原样保留**
+⇒ 真实的错误文本里**会**出现一个**已脱敏**的 URL。
+契约说「不得含代理 URL」,实现做的是「不得含**带口令的**代理 URL」
+⇒ 代码与方案之间有一条**字面不一致**。
+
+**为什么必须改**:契约注释是**下游读到的承诺**。如果它比实现更严,
+读代码的人要么以为实现有 bug(去「修」一个没坏的地方),
+要么以为 `PoolAllocator` 会把脱敏 URL 也吞掉(于是自己写一套更严的过滤,重复劳动)。
+契约文本必须与**实现真实保证**一字对齐,否则它就不是契约,是噪声。
+
+**改前**:
+
+```go
+		// ⚠️ 返回的 error **不得含代理 URL 与任何凭据**(代理 URL 里通常带口令)。
+```
+
+**改后**(与订正后方案 §4.1 的 `ProxyAllocator` 注释**一字不差**):
+
+```go
+		// ⚠️ 返回的 error **不得含任何凭据** ——
+		// 口令、token、邮箱一律不许出现。
+		// ⚠️ **代理 URL 也不许以「带口令的形态」出现** —— 但**已脱敏**的 URL 是允许的：
+		// `internal/proxy` 的 `Redact()` 会把口令抹成 `xxxxx`（保留 host 与端口），
+		// 那样的文本不含凭据 ⇒ 不违反本契约。
+		// ⚠️ **拿不准就什么都别放**：错误文本里只留一句「为什么失败」就够了。
+```
+
+**代码行为一个字都没改** —— `Redact` 的行为是对的(口令已经没了),这轮只改**注释**。
+
+### 9.2 `internal/proxy/alloc.go` —— 「ProxyAllocator」没说清是**哪一个**
+
+**问题**:第 11 行原本写的是
+
+```go
+// 账号池那边会定义一个同形状的接口(ProxyAllocator),
+```
+
+读代码的人会以为**本文件里**就有这个接口 ——
+其实本文件里那个叫 `proxyAllocator`(**小写**、未导出),而 `ProxyAllocator`(大写、导出)
+是 **pool 侧**(`internal/pool` 包)将来要定义的那个。
+两个名字只差首字母大小写,在同一段话里出现 ⇒ 极易误读。
+
+**改后**:
+
+```go
+// 账号池那边会定义一个同形状的接口 —— **`pool.ProxyAllocator`**
+// (internal/pool 包里那个**导出**接口;不是本文件里这个**小写**的镜像)。
+```
+
+一句话就把两个名字区分开了(全名 `pool.ProxyAllocator` + 括注说明「不是本文件里这个小写的」)。
+
+### 9.3 `internal/proxy/probe.go` + `pool.go` —— `ExitProber` 的错误契约(账本 M159)
+
+**问题**:`PoolAllocator.Allocate` 把 `pool.Next` 的错误**原样透传**,
+而 `PoolConfig.Prober` 明确支持换成**自定义 `ExitProber`**。
+默认的 `Prober` 会 `Redact()`(口令已抹成 `xxxxx`)⇒ **真实路径不漏**;
+但**自定义探活器**返回的错误文本**不受我们管** ⇒ 它会原样进错误链,
+再被下游的导入器用 `%w` 透传进导入报告 ⇒ 那时已经晚了(报告里已经写下了凭据)。
+
+**为什么这条要写进接口契约**:这条是**自定义实现方**的义务,不是调用方的义务。
+默认 `Prober` 做对了 ⇒ 洞只在「有人换了个自定义探活器」时出现,
+而那正是**没人会去看**的地方 —— 所以义务必须写在**接口上**,而不是写在默认实现上。
+
+**改后**(`internal/proxy/probe.go` 的 `ExitProber.Probe`):
+
+```go
+	// Probe 走给定代理访问回显服务,返回出口信息。
+	//
+	// ⚠️ **返回的 error 不得含任何凭据** —— 口令、token、邮箱一律不许出现。
+	// ⚠️ **要带代理地址必须先 Redact()**:proxyURL 里通常带口令,
+	// 原样拼进错误文本 = 凭据泄漏。
+	// ✅ 默认的 Prober 已经这么做(见 Prober.Probe:它用 Redact(proxyURL))。
+	// ⚠️ 这条约束同样约束**自定义探活器**:
+	// Pool.Next 会把探活器的错误原样带出去,再被下游(导入器)用 %w 透传
+	// ⇒ 自定义探活器的错误文本也受本契约约束。
+	Probe(ctx context.Context, proxyURL string) (Exit, error)
+```
+
+**改后**(`internal/proxy/pool.go` 的 `PoolConfig.Prober` 字段):
+
+```go
+	// Prober 是自定义的出口探测器,留空用默认的(真的走网络)。
+	// 测试用替身注入。
+	//
+	// ⚠️ **自定义探活器的错误文本也受 ExitProber 的契约约束**:
+	// 不得含任何凭据,要带代理地址必须先 Redact()
+	// (Pool.Next 会把探活器的错误原样带出去,再被下游用 %w 透传)。
+	Prober ExitProber
+```
+
+⚠️ **只加注释,没有加测试、没有改 `Pool` 的行为** —— 理由(已裁定):
+这类守卫在 `PoolAllocator` 侧**写不出有牙的测试**:只能用假探活器,
+而假探活器的错误文本是**它自己的** ⇒ 断言只能验到假探活器、验不到 `PoolAllocator`;
+走真探活器则要联网,违反「测试全部离线」的硬约束。⇒ 洞堵在**接口契约**这一层。
+
+### 9.4 `internal/proxy/alloc_test.go` —— T1.11 的断言收紧(账本 M162)
+
+**问题**:上一轮的断言是
+
+```go
+	if strings.Contains(err.Error(), "user:") {
+		t.Errorf("错误文本里出现了内嵌凭据: %v", err)
+	}
+```
+
+两个毛病:
+
+1. `"user:"` 是**通用子串** —— 将来任何英文错误文本里出现 "user:" 都会误炸
+   (例如未来某天上游的错误文案里带 "user:" 这种字样)。
+2. 它比契约**更严**:契约(L4)允许**已脱敏**的 URL ⇒
+   「user:xxxxx」按契约是**允许**的 ⇒ 这条断言在守一条**契约之外**的规则。
+
+**改前**:
+
+```go
+	if strings.Contains(err.Error(), "user:") {
+		t.Errorf("错误文本里出现了内嵌凭据: %v", err)
+	}
+```
+
+**改后**:
+
+```go
+	// 守的是「带口令的那一整段内嵌凭据」,不是「用户名」本身。
+	if strings.Contains(err.Error(), "user:"+token) {
+		t.Errorf("错误文本里出现了带口令的内嵌凭据: %v", err)
+	}
+```
+
+现在守的正是契约那一行:**带口令的那一段**不许出现;
+而**已脱敏**的 `user:xxxxx` **不会**触发它(契约允许它)⇒ 断言与契约严丝合缝。
+测试的注释里也补了这两条理由(通用子串会误炸 / 契约允许已脱敏)。
+
+### 9.5 判别力复验:收紧后的 T1.11 仍然有牙(M19 复跑)
+
+收紧断言**不能**把 T1.11 变成恒绿(否则又回到 M153 的老问题)。复跑 M19:
+
+**变异**:`internal/proxy/normalize.go` 的 `parseReason` 改成直接返回 `err.Error()`(不再剥掉地址)。
+
+**红了**:
+
+```
+=== RUN   TestEmailAllocator_ConfigErrorDoesNotLeakToken
+    alloc_test.go:138: 错误文本里出现了口令: proxy: sticky endpoint: proxy: 地址格式不对: parse "http://user:test-proxy-token-secret@127.0.0.1:not-a-port": invalid port ":not-a-port" after host
+    alloc_test.go:142: 错误文本里出现了带口令的内嵌凭据: proxy: sticky endpoint: proxy: 地址格式不对: parse "http://user:test-proxy-token-secret@127.0.0.1:not-a-port": invalid port ":not-a-port" after host
+--- FAIL: TestEmailAllocator_ConfigErrorDoesNotLeakToken (0.00s)
+FAIL
+FAIL	gptrgtry/internal/proxy	0.221s
+```
+
+**两条断言都炸了** —— 收紧后的那条(`"user:"+token`)同样有牙:
+它匹配到的正是错误文本里那段 `user:test-proxy-token-secret`。
+⇒ 收紧**只**去掉误炸面,**没有**去掉判别力。
+
+**还原后**:`git checkout -- internal/proxy/normalize.go` ⇒
+`git status --short` 只剩本轮该改的 4 个文件 ⇒ `go test ./internal/proxy/ -count=1` ⇒ `ok`。
+
+### 9.6 本轮验收
+
+```
+$ go build ./... && go vet ./... && go test ./... -count=1
+(全绿,20 个包 0 失败)
+```
+
+- `git show :internal/proxy/alloc.go | gofmt -d` ⇒ 空
+- `git show :internal/proxy/probe.go | gofmt -d` ⇒ 空
+- `git show :internal/proxy/pool.go | gofmt -d` ⇒ 空
+- `git show :internal/proxy/alloc_test.go | gofmt -d` ⇒ 空
+- 提交用显式 pathspec(**没有** `git add -A`)。
+  ⚠️ **文件范围的一处说明**:协调方本轮的清单写的是「只碰 `alloc.go` / `probe.go` / `alloc_test.go`」,
+  但**第 3 条要求**「在 `PoolConfig.Prober` 字段的注释上补一句」——
+  `PoolConfig` 定义在 **`internal/proxy/pool.go`**(不在 `probe.go`)⇒
+  该字段的注释只能改 `pool.go`。本轮因此多碰了 `internal/proxy/pool.go`,
+  **只加注释,一行代码逻辑都没动**(见上面的 diff)。
+- 临时辅助文件用完即删、未提交;`internal/proxy/normalize.go` 只作为 M19 的变异对象,已还原。
+- 卡片 `docs/orchestration/tasks/P3-5.md` **未改动**;
+  `internal/pool` 的任何文件**未碰**(`internal/pool/import.go` 仍不存在)。
+
+### 9.7 本轮**没有**验证、但认为有风险的地方
+
+1. **`ExitProber` 的错误契约没有任何自动化守卫** ——
+   按裁定,这条只写在接口注释上,`PoolAllocator` 侧**写不出有牙的测试**。
+   ⇒ 它是一条**靠人读**的契约。若将来有人写自定义探活器时忘了 `Redact()`,
+   系统**不会**在测试里报出来,只会在真实导入报告里泄漏口令。
+   **最弱的一环**是「有人替换 `PoolConfig.Prober`」这个入口 ——
+   目前全仓只有测试在用它(`PoolConfig{Prober: …}`),生产路径用默认 `Prober`(已 `Redact`)。
+2. **本轮改的注释里「`Redact()` 把口令抹成 `xxxxx`(保留 host 与端口)」这句本身没有测试** ——
+   它依赖标准库 `url.URL.Redacted()` 的行为(实测:口令替换成 `xxxxx`,host/端口保留)。
+   若哪天标准库改了 `Redacted()` 的写法,这句话会过期。风险低(标准库不会乱改),
+   但它是**注释里唯一一处依赖外部行为**的断言。
+3. **T1.11 的两条断言现在有重叠**:`strings.Contains(err, token)` 蕴含
+   `strings.Contains(err, "user:"+token)` ⇒ 第二条严格弱于第一条。
+   保留两条是刻意的(各守契约的一句话:「不得含任何凭据」/「不得含带口令的那一段」),
+   但要清楚:**真正有判别力的只有第一条**,第二条的作用是**把契约的那句话钉在测试里**。
+   这一点在本轮之前没有写下来,现已补进 §9.4。
+4. **`internal/proxy` 之外没有任何地方引用 `ExitProber`** ——
+   `PoolConfig.Prober` 是唯一的注入口(全仓搜索确认)。
+   所以这条契约目前只影响「将来写自定义探活器的人」,不影响现有代码路径。
