@@ -1,0 +1,759 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"gptrgtry/internal/imgapi"
+	"gptrgtry/internal/pool"
+	"gptrgtry/internal/pool/sqlite"
+)
+
+// fixedNow 是测试里固定「现在」的基准时刻。
+//
+// ⚠️ 所有用例都用它,**不用 time.Sleep** —— sleep 是 flaky 的根源;
+// 时钟是注入的(ServerOptions.Now),不是全局换掉的。
+var fixedNow = time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+
+// fakePool 是假的账号池 —— 只记调用,不碰数据库。
+//
+// ⚠️ 它**不实现** pool.Store:网关只用到 Acquire / Release 两个方法(L2),
+// 所以这里只有这两个。
+type fakePool struct {
+	// acquireCalls / releaseCalls 是被调用的次数。
+	acquireCalls int
+	releaseCalls int
+	// acquireErr 是取号要返回的错误(比如 ErrNoAvailableAccount)。
+	acquireErr error
+	// releaseErr 是归还要返回的错误。
+	releaseErr error
+	// account 是取号要返回的账号。
+	account pool.Account
+	// lastTrigger / lastParams 是归还时传下去的触发与参数。
+	lastTrigger pool.Trigger
+	lastParams  pool.Params
+	// releaseCtxErr 是归还时那个 context 的错误 —— 用来证明它**没有被取消**。
+	releaseCtxErr error
+}
+
+// Acquire 实现 AccountPool。
+func (f *fakePool) Acquire(ctx context.Context, candidates []int64) (pool.Lease, error) {
+	f.acquireCalls++
+	if f.acquireErr != nil {
+		return pool.Lease{}, f.acquireErr
+	}
+	return pool.Lease{Account: f.account, Token: "test-lease-token", ExpiresAt: fixedNow.Add(time.Minute)}, nil
+}
+
+// Release 实现 AccountPool。
+func (f *fakePool) Release(ctx context.Context, lease pool.Lease, trigger pool.Trigger, params pool.Params) (pool.Transition, error) {
+	f.releaseCalls++
+	f.lastTrigger = trigger
+	f.lastParams = params
+	f.releaseCtxErr = ctx.Err()
+	if f.releaseErr != nil {
+		return pool.Transition{}, f.releaseErr
+	}
+	return pool.Transition{Next: pool.StatusFresh}, nil
+}
+
+// fakeImageClient 是假的生图客户端 —— 不碰真上游。
+type fakeImageClient struct {
+	// result 是成功时返回的结果;err 非空时返回错误。
+	result *imgapi.Result
+	err    error
+	// calls 是被调用的次数;gotOpts 是收到的参数。
+	calls   int
+	gotOpts imgapi.GenerateOptions
+}
+
+// Generate 实现 ImageClient。
+func (c *fakeImageClient) Generate(ctx context.Context, opts imgapi.GenerateOptions) (*imgapi.Result, error) {
+	c.calls++
+	c.gotOpts = opts
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.result, nil
+}
+
+// newTestServer 造一个时钟固定在 fixedNow 的网关。
+func newTestServer(t *testing.T, p AccountPool, c ClientFactory) *Server {
+	t.Helper()
+	return newTestServerWithLogger(t, p, c, nil)
+}
+
+// newTestServerWithLogger 造网关,可选带日志。
+func newTestServerWithLogger(t *testing.T, p AccountPool, c ClientFactory, logger *log.Logger) *Server {
+	t.Helper()
+	s, err := NewServer(p, c, ServerOptions{
+		Now:    func() time.Time { return fixedNow },
+		Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("造网关: %v", err)
+	}
+	return s
+}
+
+// postJSON 发一次 POST /v1/images/generations。
+func postJSON(t *testing.T, s *Server, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, ImagesPath, strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	return rec
+}
+
+// okFactory 造一个总是返回给定客户端的工厂。
+func okFactory(c ImageClient) ClientFactory {
+	return func(pool.Account) (ImageClient, error) { return c, nil }
+}
+
+// ─── T2.1 —— 成功路径 ─────────────────────────────────────────────
+
+func TestServerGeneratesImage(t *testing.T) {
+	png := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
+	client := &fakeImageClient{result: &imgapi.Result{
+		ConversationID: "test-conversation",
+		Images:         []imgapi.Image{{FileID: "file_test", MIME: "image/png", Data: png}},
+	}}
+	p := &fakePool{account: pool.Account{ID: 7}}
+	s := newTestServer(t, p, okFactory(client))
+
+	rec := postJSON(t, s, `{"model":"gpt-image-2","prompt":"一只戴帽子的猫"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d,想要 200;正文: %s", rec.Code, rec.Body.String())
+	}
+	var resp ImageResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解响应体: %v;正文: %s", err, rec.Body.String())
+	}
+	if len(resp.Data) != 1 {
+		t.Fatalf("data 条数 = %d,想要 1", len(resp.Data))
+	}
+	got, err := base64.StdEncoding.DecodeString(resp.Data[0].B64JSON)
+	if err != nil {
+		t.Fatalf("解 base64: %v", err)
+	}
+	if !bytes.Equal(got, png) {
+		t.Fatalf("解回来的字节 = %v,想要 %v", got, png)
+	}
+	if resp.Created != fixedNow.Unix() {
+		t.Fatalf("created = %d,想要 unix 秒 %d", resp.Created, fixedNow.Unix())
+	}
+	// ⚠️ 提示词**原文下发**(不 TrimSpace),model 换算成上游认识的 auto。
+	if client.gotOpts.Prompt != "一只戴帽子的猫" {
+		t.Fatalf("下发的提示词 = %q,想要原文", client.gotOpts.Prompt)
+	}
+	if client.gotOpts.Model != ModelAuto {
+		t.Fatalf("下发的 model = %q,想要 %q", client.gotOpts.Model, ModelAuto)
+	}
+}
+
+// ─── T2.2 —— 取号与归还各一次 ─────────────────────────────────────
+
+func TestServerAcquiresAndReleasesOnce(t *testing.T) {
+	client := &fakeImageClient{result: &imgapi.Result{Images: []imgapi.Image{{Data: []byte{1, 2, 3}}}}}
+	p := &fakePool{account: pool.Account{ID: 7}}
+	s := newTestServer(t, p, okFactory(client))
+
+	rec := postJSON(t, s, `{"prompt":"一只猫"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d,想要 200", rec.Code)
+	}
+	if p.acquireCalls != 1 {
+		t.Fatalf("Acquire 被调 %d 次,想要 1 次", p.acquireCalls)
+	}
+	if p.releaseCalls != 1 {
+		t.Fatalf("Release 被调 %d 次,想要 1 次", p.releaseCalls)
+	}
+	if p.lastTrigger != pool.TriggerSuccess {
+		t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, pool.TriggerSuccess)
+	}
+}
+
+// ─── T2.3 —— 路径不对 ─────────────────────────────────────────────
+
+func TestServerUnknownPathReturns404(t *testing.T) {
+	client := &fakeImageClient{}
+	p := &fakePool{account: pool.Account{ID: 7}}
+	s := newTestServer(t, p, okFactory(client))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"prompt":"x"}`))
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("状态码 = %d,想要 404", rec.Code)
+	}
+	if p.acquireCalls != 0 {
+		t.Fatalf("路径不对时不该取号,实际取号 %d 次", p.acquireCalls)
+	}
+}
+
+// ─── T2.4 —— 方法不对 ─────────────────────────────────────────────
+
+func TestServerWrongMethodReturns405(t *testing.T) {
+	client := &fakeImageClient{}
+	p := &fakePool{account: pool.Account{ID: 7}}
+	s := newTestServer(t, p, okFactory(client))
+
+	req := httptest.NewRequest(http.MethodGet, ImagesPath, nil)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("状态码 = %d,想要 405", rec.Code)
+	}
+	if p.acquireCalls != 0 {
+		t.Fatalf("方法不对时不该取号,实际取号 %d 次", p.acquireCalls)
+	}
+}
+
+// ─── T2.5 —— 请求不合法 ───────────────────────────────────────────
+
+func TestServerBadRequestReturns400WithoutAcquiring(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"不是 JSON", `{"prompt":`},
+		{"空提示词", `{"prompt":""}`},
+		{"纯空白提示词", `{"prompt":"   \n\t "}`},
+		{"不认识的 model", `{"prompt":"x","model":"gpt-image-9"}`},
+		{"n 大于 1", `{"prompt":"x","n":2}`},
+		{"不支持的 response_format", `{"prompt":"x","response_format":"url"}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			client := &fakeImageClient{}
+			p := &fakePool{account: pool.Account{ID: 7}}
+			s := newTestServer(t, p, okFactory(client))
+
+			rec := postJSON(t, s, c.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("状态码 = %d,想要 400;正文: %s", rec.Code, rec.Body.String())
+			}
+			if p.acquireCalls != 0 {
+				t.Fatalf("请求不合法时不该取号,实际取号 %d 次", p.acquireCalls)
+			}
+			if client.calls != 0 {
+				t.Fatalf("请求不合法时不该生图,实际生图 %d 次", client.calls)
+			}
+		})
+	}
+}
+
+// ─── T2.6 —— 池里没有号 ───────────────────────────────────────────
+
+func TestServerNoAccountReturns503(t *testing.T) {
+	client := &fakeImageClient{}
+	p := &fakePool{
+		account:    pool.Account{ID: 7},
+		acquireErr: pool.ErrNoAvailableAccount,
+	}
+	s := newTestServer(t, p, okFactory(client))
+
+	rec := postJSON(t, s, `{"prompt":"一只猫"}`)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("状态码 = %d,想要 503(不是 500 也不是 502)", rec.Code)
+	}
+	if client.calls != 0 {
+		t.Fatalf("没号时不该生图,实际生图 %d 次", client.calls)
+	}
+	if p.releaseCalls != 0 {
+		t.Fatalf("没取到号时不该归还,实际归还 %d 次", p.releaseCalls)
+	}
+}
+
+// ─── T2.7 ~ T2.12 —— 上游错误的映射 ───────────────────────────────
+
+func TestServerMapsUpstreamUnauthorized(t *testing.T) {
+	p, client, rec := runUpstreamFailure(t, &imgapi.Error{
+		Kind: imgapi.ErrUnauthorized, Status: 401, Message: "上游说凭据无效",
+	})
+	_ = p
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("状态码 = %d,想要 502", rec.Code)
+	}
+	if p.lastTrigger != pool.TriggerUnauthorized {
+		t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, pool.TriggerUnauthorized)
+	}
+	if client.calls != 1 {
+		t.Fatalf("生图被调 %d 次,想要 1 次", client.calls)
+	}
+}
+
+func TestServerMapsUpstreamRateLimited(t *testing.T) {
+	p, client, rec := runUpstreamFailure(t, &imgapi.Error{
+		Kind: imgapi.ErrRateLimited, Status: 429, RetryAfter: 30 * time.Second,
+	})
+	_ = client
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("状态码 = %d,想要 502", rec.Code)
+	}
+	if p.lastTrigger != pool.TriggerRateLimited {
+		t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, pool.TriggerRateLimited)
+	}
+}
+
+func TestServerMapsUpstreamForbidden(t *testing.T) {
+	p, client, rec := runUpstreamFailure(t, &imgapi.Error{
+		Kind: imgapi.ErrForbidden, Status: 403,
+	})
+	_ = client
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("状态码 = %d,想要 502", rec.Code)
+	}
+	if p.lastTrigger != pool.TriggerForbidden {
+		t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, pool.TriggerForbidden)
+	}
+}
+
+func TestServerMapsUpstreamQuotaExhausted(t *testing.T) {
+	p, client, rec := runUpstreamFailure(t, &imgapi.Error{
+		Kind: imgapi.ErrQuotaExhausted, Message: "图像生成请求上限已到",
+	})
+	_ = client
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("状态码 = %d,想要 502", rec.Code)
+	}
+	if p.lastTrigger != pool.TriggerQuotaExhausted {
+		t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, pool.TriggerQuotaExhausted)
+	}
+}
+
+func TestServerMapsUpstreamContentPolicy(t *testing.T) {
+	p, client, rec := runUpstreamFailure(t, &imgapi.Error{
+		Kind: imgapi.ErrContentPolicy, Message: "内容政策限制",
+	})
+	_ = client
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("状态码 = %d,想要 502", rec.Code)
+	}
+	// ⚠️ **策略拒绝是调用方的锅** ⇒ 账号无罪 ⇒ 触发是 TriggerContentPolicy。
+	if p.lastTrigger != pool.TriggerContentPolicy {
+		t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, pool.TriggerContentPolicy)
+	}
+}
+
+func TestServerMapsUpstreamServerError(t *testing.T) {
+	p, client, rec := runUpstreamFailure(t, &imgapi.Error{Status: 500})
+	_ = client
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("状态码 = %d,想要 502", rec.Code)
+	}
+	// ⚠️ 5xx 分不出语义 ⇒ 换号、账号无罪。
+	if p.lastTrigger != pool.TriggerTransient {
+		t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, pool.TriggerTransient)
+	}
+}
+
+// runUpstreamFailure 跑一次「上游失败」的请求,返回假池、假客户端与响应。
+func runUpstreamFailure(t *testing.T, upstreamErr error) (*fakePool, *fakeImageClient, *httptest.ResponseRecorder) {
+	t.Helper()
+	client := &fakeImageClient{err: upstreamErr}
+	p := &fakePool{account: pool.Account{ID: 7}}
+	s := newTestServer(t, p, okFactory(client))
+	rec := postJSON(t, s, `{"prompt":"一只猫"}`)
+	return p, client, rec
+}
+
+// ─── T2.13 —— 每条路径都归还 ──────────────────────────────────────
+
+func TestServerReleasesAccountOnEveryPath(t *testing.T) {
+	cases := []struct {
+		name       string
+		factory    ClientFactory
+		wantStatus int
+		wantTrig   pool.Trigger
+	}{
+		{
+			name: "成功",
+			factory: func(pool.Account) (ImageClient, error) {
+				return &fakeImageClient{result: &imgapi.Result{Images: []imgapi.Image{{Data: []byte{1}}}}}, nil
+			},
+			wantStatus: http.StatusOK,
+			wantTrig:   pool.TriggerSuccess,
+		},
+		{
+			name: "上游失败",
+			factory: func(pool.Account) (ImageClient, error) {
+				return &fakeImageClient{err: &imgapi.Error{Kind: imgapi.ErrUnauthorized, Status: 401}}, nil
+			},
+			wantStatus: http.StatusBadGateway,
+			wantTrig:   pool.TriggerUnauthorized,
+		},
+		{
+			name: "客户端构造失败",
+			factory: func(pool.Account) (ImageClient, error) {
+				return nil, errors.New("imgapi: set proxy: 构造失败")
+			},
+			wantStatus: http.StatusBadGateway,
+			wantTrig:   pool.TriggerTransient,
+		},
+		{
+			name: "上游没给图",
+			factory: func(pool.Account) (ImageClient, error) {
+				return &fakeImageClient{result: &imgapi.Result{}}, nil
+			},
+			wantStatus: http.StatusBadGateway,
+			wantTrig:   pool.TriggerTransient,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := &fakePool{account: pool.Account{ID: 7}}
+			s := newTestServer(t, p, c.factory)
+
+			rec := postJSON(t, s, `{"prompt":"一只猫"}`)
+			if rec.Code != c.wantStatus {
+				t.Fatalf("状态码 = %d,想要 %d;正文: %s", rec.Code, c.wantStatus, rec.Body.String())
+			}
+			if p.releaseCalls != 1 {
+				t.Fatalf("Release 被调 %d 次,想要 1 次(只归还一次,且不能一次都不归还)", p.releaseCalls)
+			}
+			if p.lastTrigger != c.wantTrig {
+				t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, c.wantTrig)
+			}
+		})
+	}
+}
+
+// ─── T2.14 —— 不回显凭据 ──────────────────────────────────────────
+
+func TestServerNeverEchoesCredentials(t *testing.T) {
+	// ⚠️ 这三样都是**占位值**,但形状与真凭据一样(口令 / token / 邮箱)。
+	const (
+		secretProxy = "sup3rs3cret-proxy-pw"
+		secretToken = "sk-test-token-abcdef123456"
+		secretMail  = "ops@example.invalid"
+	)
+	secrets := []string{secretProxy, secretToken, secretMail}
+
+	t.Run("上游错误", func(t *testing.T) {
+		// ⚠️ 真实的 `imgapi.New` 代理错误就是**普通 error**(不是 imgapi.Error):
+		//	"imgapi: set proxy: %w" 会把带口令的代理地址带进来 ⇒ 这里照那个形状造。
+		upstreamErr := errors.New("imgapi: set proxy: dial tcp 10.0.0.1:8080: " +
+			"proxy " + secretProxy + "@10.0.0.1:8080 token=" + secretToken + " mailbox=" + secretMail)
+		client := &fakeImageClient{err: upstreamErr}
+		p := &fakePool{account: pool.Account{ID: 7, Email: secretMail}}
+		var buf bytes.Buffer
+		s := newTestServerWithLogger(t, p, okFactory(client), log.New(&buf, "", 0))
+
+		rec := postJSON(t, s, `{"prompt":"一只猫"}`)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("状态码 = %d,想要 502", rec.Code)
+		}
+		assertNoSecrets(t, "响应体", rec.Body.String(), secrets)
+		assertNoSecrets(t, "日志", buf.String(), secrets)
+	})
+
+	t.Run("客户端构造失败", func(t *testing.T) {
+		// ⚠️ 构造失败的那条错误**也是**可能带代理口令的(见上面)。
+		factoryErr := errors.New("imgapi: set proxy: http://user:" + secretProxy + "@10.0.0.1:8080")
+		p := &fakePool{account: pool.Account{ID: 7, Email: secretMail}}
+		var buf bytes.Buffer
+		s := newTestServerWithLogger(t, p, func(pool.Account) (ImageClient, error) {
+			return nil, factoryErr
+		}, log.New(&buf, "", 0))
+
+		rec := postJSON(t, s, `{"prompt":"一只猫"}`)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("状态码 = %d,想要 502", rec.Code)
+		}
+		assertNoSecrets(t, "响应体", rec.Body.String(), secrets)
+		assertNoSecrets(t, "日志", buf.String(), secrets)
+	})
+}
+
+// assertNoSecrets 断言文本里没有出现任何一条秘密。
+func assertNoSecrets(t *testing.T, where, text string, secrets []string) {
+	t.Helper()
+	for _, s := range secrets {
+		if strings.Contains(text, s) {
+			t.Fatalf("%s 里出现了凭据 %q;文本: %s", where, s, text)
+		}
+	}
+}
+
+// ─── T2.15 —— 真 sqlite + 真调度器的端到端 ────────────────────────
+
+func TestServerEndToEndWithRealPool(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// ⚠️ **库里只有占位数据** —— 邮箱是 .invalid 域,token 是占位串。
+	id := insertTestAccount(t, st, "test@example.invalid", 0)
+
+	sched, err := NewScheduler(st, pool.SchedulerOptions{
+		TTL: time.Minute,
+		Now: func() time.Time { return fixedNow },
+	}, pool.DefaultForbiddenPolicy())
+	if err != nil {
+		t.Fatalf("造调度器: %v", err)
+	}
+
+	client := &fakeImageClient{result: &imgapi.Result{
+		Images: []imgapi.Image{{FileID: "file_test", MIME: "image/png", Data: []byte("fake-png-bytes")}},
+	}}
+	s := newTestServer(t, sched, okFactory(client))
+
+	// ---- 成功 ⇒ 账号回到 fresh ----
+	rec := postJSON(t, s, `{"model":"gpt-image-2","prompt":"一只猫"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d,想要 200;正文: %s", rec.Code, rec.Body.String())
+	}
+	a := getAccount(t, st, id)
+	if a.Status != pool.StatusFresh {
+		t.Fatalf("成功后账号状态 = %s,想要 %s", a.Status, pool.StatusFresh)
+	}
+	if a.UsedCount != 1 {
+		t.Fatalf("成功后账号的 used_count = %d,想要 1(证明确实被领用过)", a.UsedCount)
+	}
+
+	// ---- 上游 401 ⇒ 账号落 need_refresh ----
+	client.result = nil
+	client.err = &imgapi.Error{Kind: imgapi.ErrUnauthorized, Status: 401, Message: "上游说凭据无效"}
+	rec = postJSON(t, s, `{"prompt":"一只猫"}`)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("状态码 = %d,想要 502", rec.Code)
+	}
+	a = getAccount(t, st, id)
+	if a.Status != pool.StatusNeedRefresh {
+		t.Fatalf("401 后账号状态 = %s,想要 %s", a.Status, pool.StatusNeedRefresh)
+	}
+
+	// ---- 策略拒绝 ⇒ 账号无罪,回 fresh ----
+	id2 := insertTestAccount(t, st, "test2@example.invalid", 0)
+	client.err = &imgapi.Error{Kind: imgapi.ErrContentPolicy, Message: "内容政策限制"}
+	rec = postJSON(t, s, `{"prompt":"一只猫"}`)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("状态码 = %d,想要 502", rec.Code)
+	}
+	a2 := getAccount(t, st, id2)
+	if a2.Status != pool.StatusFresh {
+		t.Fatalf("策略拒绝后账号状态 = %s,想要 %s(账号无罪)", a2.Status, pool.StatusFresh)
+	}
+	if a2.UsedCount != 1 {
+		t.Fatalf("策略拒绝后账号的 used_count = %d,想要 1(证明确实被领用过)", a2.UsedCount)
+	}
+	_ = ctx
+}
+
+// ─── T2.16 —— 接线点 ──────────────────────────────────────────────
+
+func TestNewSchedulerBoundsMaxCandidates(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	id := insertTestAccount(t, st, "test@example.invalid", 0)
+	src := &recordingCandidateSource{ids: []int64{id}}
+
+	// ⚠️ **故意用一份非默认的策略**(阈值 2、窗口 7 分钟):
+	//	行为若随策略变 ⇒ 阈值与窗口**确实**来自 pool.ForbiddenPolicy,
+	//	而不是网关自己抄了一份字面量(P4-1 卡片「坑」第 1 条)。
+	policy := pool.ForbiddenPolicy{Threshold: 2, Window: 7 * time.Minute}
+
+	sched, err := NewScheduler(st, pool.SchedulerOptions{
+		TTL:           time.Minute,
+		MaxCandidates: 0, // ⚠️ 0 的含义是「不限」⇒ 网关必须把它变成有界值。
+		Candidates:    src,
+		Now:           func() time.Time { return fixedNow },
+	}, policy)
+	if err != nil {
+		t.Fatalf("造调度器: %v", err)
+	}
+	if DefaultMaxCandidates <= 0 {
+		t.Fatalf("DefaultMaxCandidates = %d,必须有界", DefaultMaxCandidates)
+	}
+
+	lease, err := sched.Acquire(ctx, nil)
+	if err != nil {
+		t.Fatalf("取号: %v", err)
+	}
+	if len(src.limits) == 0 {
+		t.Fatal("候选源一次都没被调用")
+	}
+	for _, got := range src.limits {
+		if got != DefaultMaxCandidates {
+			t.Fatalf("候选预算 = %d,想要 %d(MaxCandidates <= 0 必须被落成有界值)", got, DefaultMaxCandidates)
+		}
+	}
+	if _, err := sched.Release(ctx, lease, pool.TriggerSuccess, pool.Params{Now: fixedNow}); err != nil {
+		t.Fatalf("归还: %v", err)
+	}
+
+	// ---- 阈值来自策略:再来一次 403 就到阈值 ⇒ 封禁 ----
+	// ⚠️ 这条走**默认候选路径**(不装候选源),所以要另造一个调度器。
+	sched2, err := NewScheduler(st, pool.SchedulerOptions{
+		TTL: time.Minute,
+		Now: func() time.Time { return fixedNow },
+	}, policy)
+	if err != nil {
+		t.Fatalf("造调度器: %v", err)
+	}
+	bannedID := insertTestAccount(t, st, "banned@example.invalid", 1)
+	l2, err := sched2.Acquire(ctx, []int64{bannedID})
+	if err != nil {
+		t.Fatalf("取号: %v", err)
+	}
+	if _, err := sched2.Release(ctx, l2, pool.TriggerForbidden, pool.Params{Now: fixedNow}); err != nil {
+		t.Fatalf("归还: %v", err)
+	}
+	a := getAccount(t, st, bannedID)
+	if a.Status != pool.StatusBanned {
+		t.Fatalf("403 之后账号状态 = %s,想要 %s(阈值应来自策略的 %d)", a.Status, pool.StatusBanned, policy.Threshold)
+	}
+
+	// ---- 嫌疑窗口也来自策略 ----
+	suspectID := insertTestAccount(t, st, "suspect@example.invalid", 0)
+	l3, err := sched2.Acquire(ctx, []int64{suspectID})
+	if err != nil {
+		t.Fatalf("取号: %v", err)
+	}
+	if _, err := sched2.Release(ctx, l3, pool.TriggerForbidden, pool.Params{Now: fixedNow}); err != nil {
+		t.Fatalf("归还: %v", err)
+	}
+	a = getAccount(t, st, suspectID)
+	if a.Status != pool.StatusSuspect {
+		t.Fatalf("403 之后账号状态 = %s,想要 %s", a.Status, pool.StatusSuspect)
+	}
+	if want := fixedNow.Add(policy.Window); !a.StatusUntil.Equal(want) {
+		t.Fatalf("嫌疑窗口到期 = %s,想要 %s(窗口应来自策略)", a.StatusUntil, want)
+	}
+}
+
+// recordingCandidateSource 记下调度器给的候选预算。
+//
+// ⚠️ 调度器把 maxCandidates 原样传给候选源 ⇒ 这是**唯一**能观测到
+// 「候选预算有没有被落成有界值」的地方(调度器自己的字段是未导出的)。
+type recordingCandidateSource struct {
+	mu     sync.Mutex
+	limits []int
+	ids    []int64
+}
+
+// Candidates 实现 pool.CandidateSource。
+func (s *recordingCandidateSource) Candidates(ctx context.Context, st pool.Store, restrict []int64, max int) ([]int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.limits = append(s.limits, max)
+	return s.ids, nil
+}
+
+// ─── 额外的两条(T2 表之外)────────────────────────────────────────
+
+// TestServerReleasesWithUncancelledContext 钉住「归还用不带取消的 context」。
+//
+// ⚠️ 客户端断连不该让号一直挂在 in_use(要等租约到期才回收)⇒
+// 归还那一步必须用 context.WithoutCancel。
+func TestServerReleasesWithUncancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // ⚠️ 模拟「客户端已经断连」。
+
+	client := &fakeImageClient{result: &imgapi.Result{Images: []imgapi.Image{{Data: []byte{1}}}}}
+	p := &fakePool{account: pool.Account{ID: 7}}
+	s := newTestServer(t, p, okFactory(client))
+
+	req := httptest.NewRequest(http.MethodPost, ImagesPath, strings.NewReader(`{"prompt":"一只猫"}`)).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d,想要 200", rec.Code)
+	}
+	if p.releaseCalls != 1 {
+		t.Fatalf("Release 被调 %d 次,想要 1 次", p.releaseCalls)
+	}
+	if p.releaseCtxErr != nil {
+		t.Fatalf("归还用的 context 被取消了: %v(客户端断连不该让号挂在 in_use)", p.releaseCtxErr)
+	}
+}
+
+// TestNewImgapiClientReusesPoolMapping 钉住「账号 → 客户端的映射只有一份」。
+//
+// ⚠️ 生产接线走 internal/pool/imgquota.NewClient(唯一映射)⇒
+// 网关自己那份只做类型适配,不该另抄一遍身份装配规则。
+func TestNewImgapiClientReusesPoolMapping(t *testing.T) {
+	// ⚠️ 模板 id=1 是 browserfp 模板库里的第一条(只读资产,不是凭据)。
+	acc := pool.Account{
+		ID:            7,
+		AccessToken:   "test-access-token",
+		DeviceID:      "test-device-id",
+		FingerprintID: 1,
+	}
+	c, err := NewImgapiClient(acc)
+	if err != nil {
+		t.Fatalf("造客户端: %v", err)
+	}
+	if c == nil {
+		t.Fatal("客户端是 nil")
+	}
+	// ⚠️ 模板 id 不存在时必须**报错**,绝不悄悄回落成随机模板。
+	if _, err := NewImgapiClient(pool.Account{
+		ID:            8,
+		AccessToken:   "test-access-token",
+		DeviceID:      "test-device-id",
+		FingerprintID: 999999,
+	}); err == nil {
+		t.Fatal("模板不存在时应该报错")
+	}
+}
+
+// ─── 测试用的真库辅助 ─────────────────────────────────────────────
+
+// openTestStore 开一个临时 sqlite 库(占位数据,离线)。
+func openTestStore(t *testing.T) *sqlite.Store {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "p41-task2.db")
+	// ⚠️ 参数要和 sqlite.DefaultDSN 一致(尤其 _txlock=immediate)。
+	dsn := "file:" + path +
+		"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate"
+	st, err := sqlite.Open(dsn, sqlite.WithClock(func() time.Time { return fixedNow }))
+	if err != nil {
+		t.Fatalf("打开 sqlite 库: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+// insertTestAccount 插一个占位账号,返回它的 id。
+func insertTestAccount(t *testing.T, st *sqlite.Store, email string, forbidden int) int64 {
+	t.Helper()
+	id, err := st.InsertAccount(context.Background(), pool.Account{
+		Email:          email,
+		AccessToken:    "test-access-token",
+		RefreshToken:   "test-refresh-token",
+		Status:         pool.StatusFresh,
+		FingerprintID:  1,
+		DeviceID:       "test-device-id-" + email,
+		ForbiddenCount: forbidden,
+	})
+	if err != nil {
+		t.Fatalf("插入账号: %v", err)
+	}
+	return id
+}
+
+// getAccount 读一个账号(领域模型)。
+func getAccount(t *testing.T, st *sqlite.Store, id int64) pool.Account {
+	t.Helper()
+	a, err := st.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatalf("读账号 id=%d: %v", id, err)
+	}
+	return a
+}
