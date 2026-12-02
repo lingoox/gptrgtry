@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-02 17:18:43",
+  "generated_at": "2026-12-02 19:24:11",
   "counts": {
-    "done": 19,
-    "doing": 1,
+    "done": 20,
+    "doing": 0,
     "todo": 24,
     "blocked": 0,
     "human": 4
   },
-  "next": "P3-8",
-  "next_todo": "P3-11",
-  "in_flight": [
-    "P3-8"
-  ],
+  "next": "P3-9",
+  "next_todo": "P3-9",
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -396,18 +394,18 @@
       "title": "429 / 401 / 403 分级动作",
       "phase": "P3",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P3-3"
       ],
-      "stage": "impl",
-      "fix_round": "",
+      "stage": "archive",
+      "fix_round": "1/5",
       "goal": "按状态码分流处理：429 切号并打冷却标记；401 切号并走 refresh 或后台重登；403 切号并计数。",
       "result": "三种状态各有独立处理路径与测试。",
       "human_only": false,
       "agent": "a53600abeb74cf87e",
       "updated": "2026-12-02",
-      "commit": "",
+      "commit": "b1ab9c6",
       "file": "docs/orchestration/tasks/P3-8.md"
     },
     {
@@ -425,7 +423,7 @@
       "result": "阈值可配置，超阈账号被隔离且不再被取号。",
       "human_only": false,
       "agent": "",
-      "updated": "2026-12-01",
+      "updated": "2026-12-02",
       "commit": "",
       "file": "docs/orchestration/tasks/P3-9.md"
     },
