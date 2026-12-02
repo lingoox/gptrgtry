@@ -1502,3 +1502,209 @@ func TestInsertAccount_EmptyDeviceIDRejected(t *testing.T) {
 		t.Errorf("错误文本里出现了邮箱: %v", err)
 	}
 }
+
+// ---- P3-5 Task 1:M98(UpdateAccount 挡空 device_id)与 M99(session_id 撞车专属报错) ----
+
+// T1.1 UpdateAccount 不许把 device_id 改成空串。
+//
+// ⚠️ 为什么这条重要:device_id 空 ⇒ EffectiveSessionID() 返回空串
+// ⇒ 发出空的 oai-session-id 头(上游会当成「没有会话」)。
+func TestUpdateAccount_EmptyDeviceIDRejected(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	a.DeviceID = ""
+	err = st.UpdateAccount(ctx, a)
+	if err == nil {
+		t.Fatal("device_id 为空时想要报错,却成功了")
+	}
+	if !strings.Contains(err.Error(), "设备 id 不能为空") {
+		t.Errorf("错误文案 = %q,想要含 %q", err.Error(), "设备 id 不能为空")
+	}
+}
+
+// T1.2 纯空格也算空 —— 挡空必须用 TrimSpace,不能只判 `== ""`。
+func TestUpdateAccount_WhitespaceDeviceIDRejected(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	a.DeviceID = "   "
+	err = st.UpdateAccount(ctx, a)
+	if err == nil {
+		t.Fatal("device_id 是空格时想要报错,却成功了")
+	}
+	if !strings.Contains(err.Error(), "设备 id 不能为空") {
+		t.Errorf("错误文案 = %q,想要含 %q", err.Error(), "设备 id 不能为空")
+	}
+}
+
+// T1.3 守卫必须在 UPDATE **之前** —— 挡下来之后原行一个字段都不能变。
+//
+// ⚠️ 判别力:如果守卫写在 UPDATE 之后(先改坏再报错),
+// 这里就会看到 device_id 已经变成空串、fingerprint_id 也被改掉了。
+func TestUpdateAccount_EmptyDeviceID_NoRowTouched(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	oldDeviceID := a.DeviceID
+	oldFingerprintID := a.FingerprintID
+
+	// 故意带一个别的 fingerprint_id:如果 UPDATE 真的跑了,它会被写进去。
+	a.DeviceID = ""
+	a.FingerprintID = 99
+	// ⚠️ 这里用 Errorf 而不是 Fatalf:报错缺失与「行被改坏」是**两件事**,
+	// 都要报出来 —— 守卫写在 UPDATE 之后的话,这条会同时看到两个症状。
+	if err := st.UpdateAccount(ctx, a); err == nil {
+		t.Error("device_id 为空时想要报错,却成功了")
+	}
+
+	got, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount(改后): %v", err)
+	}
+	if got.DeviceID != oldDeviceID {
+		t.Errorf("device_id = %q,想要原值 %q(原行不该被改坏)", got.DeviceID, oldDeviceID)
+	}
+	if got.FingerprintID != oldFingerprintID {
+		t.Errorf("fingerprint_id = %d,想要原值 %d(原行不该被改坏)", got.FingerprintID, oldFingerprintID)
+	}
+}
+
+// T1.4 两个号共用一个 session id ⇒ 报错要**指名是会话 id 那一列**(M99)。
+//
+// ⚠️ 通用兜底文案只说「违反唯一性约束」,批量导入时看不出是哪一列撞的。
+// ⚠️ 错误文本里**不许出现** session id 的值本身。
+func TestInsertAccount_DuplicateSessionID_NamesColumn(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	const sharedSession = "test-session-shared-value"
+	first := pool.Account{
+		Email:         "sess1@example.com",
+		AccessToken:   "test-access-token",
+		RefreshToken:  "test-refresh-token",
+		Status:        pool.StatusFresh,
+		FingerprintID: 1,
+		DeviceID:      "test-device-1",
+		SessionID:     sharedSession,
+	}
+	if _, err := st.InsertAccount(ctx, first); err != nil {
+		t.Fatalf("插入第一个号: %v", err)
+	}
+	second := first
+	second.Email = "sess2@example.com"
+	second.DeviceID = "test-device-2"
+	_, err := st.InsertAccount(ctx, second)
+	if err == nil {
+		t.Fatal("两个号共用一个 session id 时想要报错,却成功了")
+	}
+	if !strings.Contains(err.Error(), "会话 id 已被占用") {
+		t.Errorf("错误文案 = %q,想要含 %q", err.Error(), "会话 id 已被占用")
+	}
+	if strings.Contains(err.Error(), sharedSession) {
+		t.Errorf("错误文本里出现了 session id 的值: %v", err)
+	}
+}
+
+// T1.5 设备 id 撞车也要有自己的文案(回归护栏:别把 M99 的分支加歪了)。
+func TestInsertAccount_DuplicateDeviceID_NamesColumn(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	first := pool.Account{
+		Email:         "dev1@example.com",
+		Status:        pool.StatusFresh,
+		FingerprintID: 1,
+		DeviceID:      "test-device-shared",
+	}
+	if _, err := st.InsertAccount(ctx, first); err != nil {
+		t.Fatalf("插入第一个号: %v", err)
+	}
+	second := first
+	second.Email = "dev2@example.com"
+	_, err := st.InsertAccount(ctx, second)
+	if err == nil {
+		t.Fatal("两个号共用一个 device id 时想要报错,却成功了")
+	}
+	if !strings.Contains(err.Error(), "设备 id 已被占用") {
+		t.Errorf("错误文案 = %q,想要含 %q", err.Error(), "设备 id 已被占用")
+	}
+}
+
+// T1.6 邮箱重复 ⇒ 仍然是 pool.ErrEmailExists(M99 不能把它挤掉)。
+func TestInsertAccount_DuplicateEmail_IsErrEmailExists(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	first := pool.Account{
+		Email:         "dup@example.com",
+		Status:        pool.StatusFresh,
+		FingerprintID: 1,
+		DeviceID:      "test-device-1",
+	}
+	if _, err := st.InsertAccount(ctx, first); err != nil {
+		t.Fatalf("插入第一个号: %v", err)
+	}
+	second := first
+	second.DeviceID = "test-device-2"
+	_, err := st.InsertAccount(ctx, second)
+	if !errors.Is(err, pool.ErrEmailExists) {
+		t.Fatalf("错误 = %v,想要 ErrEmailExists", err)
+	}
+}
+
+// T1.7 accounts 表**不许**有 exit_ip 列(P3-2/D4 的回归护栏)。
+//
+// ⚠️ 出口 IP 是代理层按 proxy_identity 解析出来的**结果**,不是账号的属性;
+// 存一份会过期的值只会漂。
+func TestSchema_NoExitIPColumn(t *testing.T) {
+	st := newStore(t)
+
+	rows, err := st.db.Query(`PRAGMA table_info(accounts)`)
+	if err != nil {
+		t.Fatalf("查 PRAGMA table_info(accounts): %v", err)
+	}
+	defer rows.Close()
+
+	var cols []string
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			typ       string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dfltValue, &pk); err != nil {
+			t.Fatalf("扫描列信息: %v", err)
+		}
+		cols = append(cols, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历列信息: %v", err)
+	}
+	if len(cols) == 0 {
+		t.Fatal("accounts 表一列都没有 —— PRAGMA 没查到东西")
+	}
+	for _, c := range cols {
+		if c == "exit_ip" {
+			t.Errorf("accounts 表里出现了 exit_ip 列(列清单 = %v)", cols)
+		}
+	}
+}

@@ -349,6 +349,13 @@ func (s *Store) GetAccountByEmail(ctx context.Context, email string) (pool.Accou
 //
 // ⚠️ **不改 created_at**:那是入库时间,不可变。
 func (s *Store) UpdateAccount(ctx context.Context, a pool.Account) error {
+	// ⚠️ device_id 挡空:与 InsertAccount 同一条规则 ——
+	// 能把某个号的 device_id 改成空串,它的 EffectiveSessionID() 就会返回空串,
+	// 发出空的 oai-session-id 头(等于「没有会话」)。
+	// ⚠️ 守卫必须**在 UPDATE 之前**:先改坏再报错就晚了。
+	if strings.TrimSpace(a.DeviceID) == "" {
+		return errors.New("设备 id 不能为空")
+	}
 	now := s.nowSec()
 	res, err := s.q.ExecContext(ctx, `
 UPDATE accounts SET
@@ -820,6 +827,9 @@ func nullInt(v *int) any {
 // ⚠️ 邮箱重复 ⇒ pool.ErrEmailExists;
 //
 //	设备 id 重复 ⇒ 另一个错误(设备 id 不是凭据,但也别说它是邮箱)。
+//
+// ⚠️ 会话 id 重复也要**专属文案**(M99):批量导入最容易撞它,
+// 通用兜底只说「违反唯一性约束」,看不出是哪一列撞的。
 func mapWriteError(err error) error {
 	var se *msqlite.Error
 	if errors.As(err, &se) && se.Code()&0xff == sqliteConstraint {
@@ -829,6 +839,8 @@ func mapWriteError(err error) error {
 			return pool.ErrEmailExists
 		case strings.Contains(msg, "accounts.device_id"):
 			return errors.New("设备 id 已被占用")
+		case strings.Contains(msg, "accounts.session_id"):
+			return errors.New("会话 id 已被占用")
 		}
 		return fmt.Errorf("写入账号违反唯一性约束: %w", err)
 	}
