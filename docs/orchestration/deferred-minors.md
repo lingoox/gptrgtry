@@ -5439,3 +5439,59 @@
   **实测比预测更红不构成缺陷** —— 只要**红因正确**。
 - **状态**：**fixed**
 
+---
+
+## M359 · T1.3 缺「第二段**确实是另起的一条会话**」的守卫（防「拿自己比自己」的假通过）
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 1 任务评审的 Minor 1）
+- **位置**：`internal/register/register_test.go` 的 `TestDeviceIDSameAcrossPasswordPhase`
+- **问题**：T1.3 只断言「两段的 `DeviceID()` 相同」，**没有**断言「第二段确实是另一个会话」。
+  ⇒ 万一将来 `s.password` 被丢掉、`SubmitOTP` 原样返回同一个 state，
+  T1.3 就退化成「拿自己比自己」⇒ **仍然绿**，但它已经不再验证任何东西。
+- **为什么现在不是 bug**：评审者**用探针实测**过 —— 第一段 client 指针 `0xc0002382d0`、
+  第二段 `0xc0001c24b0` ⇒ 第二段确实是另一个客户端；且 M3（去掉那行携带）
+  实测会打红 T1.3 ⇒ 说明 `SubmitOTP` 确实走到了第二段。
+- **裁定**：**accepted**（测试加固，不是缺陷）。建议加一条阶段守卫
+  （如 `st.kind == flowPasswordSet` / `st.Stage() == StageNeedOTP`）。
+  ⇒ **进整枝评审 triage**，本轮不改（Minor 不进修复循环）。
+- **状态**：**accepted**
+
+---
+
+## M360 · `requestLog.queryValue` 把 `url.ParseQuery` 的错误吞掉返回空串
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 1 任务评审的 Minor 2）
+- **位置**：`internal/register/register_test.go` 的 `queryValue`
+- **问题**：query 真坏了的时候，测试失败信息会是 `device_id = ""`，
+  而不是「query 解析失败」⇒ **排查要绕路**。
+- **建议**：改成返回 `(string, bool)`，调用方在 `!ok` 时报「query 解析失败」。
+- **裁定**：**accepted**（测试可诊断性）。⇒ 进整枝评审 triage。
+- **状态**：**accepted**
+
+---
+
+## M361 · `requestLog.queryValue` 取的是「该 path **最后一次**」的 query
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 1 任务评审的 Minor 3）
+- **位置**：`internal/register/register_test.go` 的 `queryValue`
+- **问题**：两段式流程里 `/api/accounts/authorize` 会被请求**两次**（第一段 + 第二段）⇒
+  「取最后一次」对 T1.4 无害（它只请求一次），但将来有人断言**第一段**的 query
+  会拿到第二段的值 ⇒ 排查绕路。
+- **建议**：加注释说明该语义，或另给一个「按序号取值」的接口。
+- **裁定**：**accepted**。⇒ 进整枝评审 triage。
+- **状态**：**accepted**
+
+---
+
+## M362 · ⚠️ **第二段的 State 里 `cfg` 是零值**（`StartPasswordSet` 建 State 时不存 cfg）
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 1 任务评审的 Minor 4）
+- **代码事实**：评审者探针实测 —— 第二段 State 的 `cfg.Email == ""`、`cfg.DeviceID == ""`。
+- **为什么重要**：**本卡不依赖它**（设备 id 走的是 `client.Cfg`，不是 `cfg`）⇒ 现在没有 bug。
+  但它与「设备 id 靠 `cfg` 往下带」的机制**相邻** ⇒
+  将来第二段若还要再起会话（比如三段式），`cfg` 会是**空的** ⇒ 静默拿不到配置。
+- **裁定**：**accepted**（观察项，非本卡引入）。
+  ⇒ 建议在 `State.cfg` 的注释里点一句，或另开一卡。
+  ⇒ 进整枝评审 triage。
+- **状态**：**accepted**
+
