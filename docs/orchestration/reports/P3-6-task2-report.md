@@ -479,3 +479,264 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- \
 - **提交路径**：**显式 4 个路径**，`git add -A` **一次都没用过**。
 - **提交信息**：含 `Co-Authored-By: Claude Code <noreply@anthropic.com>`；
   **不含任何邮箱 / token / 代理口令**（只有占位值 `test-access-token` 出现在**代码**里，不在提交信息里）。
+---
+---
+
+# 修复轮 1 —— 评审 Important 3 / Minor 6 的处置
+
+> **评审结论**：需求符合度「基本满足」/ 任务质量「合格，可进下游」/
+> **Critical 0** / **Important 3** / **Minor 6**。
+> **本轮只做 7 件事**（协调方点名）：Important 1~3 + Minor 1 / 2 / 4 / 5。
+> **明确不做**的（已登记进账本）：Minor 3（M229）、Minor 6（M232）、
+> ⚠️ 3（M215）、⚠️ 4（M201/M217）、⚠️ 5（M218）、⚠️ 6（M233）、⚠️ 8/9。
+> ⇒ **本轮没有碰** `internal/pool/imgquota/imgquota.go`、
+> `internal/pool/store.go`、`internal/pool/sqlite/`、`internal/imgapi`（除 M20 的**临时**改动，已还原）。
+
+---
+
+## 一、本轮改了哪些文件、每一处改动的「为什么」
+
+| # | 文件 | 改了什么 | 为什么（评审条目） |
+|---|---|---|---|
+| 1 | `internal/pool/quota.go` | **只改注释**：`QuotaFailure.Reason` 的注释 | **Important 3（M226）** —— 原文写「Reason 是**已脱敏**的短描述」，但实现是**原样** `err.Error()`、巡检器**不做**任何脱敏 ⇒ 承诺的主体写错了。改后写准：**脱敏是 `QuotaProber` 实现方的责任**（契约里写死了），巡检器只是**原样转述**、不做二次加工。**行为一个字没改** |
+| 2 | `internal/pool/quota.go` | **只改注释**：`Refresh` 的文档注释 | **Minor 1（M227）** —— 补一句「`Refresh` **不套用 `skip` 规则** ⇒ 对 `banned`/`dead`/`disabled` 的号也照查」，并说明为什么（`skip` 是 `Sweep` 的**批量策略**，`Refresh` 是**调用方点名**要查 ⇒ 巡检器不越权替他决定）。**行为一个字没改** |
+| 3 | `internal/pool/quota_test.go` | **新增 T2.22** `TestQuotaChecker_SweepProbesQuotaExhausted` | **Important 1（M224）** —— L6 的例外：`quota_exhausted` 的号**要查**（正是要知道它什么时候恢复）。评审者实测：没有这条用例时 M17（全仓全绿的改坏）无人盯着 |
+| 4 | `internal/pool/quota_test.go` | **新增 T2.23** `TestQuotaChecker_SweepDoesNotChangeStatus` | **Important 2（M225）** —— L10 在 **`Sweep` 这条主路径**上的护栏（T2.14 只护住了 `Refresh`，而生产上定时巡检走的是 `Sweep`） |
+| 5 | `internal/pool/quota_test.go` | **新增 T2.24** `TestQuotaChecker_PerAccountDelayDefaultsToOneSecond` | **Minor 5（M231）** —— L11：「**置 0 不是「不延迟」**」⇒ `PerAccountDelay` 置 0 必须回落到 **1 秒** |
+| 6 | `internal/pool/quota_test.go` | **T2.12 补一条断言** | **Minor 2（M228）** —— 取消后**第二个号没有被探测**（假 prober 调用次数 = 1）。这一条比「返回 `ctx.Err()`」更强：只有返回错误时，错误可能来自别处（例如从 sleep 冒出来）；加上「探测次数 = 1」才能证明**是循环开头的 `ctx.Err()` 检查拦下了整轮** |
+| 7 | `internal/pool/imgquota/imgquota_test.go` | **T2.19 的假服务器改成回显 `Authorization` 头的值** | **Minor 4（M230）** —— 原来响应体里本来就没有 token ⇒「错误文本不含 token」是**恒真**断言，测不出任何东西。回显之后，这条断言才真的在断言 `imgapi` 的脱敏规则生效 |
+| 8 | `docs/orchestration/reports/P3-6-task2-report.md` | 本节 | 交底要求：完整报告**追加**到本文件 |
+
+**`internal/pool/imgquota/imgquota.go` 本轮一个字没改**（`git status` 里它是干净的）。
+
+---
+
+## 二、新增 / 改动的测试：测试名 + 断言的是什么
+
+### 2.1 T2.22 `TestQuotaChecker_SweepProbesQuotaExhausted`（新增）
+
+一个 `status = quota_exhausted` 的号（**从没查过** ⇒ `quota_checked_at` 是零值，
+所以「刚查过就跳过」那条规则不会命中）⇒ 断言：
+
+- `Checked == 1` —— **要查**（L6 的例外）；
+- `Skipped == 0`；
+- 假 prober 被调用 **1 次**。
+
+**为什么这条用例必须有**：`skip` 的跳过名单是 `banned` / `dead` / `disabled`，
+**`quota_exhausted` 不在里面** —— 额度用完的号正是要知道它**什么时候恢复**，
+不查它就永远拿不到 `image_reset_at`。
+没有这条用例时，把 `StatusQuotaExhausted` 加进跳过名单是**全仓全绿**的改坏。
+
+### 2.2 T2.23 `TestQuotaChecker_SweepDoesNotChangeStatus`（新增）
+
+两个号（一个 `cooldown` + `status_until = 基准+1h`、一个 `fresh`），
+假 prober 一律返回**额度 0**（最容易让人「顺手」标 `quota_exhausted` 的情形）⇒ 断言：
+
+- `Checked == 2`（两个都被查了 —— 用例本身要成立，先证明巡检真的跑了）；
+- 巡检**前后**两个号的 `status` **都不变**、`status_until` **都不变**。
+
+**与 T2.14 的分工**：T2.14 护 `Refresh`，T2.23 护 **`Sweep`**（生产主路径）。
+
+### 2.3 T2.24 `TestQuotaChecker_PerAccountDelayDefaultsToOneSecond`（新增）
+
+`PerAccountDelay` 显式置 **0** + 注入计数的假 `Sleep` + 2 个号 ⇒ 断言：
+
+- `Checked == 2`；
+- 假 `Sleep` 被调用 **1 次**；
+- 这次的时长 **== `pool.DefaultQuotaDelay`**（1 秒）；
+- 另加一条：`pool.DefaultQuotaDelay == time.Second`（把「默认就是 1 秒」也钉住）。
+
+**为什么「置 0」不能等于「不延迟」**：生产上「不延迟」等于「一轮巡检把上游打爆」，
+而 L5/L11 的整条精神就是「轮询频率不能太高」。
+
+### 2.4 T2.12 `TestQuotaChecker_SweepRespectsContextCancel`（补一条断言）
+
+在原有的「`Sweep` 返回 `ctx.Err()`」之外补：
+
+```go
+if p.calls != 1 {
+    t.Errorf("假 prober 被调用 %d 次,想要 1(ctx 取消后第二个号不该再被探测)", p.calls)
+}
+```
+
+取消的时机不变（账号数 ≥ 2、假 prober 在**第一次**被调用时取消 ctx、
+假 `Sleep` **忽略 ctx 固定返回 nil**）⇒ M11 仍然变红（见 §三）。
+
+### 2.5 T2.19 `TestProber_HTTPErrorReturnsError`（改夹具）
+
+假服务器改成**回显请求头里的 `Authorization`**：
+
+```go
+w.WriteHeader(http.StatusUnauthorized)
+// ⚠️ 把请求头里的凭据原样回显进响应体(脱敏要靠 imgapi 那一侧做)。
+_, _ = w.Write([]byte(`{"detail":"` + r.Header.Get("Authorization") + `"}`))
+```
+
+⇒ 断言「错误文本**不含** `test-access-token`」从**恒真**变成**真的在测脱敏**：
+`imgapi` 的 `redactSecrets` 认出 `Bearer xxx` 形态 ⇒ 抹成 `Bearer ***` ⇒ 断言成立；
+一旦脱敏失效（M20）⇒ token 原样进错误文本 ⇒ 断言变红。
+
+---
+
+## 三、变异自证：M3 ~ M20（本轮重跑 19 条）+ M20 的还原证据
+
+### 3.1 方法（与上一轮同一套纪律）
+
+1. 动手改之前先 `cp` 留 pristine 副本，**记录 md5**：
+
+   ```
+   cb7ab8a7c2af9233d13e39baf7aa8f00  internal/pool/quota.go
+   949a225b1a52d905ca103cfa914c19b7  internal/pool/imgquota/imgquota.go
+   013e40c8d2a304f5fbe3b948fb5ce0ad  internal/imgapi/errors.go      ← M20 专用
+   ```
+
+2. 每条变异用脚本做**二进制精确替换**，anchor 必须**恰好命中 1 处**
+   （命中 0 处 ⇒ 脚本直接退出并打印 `ANCHOR-COUNT=0` ⇒ **不会**悄悄跑一个没改坏的实现）。
+3. 跑对应测试 ⇒ 必须红；
+4. `cp` 回 pristine ⇒ **md5sum 校验**；
+5. 全部跑完再核一次工作区 md5 + `git status`。
+
+### 3.2 逐条证据（**19 条，全部真红**）
+
+| # | 怎么改坏的 | 哪个测试红了 | 红因（实测输出） |
+|---|---|---|---|
+| **M3** | `Refresh` 里把 `SetQuota` 整段换成 `_ = q` | `TestQuotaChecker_RefreshStoresQuota` | `quota_test.go:152: 库里 image_remaining 是 NULL,想要 3` |
+| **M4** | `Refresh` 拿到结果后把 `nil` 的 `Remaining` 落成 0 | `TestQuotaChecker_RefreshUnknownStoresNull` | `quota_test.go:188: image_remaining=0,想要 NULL(未知不是 0)` |
+| **M5** | `Refresh` 的探测失败分支加 `SetQuota(ctx, id, nil, time.Time{})` | `TestQuotaChecker_RefreshProberErrorDoesNotWrite` | `quota_test.go:213: quota_checked_at=2026-12-01 12:00:00 +0000 UTC,想要零值(探测失败不该写库)` |
+| **M5b** | `Sweep` 的探测失败分支加 `SetQuota(ctx, acc.ID, nil, time.Time{})` | `TestQuotaChecker_SweepFailureLeavesQuotaUnwritten` | `quota_test.go:366: quota_checked_at=2026-12-01 12:00:00 +0000 UTC,想要零值(失败不写库 ⇒ 下轮还会查)` |
+| **M6** | `Sweep` 的探测失败分支 `continue` → `return rep, err` | `TestQuotaChecker_SweepContinuesAfterFailure` | `quota_test.go:332: Sweep 不该因为一个账号失败就中断整轮: 上游 500`<br>`quota_test.go:335: Checked=1,想要 2(失败后面的号要照查)` |
+| **M7** | `skip` 删掉 `QuotaCheckedAt` 那一半 | `TestQuotaChecker_SweepSkipsRecentlyChecked` | `quota_test.go:281: Skipped=0,想要 1` / `:284: Checked=1,想要 0` / `:287: 探测了 1 次,想要 0` |
+| **M8** | `skip` 删掉 `banned/dead/disabled` 那一半 | `TestQuotaChecker_SweepSkipsHumanExcluded` | `quota_test.go:304: Skipped=0,想要 3` / `:307: Checked=3,想要 0` / `:310: 探测了 3 次,想要 0` |
+| **M9** | `failed` 把 `Reason` 改成 `acc.Email + ": " + err.Error()` | `TestQuotaChecker_SweepFailureHasNoEmail` **和** `TestQuotaChecker_ProberContractErrorTextIsUsedAsIs` | `quota_test.go:390: 失败原因里出现了邮箱:"user@example.com: 上游 500"`<br>`quota_test.go:553: 失败原因里出现了邮箱:"clean@example.com: 上游返回 502"` |
+| **M10** | `Sweep` 去掉 `c.sleep` 调用 | `TestQuotaChecker_SweepSleepsBetweenProbes` | `quota_test.go:423: Sleep 被调用 0 次,想要 1(只在两个探测之间等)` |
+| **M11** | `Sweep` 删掉循环开头的 `ctx.Err()` 检查 | `TestQuotaChecker_SweepRespectsContextCancel` | `quota_test.go:456: ctx 取消后 Sweep 应该返回错误`（本轮 T2.12 补了「探测次数 = 1」，该断言在 `t.Fatal` 之后 ⇒ 同一条变异仍红） |
+| **M12** | `Run` 整个函数体换成「跑一轮就 `return nil`」 | `TestQuotaChecker_RunLoopsUntilContextDone` | `quota_test.go:493: Run 只跑了 1 轮,想要 ≥ 2` / `:496: Run 应该返回 context.Canceled:<nil>` |
+| **M13** | `Refresh` 的 `SetQuota` 之后加 `SetStatus(..., StatusQuotaExhausted, ...)` | `TestQuotaChecker_RefreshDoesNotChangeStatus` | `quota_test.go:526: status="quota_exhausted",想要 "cooldown"(巡检不改状态)` / `:529: status_until=0001-01-01 ...,想要 2026-12-01 13:00:00 +0000 UTC` |
+| **M14** | `imgquota` 删掉 `if q.HasLimit { ... }` 判断 | `TestProber_NoImageGenLimitYieldsUnknown` | `imgquota_test.go:101: Remaining=0,想要 nil(未知不是 0)` |
+| **M15** | `imgquota` 的 `SessionID` 改成 `""` | `TestNewClient_UsesAccountIdentity` | `imgquota_test.go:181: oai-session-id="device-under-test",想要 "session-under-test"` |
+| **M16** | `imgquota` 把 `ResetAt` 截断到整秒 | `TestProber_ReadsImageGenLimit` | `imgquota_test.go:85: ResetAt=2026-12-02 05:42:33 +0000 +0000,想要 2026-12-02 05:42:33.504559 +0000 UTC(不能截断到整秒)` |
+| **M17**（新） | `skip` 的 case 列表加上 `StatusQuotaExhausted` | `TestQuotaChecker_SweepProbesQuotaExhausted` | `quota_test.go:583: Checked=0,想要 1(quota_exhausted 的号要查 —— 得知道它什么时候恢复)`<br>`quota_test.go:586: Skipped=1,想要 0`<br>`quota_test.go:589: 探测了 0 次,想要 1` ✅ **正是评审者说的「L6 的例外被删掉」** |
+| **M18**（新） | `Sweep` 的成功分支加 `SetStatus(ctx, acc.ID, StatusQuotaExhausted, time.Time{}, "额度巡检")` | `TestQuotaChecker_SweepDoesNotChangeStatus` | `quota_test.go:636: id=1 的 status="quota_exhausted",想要 "cooldown"(巡检不改状态)`<br>`quota_test.go:639: id=1 的 status_until=0001-01-01 ...,想要 2026-12-01 13:00:00 +0000 UTC`<br>`quota_test.go:636: id=2 的 status="quota_exhausted",想要 "fresh"(巡检不改状态)` ✅ |
+| **M19**（新） | `NewQuotaChecker` 把 `delay <= 0` 改成 `delay < 0` | `TestQuotaChecker_PerAccountDelayDefaultsToOneSecond` | `quota_test.go:674: Sleep 被调用 0 次,想要 1` —— 置 0 时不再回落到 1 秒 ⇒ `delay` 变成 0 ⇒ `Sweep` 里 `c.delay > 0` 不成立 ⇒ **一次都不等** ✅ |
+| **M20**（新，**临时改 `internal/imgapi`**） | `internal/imgapi/errors.go` 的 `httpError` 里把 `snippet([]byte(redactSecrets(string(raw))), 300)` 改成 `snippet(raw, 300)`（原样回显响应体） | `TestProber_HTTPErrorReturnsError` | `imgquota_test.go:145: 错误文本回显了 access token:"imgapi: token 无效 (HTTP 401): /backend-api/conversation/init: {\"detail\":\"Bearer test-access-token\"}"` ✅ |
+
+### 3.3 M20 的**还原证据**（`internal/imgapi` 必须干净）
+
+```
+--- diff (mutated vs pristine) ---
+--- /tmp/p3-6-task2-mut1/errors.go.pristine	2026-12-02 15:02:24
++++ internal/imgapi/errors.go	2026-12-02 15:04:32
+@@ -118,7 +118,7 @@
+-		Message: fmt.Sprintf("%s: %s", path, snippet([]byte(redactSecrets(string(raw))), 300)),
++		Message: fmt.Sprintf("%s: %s", path, snippet(raw, 300)),
+ 	}
+ }
+
+--- go test ./internal/pool/imgquota/ -run TestProber_HTTPErrorReturnsError ---
+--- FAIL: TestProber_HTTPErrorReturnsError (0.00s)
+    imgquota_test.go:145: 错误文本回显了 access token:"imgapi: token 无效 (HTTP 401): /backend-api/conversation/init: {\"detail\":\"Bearer test-access-token\"}"
+FAIL
+FAIL	gptrgtry/internal/pool/imgquota	0.224s
+EXIT=1
+
+--- 还原校验 ---
+013e40c8d2a304f5fbe3b948fb5ce0ad *internal/imgapi/errors.go
+013e40c8d2a304f5fbe3b948fb5ce0ad */tmp/p3-6-task2-mut1/errors.go.pristine     ← 一致
+
+--- git status --short internal/imgapi (必须为空) ---
+（空）
+```
+
+**全部还原后（19 条跑完）的整体校验**：
+
+```
+$ md5sum internal/pool/quota.go internal/pool/imgquota/imgquota.go internal/imgapi/errors.go
+cb7ab8a7c2af9233d13e39baf7aa8f00 *internal/pool/quota.go
+949a225b1a52d905ca103cfa914c19b7 *internal/pool/imgquota/imgquota.go
+013e40c8d2a304f5fbe3b948fb5ce0ad *internal/imgapi/errors.go
+$ md5sum /tmp/p3-6-task2-mut1/*.pristine
+013e40c8d2a304f5fbe3b948fb5ce0ad */tmp/p3-6-task2-mut1/errors.go.pristine
+949a225b1a52d905ca103cfa914c19b7 */tmp/p3-6-task2-mut1/imgquota.go.pristine
+cb7ab8a7c2af9233d13e39baf7aa8f00 */tmp/p3-6-task2-mut1/quota.go.pristine
+（三个 md5 全部两两相等 ⇒ 还原到位）
+
+$ git status --short
+ M docs/orchestration/logs/2026-12-02.md     ← 本来就有，不是我改的
+ M internal/pool/imgquota/imgquota_test.go   ← 本轮的 T2.19 改动
+ M internal/pool/quota.go                    ← 本轮的两处注释
+ M internal/pool/quota_test.go               ← 本轮的新增测试
+（internal/imgapi 干净 ✅；internal/pool/imgquota/imgquota.go 干净 ✅）
+```
+
+### 3.4 ⚠️ 本轮踩到的一个**新坑**（建议登记账本）
+
+**M20 第一次跑时 anchor 命中 0 处（`ANCHOR-COUNT=0`）⇒ 那一轮其实是「没改坏」的空跑**，
+测试当然绿（`EXIT=0`）。原因是：
+
+> `internal/imgapi/errors.go` 是**已跟踪**文件，工作区是 **CRLF**（`core.autocrlf=true`）；
+> 而我写的 anchor 文件是 **LF** ⇒ 二进制匹配不上。
+
+修正：anchor **不带行尾**（只到 `,` 为止）⇒ 命中 1 处 ⇒ 变异生效 ⇒ 测试变红。
+
+**教训（值得进账本）**：变异脚本必须**打印 anchor 命中次数**并在 ≠ 1 时**中止** ——
+否则「变异没生效」会被误读成「这条变异是恒等变换 / GREEN」。
+本轮的脚本已经这么做了（`ANCHOR-COUNT=%d` ⇒ `exit 2`），
+但**第一版 M20 我手工跑的那次没走脚本的检查**，所以如实记录在日志里。
+
+### 3.5 还原后重跑 ⇒ 必须全绿
+
+```
+$ go build ./... && go vet ./... && go test ./... -count=1
+ok  	gptrgtry/internal/imgapi	0.437s
+ok  	gptrgtry/internal/pool	2.177s
+ok  	gptrgtry/internal/pool/imgquota	0.223s
+ok  	gptrgtry/internal/pool/sqlite	2.687s
+（其余包同样 ok；无 FAIL）
+```
+
+---
+
+## 四、本轮与方案（brief）**不一致**的地方 —— 请协调方裁定
+
+1. **无功能性偏离**。本轮的 7 件事全部按 brief 更新后的 §五/§六 实现，
+   断言内容与阈值与 brief 的表述**逐字对齐**。
+2. **一处「注释措辞」是我的自主判断，请过目**：`QuotaFailure.Reason` 的注释里
+   我额外加了一句「要给 `Reason` 加一道兜底脱敏，得先在 `internal/imgapi` 侧把脱敏规则补全
+   （裸 token 形态目前不覆盖）—— 那是账本 M215，不在本卡范围」。
+   **只改注释、零行为变化**；这句话只是把 M215 的边界点在代码里点明，避免下一个人
+   以为「巡检器自己会脱敏」。若协调方认为不该在代码注释里引用账本编号，删掉即可。
+3. **T2.22 / T2.23 / T2.24 的断言细节比 brief 更严**（brief 只写了「要查」「不变」「1 秒」）：
+
+   - T2.22 额外断言 `Skipped == 0` 与「假 prober 被调用 1 次」；
+   - T2.23 额外断言 `Checked == 2`（先证明巡检真的跑了，否则「状态没变」可能是
+     「压根没巡检」的假绿）并对**两个**号（`cooldown` 与 `fresh`）都断言；
+   - T2.24 额外断言 `pool.DefaultQuotaDelay == time.Second`。
+
+   ⇒ 都是**同方向**的加严，不改变 brief 的语义。
+4. **T2.12 的新断言放在 `t.Fatalf` 之后** ⇒ 在 M11 下**先炸在**「ctx 取消后 Sweep 应该返回错误」
+   这一条（`t.Fatal` 会中止用例），新加的「探测次数 = 1」**不会**在同一次运行里被打印出来。
+   这不是问题（红因已经成立），但如果协调方希望 M11 的日志里**同时**出现两条红因，
+   需要把 `t.Fatal` 改成 `t.Errorf` —— **我没改**（保持 M11 的既有红因不变，避免动到已验收的证据）。
+   ⇒ **请裁定**：要不要为了「两条红因都出现」而把 T2.12 的 `t.Fatal` 改成 `t.Errorf`。
+
+---
+
+## 五、本轮**没有**验证但认为有风险的地方
+
+- **§八 的风险清单（上一轮）全部维持不变**：M215（裸 token）、M201/M217（`UpdateAccount`）、
+  M218（`image_reset_at` 截断）等等，本轮**没有**动它们，也不重复展开。
+- **新增一条（低风险，仅记录）**：T2.19 现在依赖 `imgapi` 的 `bearerSecretRe`
+  （`Bearer <token>` 形态）来脱敏。若将来 `imgapi` 改了认证头的形态，
+  T2.19 会**变红**（它是一条「脱敏规则生效」的契约测试，不是「巡检器脱敏」的测试）。
+  这是**想要**的行为（契约变了就该红），但要知道它是一条**耦合到 `imgapi` 内部规则**的用例。
+- **M20 的边界**：`internal/imgapi` 的脱敏规则**不在本卡范围**（M215），
+  所以 M20 只能证「**如果**脱敏失效，测试会红」，
+  证不了「脱敏规则本身够不够」—— 后者是账本 M215 的事。
+
+---
+
+## 六、临时辅助工具清理
+
+- 变异脚本 / pristine 副本 / 日志在 **`/tmp/p3-6-task2-mut1/`**（仓库外），跑完已删除。
+- 仓库内**没有**留下任何临时文件；`git status` 里只有本轮改动的 3 个 `.go` 文件
+  + 报告文件（+ 一开始就存在的 `docs/orchestration/logs/2026-12-02.md` 改动，**不是我改的**）。

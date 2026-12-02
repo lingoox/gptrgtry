@@ -124,10 +124,15 @@ func TestProber_ZeroRemainingIsZeroNotNil(t *testing.T) {
 }
 
 // T2.19:上游 401 ⇒ 报错,且错误文本**不含** access token。
+//
+// ⚠️ **假服务器要回显 Authorization 头的值** —— 否则这条断言是**恒真**的:
+// 响应体里本来就没有 token,「错误文本不含 token」当然成立,测不出任何东西。
+// 回显之后,「错误文本不含 token」才真的在断言 `imgapi` 的脱敏规则生效。
 func TestProber_HTTPErrorReturnsError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"detail":"unauthorized"}`))
+		// ⚠️ 把请求头里的凭据原样回显进响应体(脱敏要靠 imgapi 那一侧做)。
+		_, _ = w.Write([]byte(`{"detail":"` + r.Header.Get("Authorization") + `"}`))
 	}))
 	defer srv.Close()
 

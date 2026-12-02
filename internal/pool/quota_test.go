@@ -458,6 +458,12 @@ func TestQuotaChecker_SweepRespectsContextCancel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("错误不是 context.Canceled:%v", err)
 	}
+	// ⚠️ 这一条比「返回 ctx.Err()」更强:它断言**第二个号根本没被探测**。
+	// 只有「返回了错误」这一条时,错误可能来自别处(比如 sleep 冒出来的);
+	// 加上「探测次数 = 1」才能证明**是循环开头的 ctx 检查拦下了整轮**。
+	if p.calls != 1 {
+		t.Errorf("假 prober 被调用 %d 次,想要 1(ctx 取消后第二个号不该再被探测)", p.calls)
+	}
 }
 
 // T2.13:Run 循环到 ctx 结束。
@@ -545,5 +551,132 @@ func TestQuotaChecker_ProberContractErrorTextIsUsedAsIs(t *testing.T) {
 	}
 	if strings.Contains(rep.Failures[0].Reason, "clean@example.com") {
 		t.Fatalf("失败原因里出现了邮箱:%q", rep.Failures[0].Reason)
+	}
+}
+
+// ---- T2.22 ~ T2.24:修复轮 1 补的三条 ----
+
+// T2.22:`quota_exhausted` 的号**要查**(L6 的例外)。
+//
+// ⚠️ L6 的跳过规则有两条:① 刚查过(quota_checked_at 不够久)② 人工排除
+// (banned / dead / disabled)。**`quota_exhausted` 不在跳过名单里** ——
+// 额度用完的号正是要知道它**什么时候恢复**,不查它就永远不知道恢复时间。
+//
+// 这条用例存在的理由:如果没有它,把 `StatusQuotaExhausted` 加进 skip 的
+// 跳过名单是**全仓全绿**的改坏(没有一条用例盯着这个例外)。
+func TestQuotaChecker_SweepProbesQuotaExhausted(t *testing.T) {
+	st := newQuotaStore(t)
+	insertAccount(t, st, pool.Account{
+		Email:  "exhausted@example.com",
+		Status: pool.StatusQuotaExhausted,
+	})
+
+	p := &fakeProber{probe: func(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
+		return pool.QuotaInfo{Remaining: ptrInt(0)}, nil
+	}}
+
+	rep, err := newChecker(st, p, pool.QuotaCheckerOptions{}).Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if rep.Checked != 1 {
+		t.Errorf("Checked=%d,想要 1(quota_exhausted 的号要查 —— 得知道它什么时候恢复)", rep.Checked)
+	}
+	if rep.Skipped != 0 {
+		t.Errorf("Skipped=%d,想要 0", rep.Skipped)
+	}
+	if p.calls != 1 {
+		t.Errorf("探测了 %d 次,想要 1", p.calls)
+	}
+}
+
+// T2.23:`Sweep` **不改账号状态**(L10 在主路径上的护栏)。
+//
+// ⚠️ T2.14 只护住了 `Refresh` 这条路径;而 `Sweep` 才是生产上的主路径
+// (定时巡检走的是它)。本条把护栏补到 `Sweep` 上。
+func TestQuotaChecker_SweepDoesNotChangeStatus(t *testing.T) {
+	st := newQuotaStore(t)
+	until := quotaBaseTime.Add(time.Hour)
+	cool := insertAccount(t, st, pool.Account{
+		Email:       "sweepcooldown@example.com",
+		Status:      pool.StatusCooldown,
+		StatusUntil: until,
+	})
+	fresh := insertAccount(t, st, pool.Account{
+		Email:  "sweepfresh@example.com",
+		Status: pool.StatusFresh,
+	})
+
+	p := &fakeProber{probe: func(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
+		// 额度为 0:最容易让人「顺手」标 quota_exhausted 的情形。
+		return pool.QuotaInfo{Remaining: ptrInt(0)}, nil
+	}}
+
+	rep, err := newChecker(st, p, pool.QuotaCheckerOptions{}).Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if rep.Checked != 2 {
+		t.Fatalf("Checked=%d,想要 2", rep.Checked)
+	}
+
+	for _, tc := range []struct {
+		id    int64
+		want  pool.Status
+		until time.Time
+	}{
+		{id: cool, want: pool.StatusCooldown, until: until},
+		{id: fresh, want: pool.StatusFresh},
+	} {
+		acc, err := st.GetAccount(context.Background(), tc.id)
+		if err != nil {
+			t.Fatalf("GetAccount: %v", err)
+		}
+		if acc.Status != tc.want {
+			t.Errorf("id=%d 的 status=%q,想要 %q(巡检不改状态)", tc.id, acc.Status, tc.want)
+		}
+		if !acc.StatusUntil.Equal(tc.until) {
+			t.Errorf("id=%d 的 status_until=%v,想要 %v", tc.id, acc.StatusUntil, tc.until)
+		}
+	}
+}
+
+// T2.24:`PerAccountDelay` 置 0 ⇒ 实际用的间隔是 **1 秒**(L11)。
+//
+// ⚠️ 「**置 0 不是「不延迟」**」—— `NewQuotaChecker` 把 `<= 0` 一律换成
+// `DefaultQuotaDelay`(1 秒)。真不延迟靠**注入的假 Sleep**(它不真等),
+// 不是靠把 delay 设成 0。
+//
+// 这条用例存在的理由:若把 `delay <= 0` 写成 `delay < 0`,置 0 就会**不延迟**,
+// 而「不延迟」在生产上等于「一轮巡检把上游打爆」⇒ 靠这条用例盯着。
+func TestQuotaChecker_PerAccountDelayDefaultsToOneSecond(t *testing.T) {
+	st := newQuotaStore(t)
+	insertAccount(t, st, pool.Account{Email: "delaydef1@example.com"})
+	insertAccount(t, st, pool.Account{Email: "delaydef2@example.com"})
+
+	sl := &countingSleeper{}
+	p := &fakeProber{probe: func(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
+		return pool.QuotaInfo{Remaining: ptrInt(1)}, nil
+	}}
+
+	// PerAccountDelay 留 0(显式写出来,让意图显眼)。
+	rep, err := newChecker(st, p, pool.QuotaCheckerOptions{
+		PerAccountDelay: 0,
+		Sleep:           sl.sleep,
+	}).Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if rep.Checked != 2 {
+		t.Fatalf("Checked=%d,想要 2", rep.Checked)
+	}
+	if len(sl.durations) != 1 {
+		t.Fatalf("Sleep 被调用 %d 次,想要 1", len(sl.durations))
+	}
+	if sl.durations[0] != pool.DefaultQuotaDelay {
+		t.Errorf("Sleep 的时长=%v,想要 %v(置 0 必须回落到默认的 1 秒)", sl.durations[0], pool.DefaultQuotaDelay)
+	}
+	if pool.DefaultQuotaDelay != time.Second {
+		t.Errorf("DefaultQuotaDelay=%v,想要 1s", pool.DefaultQuotaDelay)
 	}
 }

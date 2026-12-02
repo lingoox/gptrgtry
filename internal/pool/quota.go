@@ -32,7 +32,18 @@ type QuotaFailure struct {
 	//
 	// ⚠️ **不是邮箱** —— 邮箱是凭据,一律不进报告。
 	ID int64
-	// Reason 是**已脱敏**的短描述。
+	// Reason 是失败的短描述。
+	//
+	// ⚠️ **本巡检器不做任何脱敏** —— 这里**原样**存 `err.Error()`。
+	//
+	// 脱敏是 **`QuotaProber` 实现方**的责任:契约里已经写死
+	// 「返回的 error 里不含 token / cookie / 邮箱」(见 QuotaProber)。
+	// 巡检器只是转述,不做二次加工 ——
+	// 它无从判断一段文本里哪部分是凭据(上游的错误文本形态千奇百怪),
+	// 硬要自己脱敏,只会出现「漏抹真凭据」或「抹掉正常诊断信息」两头都不好的结果。
+	//
+	// 要给 `Reason` 加一道兜底脱敏,得先在 `internal/imgapi` 侧把脱敏规则补全
+	// (裸 token 形态目前不覆盖)—— 那是账本 M215,不在本卡范围。
 	Reason string
 }
 
@@ -116,6 +127,14 @@ func NewQuotaChecker(store Store, prober QuotaProber, opts QuotaCheckerOptions) 
 // Refresh 查一个账号的额度并落库。
 //
 // ⚠️ 探测失败 ⇒ **不写库**(quota_checked_at 保持旧值 ⇒ 下轮还会再查)。
+//
+// ⚠️ **不套用 skip 规则** —— 显式刷新单个号 ⇒ 对 `banned` / `dead` / `disabled`
+// 的号也**照查**。
+//
+//	skip 是 `Sweep` 的**批量策略**(「这一轮该不该查这个号」),
+//	Refresh 是**调用方点名要查某个号** ——
+//	调用方既然点名了,巡检器就没有替他决定「不该查」的资格。
+//	(人工排除的号要不要查,归调用方与 P3-10;巡检器不越权。)
 func (c *QuotaChecker) Refresh(ctx context.Context, id int64) (QuotaInfo, error) {
 	if c.store == nil {
 		return QuotaInfo{}, errors.New("巡检器没有存储层")
