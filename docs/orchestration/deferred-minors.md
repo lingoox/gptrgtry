@@ -6431,7 +6431,11 @@
   （T2.14 / T2.13 都断言了「日志里没有秘密占位值」）⇒ **只有这一条是裸的**。
 - **处置**：**不单独开卡** ⇒ 归 **P4-7**（方案 §七·9 的义务 9：统一日志时给一条
   「可脱敏的错误日志」通道），补的时候顺手把这条路径也纳入。
-- **状态**：**deferred**（归 P4-7）
+- **复审追加**：fix 轮 1 的 scoped 复审**独立复现**了这条（把它改回 `%v` ⇒ 整包仍全绿），
+  并按它的尺子判「够得上 **Important**」（改回 `%v` ⇒ 池/sqlite 的原始错误文本回到日志里 ⇒
+  正是本卡「无法证伪就不放行」要防的事）⇒ **协调方裁决：本轮（fix 轮 2）一并补掉**
+  （与复审 R-2 合并成一条用例 **T2.20**）。
+- **状态**：**fixing**（P4-1 fix 轮 2）
 
 ---
 
@@ -6450,4 +6454,82 @@
 - **处置**：建议补一条**直接**断言（形态同上）：
   ⚠️ `internal/gateway` 的 `ImageClient` 是**接口** ⇒ 测试里要**类型断言**成 `*imgapi.Client`，
   再从导出的 `Client.HTTP` 字段断言成 `*bogdanfinn.TlsClient` 读 `GetProxy()`。
-- **状态**：**deferred**（P4-2 或 P4-7 顺手补；**不单独开卡**）
+- **状态**：**fixing**（P4-1 fix 轮 2；复审 R-4 确认这条缺口成立 ⇒ 纳入本轮）
+
+---
+
+## M435 · `res == nil` 守卫**零测试保护**（fix 轮 1 新增的守卫没被用例咬住）
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（fix 轮 1 scoped 复审的 **Important** —— 本轮唯一一条）
+- **问题**：fix 轮 1 在 `server.go:178` 加了 `if res == nil || len(res.Images) == 0 {`，
+  但**没有任何用例咬住它** ⇒ 把 `res == nil ||` 删掉 ⇒ **整包仍然全绿**。
+- **后果**：将来重构时把守卫简化成 `len(res.Images) == 0`（这在重构时非常自然）⇒ 合入 ⇒
+  一旦有 `ImageClient` 实现返回 `(nil, nil)`，`handleImages` 会 **panic** ⇒
+  `net/http` 吞掉 panic 并**掐断连接**（客户端拿不到任何 HTTP 响应，而不是干净的 502）
+  ⇒ 极难排查的故障形态。账号倒还是会归还（panic 会展开 `defer`）⇒ **不漏号**，但客户端侧是「连接被重置」。
+- **协调方独立复验**（仓库外副本，跑完即删）：删掉 `res == nil ||` ⇒ **整包仍全绿**；
+  配一个 `(nil, nil)` 的客户端 ⇒ `panic: runtime error: invalid memory address or nil pointer dereference`
+  （栈顶 `gateway.(*Server).handleImages` `server.go:178`）⇒ 还原守卫 ⇒ **502** + 「上游没有返回图片」。
+- **处置**：**fix 轮 2 修** —— 新增 **T2.18** `TestServerHandlesNilResultWithoutPanic`
+  （⚠️ 用例里要用 `defer`/`recover()` **把 panic 变成一条干净的断言失败** ——
+  否则 P41-M15 变异时**整个测试二进制崩掉**）+ 变异 **P41-M15**。
+- **状态**：**fixing**（P4-1 fix 轮 2）
+
+---
+
+## M436 · `failureSummary` 的输出**没有任何用例断言**
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（fix 轮 1 scoped 复审的 **R-1**）
+- **问题**：fix 轮 1 按裁决把它改成「`分类/状态码`」（L21 要求日志带状态码），
+  但测试里**一次都没调用过它** ⇒ 把状态码去掉 ⇒ **整包仍全绿**。
+- **后果**：将来有人「顺手清理」那段 `if e.Status <= 0 {…} / fmt.Sprintf` ⇒
+  日志从 `unauthorized/401` 退化成 `unauthorized` ⇒ 运营侧再也分不出「401」与「5xx(Kind==nil)」
+  ⇒ **没有任何测试会报警**。
+- **处置**：**fix 轮 2 修** —— 新增 **T2.19** `TestFailureSummaryCarriesCategoryAndStatus`
+  （8 种输入：`unauthorized/401`、`rate_limited/429`、`forbidden/403`、`quota_exhausted/429`、
+  `content_policy/400`、`unknown/500`（`Kind==nil`）、`Status<=0` ⇒ 只给分类、不是 `imgapi.Error` ⇒ `unknown`）
+  + 变异 **P41-M16**。
+- **状态**：**fixing**（P4-1 fix 轮 2）
+
+---
+
+## M437 · 三条日志的「存在性」无保护，且其中两条的「内容安全」无保护
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（fix 轮 1 scoped 复审的 **R-2**）
+- **问题**：「取号失败」「归还账号失败」两条**改回 `%v` 也全绿**；
+  「生图客户端构造失败」那条的**内容安全**有保护（改回 `%v` 会红），但**整条删掉也全绿**
+  ⇒ 三条日志的**存在性**都没保护。
+- **后果**：将来一次重构就能把某条日志删掉，**没人知道** ⇒ 运营侧出问题时完全失聪。
+- **处置**：**fix 轮 2 修** —— 新增 **T2.20** `TestServerLogsEveryFailurePathWithoutSecrets`
+  （**一条**用例覆盖三条：日志**存在** + **不回显**占位秘密 + 响应体同样不含）。
+- **状态**：**fixing**（P4-1 fix 轮 2）
+
+---
+
+## M438 · T2.14 第三子用例的判据**依赖 `internal/imgapi` 的 `Error()` 拼装形状** ⇒ 假绿风险
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（fix 轮 1 scoped 复审的 **R-3**；实施者 §F8 顾虑 1 也自陈过）
+- **问题**：两条否定断言（「不含 `imgapi: `」「不含 `HTTP 401`」）依赖 imgapi 当前的
+  `Error()` 拼装形状（`Kind.Error()` 带 `imgapi: ` 前缀 + ` (HTTP %d)`）。
+  ⚠️ **复审实测**：imgapi 改了形状（去前缀 + `(401)`）⇒ **P41-M13 变成假绿**
+  （响应体已被上游原文污染，用例却全绿）。
+- **后果**：**保护失效的那天没人知道** ⇒ L21 的「或已脱敏的 `imgapi.Error.Message`」那半句就敞开了。
+- **处置**：**fix 轮 2 修** —— 判据改成**逐字相等**
+  （解 JSON 出 `ErrorResponse` ⇒ `resp.Error.Message == safeMessage`）⇒
+  只依赖「网关下发的是 `e.Message` 本身」这一条**语义**，不再依赖 imgapi 的文案；
+  ⚠️ 改完之后 **P41-M13 必须仍然变红**。
+- **状态**：**fixing**（P4-1 fix 轮 2）
+
+---
+
+## M439 · `gateway.NewImgapiClient` 是实施者加的导出符号，方案的 Produces 清单**漏了它**
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（fix 轮 1 scoped 复审 §4·2）
+- **问题**：它不在 brief §八 的 Task 2 Produces 清单里 ⇒ **方案与实现对不上**
+  （将来照清单核对会以为多了个符号，或反过来把它当冗余删掉）。
+- **复审的判断**：**它不是多余的** —— L18 要求「账号 → 生图客户端」的映射全仓只有一份，
+  而本卡**没有 `cmd/` 入口** ⇒ 没有这个适配闭包，那份唯一映射在本卡里**一处都不会被引用**
+  ⇒ L18 无法自证；而且 **I-2 正冲着它**、T2.17 也挂在它身上。
+- **处置**：**已修** —— 方案 §八 的 Task 2 Produces 清单补上 `gateway.NewImgapiClient`
+  （并写明「不许删」的理由）⇒ 卡片内联随之更新（逐字一致）。
+- **状态**：**fixed**（fix 轮 2 的方案订正里已改）

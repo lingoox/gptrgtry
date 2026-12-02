@@ -748,10 +748,19 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
 | T2.11 | `TestServerMapsUpstreamContentPolicy` | 上游策略拒绝 ⇒ trigger 是 **`TriggerContentPolicy`**（**账号无罪** ⇒ 状态回 `fresh`） |
 | T2.12 | `TestServerMapsUpstreamServerError` | 上游 5xx ⇒ trigger 是 `TriggerTransient` |
 | T2.13 | `TestServerReleasesAccountOnEveryPath` | **成功 / 上游失败 / 客户端构造失败 / 上游没给图** 四条路径 ⇒ `Release` **都被调且只调一次**；⚠️ **客户端构造失败 ⇒ 500**（L12「网关内部错误」），**不是 502**（上游根本没被访问） |
-| T2.14 | `TestServerNeverEchoesCredentials` | **三个子用例**：① 上游错误文本里塞了 token / 邮箱 / 代理口令 ⇒ **响应体与日志里都没有**；② 客户端构造失败的错误文本 ⇒ 同样不回显；③ **上游 `*imgapi.Error`**（`Kind` + `Status` + `Message`）⇒ 响应体**出现**那条已脱敏的 `Message`（证明这条分支被执行）且**不含**秘密占位值 |
+| T2.14 | `TestServerNeverEchoesCredentials` | **三个子用例**：① 上游错误文本里塞了 token / 邮箱 / 代理口令 ⇒ **响应体与日志里都没有**；② 客户端构造失败的错误文本 ⇒ 同样不回显；③ **上游 `*imgapi.Error`**（`Kind` + `Status` + `Message`）⇒ 响应体**出现**那条已脱敏的 `Message`（证明这条分支被执行）且**不含**秘密占位值。⚠️ **fix 轮 2 追加**：③ 的判据要改成**逐字相等**（解 JSON 出 `ErrorResponse` ⇒ `resp.Error.Message == safeMessage`）—— 原来那两条否定断言（「不含 `imgapi: `」「不含 `HTTP 401`」）**依赖 `internal/imgapi` 的 `Error()` 拼装形状** ⇒ imgapi 一改形状，**P41-M13 就变成假绿**（响应体已被原文污染，用例却全绿）⇒ 逐字相等只依赖「网关下发的是 `e.Message` 本身」这一条**语义** |
 | T2.15 | `TestServerEndToEndWithRealPool` | **集成**：真 sqlite + 真 `pool.Scheduler` ⇒ 生图成功后账号**回到 `fresh`**；上游 401 后账号落 `need_refresh`（待续期） |
 | T2.16 | `TestNewSchedulerBoundsMaxCandidates` | `MaxCandidates <= 0` ⇒ 被改成 `DefaultMaxCandidates`（**有界**）；`ForbiddenPolicy` 的阈值被 `Apply` 进去（**网关里没有第二个 3**） |
 | T2.17 | `TestNewImgapiClientCarriesAccountProxy` | 账号的**代理**真的到了客户端：给账号一个非法代理（`http://user:placeholder-pw@%zz`）⇒ `NewImgapiClient` 返回**代理相关**的错误（口令已被 `redactProxy` 抹成 `***`）；把账号的 `ProxyURL` 清空后该错误**消失** ⇒ 证明代理没被丢掉 |
+| T2.18 | `TestServerHandlesNilResultWithoutPanic` | 假客户端返回 `(nil, nil)` ⇒ **502**（不是 panic、不是 200）+ 正文是固定文案「上游没有返回图片」+ `Release` 被调 **1** 次。⚠️ **用例里要用 `defer`/`recover()` 把 panic 变成一条干净的断言失败** —— 否则 P41-M15 变异时**整个测试二进制崩掉**（所有用例的结果都没了） |
+| T2.19 | `TestFailureSummaryCarriesCategoryAndStatus` | 直接调 `failureSummary`（不导出 ⇒ 包内测试可调）：`unauthorized/401`、`rate_limited/429`、`forbidden/403`、`quota_exhausted/429`、`content_policy/400`、`unknown/500`（`Kind==nil` 的 5xx）、`Status<=0` ⇒ **只给分类**、**不是** `imgapi.Error` ⇒ `unknown` |
+| T2.20 | `TestServerLogsEveryFailurePathWithoutSecrets` | 三条日志**都存在**且**都不回显秘密**（「取号失败」/「归还账号失败」/「生图客户端构造失败」）：假池 `Acquire` 返回带占位秘密的错误 ⇒ 日志含「取号失败」且**不含**那个秘密；假池 `Release` 返回带占位秘密的错误 ⇒ 日志含「归还账号失败」且**不含**；工厂返回带占位秘密的错误 ⇒ 日志含「生图客户端构造失败」且**不含**。⚠️ 响应体同样不许含那三个秘密 |
+
+> ⚠️ **fix 轮 2 对 T2.17 的追加**：T2.17 **保留原名**，但要**加一条直读断言** ——
+> 用**有效**代理（`http://user:placeholder-pw@127.0.0.1:18080`）建客户端 ⇒ 类型断言成 `*imgapi.Client`
+> ⇒ 再把 `c.HTTP` 断言成 `*bogdanfinn.TlsClient` ⇒ 断言 `GetProxy() == acc.ProxyURL`（**逐字相等**，含 user:password）。
+> ⚠️ 原手法只能抓住「代理被**丢掉**」，抓不住「代理被**篡改/裁剪**」（例如有人把代理里的 `user:password` 剥掉
+> —— 代理非空、仍解析失败、错误里仍带 `proxy` ⇒ 原用例照样全绿 ⇒ 而「一个号一个固定代理/IP」的前提已被换掉）。
 
 ---
 
@@ -777,8 +786,10 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
 | P41-M10 | 把 `NewScheduler` 里「`MaxCandidates <= 0` ⇒ 填默认值」那段删掉 | T2.16 | `MaxCandidates` 变成**无界**（0 ⇒ 不限）⇒ 断言「有界」红 |
 | P41-M13 | 把 `upstreamMessage` 里 `*imgapi.Error` 那条分支的 `return e.Message` 改成 `return err.Error()` | T2.14 | 响应体里出现**上游原文** ⇒ L21「或已脱敏的 `imgapi.Error.Message`」那半句失守 |
 | P41-M14 | 把「客户端构造失败 ⇒ 500」改成 502 | T2.13 | 状态码从 500 变成 502 ⇒ 上游**根本没被访问**却报「上游坏了」 |
+| P41-M15 | 把 `if res == nil \|\| len(res.Images) == 0 {` 改成 `if len(res.Images) == 0 {` | T2.18 | **handler panic**（nil 指针解引用）—— 那正是这个守卫要挡的故障形态。⚠️ **不是编译失败**；用例里的 `recover()` 已把 panic 变成一条干净的断言失败 |
+| P41-M16 | 把 `failureSummary` 里的 `fmt.Sprintf("%s/%d", category, e.Status)` 改成只返回 `category` | T2.19 | 实际输出少了 `/状态码`（`unauthorized/401` ⇒ `unauthorized`）⇒ 运营侧再也分不出「401」与「5xx(Kind==nil)」 |
 
-> ⚠️ **哪些变异属于哪个 Task**：**Task 1 做 P41-M1~M5、P41-M11、P41-M12**；**Task 2 做 P41-M6~M10、P41-M13、P41-M14**（它们红的是 T2.x 的用例）。
+> ⚠️ **哪些变异属于哪个 Task**：**Task 1 做 P41-M1~M5、P41-M11、P41-M12**；**Task 2 做 P41-M6~M10、P41-M13~P41-M16**（它们红的是 T2.x 的用例）。
 
 > ⚠️ **P41-M3 的写法说明**：**不能整段删光** —— 那样 `strings` 导入没人用 ⇒ 红的是**编译失败**而不是「用例真的变红」（硬约束 #13 反对这种假红）⇒ 改成「比较一个 `TrimSpace` 永远不等于的哨兵值」，效果相同（空白 prompt 被放行）且 `strings` 仍被用着 ⇒ 用例**真的**变红。
 
@@ -843,7 +854,10 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
   `pool.Scheduler`、`pool.Lease`、`pool.Trigger`、`pool.Params`、`pool.ErrNoAvailableAccount`、
   `pool.ForbiddenPolicy`、`pool.SchedulerOptions`；`errmap.Map`；`imgapi.GenerateOptions` / `imgapi.Result` / `imgapi.Error`。
 - Produces: `gateway.Server`、`gateway.NewServer`、`gateway.AccountPool`、`gateway.ImageClient`、`gateway.ClientFactory`、
-  `gateway.NewScheduler`、`gateway.DefaultMaxCandidates`。
+  `gateway.NewImgapiClient`、`gateway.NewScheduler`、`gateway.DefaultMaxCandidates`。
+  ⚠️ **`gateway.NewImgapiClient` 是实施者加的导出符号**（原 Produces 清单漏了它）——
+  **不许删**：L18 要求「账号 → 生图客户端」的映射全仓只有一份，而本卡**没有 `cmd/` 入口** ⇒
+  没有这个适配闭包，那份唯一映射在本卡里**一处都不会被引用** ⇒ L18 无法自证；而且 **I-2 正冲着它**。
 
 ---
 
@@ -930,3 +944,33 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
    - `res == nil` 的守卫（`ImageClient` 若返回 `(nil, nil)` ⇒ 原实现会 panic）；
    - 「客户端构造失败」这条路径**一条日志都不记** ⇒ 运营侧完全失聪 ⇒ 补一条安全日志
      （**账号 id + 错误类型**，**不回显原始文本**）。
+
+---
+
+### fix 轮 2（2026-12-03 03:3x）的协调方裁决 —— **本节是本轮修复的权威依据**
+
+> ⚠️ **fix 轮 1 的 scoped 复审**：**I-1 关闭 ✅ / I-2 关闭 ✅**，但裁决 **不通过** ——
+> **0 Critical / 1 Important / 4 Minor**，那条 Important 是**覆盖缺口**
+> （`res == nil` 守卫**零测试保护** —— 删掉它**整包仍然全绿**）。
+> 复审报告：`docs/orchestration/reports/P4-1-task2-rereview.md`。
+> 协调方**独立复验**过：删掉 `res == nil ||` ⇒ 整包仍全绿；删掉后用 `(nil, nil)` 客户端 ⇒
+> **panic**（nil 指针解引用，栈顶 `handleImages`）⇒ 还原守卫 ⇒ 502 + 「上游没有返回图片」。
+
+1. **【Important】`res == nil` 守卫必须有用例咬住** ⇒ 新增 **T2.18**。
+   ⚠️ 用例里要用 `defer`/`recover()` **把 panic 变成一条干净的断言失败** ——
+   否则 P41-M15 变异时**整个测试二进制崩掉**，所有用例的结果都没了。
+2. **【复审 R-3】T2.14 第三个子用例的判据改成逐字相等**（`resp.Error.Message == safeMessage`）。
+   ⚠️ 原来那两条否定断言依赖 `internal/imgapi` 的 `Error()` 拼装形状 ⇒
+   imgapi 一改形状，**P41-M13 就变成假绿**（响应体已被原文污染，用例却全绿）。
+   ⇒ 改完之后 **P41-M13 必须仍然变红**。
+3. **【复审 R-1】`failureSummary` 加直接断言** ⇒ 新增 **T2.19**（8 种输入）。
+4. **【复审 R-2 + 账本 M433】三条日志的「存在性」与「内容安全」都要有断言** ⇒ 新增 **T2.20**。
+   ⚠️ **协调方的判断**：「取号失败」那条**够得上 Important**（改回 `%v` ⇒ 池/sqlite 的原始错误文本
+   回到日志里 ⇒ 正是本卡「无法证伪就不放行」要防的事）⇒ 本轮一并补掉。
+5. **【复审 R-4 + 账本 M434】T2.17 加直读断言**（`GetProxy() == acc.ProxyURL`，**逐字相等**）。
+   ⚠️ 原手法只能抓住「代理被丢掉」，抓不住「代理被**篡改/裁剪**」。
+6. **协调方的范围裁决**：本轮**只改 `internal/gateway/server_test.go`** ——
+   `server.go` 的守卫**已经在位**，**一个字都不用改**。
+   ⚠️ 按 SDD 的规矩 Minor 不进修复循环；但这 4 条 Minor 与那条 Important **同属一处覆盖缺口**
+   （都是「本轮声称关掉的东西没有变异保护」）、**都在同一个测试文件**、且改动**全是加断言**
+   ⇒ **一并修**，不留给最终评审（最终评审再翻一遍这些地方只是重复劳动）。
