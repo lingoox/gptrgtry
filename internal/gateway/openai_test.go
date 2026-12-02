@@ -151,8 +151,10 @@ func TestParseImageRequestRejectsUnknownModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("空 model 应当被接受,实际 %v", err)
 	}
-	if req.UpstreamModel() != ModelAuto {
-		t.Errorf("空 model 的 UpstreamModel() = %q,想要 %q", req.UpstreamModel(), ModelAuto)
+	// ⚠️ **这条断言不能省** —— 它钉住「缺省落定」。
+	// 没有它,删掉 ParseImageRequest 里「空 model ⇒ auto」那三行,十条用例仍然全绿(评审实测)。
+	if req.Model != ModelAuto {
+		t.Errorf("空 model 解析后 = %q,想要 %q", req.Model, ModelAuto)
 	}
 }
 
@@ -341,10 +343,10 @@ func TestGenerateOptionsKeepsPromptVerbatim(t *testing.T) {
 	if opts.Prompt != prompt {
 		t.Errorf("下发的 prompt = %q,想要原文 %q", opts.Prompt, prompt)
 	}
+	// ⚠️ **这条钉的是「公开名 → 上游名」的映射**:输入是 gpt-image-2,下发必须是 auto。
+	// 若 UpstreamModel() 改成透传,这条会红 —— 所以**不能**改成
+	// 「opts.Model == req.UpstreamModel()」那种关系断言(两边一起变 ⇒ 照样全绿)。
 	if opts.Model != ModelAuto {
 		t.Errorf("下发的 model = %q,想要 %q", opts.Model, ModelAuto)
-	}
-	if req.UpstreamModel() != ModelAuto {
-		t.Errorf("UpstreamModel() = %q,想要 %q", req.UpstreamModel(), ModelAuto)
 	}
 }

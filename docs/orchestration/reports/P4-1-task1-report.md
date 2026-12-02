@@ -531,3 +531,274 @@ $ git show --stat --oneline cb9ea5c
 5. **注意 `req.N` 恒为 1、`req.Model` 恒为 `"auto"`、`req.ResponseFormat` 恒为 `"b64_json"`**(顾虑 1)。
 6. **`req.GenerateOptions()` 的 `Prompt` 是原文**(带首尾空白)—— 直接下发,别再 TrimSpace。
 7. **本卡没有限流/鉴权/usage 钩子** —— P4-3/P4-4/P4-5/P4-6 要包在 handler **外面**。
+
+---
+
+# fix 轮 1（2026-12-03）
+
+> ⚠️ **本节是追加,不改写上面的正文** —— 上面是**当时的记录**(含当时的事实与当时的 brief)。
+> 本节记录:任务评审(`docs/orchestration/reports/P4-1-task1-review.md`)的 **1 条 Important(I-1)** 的修复、
+> 协调方新增的两条变异(P41-M11 / P41-M12)的自证,以及**报告勘误**。
+
+## F-1 · 状态摘要
+
+| 项 | 值 |
+|---|---|
+| 状态 | **DONE** |
+| 改动文件 | **只改了一个**:`internal/gateway/openai_test.go`(`openai.go` **一个字没动**) |
+| 提交 | 见 §F-6(本次提交) |
+| 评审结论落地 | **I-1**(唯一一条 Important)——「Model 缺省落定」没有用例咬住 ⇒ 已补断言 |
+| 验收命令 | `go build ./... && go vet ./... && go test ./... -count=1` ⇒ **全绿**(§F-5) |
+| 格式 | `git show :internal/gateway/openai_test.go \| gofmt -d` ⇒ **空**(§F-5) |
+| 变异自证 | **P41-M11 / P41-M12 两条都真红**,锚点命中次数都是 1,pristine 副本 `cp` 回去 + `md5sum` 校验还原(§F-4) |
+
+## F-2 · I-1 的问题与改法
+
+**评审实测(EXTRA-M6)**:删掉 `ParseImageRequest` 里的
+
+```go
+	if req.Model == "" {
+		req.Model = ModelAuto
+	}
+```
+
+⇒ **十条用例仍然全绿** ⇒ 协调方补充说明 8 点名要写的「缺省落定」三段里,
+**`Model` 这一项没有任何用例咬住**(`N` 与 `ResponseFormat` 有,评审的 EXTRA-M7 / EXTRA-M8 已证)。
+
+**根因**:T1.4 的空 model 分支断言的是 `req.UpstreamModel() != ModelAuto`,
+而 `UpstreamModel()` **无条件 `return ModelAuto`**、完全不看 receiver ⇒
+这条断言**对任何输入都不可能失败** ⇒ 它是**恒真断言**,不是断言。
+
+### 改法 1 —— T1.4 的空 model 分支改成断言**解析结果**
+
+```go
+	// 空 model ⇒ 接受,并按 auto 处理。
+	req, err := ParseImageRequest([]byte(`{"prompt": "x"}`))
+	if err != nil {
+		t.Fatalf("空 model 应当被接受,实际 %v", err)
+	}
+	// ⚠️ **这条断言不能省** —— 它钉住「缺省落定」。
+	// 没有它,删掉 ParseImageRequest 里「空 model ⇒ auto」那三行,十条用例仍然全绿(评审实测)。
+	if req.Model != ModelAuto {
+		t.Errorf("空 model 解析后 = %q,想要 %q", req.Model, ModelAuto)
+	}
+```
+
+### 改法 2 —— T1.10 删掉那条**重复的摆设**
+
+T1.10 原来有两条断言:
+
+```go
+	if opts.Model != ModelAuto { ... }          // ← 留下
+	if req.UpstreamModel() != ModelAuto { ... } // ← 删掉
+```
+
+两者**断言的是同一件事**(`GenerateOptions()` 的 `Model` 就是 `UpstreamModel()` 的返回值)⇒
+第二条是重复的摆设 ⇒ 删掉。
+
+⚠️ **留下的那条 `opts.Model != ModelAuto` 是唯一能咬住「`UpstreamModel()` 改成透传」的断言** ——
+它断言的是**绝对值**(`auto`),不是「两边相等」这种关系。
+⚠️ 评审建议的「改成 `opts.Model != req.UpstreamModel()` 那种关系断言」**不采纳**(协调方已裁决):
+关系断言在 `UpstreamModel()` 改成透传时**两边一起变** ⇒ **照样全绿** ⇒ 会削弱覆盖。
+⇒ 代码里留了一条注释把这个坑写明,免得后来人「好心」改成关系断言。
+
+**改完的 `openai_test.go` 相关片段**:
+
+```go
+	opts := req.GenerateOptions()
+	if opts.Prompt != prompt {
+		t.Errorf("下发的 prompt = %q,想要原文 %q", opts.Prompt, prompt)
+	}
+	// ⚠️ **这条钉的是「公开名 → 上游名」的映射**:输入是 gpt-image-2,下发必须是 auto。
+	// 若 UpstreamModel() 改成透传,这条会红 —— 所以**不能**改成
+	// 「opts.Model == req.UpstreamModel()」那种关系断言(两边一起变 ⇒ 照样全绿)。
+	if opts.Model != ModelAuto {
+		t.Errorf("下发的 model = %q,想要 %q", opts.Model, ModelAuto)
+	}
+```
+
+**改动后的 md5**:`internal/gateway/openai_test.go` ⇒ `af8f630e897f2fb33e836ff52bd4877c`
+(`openai.go` 仍是 `22ad7fea3913811f0bc61e5b020056b9`,**没动**)。
+
+### 改完的全量输出(`go test ./internal/gateway/ -count=1 -v`)
+
+```
+=== RUN   TestParseImageRequestReadsOpenAIFields
+--- PASS: TestParseImageRequestReadsOpenAIFields (0.00s)
+=== RUN   TestParseImageRequestRejectsBadJSON
+--- PASS: TestParseImageRequestRejectsBadJSON (0.00s)
+=== RUN   TestParseImageRequestRejectsBlankPrompt
+--- PASS: TestParseImageRequestRejectsBlankPrompt (0.00s)
+=== RUN   TestParseImageRequestRejectsUnknownModel
+--- PASS: TestParseImageRequestRejectsUnknownModel (0.00s)
+=== RUN   TestParseImageRequestRejectsNGreaterThanOne
+--- PASS: TestParseImageRequestRejectsNGreaterThanOne (0.00s)
+=== RUN   TestParseImageRequestRejectsUnsupportedResponseFormat
+--- PASS: TestParseImageRequestRejectsUnsupportedResponseFormat (0.00s)
+=== RUN   TestParseImageRequestIgnoresUnknownFields
+--- PASS: TestParseImageRequestIgnoresUnknownFields (0.00s)
+=== RUN   TestBuildImageResponseIsOpenAIShaped
+--- PASS: TestBuildImageResponseIsOpenAIShaped (0.00s)
+=== RUN   TestErrorResponseShape
+--- PASS: TestErrorResponseShape (0.00s)
+=== RUN   TestGenerateOptionsKeepsPromptVerbatim
+--- PASS: TestGenerateOptionsKeepsPromptVerbatim (0.00s)
+PASS
+ok  	gptrgtry/internal/gateway	1.258s
+```
+
+## F-3 · 评审的 9 条 Minor:本轮**一条都没动**
+
+协调方已裁决:9 条 Minor(M-1~M-9)**进账本**(M409 / M411~M418),由最终整枝评审 triage。
+⇒ 本轮**只改 I-1**,`openai.go` **一个字没动**,`p41Recorder` / `writeJSON` 的 Content-Type /
+坏 JSON 文案 / `bytes.Equal` / `"invalid_request_error"` 字面量 / `omitempty` / 包文档 **全部保持原样**。
+
+⚠️ 唯一例外是**本报告的勘误**(见 §F-5),不是代码。
+
+## F-4 · 变异自证:P41-M11 / P41-M12
+
+**纪律不变**:锚点命中次数**先打印**(≠1 立即中止,账本 M234)、
+还原用 **pristine 副本 `cp` 回去 + `md5sum` 校验**、**全程没用 `git checkout --`**、
+临时脚本与 pristine 副本在**仓库外** `D:/tmp/p41-fix1/`、**跑完已删除、不提交**。
+
+**pristine 的 md5**:
+- `internal/gateway/openai.go` ⇒ `22ad7fea3913811f0bc61e5b020056b9`
+- `internal/gateway/openai_test.go` ⇒ `af8f630e897f2fb33e836ff52bd4877c`
+
+### P41-M11 —— 删掉 `ParseImageRequest` 里的「空 model ⇒ auto」缺省落定
+
+```
+=== 变异 P41-M11 ===
+锚点 1/1 命中次数: 1
+变异 P41-M11 已写入 .../internal/gateway/openai.go
+--- RED (期望失败) ---
+--- FAIL: TestParseImageRequestRejectsUnknownModel (0.00s)
+    openai_test.go:157: 空 model 解析后 = "",想要 "auto"
+FAIL
+FAIL	gptrgtry/internal/gateway	1.301s
+--- RESTORE (cp pristine) ---
+22ad7fea3913811f0bc61e5b020056b9 *.../internal/gateway/openai.go
+--- GREEN (期望通过) ---
+ok  	gptrgtry/internal/gateway	1.325s
+```
+
+**红因对上**:空 model 解析后 `req.Model` 是**空串**而不是 `"auto"` ⇒ 正是评审 EXTRA-M6 说的那个洞,
+现在**被 T1.4 咬住了** ⇒ 变异下红、还原后绿。
+
+### P41-M12 —— 把 `UpstreamModel()` 改成**透传**(`return r.Model`)
+
+```
+=== 变异 P41-M12 ===
+锚点 1/1 命中次数: 1
+变异 P41-M12 已写入 .../internal/gateway/openai.go
+--- RED (期望失败) ---
+--- FAIL: TestGenerateOptionsKeepsPromptVerbatim (0.00s)
+    openai_test.go:350: 下发的 model = "gpt-image-2",想要 "auto"
+FAIL
+FAIL	gptrgtry/internal/gateway	1.449s
+--- RESTORE (cp pristine) ---
+22ad7fea3913811f0bc61e5b020056b9 *.../internal/gateway/openai.go
+--- GREEN (期望通过) ---
+ok  	gptrgtry/internal/gateway	1.343s
+```
+
+**红因对上**:输入是 `gpt-image-2` 时**下发的不再是 `auto`** ⇒ 上游会收到它不认的名字
+(`internal/imgapi` 的 `model()` 只把空串换成 `auto`,别的名字原样下发)⇒ 正是 L5 说的
+「静默换一个模型是最难查的一类错」。
+
+## F-5 · 报告勘误(不改写正文,只在这里订正)
+
+**勘误 1 —— 「不许用 `net/http/httptest`」这条禁令**:
+- 上面 **§3 末段**与 **§7 约束表**里那句「**不许用 `net/http/httptest`**」,
+  **当时(2026-12-03 第一轮)是协调方 brief 的原话**(旧版执行契约第 3 条),
+  我当时是**照办**的(自写 `p41Recorder` 而不用 httptest)。
+- ⚠️ **现已作废**:协调方在 `f99cb1b` 里把它改成「**允许**用 httptest」
+  (补充说明 10 / 执行契约第 3 条:`httptest.NewRecorder()` / `httptest.NewRequest()` **不碰网络**)。
+  ⇒ 真正的硬约束是「**不许访问任何真实域名**」。
+- ⇒ §7 约束表那一行的自查结论应读作「**httptest 允许但没用**(纯函数用不上)」,
+  而不是「不许用」。
+- ⚠️ `internal/gateway/openai_test.go:16-17` 那段注释仍写着「**不用 `net/http/httptest`**」——
+  按协调方裁决,评审的 M-1(自写 recorder 重复实现了标准库 / 注释误导)本轮**不改**,
+  留给最终整枝评审 triage。**这里只是把「那是个禁令」的误解澄清掉**:那**不是**仓库规矩。
+
+**勘误 2 —— §2.3「偏离 ②」**:
+- 上面 §2.3 说「参考实现的代码块里**没有** `writeError`」——
+  ⚠️ 这在**实施时属实**(我拿到的 Task 1 brief 的 §三·3.1 代码块里确实只有
+  `buildImageResponse` 与 `writeJSON`),但**协调方随后在 `f99cb1b` 里把 `writeError`
+  补进了 §3.1**(补充说明 9:`writeError` 放协议层,Task 2 **不许再定义一份**)。
+- ⇒ 评审的归一化逐字比对确认:当前 `openai.go` 与**现行** §3.1 **逐字一致**。
+  ⇒ §2.3 的两条「待协调方拍板的偏离」**已被协调方拍掉**(偏离 ① 的三段现已是 §3.1 的一部分),
+  **不是**遗留分歧。
+
+## F-6 · 验收命令的真实输出
+
+### `go build ./...`
+
+```
+=== go build ./... ===
+(OK)
+```
+
+### `go vet ./...`
+
+```
+=== go vet ./... ===
+(无输出 = OK)
+```
+
+### `go test ./... -count=1`
+
+```
+ok  	gptrgtry/cmd/regtest	0.529s
+ok  	gptrgtry/internal/auth	0.284s
+ok  	gptrgtry/internal/browserfp	0.650s
+ok  	gptrgtry/internal/fingerprint	0.667s
+ok  	gptrgtry/internal/gateway	1.626s
+ok  	gptrgtry/internal/httpclient	0.820s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.430s
+ok  	gptrgtry/internal/mailbox	1.762s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.637s
+ok  	gptrgtry/internal/pool	4.666s
+ok  	gptrgtry/internal/pool/authrefresh	0.203s
+ok  	gptrgtry/internal/pool/errmap	0.596s
+ok  	gptrgtry/internal/pool/imgquota	0.227s
+ok  	gptrgtry/internal/pool/sqlite	2.889s
+ok  	gptrgtry/internal/prooftoken	0.768s
+ok  	gptrgtry/internal/proxy	0.269s
+ok  	gptrgtry/internal/register	0.319s
+ok  	gptrgtry/internal/sentinel	0.361s
+ok  	gptrgtry/internal/so	0.527s
+ok  	gptrgtry/internal/totp	0.505s
+ok  	gptrgtry/internal/turnstile	0.760s
+ok  	gptrgtry/internal/util	0.645s
+```
+
+### 索引版 gofmt(**看索引,不看工作区**)
+
+```
+$ git show :internal/gateway/openai_test.go | gofmt -d
+(以上无输出 = 干净)
+$ git show :internal/gateway/openai.go | gofmt -d
+(以上无输出 = 干净)
+```
+
+> ⚠️ **没有对全仓库跑 `gofmt -w`**。
+
+### 提交内容(只两个文件,且 `openai.go` 未改动)
+
+```
+$ git diff --cached --numstat
+271	0	docs/orchestration/reports/P4-1-task1-report.md
+7	5	internal/gateway/openai_test.go
+```
+
+⇒ `openai.go` **一行没动**(与现行 brief §3.1 逐字一致);
+`openai_test.go` 只动了 T1.4 与 T1.10 各一处断言(共 +7 / -5 行);
+报告是**纯追加**(§F-1 起,271 行,0 删除)。
+
+## F-7 · 本轮的顾虑
+
+**无新顾虑**。fix 轮 1 只涉及测试断言的强度,不涉及实现;
+`internal/gateway/openai.go` **与现行 brief §3.1 逐字一致**,Task 2 的交接说明不变(§9)。
