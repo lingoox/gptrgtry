@@ -57,7 +57,7 @@ P3-5 就是那条路径：**导入**。它要在**写入的那一刻**把身份�
 | **L1** | 导入格式 = **JSONL**（一行一个 JSON 对象）。字段名固定：`email`、`access_token`、`refresh_token`、`device_id`、`fingerprint_id`、`proxy_url`、`proxy_identity`。 | 批量导入是流式的；一行坏掉能精确定位到**行号**；比一个大 JSON 数组好定位。 |
 | **L2** | 导入器放在 **`internal/pool/import.go`（package `pool`）**，不新建包。 | 卡片交付物写死了；`pool` 已经是「账号池的契约 + 行为」的包。 |
 | **L3** | **`internal/pool` 不 import `internal/proxy`。** 代理绑定通过 `ProxyAllocator` 接口注入，接口方法**只用基本类型**（`string, string, error`）。 | ① `internal/proxy` 拖着 `internal/httpclient` + `tls-client`，让账号池核心拖着整套 TLS 客户端不合理；② 因为接口只用基本类型，`internal/proxy` 侧的实现在**不 import pool** 的前提下就能满足它（Go 的结构化接口）⇒ **两边都不新增 import 边**。 |
-| **L4** | `ProxyAllocator` 的契约：**同一 email 重复调用必须给出同一个绑定**；返回的 error **不得含代理 URL 与任何凭据**。 | 身份稳定 ⇒ 出口稳定；代理 URL 带口令。 |
+| **L4** | `ProxyAllocator` 是**一次性分配器**：导入时每个账号调**一次**，绑定随账号落库，**之后由数据库保证稳定**。`EmailAllocator` **额外**保证「同一 email 多次调用给出同一身份」（身份由邮箱哈希派生 —— 粘性网关的性质）；`PoolAllocator` **不**保证跨调用稳定（它是顺序发牌：「一号一未用出口」靠 `Pool.Next` 在**分配那一刻**的出口去重）。返回的 error **不得含代理 URL 与任何凭据**。 | 代理 URL 带口令；「稳定」的载体是**数据库里那一行**，不是分配器的内存状态。（⚠️ 本条在 2026-12-02 实施后订正过一次 —— 原措辞要求「同一 email 重复调用必须给出同一个绑定」，与 §4.2 的 `PoolAllocator` 直接冲突，见账本 M147。） |
 | **L5** | **模板分配**：记录里给了 `fingerprint_id` 就用它（**并校验模板存在**）；没给就按**批次内序号轮询** `browserfp.Templates()[i % len]`。 | 记录里给了就尊重它（注册时用过的画像要能对上）；轮询比随机均衡，且可复现、可测。 |
 | **L6** | **设备 id**：记录里给了 `device_id` 就用它；没给就 `util.NewUUID()` 新生成一个。 | 注册时用过的那个设备 id 必须保留 —— 换了就等于「注册一套、生图另一套」。 |
 | **L7** | **会话 id**：**永远新生成**，且**必须与该号的 `device_id` 不同**。生成后比较，相同就**再生成**（最多 5 次），仍相同 ⇒ 报错。 | P3-2/D3。 |
@@ -187,8 +187,12 @@ type ImportRecord struct {
 type ProxyAllocator interface {
 	// Allocate 为 email 分配一条代理绑定。
 	//
-	// ⚠️ **同一 email 重复调用必须给出同一个绑定** ——
-	// 身份稳定 ⇒ 出口稳定(这是「每账号一个固定出口」的基础)。
+	// ⚠️ 这是一个**一次性**分配器:导入时每个账号调**一次**,
+	// 绑定随账号落库 —— **之后由数据库保证稳定**,不是靠分配器的内存状态。
+	//
+	// ⚠️ EmailAllocator 额外保证「同一 email 多次调用给出同一身份」
+	// (身份由邮箱哈希派生);PoolAllocator **不**保证跨调用稳定
+	// (它是顺序发牌,「一号一未用出口」靠 Pool.Next 在分配那一刻的出口去重)。
 	Allocate(ctx context.Context, email string) (proxyURL string, proxyIdentity string, err error)
 }
 
@@ -490,6 +494,10 @@ func NewPoolAllocator(p *Pool) *PoolAllocator {
 //
 // ⚠️ 粘性身份留空:文件/API 源没有「身份决定出口」这回事,
 // 绑定关系由**代理 URL 本身**承担。
+//
+// ⚠️ **不保证跨调用稳定**:它是顺序发牌,同一 email 第二次调会拿到下一条。
+// 「一号一未用出口」靠的是 Pool.Next 在**分配那一刻**的出口去重;
+// 分配完之后绑定随账号落库,之后由数据库保证稳定(L4)。
 func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, string, error) {
 	if a.pool == nil {
 		return "", "", errors.New("proxy: 代理池是空的")
@@ -569,6 +577,10 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 
 ⚠️ **写变异前先自己算一遍这个变异会不会改变可观察行为**（账本 M138 的教训：协调方自己指定过一条**恒等变换**的变异，实施者只能诚实报出 GREEN）。下面每一条都设计成**一定会红**。
 
+⚠️ **2026-12-02 订正**：M16 原写「期望变红 = T1.8 / T1.9」—— 实施者实测发现**只有 T1.8 会红**
+（随机身份对两个不同 email 几乎必然不同 ⇒ T1.9 的断言照样成立）。
+⇒ 拆成 **M16**（T1.8）与 **M16b**（T1.9：把身份改成**与邮箱无关的恒定值**）。账本 **M148**。
+
 | # | 变异 | 期望变红的测试 | 红因应该是 |
 |---|---|---|---|
 | **M1** | 删掉 `UpdateAccount` 里的空 `device_id` 守卫 | T1.1 / T1.2 / T1.3 | T1.1/T1.2：不再报错；T1.3：原行的 `device_id` 被改成了空串 |
@@ -586,7 +598,8 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 | **M13** | 导入时把 `used_count` 写成 1 | T2.1 | `used_count != 0` |
 | **M14** | 解析失败时把原始行内容拼进错误文本 | T2.16 / T2.18 | 错误文本里出现了那一行的原文（含 token） |
 | **M15** | 去掉空行过滤（空行当成一条记录） | T2.20 | `Imported` 多了 1，或报「缺少邮箱」 |
-| **M16** | `EmailAllocator` 每次生成随机身份而不是由邮箱派生 | T1.8 / T1.9 | 同一 email 两次调用身份不同 |
+| **M16** | `EmailAllocator` 每次生成随机身份而不是由邮箱派生 | T1.8 | 同一 email 两次调用身份不同 |
+| **M16b** | `EmailAllocator` 的身份**与邮箱无关**(改成恒定值) | T1.9 | 两个不同 email 拿到同一个身份 |
 | **M17** | `EmailAllocator` 直接用原始邮箱当身份（不哈希） | T1.10 | identity 里出现了原始邮箱 |
 | **M18** | `PoolAllocator` 把 `px.Source` 当成身份返回 | T1.12 | 身份不是空串 |
 
