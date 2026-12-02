@@ -706,6 +706,17 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 - ⚠️ 测试文件**必须**是 `package pool_test`（`internal/pool/sqlite` 依赖 `internal/pool`，同包测试 import sqlite 会 **import cycle**）。
 - ⚠️ 测试要用 `internal/pool/sqlite` 的实现当 `Store`。先照现有 `internal/pool/sqlite/sqlite_test.go` 的方式建一个临时库（`t.TempDir()` + `sqlite.Open`）。
 - ⚠️ 假分配器要能**统计调用次数**（T2.11）与**返回错误**（T2.12）。
+- ⚠️ **本任务要写跨包的编译期断言**（账本 **M152**）：
+  `internal/proxy/alloc.go` 里那份**镜像**接口只能锁住 **proxy 侧**的签名，
+  锁不住 pool 侧 ⇒ **真正的跨包护栏写在这里**，在 `internal/pool/import_test.go`
+  （`package pool_test`，import `internal/proxy` **不产生循环** —— `internal/proxy` 不 import `internal/pool`）里写：
+
+  ```go
+  var _ pool.ProxyAllocator = (*proxy.EmailAllocator)(nil)
+  var _ pool.ProxyAllocator = (*proxy.PoolAllocator)(nil)
+  ```
+
+  少一个方法或改了参数类型，`go build` 立刻红 —— 这正是「两边的签名会不会漂」要的东西。
 
 - [ ] **Step 1: 写失败的测试**（T2.1~T2.23 全套）
 - [ ] **Step 2: 跑测试确认失败**：`go test ./internal/pool/ -count=1` ⇒ 期望 FAIL（`Import` 还不存在）
