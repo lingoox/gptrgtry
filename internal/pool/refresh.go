@@ -1,0 +1,342 @@
+package pool
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+const (
+	// DefaultRefreshInterval 是续期工作者的默认周期。
+	//
+	// ⚠️ 1 分钟:need_refresh 的号在回池之前一直不可用,回得越快,损失越小。
+	//
+	// ⚠️ 而**续期本身是轮换操作**(旧的 refresh_token 立刻失效),
+	// 所以周期再短也没有意义 —— 续期成功的号立刻回池,不会反复续。
+	DefaultRefreshInterval = time.Minute
+
+	// DefaultRefreshBatch 是一轮里最多续期多少个账号。
+	//
+	// ⚠️ 有界 ⇒ 一轮里进内存的候选数与账号总数无关。
+	//
+	// ⚠️ 它同时是**对上游的速率上限**(每分钟最多 DefaultRefreshBatch 次续期请求)。
+	DefaultRefreshBatch = 20
+)
+
+// RefreshOutcome 是一次续期的结果。
+//
+// ⚠️ 它是**纯数据**:不带上游原文,也不带任何凭据。
+type RefreshOutcome struct {
+	// AccessToken 是新的 access token(成功时才有)。
+	AccessToken string
+	// RefreshToken 是新的 refresh token(成功时才有)。
+	//
+	// ⚠️ **服务端会轮换 refresh_token** —— 旧的那一个**立刻失效**。
+	// 调用方必须用它覆盖库里存的那份,否则下一轮续期必然拿到
+	// 400 invalid_grant。
+	RefreshToken string
+	// Dead 表示「这个号的续期凭据已经废了」——
+	// 只有这种情况才允许把号打成 dead。
+	//
+	// ⚠️ **网络错 / 5xx 不算 dead** —— 那是系统抖了一下;
+	// 把好号打死是不可逆的损失(要人工复活才回得来)。
+	Dead bool
+	// Reason 是短标签(如 "refresh_token_invalidated"),**不是上游原文**。
+	//
+	// ⚠️ 上游原文可能带 token / cookie / 邮箱 ⇒ 一律不进这里。
+	Reason string
+}
+
+// TokenRefresher 用 refresh_token 给一个账号换一组新 token。
+//
+// ⚠️ **实现方必须保证返回的 error 里不含 token / cookie / 邮箱** ——
+// 调用方会把它写进巡检报告。
+type TokenRefresher interface {
+	// RefreshTokens 给这个账号续期。
+	//
+	// ⚠️ **err != nil 表示「系统级失败」**(网络错 / 解析错 / ctx 取消)——
+	// 调用方**不许**因此把号打成 dead。
+	//
+	// ⚠️ **账号侧的终态**(refresh_token 被作废 / 账号被停用)
+	// 要用 (outcome.Dead = true, err = nil) 表达。
+	RefreshTokens(ctx context.Context, acc Account) (RefreshOutcome, error)
+}
+
+// RefreshFailure 是一次失败的续期。
+type RefreshFailure struct {
+	// ID 是账号 id(不是邮箱 —— 邮箱是凭据,一律不进报告)。
+	ID int64
+	// Reason 是失败的短描述。
+	//
+	// ⚠️ 系统级失败时这里存的是 err.Error();
+	// 判死时这里存的是**具体错误码**(如 "refresh_token_invalidated")。
+	Reason string
+}
+
+// RefreshSweepReport 是一轮续期的结果。
+type RefreshSweepReport struct {
+	// Candidates 是候选账号数(存储层返回的条数)。
+	Candidates int
+	// Refreshed 是续期成功、重新回到池子里的账号数。
+	Refreshed int
+	// Dead 是续期失败被判死、退池的账号数。
+	Dead int
+	// Skipped 是「状态已经不是 need_refresh」的账号数
+	// (别的 worker 刚处理过 / 人工动过)。
+	Skipped int
+	// Failed 是**系统级失败**的账号数(网络错 / 落库失败)——
+	// 这类账号**状态不变**,下一轮还会再来。
+	Failed int
+	// Failures 是系统级失败的明细。
+	Failures []RefreshFailure
+	// Deaths 是被判死的明细(带具体错误码)。
+	Deaths []RefreshFailure
+}
+
+// RefreshWorker 是后台续期工作者:把 need_refresh 的账号续期回来。
+//
+// ⚠️ 它**只做这一件事** —— 「401 之后的号怎么回来」。
+// 401 是怎么落成 need_refresh 的,是 P3-8 的事(见 internal/pool/errmap)。
+//
+// ⚠️ **它绝不重新登录** —— 二次登录会吊销该账号其它会话的 token
+// (规格 §4.7,已实测)⇒ 只能走 refresh_token 续期。
+type RefreshWorker struct {
+	store     Store
+	refresher TokenRefresher
+	now       func() time.Time
+	limit     int
+	interval  time.Duration
+}
+
+// RefreshWorkerOptions 是工作者的可调项;零值即可用。
+type RefreshWorkerOptions struct {
+	// Now 是时钟;nil = time.Now。
+	Now func() time.Time
+	// Limit 是一轮里最多续期多少个账号;<= 0 ⇒ DefaultRefreshBatch(20)。
+	Limit int
+	// Interval 是 Run 的周期;<= 0 ⇒ DefaultRefreshInterval(1 分钟)。
+	Interval time.Duration
+}
+
+// NewRefreshWorker 构造续期工作者。
+func NewRefreshWorker(store Store, refresher TokenRefresher, opts RefreshWorkerOptions) *RefreshWorker {
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = DefaultRefreshBatch
+	}
+	interval := opts.Interval
+	if interval <= 0 {
+		interval = DefaultRefreshInterval
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &RefreshWorker{
+		store:     store,
+		refresher: refresher,
+		now:       now,
+		limit:     limit,
+		interval:  interval,
+	}
+}
+
+// refreshOutcome 是一个账号这一轮的处置结果(内部用,不是对外的报告)。
+type refreshOutcome struct {
+	// skipped 表示「事务里重读时状态已经不是 need_refresh」⇒ 什么都没动。
+	skipped bool
+	// dead 表示这个号被判死退池。
+	dead bool
+	// reason 是判死的具体错误码(短标签)。
+	reason string
+}
+
+// Sweep 续期一轮。
+//
+// ⚠️ **一个账号失败不会中断整轮** —— 一个坏号不该毁掉整轮续期。
+func (w *RefreshWorker) Sweep(ctx context.Context) (RefreshSweepReport, error) {
+	var rep RefreshSweepReport
+	if w.store == nil {
+		return rep, errors.New("续期工作者没有存储层")
+	}
+	if w.refresher == nil {
+		return rep, errors.New("续期工作者没有续期器")
+	}
+	accs, err := w.store.ListByStatus(ctx, []Status{StatusNeedRefresh}, w.limit)
+	if err != nil {
+		return rep, err
+	}
+	rep.Candidates = len(accs)
+	for _, acc := range accs {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+		outcome, err := w.refreshOne(ctx, acc)
+		if err != nil {
+			rep.Failed++
+			rep.Failures = append(rep.Failures, RefreshFailure{ID: acc.ID, Reason: err.Error()})
+			continue
+		}
+		switch {
+		case outcome.skipped:
+			rep.Skipped++
+		case outcome.dead:
+			rep.Dead++
+			rep.Deaths = append(rep.Deaths, RefreshFailure{ID: acc.ID, Reason: outcome.reason})
+		default:
+			rep.Refreshed++
+		}
+	}
+	return rep, nil
+}
+
+// RefreshOne 续期一个指定的账号,返回「它是否回到了池子里」。
+//
+// ⚠️ 调用方点名了某个号 ⇒ **不套用「跳过」的规则**:
+// 它已经在 need_refresh(否则调用方没有理由点名它),
+// 续期失败就是失败。
+//
+// ⚠️ 判死时返回 false —— 账号退池了,不在池子里。
+func (w *RefreshWorker) RefreshOne(ctx context.Context, id int64) (bool, error) {
+	if w.store == nil {
+		return false, errors.New("续期工作者没有存储层")
+	}
+	if w.refresher == nil {
+		return false, errors.New("续期工作者没有续期器")
+	}
+	acc, err := w.store.GetAccount(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	outcome, err := w.refreshOne(ctx, acc)
+	if err != nil {
+		return false, err
+	}
+	return !outcome.skipped && !outcome.dead, nil
+}
+
+// refreshOne 给一个账号续期,并把结果落库。
+//
+// ⚠️ **网络调用在事务外** —— sqlite 的事务一开就持写锁(账本 M91:
+// `_txlock=immediate` + 连接池上限 1)⇒ 事务里发网络请求会把整个库锁住。
+func (w *RefreshWorker) refreshOne(ctx context.Context, acc Account) (refreshOutcome, error) {
+	// ⚠️ **不是 need_refresh 的号一律不续** —— 续期会**轮换** refresh_token,
+	// 对一个还在池子里干活的号续期,等于白白作废它现在这份凭据。
+	if acc.Status != StatusNeedRefresh {
+		return refreshOutcome{skipped: true}, nil
+	}
+	// ⚠️ **没有 refresh_token 的号续不了期** —— 它不是「凭据被作废」,
+	// 是「压根没带」⇒ 判死是准确的(它救不回来,只能人工重新导入)。
+	if acc.RefreshToken == "" {
+		return w.markDead(ctx, acc.ID, "no_refresh_token")
+	}
+	outcome, err := w.refresher.RefreshTokens(ctx, acc)
+	if err != nil {
+		// ⚠️ **系统级失败** —— 状态一律不动,下一轮再来。
+		return refreshOutcome{}, err
+	}
+	if outcome.Dead {
+		return w.markDead(ctx, acc.ID, outcome.Reason)
+	}
+	return w.applyTokens(ctx, acc.ID, outcome)
+}
+
+// applyTokens 把新 token 落库,并把账号放回池子。
+//
+// ⚠️ **「换 token」与「改状态」必须在同一个事务里**:
+// 只换 token 不改状态 ⇒ 下一轮又续一次(而 refresh_token 已被轮换,那次必然失败);
+// 只改状态不换 token ⇒ 号回到池里却拿着作废的 token ⇒ 又 401,进死循环。
+//
+// ⚠️ **事务里必须重读账号** —— 候选列表是事务外读的,可能已经过时
+// (别的进程可能刚把它改成了别的状态)⇒ 只有「现在还是 need_refresh」才动它。
+//
+// ⚠️ **事务里只准用事务绑定的那份 Store** —— 用外层那份会死等
+// (连接池上限 1,唯一那条连接正被这个事务占着)。
+func (w *RefreshWorker) applyTokens(ctx context.Context, id int64, outcome RefreshOutcome) (refreshOutcome, error) {
+	var res refreshOutcome
+	err := w.store.WithTx(ctx, func(tx Store) error {
+		cur, err := tx.GetAccount(ctx, id)
+		if err != nil {
+			return err
+		}
+		if cur.Status != StatusNeedRefresh {
+			res.skipped = true
+			return nil
+		}
+		if err := tx.SetTokens(ctx, id, outcome.AccessToken, outcome.RefreshToken); err != nil {
+			return err
+		}
+		tr, err := cur.Step(TriggerRefreshSucceeded, Params{Now: w.now()})
+		if err != nil {
+			return err
+		}
+		if err := tx.SetStatus(ctx, id, tr.Next, tr.Until, tr.Reason); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return refreshOutcome{}, err
+	}
+	return res, nil
+}
+
+// markDead 把续期失败的账号打成 dead,退池。
+//
+// ⚠️ **事务里必须重读,而且状态不是 need_refresh 就不许判死**:
+// refresh_token 会轮换 ⇒ 两个 worker 同时续期同一个号时,后到的那个必然拿到
+// 400 invalid_grant(因为前一个已经把 token 轮换走了)。
+// 若不重读,后到的那个会把**刚被另一个 worker 续期成功的号**打死。
+func (w *RefreshWorker) markDead(ctx context.Context, id int64, reason string) (refreshOutcome, error) {
+	var res refreshOutcome
+	err := w.store.WithTx(ctx, func(tx Store) error {
+		cur, err := tx.GetAccount(ctx, id)
+		if err != nil {
+			return err
+		}
+		if cur.Status != StatusNeedRefresh {
+			res.skipped = true
+			return nil
+		}
+		tr, err := cur.Step(TriggerRefreshFailed, Params{Now: w.now()})
+		if err != nil {
+			return err
+		}
+		if err := tx.SetStatus(ctx, id, tr.Next, tr.Until, tr.Reason); err != nil {
+			return err
+		}
+		res.dead = true
+		return nil
+	})
+	if err != nil {
+		return refreshOutcome{}, err
+	}
+	res.reason = reason
+	return res, nil
+}
+
+// Run 周期性地续期,直到 ctx 结束。
+//
+// ⚠️ **它自己不起 goroutine** —— 谁需要谁 `go worker.Run(ctx)`。
+// 进程生命周期归 P4。
+//
+// ⚠️ 每一轮的结果通过 report 回调交出去(report 可以是 nil)。
+// 续期本身的错误**不让循环停下** —— 下一轮再试。
+func (w *RefreshWorker) Run(ctx context.Context, report func(RefreshSweepReport, error)) error {
+	t := time.NewTicker(w.interval)
+	defer t.Stop()
+	for {
+		rep, err := w.Sweep(ctx)
+		if report != nil {
+			report(rep, err)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}

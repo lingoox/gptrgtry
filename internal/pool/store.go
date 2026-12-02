@@ -218,6 +218,28 @@ type Store interface {
 	// 账号池一大就把整表读进内存。这个方法是「**有界**」的那条路。
 	ListCandidates(ctx context.Context, limit int) ([]Account, error)
 
+	// ListByStatus 列出「状态在这几个值里」的账号,最多 limit 条。
+	//
+	// ⚠️ **有界**:limit > 0 时上限必须在**存储侧**生效
+	// (不许把全表读进内存再截)。
+	//
+	// ⚠️ **排序按 id 升序** —— 同一批里先处理先进来的号。
+	//
+	// ⚠️ 为什么需要它:ListCandidates 只给 fresh,ListExpired 只给「自带到期时间」
+	// 的那三种;「按状态取一批」(例如续期工作者要 need_refresh 的号)没有别的入口,
+	// 而 ListAccounts 是**全量** —— 账号池一大就把整表(含所有凭据)读进内存。
+	ListByStatus(ctx context.Context, statuses []Status, limit int) ([]Account, error)
+
+	// SetTokens 覆盖账号的 access_token 与 refresh_token。
+	//
+	// ⚠️ **窄写**:只动这两个字段,别的字段一概不碰 ——
+	// 额度只归 SetQuota 管,状态只归 SetStatus 管(与 UpdateAccount 同一个口径)。
+	//
+	// ⚠️ **为什么不用 UpdateAccount**:它是**宽写**(会连带写 fingerprint_id /
+	// device_id / session_id / last_error / proxy_url / proxy_identity),
+	// 「只换两个 token」用它属于顺带改别的字段 ⇒ 与本仓「窄写」的口径相反。
+	SetTokens(ctx context.Context, id int64, accessToken, refreshToken string) error
+
 	// ---- 租约原语(分布式阶段就靠这套) ----
 
 	// AcquireLease 从候选里**原子地**领用一个账号并盖上租约令牌。

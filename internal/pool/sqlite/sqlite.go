@@ -482,6 +482,49 @@ func (s *Store) ListExpired(ctx context.Context, cutoff time.Time, limit int) ([
 	return scanAccountRows(rows, "到期账号")
 }
 
+// ListByStatus 列出「状态在这几个值里」的账号,最多 limit 条。
+//
+// ⚠️ **有界**:limit > 0 时 SQL 里带 LIMIT ⇒ Go 侧只有 limit 行进内存。
+//
+// ⚠️ **DB 侧要靠索引**:schema_index.sql 里有 idx_accounts_status。
+func (s *Store) ListByStatus(ctx context.Context, statuses []pool.Status, limit int) ([]pool.Account, error) {
+	if len(statuses) == 0 {
+		return []pool.Account{}, nil
+	}
+	holders := make([]string, len(statuses))
+	args := make([]any, 0, len(statuses)+1)
+	for i, st := range statuses {
+		holders[i] = "?"
+		args = append(args, string(st))
+	}
+	query := `SELECT ` + accountColumns + ` FROM accounts WHERE status IN (` +
+		strings.Join(holders, ",") + `) ORDER BY id ASC`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("列指定状态的账号: %w", err)
+	}
+	defer rows.Close()
+	return scanAccountRows(rows, "指定状态的账号")
+}
+
+// SetTokens 覆盖账号的 access_token 与 refresh_token。
+//
+// ⚠️ **窄写**:只动这两个字段 + updated_at。
+func (s *Store) SetTokens(ctx context.Context, id int64, accessToken, refreshToken string) error {
+	now := s.nowSec()
+	res, err := s.q.ExecContext(ctx, `
+UPDATE accounts SET access_token = ?, refresh_token = ?, updated_at = ? WHERE id = ?`,
+		nullString(accessToken), nullString(refreshToken), toDBTime(now), id)
+	if err != nil {
+		return mapWriteError(err)
+	}
+	return checkAffected(res, id)
+}
+
 // ---- 租约原语 ----
 
 // AcquireLease 从候选里原子地领用一个账号。
