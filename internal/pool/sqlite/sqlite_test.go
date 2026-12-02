@@ -1825,3 +1825,212 @@ func TestSchema_NoExitIPColumn(t *testing.T) {
 		}
 	}
 }
+
+// ---- P3-7 Task 1:有界候选查询 ListCandidates ----
+
+// insertWithStatus 插一个**指定状态**的账号,返回它的 id。
+//
+// ⚠️ 候选查询要验「只返回 fresh」,测试就得能造出**非 fresh**的号
+// (冷却中、被封禁的)—— 这就是它存在的理由。
+func insertWithStatus(t *testing.T, st *Store, email string, status pool.Status) int64 {
+	t.Helper()
+	id, err := st.InsertAccount(context.Background(), pool.Account{
+		Email:         email,
+		AccessToken:   "test-access-token",
+		RefreshToken:  "test-refresh-token",
+		Status:        status,
+		FingerprintID: 1,
+		DeviceID:      "test-device-" + email,
+	})
+	if err != nil {
+		t.Fatalf("插入账号: %v", err)
+	}
+	return id
+}
+
+// setUsedCount 把某个号的 used_count 累加到 n。
+//
+// ⚠️ 走的是**公开原语** IncrementUsed,不用裸 SQL ——
+// 裸 SQL 写的是「此刻的值」,而 IncrementUsed 是原子的读-改-写。
+func setUsedCount(t *testing.T, st *Store, id int64, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		if err := st.IncrementUsed(context.Background(), id); err != nil {
+			t.Fatalf("累加使用次数 id=%d: %v", id, err)
+		}
+	}
+}
+
+// idsOf 把候选账号列表变成 id 列表(便于断言顺序)。
+func idsOf(accs []pool.Account) []int64 {
+	ids := make([]int64, 0, len(accs))
+	for _, a := range accs {
+		ids = append(ids, a.ID)
+	}
+	return ids
+}
+
+// T1.1 候选里**只有 fresh 的号** —— 冷却中、被封禁的都不该出现。
+//
+// ⚠️ 为什么重要:非 fresh 的号混进候选,调度器会拿它去「试领」,
+// 而 UPDATE 里的 status='fresh' 守卫会把它挡掉 ⇒ 白白浪费一次取号机会。
+func TestListCandidates_OnlyFresh(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	fresh1 := insertFresh(t, st, "fresh1@example.com")
+	fresh2 := insertFresh(t, st, "fresh2@example.com")
+	fresh3 := insertFresh(t, st, "fresh3@example.com")
+	insertWithStatus(t, st, "cooldown@example.com", pool.StatusCooldown)
+	insertWithStatus(t, st, "banned@example.com", pool.StatusBanned)
+
+	got, err := st.ListCandidates(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListCandidates: %v", err)
+	}
+	want := []int64{fresh1, fresh2, fresh3}
+	if !idsEqual(idsOf(got), want) {
+		t.Errorf("候选 id = %v,想要 %v", idsOf(got), want)
+	}
+	for _, a := range got {
+		if a.Status != pool.StatusFresh {
+			t.Errorf("候选里的账号 id=%d status = %q,想要 %q", a.ID, a.Status, pool.StatusFresh)
+		}
+	}
+}
+
+// T1.2 排序 = (used_count 升序, id 升序) —— 「被用得最少的先出去」。
+//
+// ⚠️ 插入顺序刻意让 used_count 最小的号拿到**最大的 id**,
+// 而 used_count 相同的两个号拿到**相邻的 id** ——
+// 只按 id 排、或只按 used_count 排(不排 id)的实现都会被立刻抓出来。
+func TestListCandidates_OrdersByUsedCountThenID(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	used3 := insertFresh(t, st, "used3@example.com")
+	setUsedCount(t, st, used3, 3)
+	used1a := insertFresh(t, st, "used1a@example.com")
+	setUsedCount(t, st, used1a, 1)
+	used1b := insertFresh(t, st, "used1b@example.com")
+	setUsedCount(t, st, used1b, 1)
+	used0 := insertFresh(t, st, "used0@example.com")
+	setUsedCount(t, st, used0, 0)
+
+	got, err := st.ListCandidates(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListCandidates: %v", err)
+	}
+	// used0(0) → used1a(1, id 小) → used1b(1, id 大) → used3(3)
+	want := []int64{used0, used1a, used1b, used3}
+	if !idsEqual(idsOf(got), want) {
+		t.Errorf("候选 id = %v,想要 %v", idsOf(got), want)
+	}
+}
+
+// T1.3 limit 必须真的生效 —— 这是「有界」两个字的全部含义。
+func TestListCandidates_RespectsLimit(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	var ids []int64
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		ids = append(ids, insertFresh(t, st, name+"@example.com"))
+	}
+
+	got, err := st.ListCandidates(ctx, 2)
+	if err != nil {
+		t.Fatalf("ListCandidates: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("候选数 = %d,想要 2(limit=2)", len(got))
+	}
+	// 还得是**排序后的前两条**(used_count 相同 ⇒ id 小的在前)。
+	want := ids[:2]
+	if !idsEqual(idsOf(got), want) {
+		t.Errorf("候选 id = %v,想要 %v", idsOf(got), want)
+	}
+}
+
+// T1.4 limit <= 0 表示**不限** —— 0 与负数都要给全量。
+//
+// ⚠️ 这条同时钉住「0 不等于「不要」」:把 limit<=0 当成「返回 0 条」
+// 会让调用方一个号都取不到。
+func TestListCandidates_LimitNonPositiveMeansUnlimited(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		insertFresh(t, st, name+"@example.com")
+	}
+
+	for _, limit := range []int{0, -1} {
+		got, err := st.ListCandidates(ctx, limit)
+		if err != nil {
+			t.Fatalf("ListCandidates(limit=%d): %v", limit, err)
+		}
+		if len(got) != 5 {
+			t.Errorf("limit=%d 时候选数 = %d,想要 5(<=0 表示不限)", limit, len(got))
+		}
+	}
+}
+
+// T1.5 空池 ⇒ 返回空,不报错。
+func TestListCandidates_EmptyPool(t *testing.T) {
+	st := newStore(t)
+
+	got, err := st.ListCandidates(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("ListCandidates: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("空池的候选数 = %d,想要 0", len(got))
+	}
+}
+
+// T1.6 已领走(in_use)的号**不在候选里**。
+//
+// ⚠️ 这是 T1.1 的另一面:T1.1 造的是「本来就不是 fresh」的号,
+// 这条造的是「**刚被领走**」的号 —— 两条走的都是同一个 WHERE 子句。
+func TestListCandidates_ExcludesLeasedAccounts(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	insertFresh(t, st, "a@example.com")
+	insertFresh(t, st, "b@example.com")
+	insertFresh(t, st, "c@example.com")
+
+	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
+	if err != nil {
+		t.Fatalf("AcquireLease: %v", err)
+	}
+
+	got, err := st.ListCandidates(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListCandidates: %v", err)
+	}
+	for _, a := range got {
+		if a.ID == lease.Account.ID {
+			t.Errorf("已领走的账号 id=%d 出现在候选里", a.ID)
+		}
+		if a.Status != pool.StatusFresh {
+			t.Errorf("候选里的账号 id=%d status = %q,想要 %q", a.ID, a.Status, pool.StatusFresh)
+		}
+	}
+	if len(got) != 2 {
+		t.Errorf("候选数 = %d,想要 2(领走了一个)", len(got))
+	}
+}
+
+// idsEqual 比较两个 id 列表是否**逐个相同**(顺序也要一样)。
+func idsEqual(got, want []int64) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}

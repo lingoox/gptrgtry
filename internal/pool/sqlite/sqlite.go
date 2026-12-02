@@ -403,6 +403,38 @@ func (s *Store) ListAccounts(ctx context.Context) ([]pool.Account, error) {
 	return out, nil
 }
 
+// ListCandidates 列出 fresh 的候选账号,按 (used_count, id) 升序,最多 limit 条。
+//
+// ⚠️ **有界**:limit > 0 时 SQL 里带 LIMIT ⇒ 内存与 I/O 都与账号总数无关。
+//
+// ⚠️ 排序与 Scheduler.pickCandidates 的轮换规则一致(被用得最少的先出去),
+// 只不过这里把它**下推到 SQL**,不必把整表读进内存再排。
+func (s *Store) ListCandidates(ctx context.Context, limit int) ([]pool.Account, error) {
+	query := `SELECT ` + accountColumns + ` FROM accounts WHERE status = 'fresh' ORDER BY used_count ASC, id ASC`
+	args := make([]any, 0, 1)
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("列候选账号: %w", err)
+	}
+	defer rows.Close()
+	out := make([]pool.Account, 0, 8)
+	for rows.Next() {
+		a, err := scanAccount(rows)
+		if err != nil {
+			return nil, fmt.Errorf("扫描候选账号行: %w", err)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历候选账号行: %w", err)
+	}
+	return out, nil
+}
+
 // ---- 租约原语 ----
 
 // AcquireLease 从候选里原子地领用一个账号。

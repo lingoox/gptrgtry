@@ -190,6 +190,17 @@ type Store interface {
 	// ListAccounts 列出全部账号,按 id 升序。
 	ListAccounts(ctx context.Context) ([]Account, error)
 
+	// ListCandidates 列出「最该被领走」的候选账号,最多 limit 条。
+	//
+	// ⚠️ **只返回 fresh 的账号**,按 (used_count 升序, id 升序) 排 ——
+	// 「被用得最少」的号先出去(轮换规则,与 Scheduler.pickCandidates 一致)。
+	//
+	// ⚠️ **limit <= 0 表示不限**;limit > 0 时**只取这么多条**。
+	//
+	// ⚠️ 为什么需要它:调度器以前每次取号都 ListAccounts —— **全量载入**,
+	// 账号池一大就把整表读进内存。这个方法是「**有界**」的那条路。
+	ListCandidates(ctx context.Context, limit int) ([]Account, error)
+
 	// ---- 租约原语(分布式阶段就靠这套) ----
 
 	// AcquireLease 从候选里**原子地**领用一个账号并盖上租约令牌。
