@@ -528,7 +528,7 @@ POST /v1/images/generations  {"prompt":"一只猫","n":3}
 | **T42.9** | `TestServerStopsAfterMaxAttempts`（`images_test.go`） | 一直 **401** ⇒ **502**；生图**恰好 `DefaultMaxAttempts` 次**、Acquire 同样多次、**每次尝试都归还**（Release 次数 == 尝试次数） |
 | **T42.10** | `TestServerReturns503WhenPoolIsEmptyAndDoesNotRetry`（`images_test.go`） | **首发**就 `ErrNoAvailableAccount` ⇒ **503**；Acquire **1** 次、Release **0** 次、生图 **0** 次 |
 | **T42.11** | `TestServerKeepsUpstreamFailureWhenPoolRunsDryDuringRetry`（`images_test.go`） | 第一次 **401**、第二次取号 `ErrNoAvailableAccount` ⇒ **502**（**不是 503**）；Acquire **2** 次、生图 **1** 次 |
-| **T42.12** | `TestServerWholeRequestFailsWhenOneSubRequestFails`（`images_test.go`） | `n=3`、第 **2** 个子请求失败（且重试也失败）⇒ 整个请求 **502**、响应体是**错误体**（`data` 不存在）；**第 1 张已生成的图被丢弃**；**3 个号都被归还**（Release 次数 == 全部尝试次数） |
+| **T42.12** | `TestServerWholeRequestFailsWhenOneSubRequestFails`（`images_test.go`） | `n=3`、第 **2** 个子请求失败（且重试也失败）⇒ 整个请求 **502**、响应体是**错误体**（`data` 不存在）；**第 1 张已生成的图被丢弃**；**全部尝试过的号都被归还**（Release 次数 == 全部尝试次数 == **4**；⚠️ **不是 3** —— 子请求 1 成功 1 次 + 子请求 2 失败耗尽 3 次尝试 = **4 次尝试 / 4 次取号 / 4 次归还**；并且**每个领过的号 id 都在归还列表里、顺序一一对应**） |
 | **T42.13** | `TestServerMaxAttemptsIsConfigurable`（`images_test.go`） | `ServerOptions.MaxAttempts = 2` ⇒ 一直失败时生图**恰好 2** 次 |
 | **T42.14** | `TestServerStopsRetryingAfterContextCancel`（`images_test.go`） | 假客户端在**第一次**调用后取消 ctx 并返回 401 ⇒ **502**；Acquire **1** 次、生图 **1** 次（**不再重试**） |
 | **T42.15** | `TestServerNeverEchoesCredentialsWhileRetrying`（`images_test.go`） | 可重试的上游错误文本里带占位秘密 ⇒ **响应体**与**日志**都不含该秘密（且状态码是 502） |

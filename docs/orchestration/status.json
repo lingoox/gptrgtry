@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 04:14:46",
+  "generated_at": "2026-12-03 04:30:39",
   "counts": {
     "done": 25,
     "doing": 1,
@@ -518,13 +518,13 @@
       "deps": [
         "P4-1"
       ],
-      "stage": "impl",
+      "stage": "review",
       "fix_round": "",
       "goal": "用户一次要 n 张图时，拆成 n 次单请求打到下游再聚合。",
       "result": "n>1 的请求能正确拆分与聚合，单次失败可单独重试。",
       "human_only": false,
-      "agent": "subagent(a01159f9a5d006626)",
-      "updated": "2026-12-03 04:16",
+      "agent": "subagent(abae9ad72eb674be4)",
+      "updated": "2026-12-03 04:50",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-2.md"
     },
