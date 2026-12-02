@@ -402,3 +402,73 @@ $ git commit -m "test(pool): 加固 T1.4(预填非零阈值才断言被清零)�
 **未碰**：`internal/pool/errmap/**`、`internal/pool/errors.go`、`internal/pool/state.go`、`internal/pool/lease.go`、
 `internal/pool/sqlite/**`、`internal/imgapi/**`、任何方案/卡片文件（`docs/superpowers/plans/**`、`docs/orchestration/tasks/**`）。
 **临时工具**：`D:/tmp/p39fix2/`（mutate.py + pristine 副本）已删除。
+
+---
+
+## 十、修复轮 3 —— 测试文件里的窗口措辞归一（M-1 的残留）
+
+**触发**：修复轮 2 的定向复审 —— **I-1 已关闭 ✅ / M-1 已关闭 ✅ / 未引入新问题**；
+复审只留下一条 **Minor**：M-1 在 `threshold.go` 改掉了，但**测试文件里的同类措辞没跟着改**。
+⇒ 这**不是新问题**，是 M-1 修了一半的残留 ⇒ 协调方授权进修复轮 3。
+
+**commit**：`7cbc7b0ae2fb0482dcd22b4216226b9eff3bb4a7`
+（`test(pool): 统一 threshold_test.go 的窗口措辞,与 threshold.go 口径一致`，1 file changed, 4 insertions(+), 2 deletions(-)）
+
+### 10.1 改了什么、为什么
+
+只改 `internal/pool/threshold_test.go` 的**两处注释**（**纯注释，零行为影响**）：
+
+| 位置 | 改前 | 改后 |
+|---|---|---|
+| T1.2 内（原 `:69`） | `// 0 都合法:阈值 0 = 「不封号,只累计」;窗口 0 = 「用兜底」。` | `// 0 都合法:阈值 0 = 「不封号,只累计」;窗口 0 = 「不动调用方已设的窗口」`<br>`// (调用方没设过时,由 NewScheduler 兜底为 DefaultSuspectWindow)。` |
+| T1.3 内（原 `:112`） | `// 窗口为 0 ⇒ 不覆盖已有窗口(0 的含义是「用兜底」,不是「窗口为零」)。` | `// 窗口为 0 ⇒ 不动调用方已设的窗口(0 的含义是「不动」,不是「窗口为零」;`<br>`// 调用方没设过时,由 NewScheduler 兜底为 DefaultSuspectWindow)。` |
+
+**为什么**：复审指出的问题成立 —— 严格说「用兜底」只在**调用方本来就没设窗口**时才成立；
+而**同一个函数（T1.3）下面**的断言（`opts3.SuspectWindow != 12 * time.Minute`）恰恰是「**不覆盖**调用方已设的 12m」
+⇒ **注释与断言在同一段里口径相反**，读者会被带偏成「`Apply` 会把窗口设成默认值」。
+`threshold.go:66` 与 `lease.go:64-66` 已在修复轮 2 统一成「不动调用方设的值」⇒ 测试注释同步到同一口径。
+
+**「只改了注释」的证据**（当场与 HEAD 版本比对非注释行）：
+
+```
+$ diff <(git show HEAD:internal/pool/threshold_test.go | grep -v "^\s*//") <(grep -v "^\s*//" internal/pool/threshold_test.go)
+非注释行完全一致(只改了注释)
+
+$ git diff --stat
+ internal/pool/threshold_test.go | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+$ grep -n "用兜底" internal/pool/threshold_test.go internal/pool/threshold.go
+无残留
+```
+
+**顺手确认（复审要求的第 3 点）**：改完之后，T1.3 里注释说的是「**不动**调用方已设的窗口」，
+下面的断言是「窗口为 0 时不该覆盖已有窗口（12m）」⇒ **口径一致，不再相反**。
+T1.2 的注释同样与它下面的断言（「阈值 0、窗口 0 必须合法」）一致。
+
+### 10.2 跑了哪些命令、输出
+
+```
+$ gofmt -l internal/pool/threshold_test.go
+（空 ⇒ 工作区格式干净）
+
+$ go build ./...                      → 通过（无输出）
+$ go vet ./...                        → 通过（无输出）
+$ go test ./... -count=1              → 全部 ok（过滤 ok/no test files 后无任何 FAIL 行）
+
+$ git show :internal/pool/threshold_test.go | gofmt -d   → 空（索引 LF 干净）
+```
+
+**提交**（显式路径spec，未用 `git add -A`）：
+
+```
+$ git add internal/pool/threshold_test.go
+$ git commit -m "test(pool): 统一 threshold_test.go 的窗口措辞,与 threshold.go 口径一致
+    Co-Authored-By: Claude Code <noreply@anthropic.com>"
+[worktree-feature+p2-imgapi-fingerprint-templates 7cbc7b0] test(pool): 统一 threshold_test.go 的窗口措辞,与 threshold.go 口径一致
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+```
+
+**未碰**：`internal/pool/threshold.go`（已定稿）、`internal/pool/errmap/**`、`internal/pool/errors.go`、
+任何方案/卡片文件、任何实现文件。
+**未重跑变异**：本轮只改注释，断言与实现一字未动 ⇒ M1/M1b/M2/M3/M4 的结论不受影响（上一轮的证据见 §九.4）。
