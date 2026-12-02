@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-02 13:40:51",
+  "generated_at": "2026-12-02 13:50:55",
   "counts": {
     "done": 17,
-    "doing": 0,
-    "todo": 26,
+    "doing": 1,
+    "todo": 25,
     "blocked": 0,
     "human": 4
   },
   "next": "P3-6",
-  "next_todo": "P3-6",
-  "in_flight": [],
+  "next_todo": "P3-7",
+  "in_flight": [
+    "P3-6"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -355,17 +357,17 @@
       "title": "额度巡检（conversation/init）",
       "phase": "P3",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P3-3",
         "P2-3"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "定时调 conversation/init 读取各账号 image_gen 的 remaining 与 reset_after。",
       "result": "账号额度能被定期刷新并落库。",
       "human_only": false,
-      "agent": "",
+      "agent": "subagent(ae7fc934b1a177929)",
       "updated": "2026-12-02",
       "commit": "",
       "file": "docs/orchestration/tasks/P3-6.md"
