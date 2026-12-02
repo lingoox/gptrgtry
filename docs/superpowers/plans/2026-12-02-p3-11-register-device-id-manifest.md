@@ -495,7 +495,7 @@ regtest -register -email a@b.com -mail-file outlook.txt -mail-index 7 \
 | T2.9 | ⚠️ `TestRunIgnoresEnvDeviceIDForRegister` | 环境变量 `OPENAI_DEVICE_ID` 有值但**命令行没给** `-device-id` ⇒ 注册入口收到的 `Config.DeviceID == ""`（⇒ 每号一个） |
 | T2.10 | ⚠️ `TestValidateManifestRejectedWithListProxies` | `-manifest` 配 `-list-proxies` ⇒ `validate()` **报错**（补 L13 的洞：`resolveAction()` 落到默认的 `actionRegister`，而 `run()` 里 `-list-proxies` 是**最先返回**的分支 ⇒ 只判 `resolveAction()` 会让它**静默无效**） |
 | T2.11 | `TestWriteManifestWritesOneLineWithoutTokens` | `writeManifest` 路径为空 ⇒ **不建文件**；非空 ⇒ 追加**一行** `{"email":…,"device_id":…}`，且**不含** `access_token` / `refresh_token` 键（⚠️ T2.4/T2.5 测的是 `appendManifest`，**`writeManifest` 自己一条测试都没有**） |
-| T2.12 | ⚠️ `TestRunOfflineEnvNeutralized` | 用 `parseFlags` 造 options 后 ⇒ `opts.refreshToken == ""` 且 `opts.resolveAction() == actionRegister`（⇒ 测试**不会**继承 `OPENAI_REFRESH_TOKEN` 去真的打 `auth.openai.com` 换 token） |
+| T2.12 | ⚠️ `TestRunOfflineEnvNeutralized` | 断言**分两半**：① 裸 `parseFlags` **确实**会继承 `OPENAI_REFRESH_TOKEN`（把动作变成 refresh）⇒ **钉住这个坑的根因**；② **`parseFlagsOffline` 之后** `opts.refreshToken == ""`、`opts.resolveAction() == actionRegister`、代理池来源全空（⇒ 测试**不会**真的打 `auth.openai.com` 换 token） |
 
 ---
 

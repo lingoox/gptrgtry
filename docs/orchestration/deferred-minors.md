@@ -5664,3 +5664,93 @@
   ⇒ 若在意 Windows 上的实际权限，需要一次目标机器上的 `icacls` 实测 ⇒ 进整枝评审 triage。
 - **状态**：**accepted**
 
+
+---
+
+## M375 · `networkEnvVars` 漏了 `OPENAI_PROXY_USER` / `OPENAI_PROXY_PASS`
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（修复轮 1 scoped re-review 的 Minor M1）
+- **问题**：那张表自称「会让 `run()` 发真实网络请求的环境变量」，
+  但这两项**不在表里**。评审者已核实：它们**单独不会**触发网络
+  （`resolveProxy` / `listProxyPool` 在无池无 `-proxy` 时提前返回），
+  ⇒ 对「会不会发网络请求」这个判据**表的覆盖是完整的**；
+  但它们是**凭据**，从「环境中性」的角度看是个缺口
+  —— 将来有人给旗标加 `os.LookupEnv` 默认值、或改了 `resolveProxy` 的提前返回，
+  这两项就会漏。
+- **裁定**：**accepted**（成本一行，但 Minor 不进修复轮）⇒ 进整枝评审 triage。
+- **状态**：**accepted**
+
+---
+
+## M376 · `parseFlagsOffline` 硬断言动作是「注册」
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（修复轮 1 scoped re-review 的 Minor M2）
+- **问题**：`parseFlagsOffline` 里写死了 `resolveAction() == actionRegister`。
+  这是**刻意**的（实施者自己承认），但它给未来埋雷：
+  将来写登录 / 生图链路测试的人会先撞上它、再去绕过它。
+- **裁定**：**accepted**（有意设计，不是缺陷）⇒ 建议整枝评审时
+  改成带 `want action` 参数的版本，或把函数改名为 `parseFlagsOfflineForRegister`。
+- **状态**：**accepted**
+
+---
+
+## M377 · `clearNetworkEnv` 用「置空」而不是「unset」环境变量
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（修复轮 1 scoped re-review 的 Minor M3）
+- **问题**：`t.Setenv(key, "")` 把变量置成空串。`parseFlags` 用的是 `os.Getenv`
+  ⇒ 现在**等价**；但将来某个默认值改成 `os.LookupEnv` 判「存在」就会漏。
+- **裁定**：**accepted**（前提成立才等价 ⇒ 注释里已点明这个前提）⇒ 进整枝评审 triage。
+- **状态**：**accepted**
+
+---
+
+## M378 · 包注释写「清单文件权限 0600」，没提 **Windows 上不生效**
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（修复轮 1 scoped re-review 的 Minor M4）
+- **问题**：`cmd/regtest/main.go` 的包注释让运营以为清单文件一定是 0600，
+  但 Windows 的 NTFS ACL **不受 mode 控制**（mode 只映射成只读属性），
+  且 mode **只在文件首次创建时**生效（已存在的 0644 文件不会被纠正）。
+- **裁定**：**accepted（文案问题）** ⇒ 与 **M374** 同源，M374 记的是事实、M378 记的是注释措辞；
+  整枝评审时一起把注释改成「尽量用 0600 创建（Windows 上不生效）」。
+- **状态**：**accepted**
+
+---
+
+## M379 · T2.12 的**实现强于** brief 的字面写法（brief/方案措辞已由协调方订正）
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（修复轮 1 scoped re-review 的 Minor M5）
+- **问题**：brief 与方案里 T2.12 那行写的是「用 `parseFlags` 造 options 后 ⇒
+  `opts.refreshToken == \"\"`」；实施者实现的是**两半**：先断言**裸 `parseFlags`
+  确实会继承**（钉住根因），再断言 **`parseFlagsOffline` 之后**才为空。
+  ⇒ 实现**更强**（把根因钉成了断言），但 brief 的**字面**写法不可满足
+  —— 将来拿 brief 对账的人会判「不符」。
+- **裁定**：**已订正**（协调方把方案与卡片里的 T2.12 那行改成两半的写法，
+  与实现对齐；**代码不动**）。
+- **状态**：**fixed（措辞）**
+
+---
+
+## M380 · T2.11 没覆盖 `deviceID == ""` 的情形
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（修复轮 1 scoped re-review 的 Minor M6）
+- **问题**：`writeManifest(o, "")` 会往清单里写一行 `device_id` 为空的记录，
+  而 T2.11 没有这个子用例。当前 `run()` 只会传真设备 id ⇒ 属**覆盖度小缺口**。
+- **裁定**：**accepted** ⇒ 进整枝评审 triage。
+- **状态**：**accepted**
+
+---
+
+## M381 · ⚠️【提级为 Important】「注册成功 ⇒ 清单里有一行」这条**接线没有测试守护**
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（修复轮 1 scoped re-review 的 §四·6
+  「无法从 diff 判定」条目；与 **M364** 同源）
+- **问题**：`run()` 里那两处 `writeManifest(o, st.DeviceID())`（注册成功 / 第二段失败）
+  **没有任何测试覆盖**。scoped re-review **实测**：把两处调用换成 no-op stub，
+  **整个 `cmd/regtest` 包仍然全绿** ⇒ ⇒ **本卡的核心交付目前是「裸奔」的**：
+  有人把接线删掉，测试不会红。
+- **裁定**：**accepted（但提级为 Important）** —— 协调方上一轮按「与实现不成比例」驳回过
+  （M364：端到端跑一次真注册代价太大）；复评给出了**更便宜的反证**
+  （用 stub 替换接线即可观察）⇒ 结论从「成本太高」变成「**可以低成本补上**」。
+  ⇒ 留到整枝评审时决定补法（最小可行：给 `run()` 的注册分支注入一个假注册结果，
+  断言清单里确实多了一行）。
+- **状态**：**accepted（Important 级）**

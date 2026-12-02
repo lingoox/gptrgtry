@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-02 22:45:15",
+  "generated_at": "2026-12-02 23:49:59",
   "counts": {
-    "done": 22,
-    "doing": 1,
+    "done": 23,
+    "doing": 0,
     "todo": 21,
     "blocked": 0,
     "human": 4
   },
-  "next": "P3-11",
+  "next": "P3-13",
   "next_todo": "P3-13",
-  "in_flight": [
-    "P3-11"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -454,19 +452,19 @@
       "title": "注册结果落盘清单（device_id + 指纹模板 id）",
       "phase": "P3",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P2-6",
         "P2-1"
       ],
-      "stage": "impl",
+      "stage": "archive",
       "fix_round": "",
       "goal": "注册成功后把这个账号的 device_id（以及将来绑定的指纹模板 id）一起输出/落盘，供批量导入时原样填回去。",
       "result": "运营拿得到「注册时用的那一个设备 id」，P3-5 导入文件里的 device_id 字段不用手填。",
       "human_only": false,
-      "agent": "impl1=subagent(a990096b13bfaf065)",
-      "updated": "2026-12-02 22:45",
-      "commit": "",
+      "agent": "impl1=subagent(a990096b13bfaf065); review1=subagent(a5f2941ebb637ce3); impl2=subagent(a5d65dee5da97d314); review2=subagent(aea60546926a2ada); fix1=impl2(resumed); fix1review=subagent(a03d6bf929b1e97f5)",
+      "updated": "2026-12-02 23:49",
+      "commit": "8b7e51b,28676d6,bb124a5,1029877",
       "file": "docs/orchestration/tasks/P3-11.md"
     },
     {
