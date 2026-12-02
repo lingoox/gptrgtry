@@ -514,7 +514,17 @@ func (s *Store) ListByStatus(ctx context.Context, statuses []pool.Status, limit 
 // SetTokens 覆盖账号的 access_token 与 refresh_token。
 //
 // ⚠️ **窄写**:只动这两个字段 + updated_at。
+//
+// ⚠️ **空 token 一律拒绝**:窄写方法从此**不能用来「清空」token**。
+// 理由:空串会落成 SQL NULL ⇒ 库里那个号就变成「压根没带 refresh_token」
+// ⇒ 下一轮续期时按「没带凭据」判死 ⇒ **把好号打死**。
+// (池侧的 refreshOne 也有一道同样的守卫,这里是**根因**上的第二道防线:
+// 任何调用方都写不进空 token。)
 func (s *Store) SetTokens(ctx context.Context, id int64, accessToken, refreshToken string) error {
+	if accessToken == "" || refreshToken == "" {
+		// ⚠️ 错误文本里只有账号 id,**不带任何 token 值**。
+		return fmt.Errorf("账号 id=%d: 新 token 不能为空", id)
+	}
 	now := s.nowSec()
 	res, err := s.q.ExecContext(ctx, `
 UPDATE accounts SET access_token = ?, refresh_token = ?, updated_at = ? WHERE id = ?`,

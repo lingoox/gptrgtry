@@ -190,11 +190,16 @@ func (w *RefreshWorker) Sweep(ctx context.Context) (RefreshSweepReport, error) {
 	return rep, nil
 }
 
-// RefreshOne 续期一个指定的账号,返回「它是否回到了池子里」。
+// RefreshOne 续期一个指定的账号,返回「它现在能不能取号」。
 //
-// ⚠️ 调用方点名了某个号 ⇒ **不套用「跳过」的规则**:
-// 它已经在 need_refresh(否则调用方没有理由点名它),
-// 续期失败就是失败。
+// ⚠️ 返回值看的是**这个号现在的状态**(`fresh` ⇒ 能取号 ⇒ true):
+//   - 续期成功 ⇒ fresh ⇒ true;
+//   - 被判死 ⇒ dead ⇒ false;
+//   - 它已经不是 need_refresh(别人刚处理过 / 本来就不是)⇒ **什么都没做**,
+//     返回值按它现在的状态算(fresh ⇒ true,dead ⇒ false)。
+//
+// ⚠️ 点名了一个不是 need_refresh 的号**不算错误** —— 工作者只是什么都不做,
+// 返回该号当前的状态。这与 Sweep 的语义一致。
 //
 // ⚠️ 判死时返回 false —— 账号退池了,不在池子里。
 func (w *RefreshWorker) RefreshOne(ctx context.Context, id int64) (bool, error) {
@@ -208,11 +213,16 @@ func (w *RefreshWorker) RefreshOne(ctx context.Context, id int64) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	outcome, err := w.refreshOne(ctx, acc)
+	if _, err := w.refreshOne(ctx, acc); err != nil {
+		return false, err
+	}
+	// ⚠️ **重读一次状态** —— 续期的结果(成功 / 判死 / 跳过)都会改状态,
+	// 而「跳过」的那两种情形只有重读才分得开。
+	cur, err := w.store.GetAccount(ctx, id)
 	if err != nil {
 		return false, err
 	}
-	return !outcome.skipped && !outcome.dead, nil
+	return cur.Status == StatusFresh, nil
 }
 
 // refreshOne 给一个账号续期,并把结果落库。
@@ -237,6 +247,17 @@ func (w *RefreshWorker) refreshOne(ctx context.Context, acc Account) (refreshOut
 	}
 	if outcome.Dead {
 		return w.markDead(ctx, acc.ID, outcome.Reason)
+	}
+	// ⚠️ **新 token 为空 ⇒ 当作系统级失败**,状态与凭据都不动。
+	//
+	// 空 token 落库 = 把库里那份**还有效的** refresh_token 覆盖成 NULL
+	// (SetTokens 用 nullString,空串落成 NULL)⇒ 下一轮就会按
+	// 「压根没带 refresh_token」把这个**好号**判死。
+	//
+	// 上游回了 200 却没给新 token 是**上游的毛病**,不是号的毛病
+	// ⇒ 状态一律不动,下一轮再来。
+	if outcome.AccessToken == "" || outcome.RefreshToken == "" {
+		return refreshOutcome{}, errors.New("续期结果里没有新 token")
 	}
 	return w.applyTokens(ctx, acc.ID, outcome)
 }

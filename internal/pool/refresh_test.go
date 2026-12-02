@@ -903,3 +903,274 @@ func TestRefreshWorkerEndToEndAfterUnauthorized(t *testing.T) {
 			lease.Account.AccessToken, "new-access-token")
 	}
 }
+
+// ---- fix 轮 1:评审的 I-1(空 token 守卫)与 I-2(RefreshOne 的返回值语义)----
+
+// T1.16:续期结果里**没有新的 refresh_token** ⇒ 当作系统级失败,状态与凭据都不动。
+//
+// ⚠️ 这条链真能走通:`internal/auth` 只校验 access_token 非空,不校验 refresh_token
+// ⇒ 上游 200 但 body 里没有 refresh_token 时不会报错 ⇒ 池侧若不挡,就会把库里那份
+// **还有效的** refresh_token 覆盖成 NULL(SetTokens 用 nullString)⇒
+// 下一轮按「压根没带 refresh_token」把这个**好号**判死。
+//
+// ⚠️ 断言「失败原因是池侧守卫的那句固定文案」是**必要的**:
+// 池侧守卫与存储层守卫**都会**挡住落库(库里那份凭据都不会变),
+// 两者的区别只在**错误文案** ⇒ 不断言文案就分不出池侧守卫在不在
+// (那正是 P313-M10 这条变异唯一的可观测抓手)。
+func TestRefreshWorkerRejectsEmptyRefreshToken(t *testing.T) {
+	st := newQuotaStore(t)
+	id := insertAccount(t, st, pool.Account{
+		Email:        "t16@example.com",
+		Status:       pool.StatusNeedRefresh,
+		AccessToken:  "old-access-token",
+		RefreshToken: "old-refresh-token",
+	})
+
+	f := &fakeRefresher{refresh: func(ctx context.Context, acc pool.Account) (pool.RefreshOutcome, error) {
+		// ⚠️ 上游回了 200,却没给新的 refresh_token。
+		return pool.RefreshOutcome{AccessToken: "new-access-token", RefreshToken: ""}, nil
+	}}
+
+	rep, err := newRefreshWorker(st, f, pool.RefreshWorkerOptions{}).Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if f.calls != 1 {
+		t.Errorf("续期器被调用了 %d 次,想要 1(续期**试过了**,只是结果不完整)", f.calls)
+	}
+	if rep.Failed != 1 {
+		t.Errorf("Failed=%d,想要 1(空 token 是系统级失败)", rep.Failed)
+	}
+	if rep.Refreshed != 0 {
+		t.Errorf("Refreshed=%d,想要 0(空 token 不许落库)", rep.Refreshed)
+	}
+	if rep.Dead != 0 {
+		t.Errorf("Dead=%d,想要 0(空 token 不是账号死了 —— 上游的毛病不是号的毛病)", rep.Dead)
+	}
+	if len(rep.Failures) != 1 {
+		// ⚠️ 用 Errorf 不用 Fatalf:失败明细条数不对时,**后面的状态/凭据断言也要跑**
+		// (变异自证要看的就是「状态却回了 fresh」这一条)。
+		t.Errorf("Failures 有 %d 条,想要 1", len(rep.Failures))
+	}
+	if len(rep.Failures) > 0 {
+		if rep.Failures[0].ID != id {
+			t.Errorf("Failures[0].ID=%d,想要 %d", rep.Failures[0].ID, id)
+		}
+		if rep.Failures[0].Reason != "续期结果里没有新 token" {
+			t.Errorf("Failures[0].Reason=%q,想要 %q(池侧的空 token 守卫)",
+				rep.Failures[0].Reason, "续期结果里没有新 token")
+		}
+	}
+
+	acc, err := st.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Status != pool.StatusNeedRefresh {
+		t.Errorf("status=%q,想要 %q(空 token 不许改状态)", acc.Status, pool.StatusNeedRefresh)
+	}
+	if acc.AccessToken != "old-access-token" {
+		t.Errorf("access_token=%q,想要 %q(库里那份凭据一个字节都不能变)", acc.AccessToken, "old-access-token")
+	}
+	if acc.RefreshToken != "old-refresh-token" {
+		t.Errorf("refresh_token=%q,想要 %q(空 token 落库会把这份**还有效**的凭据写成 NULL)",
+			acc.RefreshToken, "old-refresh-token")
+	}
+}
+
+// T1.17:续期结果里**没有新的 access_token** ⇒ 同 T1.16。
+func TestRefreshWorkerRejectsEmptyAccessToken(t *testing.T) {
+	st := newQuotaStore(t)
+	id := insertAccount(t, st, pool.Account{
+		Email:        "t17@example.com",
+		Status:       pool.StatusNeedRefresh,
+		AccessToken:  "old-access-token",
+		RefreshToken: "old-refresh-token",
+	})
+
+	f := &fakeRefresher{refresh: func(ctx context.Context, acc pool.Account) (pool.RefreshOutcome, error) {
+		return pool.RefreshOutcome{AccessToken: "", RefreshToken: "new-refresh-token"}, nil
+	}}
+
+	rep, err := newRefreshWorker(st, f, pool.RefreshWorkerOptions{}).Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if f.calls != 1 {
+		t.Errorf("续期器被调用了 %d 次,想要 1", f.calls)
+	}
+	if rep.Failed != 1 {
+		t.Errorf("Failed=%d,想要 1", rep.Failed)
+	}
+	if rep.Refreshed != 0 {
+		t.Errorf("Refreshed=%d,想要 0", rep.Refreshed)
+	}
+	if rep.Dead != 0 {
+		t.Errorf("Dead=%d,想要 0", rep.Dead)
+	}
+	if len(rep.Failures) != 1 {
+		t.Errorf("Failures 有 %d 条,想要 1", len(rep.Failures))
+	}
+	if len(rep.Failures) > 0 && rep.Failures[0].Reason != "续期结果里没有新 token" {
+		t.Errorf("Failures[0].Reason=%q,想要 %q", rep.Failures[0].Reason, "续期结果里没有新 token")
+	}
+
+	acc, err := st.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Status != pool.StatusNeedRefresh {
+		t.Errorf("status=%q,想要 %q(空 token 不许改状态)", acc.Status, pool.StatusNeedRefresh)
+	}
+	if acc.AccessToken != "old-access-token" {
+		t.Errorf("access_token=%q,想要 %q", acc.AccessToken, "old-access-token")
+	}
+	if acc.RefreshToken != "old-refresh-token" {
+		t.Errorf("refresh_token=%q,想要 %q", acc.RefreshToken, "old-refresh-token")
+	}
+}
+
+// T1.18:`SetTokens` 传空 token ⇒ **报错**,且**库里的行一个字段都没变**。
+//
+// ⚠️ 这是 I-1 的**根因**那一道:窄写方法从此不能用来「清空」token。
+func TestSetTokensRejectsEmptyTokens(t *testing.T) {
+	st := newQuotaStore(t)
+	id := insertAccount(t, st, pool.Account{
+		Email:        "t18empty@example.com",
+		Status:       pool.StatusFresh,
+		AccessToken:  "old-access-token",
+		RefreshToken: "old-refresh-token",
+		LastError:    "keep-me",
+	})
+
+	before, err := st.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+
+	for _, c := range []struct {
+		name string
+		acc  string
+		rt   string
+	}{
+		{name: "access 为空", acc: "", rt: "new-refresh-token"},
+		{name: "refresh 为空", acc: "new-access-token", rt: ""},
+		{name: "两个都为空", acc: "", rt: ""},
+	} {
+		err := st.SetTokens(context.Background(), id, c.acc, c.rt)
+		if err == nil {
+			t.Errorf("%s: SetTokens 应该报错", c.name)
+			continue
+		}
+		// ⚠️ 错误文本里可以有账号 id,但**不许有 token 值**。
+		if !strings.Contains(err.Error(), fmt.Sprintf("id=%d", id)) {
+			t.Errorf("%s: 错误里应该有账号 id:%v", c.name, err)
+		}
+		if strings.Contains(err.Error(), "old-access-token") ||
+			strings.Contains(err.Error(), "old-refresh-token") ||
+			strings.Contains(err.Error(), "new-access-token") ||
+			strings.Contains(err.Error(), "new-refresh-token") {
+			t.Errorf("%s: 错误里不许出现 token 值:%v", c.name, err)
+		}
+	}
+
+	after, err := st.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if after.AccessToken != before.AccessToken {
+		t.Errorf("access_token=%q,想要 %q(报错就不许改)", after.AccessToken, before.AccessToken)
+	}
+	if after.RefreshToken != before.RefreshToken {
+		t.Errorf("refresh_token=%q,想要 %q(报错就不许改)", after.RefreshToken, before.RefreshToken)
+	}
+	if after.Status != before.Status {
+		t.Errorf("status=%q,想要 %q", after.Status, before.Status)
+	}
+	if after.LastError != before.LastError {
+		t.Errorf("last_error=%q,想要 %q", after.LastError, before.LastError)
+	}
+	if !after.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Errorf("updated_at=%v,想要 %v(报错就不许写库)", after.UpdatedAt, before.UpdatedAt)
+	}
+}
+
+// T1.19:`RefreshOne` 的返回值 = 「**这个号现在是不是 fresh**」(评审 I-2 的新语义)。
+//
+// ⚠️ 点名一个不是 need_refresh 的号**不算错误**:什么都不做,返回值按它现在的状态算。
+func TestRefreshWorkerRefreshOneReportsCurrentFreshness(t *testing.T) {
+	st := newQuotaStore(t)
+	freshID := insertAccount(t, st, pool.Account{
+		Email:        "t19fresh@example.com",
+		Status:       pool.StatusFresh,
+		AccessToken:  "keep-access-token",
+		RefreshToken: "keep-refresh-token",
+	})
+	deadID := insertAccount(t, st, pool.Account{
+		Email:        "t19dead@example.com",
+		Status:       pool.StatusDead,
+		AccessToken:  "keep-access-token",
+		RefreshToken: "keep-refresh-token",
+	})
+
+	f := &fakeRefresher{}
+	w := newRefreshWorker(st, f, pool.RefreshWorkerOptions{})
+
+	// 点名一个 fresh 的号 ⇒ 它现在能取号 ⇒ true;**续期器一次都不该被调**
+	// (状态不是 need_refresh ⇒ 守卫跳过)。
+	ok, err := w.RefreshOne(context.Background(), freshID)
+	if err != nil {
+		t.Fatalf("RefreshOne(fresh): %v", err)
+	}
+	if !ok {
+		t.Error("点名一个 fresh 的号,返回值应该是 true(它现在能取号)")
+	}
+	if f.calls != 0 {
+		t.Errorf("续期器被调用了 %d 次,想要 0(不是 need_refresh 的号不该续)", f.calls)
+	}
+	acc, err := st.GetAccount(context.Background(), freshID)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.AccessToken != "keep-access-token" || acc.RefreshToken != "keep-refresh-token" {
+		t.Errorf("token 被换了:%q / %q", acc.AccessToken, acc.RefreshToken)
+	}
+
+	// 点名一个 dead 的号 ⇒ 它现在**不能**取号 ⇒ false;同样不该续。
+	ok, err = w.RefreshOne(context.Background(), deadID)
+	if err != nil {
+		t.Fatalf("RefreshOne(dead): %v", err)
+	}
+	if ok {
+		t.Error("点名一个 dead 的号,返回值应该是 false(它不在池子里)")
+	}
+	if f.calls != 0 {
+		t.Errorf("续期器被调用了 %d 次,想要 0", f.calls)
+	}
+
+	// 点名一个 need_refresh 的号,而续期结果说它死了 ⇒ false(退池了)。
+	dead2ID := insertAccount(t, st, pool.Account{
+		Email:        "t19die@example.com",
+		Status:       pool.StatusNeedRefresh,
+		AccessToken:  "old-access-token",
+		RefreshToken: "old-refresh-token",
+	})
+	f2 := &fakeRefresher{refresh: func(ctx context.Context, acc pool.Account) (pool.RefreshOutcome, error) {
+		return pool.RefreshOutcome{Dead: true, Reason: "refresh_token_invalidated"}, nil
+	}}
+	w2 := newRefreshWorker(st, f2, pool.RefreshWorkerOptions{})
+	ok, err = w2.RefreshOne(context.Background(), dead2ID)
+	if err != nil {
+		t.Fatalf("RefreshOne(判死): %v", err)
+	}
+	if ok {
+		t.Error("被判死的号,返回值应该是 false")
+	}
+	acc2, err := st.GetAccount(context.Background(), dead2ID)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc2.Status != pool.StatusDead {
+		t.Errorf("status=%q,想要 %q", acc2.Status, pool.StatusDead)
+	}
+}
