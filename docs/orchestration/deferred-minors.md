@@ -2771,3 +2771,57 @@
   （「这条被上一条蕴含，是把契约那句话钉住的冗余断言，不是第二条独立防线」）。
   **测试本身不改**（评审者明确说它无害）。
 - **状态**：**fixed**（修复轮 3 执行）
+---
+
+## M168 · `probeOnce` 里**第二条** `Redact` 出口没有自动化守卫（且报告给的理由**不成立**）
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 修复轮 3 的 scoped re-review 的新 Minor 1
+- **位置**：`internal/proxy/probe.go` 的 `probeOnce`：
+  `fmt.Errorf("proxy not applied (want %s, got %q)", Redact(proxyURL), Redact(got))`
+- **问题**：这与 `probe.go:90`（`Prober.Probe` 的那条出口）是**同等级**的凭据泄漏面 ——
+  今天两处都写对了（`Redact` 都在），但 `probe.go:90` 那条在修复轮 3 补上了 T1.14 守卫，
+  **这条没有**。将来有人把这里的 `Redact(proxyURL)` 改成 `proxyURL`，口令会原样泄漏。
+- ⚠️ **实施者报告 §10.7 给的理由「要触发它得真挂一个 HTTP 代理 ⇒ 要么联网、要么造假探活器」是错的**：
+  re-review 实测**完全离线**就能触发 —— 上游 tls-client 的 `SetProxy` 解析失败会**静默回退直连**
+  ⇒ `GetProxy()` 返回空 ⇒ 必然不等 ⇒ 直接命中这条分支。
+  可用的两个 URL 形态（都不触网）：
+  - `ftp://user:<占位口令>@127.0.0.1:8080`（不支持的 scheme）
+  - `http://user:<占位口令>@127.0.0.1:not-a-port`（非法端口）
+- **裁定**：**不修**（**Minor**，不阻塞 Task 1 置 done）。
+  理由：① 今天**没有实际泄漏**（两处 `Redact` 都在）；② 缺的是「防未来误改」的护栏；
+  ③ 本卡已在修复轮 3 收尾，再开一轮只为一处护栏不划算。
+  ⇒ 登记进账本，**最终整枝评审 triage**（配方已由 re-review 给出，照做即可：
+  补一条离线测试，变异 `Redact(proxyURL)` → `proxyURL` 即红）。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M169 · T1.14 里的 `httptest` server 是**装饰性冗余**
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 修复轮 3 的 scoped re-review 的新 Minor 2
+- **位置**：`internal/proxy/probe_test.go` 的 `httptest.NewServer(...)`
+- **问题**：客户端先 CONNECT 到死端口 `127.0.0.1:9` 就被拒 ⇒ **那个 server 永远收不到请求**；
+  它唯一的作用是给 `Prober.URLs` 一个「合法、离线、必然失败」的地址。
+  ⇒ 用 `http://127.0.0.1:1/` 这样的字面量就够。
+  （实施者已在报告 §10.1 里如实说明了这一点。）
+- **裁定**：**不修**（形态仍满足「完全离线」的硬约束，且 server 的存在**可读性更好**）。
+  ⇒ 登记，**最终整枝评审 triage**。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M170 · 上游 tls-client 若换成**真实 logger**，原始代理 URL（含口令）会进日志
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 修复轮 3 的 scoped re-review 的**范围外观察**
+- **位置**：上游 `tls-client` 的 `newConnectDialer`（URL 解析失败时返回的错误文本形如
+  ``invalid url `http://user:pass@host` ``，**含原始凭据**），
+  以及 `SetProxy` 会把它交给 `logger.Error("failed to apply new proxy…: %v")`
+  与 `logger.Debug("proxy url %s supplied…")`（后者直接打印**原始代理 URL**）。
+- **今天的状况**：本仓库 `internal/httpclient/bogdanfinn/tls_client.go:29` 用的是
+  `tls_client.NewNoopLogger()` ⇒ **没有输出、没有泄漏**；
+  且上游 `SetProxy` 的回滚逻辑让那个错误**不会**进入我们自己的错误文本
+  （`probe.go:103` 的 `set proxy: %w` 分支近乎不可达）。
+- **风险**：一旦有人换成真实 logger，原始代理 URL（含口令）会进日志。
+- **裁定**：**本卡不修**（不在交付物里，本卡也没碰 `bogdanfinn`）。
+  ⇒ 登记，**最终整枝评审 triage** —— 那里正是该问「`NewNoopLogger()` 是不是应该钉死」的地方。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）

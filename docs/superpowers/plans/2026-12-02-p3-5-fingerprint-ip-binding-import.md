@@ -659,12 +659,12 @@ M19 就是给这条断言装上牙的变异。账本 **M153**。
 - `UpdateAccount` 传空 `device_id` 会被挡，且**原行不被改坏**；
 - `session_id` 撞车时报 `会话 id 已被占用`；
 - `EmailAllocator` 同一 email 恒给出同一身份，`PoolAllocator` 从池子里取代理；
-- 本任务自己的 13 条测试全绿。
+- 本任务自己的 14 条测试全绿（T1.1~T1.14）。
 
 **Files:**
 - Modify: `internal/pool/sqlite/sqlite.go`（M98 + M99，两处）
 - Create: `internal/proxy/alloc.go`
-- Test: `internal/pool/sqlite/sqlite_test.go`（追加 T1.1~T1.7）、`internal/proxy/alloc_test.go`（新，T1.8~T1.13）
+- Test: `internal/pool/sqlite/sqlite_test.go`（追加 T1.1~T1.7）、`internal/proxy/alloc_test.go`（新，T1.8~T1.13）、`internal/proxy/probe_test.go`（新，T1.14）
 
 **Interfaces:**
 - Consumes: `pool.Account`（`DeviceID` / `SessionID` / `ProxyURL` / `ProxyIdentity` 字段）、`proxy.StickyConfig` / `proxy.NewStickyProvider` / `proxy.Pool.Next`（同包内直接用）。
@@ -674,17 +674,18 @@ M19 就是给这条断言装上牙的变异。账本 **M153**。
 - ⚠️ `sqlite_test.go` 的包名是 `sqlite`（同包），可以访问私有函数；`proxy/alloc_test.go` 的包名是 `proxy`。
 - ⚠️ T1.7 的 `PRAGMA table_info(accounts)` 需要能拿到底层 `*sql.DB` —— 看现有 `sqlite_test.go` 里有没有现成的 db 句柄；没有就用 `s.DB()`（或该包里已有的访问方式）。**不要**为此改生产代码的可见性；实在拿不到就把 T1.7 改成「查 `sqlite_master` 的建表 SQL 里不含 `exit_ip`」。
 
-- [ ] **Step 1: 写失败的测试**（T1.1~T1.3：M98；T1.4：M99；T1.7：schema 护栏）
-- [ ] **Step 2: 跑测试确认失败**：`go test ./internal/pool/sqlite/ -run 'TestUpdateAccount_EmptyDeviceID|TestUpdateAccount_WhitespaceDeviceID|TestUpdateAccount_EmptyDeviceID_NoRowTouched|TestInsertAccount_DuplicateSessionID_NamesColumn|TestSchema_NoExitIPColumn' -count=1` ⇒ 期望 FAIL（`TestSchema_NoExitIPColumn` 应当已经是绿的 —— 它是护栏）
-- [ ] **Step 3: 实施 M98 + M99**（照抄 §二 的两段代码）
-- [ ] **Step 4: 跑测试确认通过**：同一条命令 ⇒ 期望 PASS
-- [ ] **Step 5: 写 `internal/proxy/alloc_test.go`**（T1.8~T1.13，含一个假 `Provider` 实现）
-- [ ] **Step 6: 跑测试确认失败**：`go test ./internal/proxy/ -run 'TestEmailAllocator|TestPoolAllocator' -count=1` ⇒ 期望 FAIL（`EmailAllocator` 还不存在）
-- [ ] **Step 7: 实施 `internal/proxy/alloc.go`**（照抄 §4.2）
-- [ ] **Step 8: 跑测试确认通过**：同一条命令 ⇒ 期望 PASS
-- [ ] **Step 9: 跑变异 M1、M2、M16、M17、M18** ⇒ 每条都要**红**，且红因与 §六 表里写的一致；跑完 `git checkout -- internal/pool/sqlite/sqlite.go internal/proxy/alloc.go` 还原
-- [ ] **Step 10: 全仓自检**：`go build ./... && go vet ./... && go test ./... -count=1` ⇒ 全绿；`git show :<file> | gofmt -d` 对每个改动的 .go 文件为空
-- [ ] **Step 11: 提交**（显式路径，不用 `git add -A`）：
+- [x] **Step 1: 写失败的测试**（T1.1~T1.3：M98；T1.4：M99；T1.7：schema 护栏）
+- [x] **Step 2: 跑测试确认失败**：`go test ./internal/pool/sqlite/ -run 'TestUpdateAccount_EmptyDeviceID|TestUpdateAccount_WhitespaceDeviceID|TestUpdateAccount_EmptyDeviceID_NoRowTouched|TestInsertAccount_DuplicateSessionID_NamesColumn|TestSchema_NoExitIPColumn' -count=1` ⇒ 期望 FAIL（`TestSchema_NoExitIPColumn` 应当已经是绿的 —— 它是护栏）
+- [x] **Step 3: 实施 M98 + M99**（照抄 §二 的两段代码）
+- [x] **Step 4: 跑测试确认通过**：同一条命令 ⇒ 期望 PASS
+- [x] **Step 5: 写 `internal/proxy/alloc_test.go`**（T1.8~T1.13，含一个假 `Provider` 实现）
+- [x] **Step 6: 跑测试确认失败**：`go test ./internal/proxy/ -run 'TestEmailAllocator|TestPoolAllocator' -count=1` ⇒ 期望 FAIL（`EmailAllocator` 还不存在）
+- [x] **Step 7: 实施 `internal/proxy/alloc.go`**（照抄 §4.2）
+- [x] **Step 8: 跑测试确认通过**：同一条命令 ⇒ 期望 PASS
+- [x] **Step 9: 跑变异 M1、M2、M16、M17、M18** ⇒ 每条都要**红**，且红因与 §六 表里写的一致；跑完 `git checkout -- internal/pool/sqlite/sqlite.go internal/proxy/alloc.go` 还原
+- [x] **Step 9b: 跑变异 M19 / M20** ⇒ T1.11 / T1.14 必须**红**（M19：`parseReason` 不再剥地址；M20：`Redact(proxyURL)` → `proxyURL`）；跑完 `git checkout -- internal/proxy/normalize.go internal/proxy/probe.go` 还原
+- [x] **Step 10: 全仓自检**：`go build ./... && go vet ./... && go test ./... -count=1` ⇒ 全绿；`git show :<file> | gofmt -d` 对每个改动的 .go 文件为空
+- [x] **Step 11: 提交**（显式路径，不用 `git add -A`）：
   ```bash
   git add internal/pool/sqlite/sqlite.go internal/pool/sqlite/sqlite_test.go internal/proxy/alloc.go internal/proxy/alloc_test.go
   git commit -m "feat(pool): 存储层挡住空 device_id(M98)与 session_id 撞车报错(M99),并加按账号分配的代理分配器
