@@ -244,3 +244,199 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 ```
 
 （提交用**显式路径**，未用 `git add -A`；报告文件单独一个 docs 提交。）
+
+---
+
+# 修复轮 1（任务评审 Approved / Critical 0 / Important 0 / Minor 6）
+
+> brief 已由协调方订正（commit `9133323`）：§一 的 **L10 措辞**（两条路径的条数上界不同）、§4.1 的 **import（加了 `fmt`）**、**错误文案**、**错误包装**、**点名路径的注释**、§五 多了 **T2.12 / T2.13 / T2.14**（T2.11 也补了一句断言）、§六 多了 **M13 / M14 / M15**（共十六条）、§七 补了 P4-1 的交接义务。
+> 本轮**只改** `internal/pool/loader.go`、`internal/pool/loader_test.go`（`lease.go` **一个字没改** —— 6 条修复没有一条落在它身上）。
+> ⚠️ **加载语义一条都没改**：有界性、旧路径、点名路径的行为与上一轮完全一致。
+
+## 一、六条修复逐条：怎么改的 / 哪条验证的 / 关键输出
+
+### 1. M252 —— 错误文案与事实相反（`loader.go` 的 `st == nil` 分支）
+
+**改前**：`errors.New("加载器没有存储层")` —— 照字面读会以为**加载器坏了**；
+**改后**（brief §4.1 新代码块）：
+
+```go
+	if st == nil {
+		// ⚠️ 文案要说清是**调用方**没给句柄 —— 加载器按设计就没有存储层(L5),
+		// 写成「加载器没有存储层」会让人以为加载器坏了。
+		return nil, errors.New("调用方没有提供存储句柄")
+	}
+```
+
+**验证**：T2.12（新增）断言错误文本**含「调用方」**：
+
+```
+--- PASS: TestLoader_NilStoreReturnsError (0.00s)
+```
+
+### 2. M253 —— 错误未包上下文（`ListCandidates` / `GetAccount` 调用处）
+
+**改前**：错误原样返回（`return nil, err`）⇒ 调用方看不出哪一步失败；
+**改后**（brief §4.1 新代码块）：
+
+```go
+	accs, err := st.ListCandidates(ctx, limit)
+	if err != nil {
+		return nil, fmt.Errorf("列候选账号: %w", err)
+	}
+```
+
+```go
+			// ⚠️ 错误文本只带**账号 id**(不是凭据)—— 与本仓既有风格一致。
+			return nil, fmt.Errorf("读账号 id=%d: %w", id, err)
+```
+
+⇒ `import "fmt"` 按 brief 加进 `loader.go` 的 import 块。
+⚠️ 错误文本里**只有账号 id**（`读账号 id=%d`）—— **没有邮箱/token**（全局约束 L11）。
+⚠️ 用的是 `%w` ⇒ `errors.Is(err, pool.ErrNotFound)` 仍然成立（`restricted` 分支靠它跳过不存在的号 ⇒ **T2.7 仍绿**）。
+
+**验证**：`go build ./... && go vet ./...` 通过；T2.7（`读账号 id=%d` 那个 `%w` 包装所在的分支）仍绿：
+
+```
+--- PASS: TestLoader_RestrictSkipsNonFreshAndMissing (0.03s)
+```
+
+### 3. M254 + L10 —— 点名路径「不受 `Target()` 约束」要写进注释
+
+**改后**（brief §4.1 新代码块，追加在 `Candidates` 的文档注释里）：
+
+```go
+// ⚠️⚠️ **这条路径的返回条数只受 `max` 约束,不受 `Target()` 约束**(L10)
+// —— 点名 N 个就加载 N 个,而且是写事务里 N 次 `GetAccount` 往返。
+// ⇒ 调用方**别拿 restrict 当批量领号入口**(P4-1 已知这条)。
+```
+
+**验证**：T2.13（新增）把这条取舍**钉成断言**（见第 6 条）；M14 变异证明这条注释描述的是真事实。
+
+### 4. M255 —— 补两条守卫测试（T2.12 / T2.14）+ 两条变异（M13 / M15）
+
+**T2.12** `TestLoader_NilStoreReturnsError`：`Candidates(ctx, **nil**, nil, 0)` ⇒ **返回错误**（不 panic）、**返回的候选为 nil**、错误文本**含「调用方」**。
+⚠️ 传的是**接口的 nil**（不是某个具体类型的 nil 指针）—— 那才是「忘了给句柄」的真实形态。
+
+**T2.14** `TestLoader_DoesNotHoldStore`：用反射断言 `Loader` 的字段里**没有** `pool.Store` 类型的字段。断两件事：
+
+- 字段类型**正好是** `pool.Store`（接口）；
+- 没有任何字段的类型**实现了** `pool.Store`（比如塞了个具体的 `*sqlite.Store`）。
+
+```go
+	loaderType := reflect.TypeOf((*pool.Loader)(nil)).Elem()
+	storeType := reflect.TypeOf((*pool.Store)(nil)).Elem()
+```
+
+⚠️ 用 `(*pool.Loader)(nil)` 取类型而不是 `pool.Loader{}` —— 后者会**复制**一个含 `sync.Mutex` 的结构体 ⇒ `go vet` 的 copylocks 会报。
+
+**M13**（去掉 `st == nil` 分支）⇒ **T2.12 红**；**M15**（给 `Loader` 加一个 `store Store` 字段）⇒ **T2.14 红**。
+证据见 §二。
+
+### 5. M256 —— T2.11 补一句断言
+
+**改前**：只断言 `listCalls >= 1` 与 `err == nil`；
+**改后**（与 T2.10 对称）：
+
+```go
+	lease, err := sch.Acquire(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("取号: %v", err)
+	}
+	// ⚠️ 与 T2.10 对称:旧路也得**真领到号**,不能只是「没报错」。
+	if lease.Account.ID == 0 {
+		t.Error("领到的账号 id = 0, 期望一个真账号")
+	}
+```
+
+**验证**：`--- PASS: TestScheduler_WithoutCandidateSourceKeepsLegacyPath (0.02s)`。
+
+### 6. T2.13（新增测试）—— 点名路径**不是有界的**
+
+`TestLoader_RestrictIsNotBoundedByTarget`：并发 10、倍数 3 ⇒ 先断言 `Target() == 30`；再造 **50** 个 fresh 号并**全部点名** ⇒ `Candidates` **返回 50 个**（只受 `max` 约束，`max=0` 即不限）。
+
+⚠️ 这是把 **L8/L10 的取舍钉住**：L8 优先 —— 点名的号必须能取到，哪怕它排在「最少使用」的前 N 条之外。
+⚠️ **反向的坑**：若哪天给点名路径也套上 `Target()` 约束，点名的 50 个号会被**悄悄截成 30 个** ⇒ 调度器调不动后面 20 个号。M14 变异正是这个反向坑。
+
+**验证**：`--- PASS: TestLoader_RestrictIsNotBoundedByTarget (0.08s)`；M14 变异 ⇒ 变红（见 §二）。
+
+## 二、变异自证：**M5~M15 十一条**（全部在**本轮改完之后的代码**上重跑）
+
+做法与上一轮完全一致（**pristine 副本 + `cp` 回去 + `md5sum` 校验**、**anchor 不带行尾**、**脚本打印 anchor 命中次数，≠1 即中止**）。临时脚本在**仓库外**（`/tmp/p37mut/`），跑完已删；`.pristine` 副本跑完已删。
+
+| # | 怎么改的（anchor → replacement） | 变红的测试 | 红因（关键输出） | 还原校验 |
+|---|---|---|---|---|
+| **M5** | `return l.concurrency * l.multiplier` → `return l.concurrency` | T2.1 / T2.4 | `Target() = 10, 期望 30`；`Candidates 返回 10 条, 期望 30` | pristine=还原后=`9ac88e3a127b3af1e77a6c23730c667c` **一致** |
+| **M6** | `mult = DefaultLoadMultiplier` → `mult = 0`（**完全不回落**） | T2.2 | `Multiplier=0 时 Target() = 0, 期望 21` **且** `Multiplier=-1 时 Target() = 0, 期望 21` | 同上 **一致** |
+| **M7** | `l.concurrency = n` → `l.concurrency = l.concurrency` | T2.3 / T2.9 | `SetConcurrency(20) 后 Target() = 30, 期望 60`；`改并发后取到 30 条, 期望 150` | 同上 **一致** |
+| **M8** | `st.ListCandidates(ctx, limit)` → `st.ListCandidates(ctx, 0)` | T2.4 / T2.9 | `Candidates 返回 100 条, 期望 30`；`第一次取到 200 条, 期望 30` | 同上 **一致** |
+| **M9** | `if len(restrict) > 0 {` → `if len(restrict) > 0 && false {` | T2.6 | `候选 = 2, 期望 1(点名的号必须能取到)` | 同上 **一致** |
+| **M10** | `lease.go`：`if s.candidates != nil {` → `if s.candidates != nil && false {` | T2.10 | `ListAccounts 被调用了 1 次, 期望 0(接了候选源就不该全量载入)` | pristine=还原后=`df2704bdaf5c7ae4535388ebb7dfae66` **一致** |
+| **M11** | `if a.Status != StatusFresh {` → `if false {` | T2.7 | `Candidates 返回 3 条, 期望 2(非 fresh 与不存在的都被跳过)` | 同上 **一致** |
+| **M12** | `if max > 0 && max < limit {` → `if false {` | T2.8 | `Candidates 返回 30 条, 期望 5(max 更小,取小的上界)` | 同上 **一致** |
+| **M13** | `if st == nil {` → `if false {`（**去掉 `st == nil` 分支**） | **T2.12** | `panic: runtime error: invalid memory address or nil pointer dereference`（栈顶 `(*Loader).Candidates(...) loader.go:115`）—— 与 §六 写的红因（「变成 panic/空指针」）**完全对得上** | 同上 **一致** |
+| **M14** | `if max > 0 && len(ids) >= max {` → `if len(ids) >= l.Target() \|\| (max > 0 && len(ids) >= max) {`（**点名路径也套上 `Target()` 约束**） | **T2.13** | `点名 50 个却只返回 30 条, 期望 50(点名路径只受 max 约束,不受 Target() 约束)` —— **点名要的号被悄悄丢掉** | 同上 **一致** |
+| **M15** | `type Loader struct {` → `type Loader struct { store Store`（**加一个 `store Store` 字段**，不接逻辑） | **T2.14** | `Loader 有字段 "store" 的类型是 pool.Store —— 加载器不许持有存储层(L5)` | 同上 **一致** |
+
+⚠️ **M13 的红是 panic**（不是干净的 FAIL）—— 这是**预期**的：brief §六 写的红因就是「nil 句柄不再返回错误(变成 panic/空指针)」。
+⚠️ panic 会带走整个测试二进制 ⇒ 那一轮只跑 `-run TestLoader_NilStoreReturnsError`，避免其它用例被误伤。
+⚠️ **M15 只是加字段**（Go 允许未使用的结构体字段）—— 没有顺手把它接到逻辑上。
+
+## 三、验收命令与输出
+
+```
+$ go build ./...            # 无输出 = 通过
+$ go vet ./...              # 无输出 = 通过
+$ go test ./... -count=1 -timeout 300s
+   (全仓全绿,无 FAIL 行)
+
+$ go test ./internal/pool/ -count=1 -run 'TestLoader|TestScheduler_UsesCandidateSource|TestScheduler_WithoutCandidateSourceKeepsLegacyPath' -v
+--- PASS: TestLoader_TargetIsConcurrencyTimesMultiplier (0.00s)
+--- PASS: TestLoader_DefaultMultiplierIsThree (0.00s)
+--- PASS: TestLoader_SetConcurrencyChangesTarget (0.00s)
+--- PASS: TestLoader_CandidatesAreBoundedByTarget (0.15s)
+--- PASS: TestLoader_CandidatesAreLeastUsedFirst (0.02s)
+--- PASS: TestLoader_RestrictOverridesBoundedQuery (0.03s)
+--- PASS: TestLoader_RestrictSkipsNonFreshAndMissing (0.03s)
+--- PASS: TestLoader_RespectsMax (0.06s)
+--- PASS: TestLoader_FollowsConcurrencyAtRuntime (0.24s)
+--- PASS: TestScheduler_UsesCandidateSource (0.02s)
+--- PASS: TestScheduler_WithoutCandidateSourceKeepsLegacyPath (0.02s)
+--- PASS: TestLoader_NilStoreReturnsError (0.00s)
+--- PASS: TestLoader_RestrictIsNotBoundedByTarget (0.08s)
+--- PASS: TestLoader_DoesNotHoldStore (0.00s)
+ok  	gptrgtry/internal/pool	0.871s
+```
+
+⇒ **Task 2 的测试从 11 条变成 14 条，全绿**（brief §Task 2「任务结果」：本任务自己的 14 条测试全绿）。
+
+**格式（看索引）**：
+
+```
+$ git show :internal/pool/loader.go      | gofmt -d   # 空
+$ git show :internal/pool/loader_test.go | gofmt -d   # 空
+$ git show :internal/pool/lease.go       | gofmt -d   # 空
+```
+
+（第一轮写的 loader_test.go 里有一行注释缩进不对，`gofmt -d` 报了 ⇒ 已按 `gofmt` 的建议修好并重验；**没有**对全仓库跑 `gofmt -w`。）
+
+## 四、本轮与方案的关系 / 遗留
+
+- **没有与方案不一致的地方**：brief §4.1 的新代码块是**逐字**照抄的（`fmt` import、错误文案、两处 `%w` 包装、点名路径注释）。
+- **上一轮报告 §七 的两条顾虑**，本轮**已闭合两条**：
+  - 「`Loader` 不持有存储层没有自动化守卫」⇒ **T2.14 + M15**（反射断言 + 变异自证）。
+  - 「`Candidates` 的 `st == nil` 分支没有测试覆盖」⇒ **T2.12 + M13**。
+- **仍然遗留的（不属本轮 6 条，且不影响行为）**：
+  - `restricted` 分支是 O(len(restrict)) 次 `GetAccount`（写事务里逐个查）—— **未做性能测量**；§七 已登记 P4-1「别拿 restrict 当批量领号入口」，本轮的 T2.13 把这条取舍**钉成了断言**。
+  - DB 侧的有界性（复合索引 / 无 `USE TEMP B-TREE FOR ORDER BY`）仍是 **Task 1** 的证据，本轮未重测。
+
+## 五、提交
+
+```
+$ git add internal/pool/loader.go internal/pool/loader_test.go
+$ git commit -m "fix(pool): 加载器错误文案与包装订正,补点名路径约束说明与三条守卫测试
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>"
+```
+
+（`lease.go` 本轮**未改动**，故不在提交清单里；提交用**显式路径**，未用 `git add -A`。）
