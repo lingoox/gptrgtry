@@ -79,6 +79,7 @@
 ## 三、参考实现
 
 > ⚠️ 这几段是**参考实现**，`gofmt` 干净（照抄就能过 `git show :<file> | gofmt -d`）。
+> ⚠️ **逐块验过 gofmt**（协调方用 `gofmt -d` 一块一块跑过）。**注释里不要写「缩进续行」** —— Go 1.19+ 的 gofmt 会把缩进的续行重排成代码块（`//` 后面跟 `//\t…`）⇒ 那样就**不是** gofmt 干净的了（账本 **M326**）。
 > 但**实现仍要自己写测试** —— 参考实现不是抄写答案之外的唯一来源。
 >
 > ⚠️ **注释的标点**：**句号用全角 `。`**，**逗号/冒号/分号/括号一律半角**
@@ -128,12 +129,12 @@ var ExpiringStatuses = []Status{StatusCooldown, StatusQuotaExhausted, StatusSusp
 //
 // ⚠️ **候选集只有三种状态**(pool.ExpiringStatuses)——
 // ⚠️ **in_use 不在其中**:in_use 的 status_until 是**租约到期时间**,
-//   把它算进来 ⇒ 正在干活的号会被当成到期号。
+// 把它算进来 ⇒ 正在干活的号会被当成到期号。
 //
 // ⚠️ **有界**:limit > 0 时 SQL 里带 LIMIT ⇒ Go 侧只有 limit 行进内存。
 //
 // ⚠️ **DB 侧要靠索引**:schema_index.sql 里有复合索引 **(status, status_until)** ——
-//   没有它,SQLite 要把符合 status 的全部行取出来再过滤 status_until。
+// 没有它,SQLite 要把符合 status 的全部行取出来再过滤 status_until。
 //
 // ⚠️ **排序按 (status_until, id)**:先到期的先回池,避免有一批号永远排在后面。
 func (s *Store) ListExpired(ctx context.Context, cutoff time.Time, limit int) ([]pool.Account, error) {
@@ -504,7 +505,7 @@ func (s *ExpiryScanner) Run(ctx context.Context, report func(ExpirySweepReport, 
 | **M6** | `ListExpired` 的 SQL 把 `status_until <= ?` 改成 `status_until >= ?` | T2.2 | 返回的是**还没到期**的号（方向反了） |
 | **M7** | `ListExpired` 忽略 `limit`（当成不限，SQL 里不加 `LIMIT`） | T2.3 | 返回的条数超过 limit ⇒ 上限没生效。⚠️ **反过来**若把 limit 挪到 Go 侧截（SQL 不带 LIMIT、Go 侧只留 limit 行）⇒ **条数照样对** ⇒ 行为断言抓不到 ⇒ **必须**有 T2.3 里那条「SQL 文本带 `LIMIT ?`」的白箱断言来钉它 |
 | **M8** | `UpdateAccount` 里把 `image_remaining` / `image_reset_at` / `quota_checked_at` **加回** UPDATE | T2.6 | 「读-改-写」把额度盖回旧值 ⇒ 额度事实丢失（L13） |
-| **M9** | `schema_index.sql` 里不建 `idx_accounts_status_until`（或建在别的列上） | T2.5 | 候选查询退化成全表扫 ⇒ DB 侧 O(账号数) |
+| **M9** | `schema_index.sql` 里不建 `idx_accounts_status_until`（或建在别的列上） | T2.5 | ⚠️ **实测红因（已订正，见账本 M327）**：查询计划退化成 `SEARCH accounts USING INDEX idx_accounts_status (status=?)` —— 仍走索引，但**用不上 `status_until` 那一列** ⇒ DB 侧要把符合 status 的全部行取出来再过滤 `status_until` ⇒ O(账号数)。⚠️ **不是字面的全表 `SCAN accounts`**（`schema_index.sql` 里还有 `idx_accounts_status` 可用）—— 原措辞按硬约束 #13 订正 |
 | **M10** | 扫描器的 `cutoff` 从 `now.Add(-ExpiryGrace)` 改成 `now` | T3.5 | ⚠️ 落库截断造成的**早放 1 秒**没了 ⇒ 在真实重置时刻之前就把号放回池子 ⇒ 那个窗口会撞 429（L5） |
 | **M11** | 恢复时把 `SetStatus` 的 `until` 传成 `acc.StatusUntil`（保留旧到期时间）而不是 `tr.Until`（零值） | T3.3 | 恢复后 `status_until` 不是 NULL ⇒ 号变成「带到期时间的 fresh」（L3 的口径） |
 | **M12** | `sqlite.SetStatus` 里**顺带清零** `forbidden_count` | T3.4 | ⚠️ **到期回池把 403 次数清了** ⇒ 阈值永远攒不到（L9 / 账本 M312） |
