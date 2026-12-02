@@ -3,6 +3,8 @@ package pool_test
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -322,10 +324,96 @@ func TestScheduler_WithoutCandidateSourceKeepsLegacyPath(t *testing.T) {
 	cs := &countingStore{Store: st, listCalls: &listCalls}
 	sch := pool.NewScheduler(cs, pool.SchedulerOptions{})
 
-	if _, err := sch.Acquire(context.Background(), nil); err != nil {
+	lease, err := sch.Acquire(context.Background(), nil)
+	if err != nil {
 		t.Fatalf("取号: %v", err)
+	}
+	// ⚠️ 与 T2.10 对称:旧路也得**真领到号**,不能只是「没报错」。
+	if lease.Account.ID == 0 {
+		t.Error("领到的账号 id = 0, 期望一个真账号")
 	}
 	if got := atomic.LoadInt32(&listCalls); got < 1 {
 		t.Errorf("ListAccounts 被调用了 %d 次, 期望 ≥ 1(不接候选源时必须保持老路)", got)
+	}
+}
+
+// ---- T2.12 ----
+
+// T2.12 调用方**没给存储句柄** ⇒ 返回错误(不 panic)。
+//
+// ⚠️ 钉住 loader.go 里 `st == nil` 那个分支 —— 没有它,调用方传 nil
+// 会在 `st.ListCandidates` 上**空指针 panic**,而且 panic 会带走整个进程。
+func TestLoader_NilStoreReturnsError(t *testing.T) {
+	l := pool.NewLoader(pool.LoaderOptions{Concurrency: 10, Multiplier: 3})
+
+	// ⚠️ 传的是**接口的 nil**(不是某个具体类型的 nil 指针)——
+	// 这才是调用方「忘了给句柄」的真实形态。
+	ids, err := l.Candidates(context.Background(), nil, nil, 0)
+	if err == nil {
+		t.Fatalf("没有存储句柄时应当返回错误, 却成功了(返回 %d 条)", len(ids))
+	}
+	if ids != nil {
+		t.Errorf("出错时不该返回候选, 却返回了 %v", ids)
+	}
+	// ⚠️ 错误文本要说清是**调用方**没给句柄 ——
+	// 加载器按设计就没有存储层(L5),写成「加载器没有存储层」会让人以为加载器坏了。
+	if !strings.Contains(err.Error(), "调用方") {
+		t.Errorf("错误文本 = %q, 期望含「调用方」(文案要说清是调用方的锅)", err.Error())
+	}
+}
+
+// ---- T2.13 ----
+
+// T2.13 **点名路径不受 `Target()` 约束** —— 点名 50 个就返回 50 个。
+//
+// ⚠️ 这是把 L8/L10 的取舍**钉住**:点名路径**不是有界的**
+// (L8 优先:点名的号必须能取到,哪怕它排在「最少使用」的前 N 条之外)。
+//
+// ⚠️ **反向的坑**:若哪天给点名路径也套上 Target() 约束,
+// 点名的 50 个号会被**悄悄截成 30 个** ⇒ 调度器调不动后面 20 个号。
+func TestLoader_RestrictIsNotBoundedByTarget(t *testing.T) {
+	st := newStore(t)
+	ids := seedAccounts(t, st, make([]int, 50))
+
+	l := pool.NewLoader(pool.LoaderOptions{Concurrency: 10, Multiplier: 3})
+	if got := l.Target(); got != 30 {
+		t.Fatalf("Target() = %d, 期望 30(并发 10 × 倍数 3)", got)
+	}
+
+	got, err := l.Candidates(context.Background(), st, ids, 0)
+	if err != nil {
+		t.Fatalf("取候选: %v", err)
+	}
+	if len(got) != 50 {
+		t.Errorf("点名 50 个却只返回 %d 条, 期望 50(点名路径只受 max 约束,不受 Target() 约束)", len(got))
+	}
+}
+
+// ---- T2.14 ----
+
+// T2.14 `Loader` **不许持有存储层** —— 用反射钉住 L5 的结构保证。
+//
+// ⚠️ L5 是本卡**最硬**的约束(L4 的死等就来自「顺手用了自己那份 store」),
+// 而它只有结构保证、没有运行时表现 ⇒ 必须有一条自动化守卫。
+//
+// ⚠️ 断言两件事:
+//   - 没有字段的类型**正好是** pool.Store(接口);
+//   - 没有任何字段的类型**实现了** pool.Store(比如塞了个具体的 sqlite.Store)。
+//
+// ⚠️ 用 `(*pool.Loader)(nil)` 取类型而不是 `pool.Loader{}` ——
+// 后者会**复制**一个含 sync.Mutex 的结构体 ⇒ `go vet` 的 copylocks 会报。
+func TestLoader_DoesNotHoldStore(t *testing.T) {
+	loaderType := reflect.TypeOf((*pool.Loader)(nil)).Elem()
+	storeType := reflect.TypeOf((*pool.Store)(nil)).Elem()
+
+	for i := 0; i < loaderType.NumField(); i++ {
+		f := loaderType.Field(i)
+		if f.Type == storeType {
+			t.Errorf("Loader 有字段 %q 的类型是 pool.Store —— 加载器不许持有存储层(L5)", f.Name)
+			continue
+		}
+		if f.Type.Implements(storeType) {
+			t.Errorf("Loader 有字段 %q 的类型 %v 实现了 pool.Store —— 加载器不许持有存储层(L5)", f.Name, f.Type)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 )
@@ -94,9 +95,15 @@ func (l *Loader) SetConcurrency(n int) {
 //
 // ⚠️ restrict 非空时**不走有界查询**:调用方点名要的号可能不在
 // 「最少使用」的前 N 条里,漏了它就等于调不动号 ⇒ 这时按 id 逐个取。
+//
+// ⚠️⚠️ **这条路径的返回条数只受 `max` 约束,不受 `Target()` 约束**(L10)
+// —— 点名 N 个就加载 N 个,而且是写事务里 N 次 `GetAccount` 往返。
+// ⇒ 调用方**别拿 restrict 当批量领号入口**(P4-1 已知这条)。
 func (l *Loader) Candidates(ctx context.Context, st Store, restrict []int64, max int) ([]int64, error) {
 	if st == nil {
-		return nil, errors.New("加载器没有存储层")
+		// ⚠️ 文案要说清是**调用方**没给句柄 —— 加载器按设计就没有存储层(L5),
+		// 写成「加载器没有存储层」会让人以为加载器坏了。
+		return nil, errors.New("调用方没有提供存储句柄")
 	}
 	if len(restrict) > 0 {
 		return l.restricted(ctx, st, restrict, max)
@@ -107,7 +114,7 @@ func (l *Loader) Candidates(ctx context.Context, st Store, restrict []int64, max
 	}
 	accs, err := st.ListCandidates(ctx, limit)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("列候选账号: %w", err)
 	}
 	ids := make([]int64, 0, len(accs))
 	for _, a := range accs {
@@ -128,7 +135,8 @@ func (l *Loader) restricted(ctx context.Context, st Store, restrict []int64, max
 			if errors.Is(err, ErrNotFound) {
 				continue
 			}
-			return nil, err
+			// ⚠️ 错误文本只带**账号 id**(不是凭据)—— 与本仓既有风格一致。
+			return nil, fmt.Errorf("读账号 id=%d: %w", id, err)
 		}
 		if a.Status != StatusFresh {
 			continue
