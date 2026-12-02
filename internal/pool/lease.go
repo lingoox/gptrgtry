@@ -3,7 +3,6 @@ package pool
 import (
 	"context"
 	"errors"
-	"sort"
 	"time"
 )
 
@@ -14,6 +13,7 @@ import (
 // ⇒ 分布式阶段换 Postgres 时,这一层一个字都不用改。
 type Scheduler struct {
 	store              Store
+	candidates         CandidateSource
 	ttl                time.Duration
 	forbiddenThreshold int
 	suspectWindow      time.Duration
@@ -31,6 +31,14 @@ type SchedulerOptions struct {
 	SuspectWindow time.Duration
 	// MaxCandidates 限制每次取号最多看多少个候选;<= 0 ⇒ 不限。
 	MaxCandidates int
+	// Candidates 是候选账号来源;nil ⇒ 用默认路径(全量 ListAccounts)。
+	//
+	// ⚠️ 给了它 ⇒ 每次取号只加载**有界**的一小撮候选(见 internal/pool/loader.go),
+	// 账号池再大也不会把整表读进内存。
+	//
+	// ⚠️ **候选源必须用调度器传给它的那个 Store 查询**
+	// (在事务里就是事务绑定的那份)—— 用自己那份会死等。
+	Candidates CandidateSource
 	// Now 是时钟来源;nil ⇒ time.Now。
 	//
 	// ⚠️ 测试用固定时钟,**不用 time.Sleep** —— sleep 是 flaky 的根源。
@@ -43,6 +51,7 @@ type SchedulerOptions struct {
 func NewScheduler(store Store, opts SchedulerOptions) *Scheduler {
 	s := &Scheduler{
 		store:              store,
+		candidates:         opts.Candidates,
 		ttl:                opts.TTL,
 		forbiddenThreshold: opts.ForbiddenThreshold,
 		suspectWindow:      opts.SuspectWindow,
@@ -149,11 +158,21 @@ func (s *Scheduler) acquireFrom(ctx context.Context, tx Store, ids []int64) (Lea
 
 // pickCandidates 挑出「该被领走」的候选账号 id。
 //
+// ⚠️ **有候选源时排序由候选源负责**;下面这段排序规则只管**默认路径**。
+//
 // ⚠️ 排序:(used_count 少 ⇒ 优先;used_count 相同 ⇒ id 小的优先)。
 //
 //	理由:一请求一账号 + 轮换 ⇒ 让「被用得最少」的号先出去,
 //	这样每个号的使用次数摊得最平,不容易撞上单号的频率限制。
 func (s *Scheduler) pickCandidates(ctx context.Context, st Store, restrict []int64) ([]int64, error) {
+	// ⚠️ **有候选源 ⇒ 走它**:候选源只加载有界的一小撮(并发 × 倍数),
+	// 账号池再大也不会把整表读进内存(本卡的核心)。
+	//
+	// ⚠️ **st 必须原样传下去** —— st 是事务绑定的那份 Store,
+	// 候选源若拿自己那份去查,会在事务里等一条永远不来的连接 ⇒ 死等。
+	if s.candidates != nil {
+		return s.candidates.Candidates(ctx, st, restrict, s.maxCandidates)
+	}
 	all, err := st.ListAccounts(ctx)
 	if err != nil {
 		return nil, err
@@ -172,12 +191,7 @@ func (s *Scheduler) pickCandidates(ctx context.Context, st Store, restrict []int
 		}
 		picked = append(picked, a)
 	}
-	sort.Slice(picked, func(i, j int) bool {
-		if picked[i].UsedCount != picked[j].UsedCount {
-			return picked[i].UsedCount < picked[j].UsedCount
-		}
-		return picked[i].ID < picked[j].ID
-	})
+	sortLeastUsedFirst(picked)
 	ids := make([]int64, 0, len(picked))
 	for _, a := range picked {
 		ids = append(ids, a.ID)
