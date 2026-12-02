@@ -184,6 +184,8 @@ func (f Failure) Classify() (Trigger, Params) {
 		return TriggerContentPolicy, p
 	default:
 		// ⚠️ 分不出来的一律按「瞬时故障」:换号,但账号无罪(规格 §5.1 最后一行)。
+		//	**FailureTransient 也走这里**(它与 default 同义,不必单开 case)。
+		//	⚠️ default **不能删**:只留 case 的话,越界的 Kind 会落回**零值 TriggerLeased** ⇒ 静默出错。
 		return TriggerTransient, p
 	}
 }

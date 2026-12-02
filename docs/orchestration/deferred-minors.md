@@ -4112,7 +4112,7 @@
   留着无害，但会让人误以为「策略 ≠ 403」有**两条独立证据**。
 - **裁定**：**授权进修复轮 1**（删掉那三行，把「为什么不等于 Forbidden」的理由留成注释）。
   理由：一条**恒假的断言比没有断言更误导** —— 它占着「证据」的位置却什么都不验。
-- **状态**：todo（修复轮 1 执行）
+- **状态**：**fixed**（修复轮 1 `3f5db5a` 执行；定向复审 subagent(a30ec662b919c4c55) 已验证 ADDRESSED，行为零变化）
 
 ---
 
@@ -4125,7 +4125,7 @@
 - **裁定**：**授权进修复轮 1**（在 `default` 的注释里点一句「`FailureTransient` 也走这里」）——
   **不加显式 `case`**：加了会与 `default` 重复（YAGNI），
   而只留 `case` 不留 `default` 更糟（越界的 `Kind` 会落回**零值 `TriggerLeased`**，静默出错）。
-- **状态**：todo（修复轮 1 执行）
+- **状态**：**fixed**（修复轮 1 `3f5db5a` 执行；定向复审 subagent(a30ec662b919c4c55) 已验证 ADDRESSED，行为零变化）
 
 ---
 
@@ -4137,7 +4137,7 @@
   本文件用 `errBase`；且它的取值与 `state_test.go` 的 `base` **完全相同**
   ⇒ 将来若把文件挪进 `package pool`，两个同值不同名的基准会让人误以为是同一个。
 - **裁定**：**授权进修复轮 1**（改名 `errBaseTime`，与 `quotaBaseTime` 对齐）。纯风格，一行。
-- **状态**：todo（修复轮 1 执行）
+- **状态**：**fixed**（修复轮 1 `3f5db5a` 执行；定向复审 subagent(a30ec662b919c4c55) 已验证 ADDRESSED，行为零变化）
 
 ---
 
@@ -4195,3 +4195,34 @@
   ⇒ **不改 API 形状**（改成返回指针会让「忽略 ok」变成 nil 解引用 panic ——
   那更响，但**改签名是 P4-1 之前就要定的契约**，不值得为一条纪律改）。
 - **状态**：todo（Task 2 执行；**已写进方案与 brief**）
+
+---
+
+## M277 · 「两个 Trigger 常量若相等 ⇒ T1.5 仍绿」的软肋 —— **证伪：那种状态编译不过**
+
+- **来源卡**：[P3-8](tasks/P3-8.md) Task 1 修复轮 1 实施者顾虑 3（+ 定向复审的独立复核）
+- **问题**：实施者担心：若将来有人把 `TriggerContentPolicy` 与 `TriggerForbidden` 改成同一个常量值，
+  `Classify` 与状态机会一起退化，而 T1.5（只断「== TriggerContentPolicy」）仍然绿。
+  ⇒ 这是「硬约束没有红灯」的典型形态。
+- **裁定**：**不需要补测试**（证伪，不是「不管」）：
+  - **首选**：两个常量相等**根本编译不过** —— `internal/pool/state.go` 的 `Step` 里有
+    `case TriggerContentPolicy:` 与 `case TriggerForbidden:` 两处同值常量 ⇒ Go 报
+    `duplicate case ... in expression switch` ⇒ **任何测试都跑不起来**，T1.5 绿不绿无意义；
+  - **退一步**（将来把两个 Trigger 合并成一个）：`internal/pool/state_test.go` 的
+    `TestStep_ContentPolicyKeepsAccountUsable`（断 `CountForbidden == false`）与
+    `TestStep_ForbiddenCountsAndSuspects`（断 `CountForbidden == true`）**互相排他**，
+    同值时必有一条红；另有 `TestTrigger_String` 断 13 个短名**两两不同**。
+  ⇒ 防线**有三层**（编译器 / 状态机测试 / 端到端 `lease_test.go` 的 `TestScheduler_ReleaseContentPolicyKeepsAccountUsable`）。
+- **状态**：**accepted**（已证伪，无需改动）
+
+---
+
+## M278 · 实施者报告里两处**过时/笔误**（§三 的 T1.5 描述、§九 的引用处数）
+
+- **来源卡**：[P3-8](tasks/P3-8.md) Task 1 定向复审的文档级发现 1、2
+- **问题**：① 报告 §三 的 T1.5 行仍写「并**额外**断言它**不等于** `TriggerForbidden`」——
+  那是**修复前**的描述（该断言已在修复轮 1 删掉，理由改成注释）；
+  ② 报告 §九 的 M271 段写「使用 6 处」，实际是 **1 声明 + 5 使用**。
+- **裁定**：**不回改**（报告是**当时的快照**；修复轮 1 的内容另起 §九/§十 追加，
+  历史描述留着比抹掉更可追溯）。⇒ 登记，让读报告的人知道以 §九/§十 为准。
+- **状态**：**accepted**（不做）
