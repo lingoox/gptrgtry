@@ -96,7 +96,7 @@
 | T2.15 | `TestImport_DuplicateSessionInBatch_NamesBothLines` | 同上（会话 id 撞车）：报错文本同时含两条行号，且含「会话 id」。⚠️ 会话 id 永远新生成，所以要让它撞车得注入「设备 id 各不相同、会话 id 却重复」的生成器（`dev-1, sess-1, dev-2, sess-1`）。 |
 | T2.16 | `TestImport_MalformedJSONLine_ReportsLineNumber` | 第 2 行是垃圾 ⇒ 报错含「第 2 行」，且**不含**那一行的原文（原文里可能有 access_token）。 |
 | T2.17 | `TestImport_MissingEmail_ReportsLineNumber` | 记录没有邮箱 ⇒ 报错含「第 1 条」与「缺少邮箱」。 |
-| T2.18 | `TestImport_ErrorTextNeverContainsCredentials` | 两个子用例：`解析失败`（坏 JSON 行里带着邮箱与 token）与 `准备失败`（合法 JSON 但模板 999 不存在）⇒ 两种错误文本里**既不含邮箱、也不含 access token、也不含 refresh token**（两组数据都带了 `refresh_token` ⇒ JSON tag 拼错也会被抓到）。 |
+| T2.18 | `TestImport_ErrorTextNeverContainsCredentials` | 两个子用例：`解析失败`（坏 JSON 行里带着邮箱与 token）与 `准备失败`（合法 JSON 但模板 999 不存在）⇒ 两种错误文本里**既不含邮箱、也不含 access token、也不含 refresh token**。⚠️ 它守的是「**别回显**」，**不是**「收到了」⇒ JSON tag 拼错它抓不住（账本 M189）。 |
 | T2.19 | `TestImport_EmptyInput_Errors` | 空输入 ⇒ 报错，且什么都没写。 |
 | T2.20 | `TestImport_BlankLinesSkipped` | 文件里有空行与全空格行 ⇒ 空行**不算记录**（`Imported == 2`，库里 2 条）。 |
 | T2.21 | `TestImport_ResultReportsIDs` | `Imported == n`，`IDs` 长度 n 且**互不相同**，每个 id 都能 `GetAccount` 取回来且 `a.ID == id`。 |
@@ -114,9 +114,9 @@
 
 | 测试名 | 断言的是什么 | 为什么加 |
 |---|---|---|
-| T2.26 `TestImport_PersistsCredentials` | 记录里带 `access_token` / `refresh_token` ⇒ 落库账号的 `AccessToken == "test-access-token"`、`RefreshToken == "test-refresh-token"`（**等值**，不是「非空」）。 | 方案 §五 补的 T2.26（账本 M176）：导入器唯一的业务载荷就是凭据，此前**零断言**。 |
-| T2.27 `TestImport_FirstLineBOMIsStripped` | 首行带 UTF-8 BOM ⇒ 导入**成功**、落库 1 条。 | 实施者自加：给 M179 的修复装上自动化守卫。 |
-| T2.28 `TestImport_OverlongLine_ReportsLineNumber` | 单行 >1MB ⇒ 报错含「第 2 行」与「读取导入文件」，且库里为空。 | 实施者自加：给 M178 的修复装上自动化守卫。 |
+| T2.26 `TestImport_PersistsCredentials` | 导入**两条带不同值**的记录（`test-access-token-A/B`、`test-refresh-token-A/B`）⇒ **按邮箱分别**断言落库的 `AccessToken` / `RefreshToken` 等于各自输入值（**等值**，不是「非空」）。 | 方案 §五 补的 T2.26（账本 M176）：导入器唯一的业务载荷就是凭据，此前**零断言**。⚠️ 必须是**两条不同的值** ⇒ 才排得掉「写死常量」（账本 M189）。 |
+| T2.27 `TestImport_FirstLineBOMIsTolerated` | 两个子用例：① 首行带 UTF-8 BOM ⇒ 导入**成功**、落库 1 条，且**内容正确**（邮箱、设备 id、会话 id 都对）；② **中间行带 BOM ⇒ 必须报错**（含「第 2 行」「不是合法的 JSON」），不许把它也剥掉。 | 实施者自加：给 M179 的修复装上自动化守卫（账本 M191 的边界、M192 的内容断言）。 |
+| T2.28 `TestImport_OversizedLineReportsLineNumber` | 单行 >1MB ⇒ 报错含「第 2 行」与「读取导入文件」，且库里为空。⚠️ **行号算术要真的对**（`line+1` 写成 `line` 必须变红，账本 M192）。 | 实施者自加：给 M178 的修复装上自动化守卫。 |
 
 这两条守卫（T2.24 / T2.25）**有牙**（自证见 §四-末尾的**两个最小变异**：R5 只红 T2.24、R6 只红 T2.25 —— 各自守一条，互补）。
 ⚠️ 初版报告在这里贴的是「两条一起红」，评审者复现不出来 ⇒ 已按账本 **M180** 改成两个最小形态（修复轮 1 §六）。
@@ -426,9 +426,11 @@ ok  	gptrgtry/internal/pool	0.333s
   | `{"email":"acct-1@example.invalid","access_token":"test-access-token","refresh_token":"test-refresh-token"}` | `Account.AccessToken == "test-access-token"`、`Account.RefreshToken == "test-refresh-token"` |
 
   ⚠️ 断言写成**等值**（与具体常量比），不是「非空」。
+  ⚠️ **两条不同的值**才排得掉「把落库写成写死的常量」（账本 M189）—— 只有一条记录时，写死常量的实现照样能过 ⇒ 本轮已改成**两条带不同值的记录、分别断言**。
 - **为什么还要动 T2.18**：`refresh_token` 这个 **L1 钉死的字段名**此前在全仓**一次都没被用过**
   ⇒ JSON tag 拼错（如 `refreshToken`）不会被发现。现在 T2.18 的两组数据都带 `refresh_token`，
-  T2.26 的数据也带 ⇒ tag 拼错 ⇒ T2.26 的等值断言红。
+  T2.26 的数据也带 ⇒ tag 拼错 ⇒ **只有 T2.26 抓得住**。
+  ⚠️ **T2.18 抓不住**：tag 拼错 ⇒ 值根本没进 record ⇒ T2.18 那条「错误文本里不该出现 token」的断言**空转**（它守的是「别回显」，不是「收到了」）。
 
 ### 2. [Important] T2.13 的「整批回滚」断言**恒真** ⇒ 重复邮箱挪到**第二条**（账本 M175）
 
@@ -458,7 +460,7 @@ ok  	gptrgtry/internal/pool	0.333s
 - **改动后**：`return nil, fmt.Errorf("读取导入文件失败(第 %d 行): %w", line+1, err)`
   —— `line` 是已读到的行数，出错的那一行是它的下一行。
 - **为什么**：L1 的理由恰恰是「一行坏掉能精确定位到**行号**」⇒ 超长行也属于「一行坏掉」。
-- **配套测试**：新增 **T2.28** `TestImport_OverlongLine_ReportsLineNumber`（>1MB 的一行 ⇒ 报错含「第 2 行」与「读取导入文件」，且库里为空）。
+- **配套测试**：新增 **T2.28** `TestImport_OversizedLineReportsLineNumber`（>1MB 的一行 ⇒ 报错含「第 2 行」与「读取导入文件」，且库里为空）。
 
 ### 4. [Minor] UTF-8 **BOM** 让整批导入失败（账本 M179）
 
@@ -470,7 +472,7 @@ ok  	gptrgtry/internal/pool	0.333s
   本仓 `core.autocrlf=true` 也是 Windows 工作流 ⇒ 不是假想场景。
 - **实现细节**：BOM 在源码里写成 `"\uFEFF"` **转义**而不是那个看不见的字符本身
   —— 源码里放不可见字符，迟早变成看不懂的乱码。
-- **配套测试**：新增 **T2.27** `TestImport_FirstLineBOMIsStripped`（首行带 BOM ⇒ 导入成功、落库 1 条）。
+- **配套测试**：新增 **T2.27** `TestImport_FirstLineBOMIsTolerated`（首行带 BOM ⇒ 导入成功、落库 1 条）。
 
 ### 5. [Minor] `ImportOptions.Templates` 与 `browserfp.TemplateByID` 两套坐标系（账本 M177）
 
@@ -541,7 +543,7 @@ ok  	gptrgtry/internal/pool	0.333s
 
   ```
       import_test.go:812: 导入(首行带 BOM): 第 1 行不是合法的 JSON
-  --- FAIL: TestImport_FirstLineBOMIsStripped (0.05s)
+  --- FAIL: TestImport_FirstLineBOMIsTolerated (0.05s)
   FAIL	gptrgtry/internal/pool	0.271s
   ```
 
@@ -555,7 +557,7 @@ ok  	gptrgtry/internal/pool	0.333s
 
   ```
       import_test.go:847: 错误文本 = "读取导入文件: bufio.Scanner: token too long", 期望含「第 2 行」(坏掉的那一行)
-  --- FAIL: TestImport_OverlongLine_ReportsLineNumber (0.09s)
+  --- FAIL: TestImport_OversizedLineReportsLineNumber (0.09s)
   FAIL	gptrgtry/internal/pool	0.320s
   ```
 
@@ -581,16 +583,20 @@ ok  	gptrgtry/internal/pool	0.333s
 ### R6 · 【守卫证据·最小形态 B】每条记录各开一个事务
 
 - **怎么改的**：写库循环里每条记录单独 `WithTx` 一次（prepare 仍在事务外）。
-- **红**：**只有 T2.25**
+- **红**：**T2.25 红；T2.13 也红 —— 半批状态**（第 1 条被单独提交、留在库里）
 
   ```
       import_test.go:186: WithTx 被调用 3 次, 期望 1(整批一个事务)
-  --- FAIL: TestImport_UsesExactlyOneTransaction (0.06s)
-  FAIL	gptrgtry/internal/pool	0.346s
+  --- FAIL: TestImport_UsesExactlyOneTransaction (0.02s)
+      import_test.go:629: 库里 2 个账号, 期望 1(第 1 条也必须被回滚 —— 不留半批状态)
+      import_test.go:633: 第 1 条记录留在了库里 —— 整批必须回滚,不留半批状态
+  --- FAIL: TestImport_DuplicateEmailInDB_RollsBackWholeBatch (0.02s)
+  FAIL	gptrgtry/internal/pool	0.282s
   ```
 
   （T2.24 这次是绿的 —— prepare 仍在事务外。）
-- **还原后**：`ok  	gptrgtry/internal/pool	0.333s` ✅ 绿。
+- **还原后**：`ok  	gptrgtry/internal/pool	0.338s` ✅ 绿。
+  ⚠️ 初版这一节只贴了 T2.25 ⇒ **漏了 T2.13 也红**（半批状态），账本 **M193**；本轮已补。
 
 ⇒ **R5 + R6 合起来证明两条守卫各自有效、互补**（一条守 L11，一条守 L10）。
 
@@ -638,6 +644,218 @@ ok  	gptrgtry/internal/pool	0.333s
 | 无真实凭据进代码 / 测试 / 文档 / 提交信息 | ✅ 全部占位值（`test-access-token`、`test-refresh-token`、`SUPER-SECRET-TOKEN`、`*.example.invalid`） |
 | 测试全部离线 | ✅ 无任何网络调用 |
 | 错误文本不回显凭据 | ✅ T2.18 两个子用例现在同时守着邮箱 / access token / **refresh token** |
+| 索引里的 .go 文件 `gofmt -d` 为空 | ✅ `git show :internal/pool/import.go \| gofmt -d` 与 `git show :internal/pool/import_test.go \| gofmt -d` 均为空 |
+| `go build ./... && go vet ./... && go test ./... -count=1` 全绿 | ✅（`internal/pool` 28 条 `TestImport_*` 全绿） |
+| 提交用显式路径、末尾带 Co-Authored-By | ✅ 无 `git add -A` |
+| 临时辅助工具用完即删、不提交 | ✅ 脚本与日志在系统临时目录，结束时删除 |
+
+---
+
+# 修复轮 2（scoped re-review 的 7 个 Minor · 收尾轮）
+
+> BASE = `7589819`。scoped re-review 判定：**7 条全部 ADDRESSED**（两条 Important 都真正补上了牙）、
+> **无新的 Critical/Important**、**Task 2 可以置 done**。
+> 本轮只做协调方裁定的 **5 个 Minor**（N-1、N-2、N-3、N-4、N-5）；N-6（卡片收录）协调方已做，N-7（物理行号）不修、登记为 M195。
+> 改动范围：`internal/pool/import_test.go`（T2.26 改数据 + T2.27 补两条断言 + T2.27/T2.28 改名）、
+> `internal/pool/import.go`（**只改一行注释**）、本报告（两处措辞改准 + R6 红因补全 + 本节）。
+
+## 修复轮 2 · 结论摘要
+
+| 项 | 结果 |
+|---|---|
+| 改动文件 | `internal/pool/import.go`（**注释 1 处**，行为零变更）、`internal/pool/import_test.go`、本报告 |
+| 未碰 | `internal/pool/sqlite/sqlite.go`、`internal/proxy/**`、`internal/browserfp`、`docs/orchestration/deferred-minors.md`、卡片与 `status.json` |
+| 测试条数 | 28 ⇒ **28**（T2.26 改成两条记录；T2.27 拆成两个子用例；T2.27/T2.28 按方案改名） |
+| 变异自证 | 本轮 **5 条**（S1~S5）逐条红/绿，证据见下 |
+| 验收 | `go build ./... && go vet ./... && go test ./... -count=1` ⇒ **全绿**；索引里的 .go 文件 `gofmt -d` 为空 |
+
+## 修复轮 2 · 逐条改动（位置 + 为什么）
+
+### N-1 · T2.26 的「等值断言」分不清「原样落库」与「写死常量」（账本 M189）
+
+- **改动位置**：`internal/pool/import_test.go` —— `TestImport_PersistsCredentials`。
+- **问题**：测试的**输入值恰好就是**那个常量 ⇒ 把实现改成
+  `AccessToken: "test-access-token"` / `RefreshToken: "test-refresh-token"`（**写死**）⇒ 全套测试全绿。
+- **怎么改的**：**导入两条带不同值的记录**，**按邮箱分别**断言落库值：
+
+  | 记录 | 输入 `access_token` | 输入 `refresh_token` | 期望落库 |
+  |---|---|---|---|
+  | 第 1 条 `acct-1@example.invalid` | `test-access-token-A` | `test-refresh-token-A` | `AccessToken == "test-access-token-A"`、`RefreshToken == "test-refresh-token-A"` |
+  | 第 2 条 `acct-2@example.invalid` | `test-access-token-B` | `test-refresh-token-B` | `AccessToken == "test-access-token-B"`、`RefreshToken == "test-refresh-token-B"` |
+
+  ⇒ **写死常量的实现至少有一条会红**（见 §变异自证 S1）。
+- **报告措辞改准（两处）**：
+  1. 「断言到具体值 ⇒ 不是恒真」—— 改成「**两条不同的值**才排得掉写死常量」
+     （原措辞说过头了：一条记录 + 具体值，仍挡不住「写死成那个具体值」）；
+  2. 「T2.18 的断言 + T2.26 一起抓到 tag 拼错」—— 改成「**T2.18 抓不住**（tag 错 ⇒ 值根本没进 record ⇒
+     那条断言空转），**只有 T2.26 抓得住**」。
+- ⚠️ **本轮自加的证据**：变异 S3（落库改成空串）**复核**了一遍 ⇒ T2.26 两条都红（M176 的洞仍被抓住）。
+
+### N-2 · 名义「1MB 上限」与实际行为**差 1 字节**（账本 M190）
+
+- **改动位置**：`internal/pool/import.go` —— `parseRecords` 里 `sc.Buffer` 上方的注释（**只改注释**）。
+- **改动前**：`// 一行最多 1MB:够放一个账号,又不至于让恶意行吃光内存。`
+- **改动后**（照抄方案 §4.1）：
+
+  ```go
+  // 一行不到 1MB:够放一个账号,又不至于让恶意行吃光内存。
+  // ⚠️ **bufio 要留判定边界的余量** ⇒ 恰好 1MB(1048576 字节)的那行**会被拒**,
+  // 实际可用上限是**严格小于** 1MB(账本 M190)。
+  ```
+
+- **为什么**：实测行长 **1048575 字节 OK**、**1048576 字节（恰好 1MB）被拒** ⇒ 名义与实际差 1 字节，
+  注释必须写准，否则下一个人会按「1MB」去估容量。
+- ⚠️ **没有改 `sc.Buffer` 的上限值**（那是行为变更，不在本轮授权范围）。
+
+### N-3 · 没有测试守住「BOM 只从第一个非空行剥」（账本 M191）
+
+- **改动位置**：`internal/pool/import_test.go` —— `TestImport_FirstLineBOMIsTolerated` 的**第二个子用例**。
+- **补的断言**：**中间行带 BOM ⇒ 必须报错**，且报错文本含「第 2 行」与「不是合法的 JSON」；库里为空。
+
+  ```
+  第 1 行 = 正常记录
+  第 2 行 = BOM + 正常记录     ← 必须报错,不许把它也剥掉
+  ```
+
+- **为什么**：当前行为是**对的** —— 中间行的 BOM 是**数据损坏**，剥掉它会**掩盖损坏**；
+  但没有测试守这条边界 ⇒ 变异 S2（「每行都剥」）⇒ 全套测试仍全绿。
+- **方案 §五 的 T2.27 行已同步**（`TestImport_FirstLineBOMIsTolerated`），本实施按它写。
+
+### N-4 · T2.27 只断言「成功 + 1 条」，没断言**内容**（账本 M192）
+
+- **改动位置**：`internal/pool/import_test.go` —— `TestImport_FirstLineBOMIsTolerated` 的**第一个子用例**。
+- **补的断言**（**内容**，不只是「成功 + 1 条」）：
+  - `accounts[0].Email == "acct-1@example.invalid"`；
+  - `accounts[0].DeviceID != ""` 且 `accounts[0].SessionID != ""`。
+- **为什么**：「把第一个 `{` 之前的内容**全剥掉**」的畸形实现也能过「成功 + 1 条」。
+
+### N-5 · 报告 R6 的红因列表**少列一条**（账本 M193）
+
+- **改动位置**：本报告 §四 的 **R6** 小节（红因列表 + 贴的输出）。
+- **补的内容**：R6（每条记录各开一个事务）实测 ⇒ **T2.25 红，且 T2.13 也红**（半批状态：
+  第 1 条被单独提交、留在库里）。初版只贴了 T2.25。
+- **复核方式**：本轮把 T2.13 也加进 R6 的 `-run` 过滤里重跑（见 §变异自证 S5）⇒ 两条都红。
+  ⇒ 结论**不变，反而更强**。
+
+### N-6 / N-7
+
+- **N-6**（卡片 §五 未收录 T2.27/T2.28）：**协调方已做**（方案 §五 已补两行、卡片已重新内联）⇒ 实施者不用管。
+- **N-7**（「第 %d 条记录写入失败」用的是**物理行号**）：**不修**，登记为 **M195**，最终整枝评审 triage
+  ⇒ **实施者没有动它**。
+
+## 修复轮 2 · 变异自证（5 条）
+
+做法同前两轮：临时脚本精确替换代码片段 → 跑目标测试 → **还原**（字节级还原回 pristine 副本）→ 再跑一次确认变绿。
+脚本与日志在系统临时目录，**未进仓库**，结束时删除。
+
+### S1 · 落库那两行写成**写死的常量**（账本 M189）
+
+- **怎么改的**：`AccessToken: p.rec.AccessToken,` / `RefreshToken: p.rec.RefreshToken,`
+  ⇒ `AccessToken: "test-access-token-A",` / `RefreshToken: "test-refresh-token-A",`（**两条记录写同一个常量**）。
+- **红**：T2.26
+
+  ```
+      import_test.go:812: acct-2@example.invalid 的 AccessToken = "test-access-token-A", 期望 "test-access-token-B"(凭据必须原样落库)
+      import_test.go:815: acct-2@example.invalid 的 RefreshToken = "test-refresh-token-A", 期望 "test-refresh-token-B"(凭据必须原样落库)
+  --- FAIL: TestImport_PersistsCredentials (0.06s)
+  FAIL	gptrgtry/internal/pool	0.280s
+  ```
+
+- **红因**：**第 2 条**的凭据不是它自己的值 ⇒ 写死常量的实现被抓住（第 1 条恰好与常量相同，所以靠第 2 条抓）。
+- **还原后**：`ok  	gptrgtry/internal/pool	0.276s` ✅ 绿。
+
+### S3 · 落库那两行写成空串（**复核** M176 的洞仍被抓住）
+
+- **怎么改的**：`AccessToken: ""` / `RefreshToken: ""`。
+- **红**：T2.26
+
+  ```
+      import_test.go:812: acct-1@example.invalid 的 AccessToken = "", 期望 "test-access-token-A"(凭据必须原样落库)
+      import_test.go:815: acct-1@example.invalid 的 RefreshToken = "", 期望 "test-refresh-token-A"(凭据必须原样落库)
+      import_test.go:812: acct-2@example.invalid 的 AccessToken = "", 期望 "test-access-token-B"(凭据必须原样落库)
+      import_test.go:815: acct-2@example.invalid 的 RefreshToken = "", 期望 "test-refresh-token-B"(凭据必须原样落库)
+  --- FAIL: TestImport_PersistsCredentials (0.02s)
+  FAIL	gptrgtry/internal/pool	0.249s
+  ```
+
+- **红因**：凭据没落库（两条都红）。
+- **还原后**：`ok  	gptrgtry/internal/pool	0.243s` ✅ 绿。
+
+### S2 · BOM 剥离改成「每行都剥」（账本 M191）
+
+- **怎么改的**：把 `if firstContent { … }` 里的剥离改成**无条件**执行（保留 `firstContent` 的读取，避免编译不过）。
+- **红**：T2.27 的**中间行子用例**
+
+  ```
+      import_test.go:869: 中间行带 BOM 应当报错(剥掉它会掩盖数据损坏), 却成功了
+  --- FAIL: TestImport_FirstLineBOMIsTolerated (0.11s)
+  FAIL	gptrgtry/internal/pool	0.318s
+  ```
+
+- **红因**：中间行的 BOM 被一起剥掉 ⇒ 导入**成功** ⇒ 掩盖了数据损坏。
+- **还原后**：`ok  	gptrgtry/internal/pool	0.256s` ✅ 绿。
+
+### S4 · `sc.Err()` 的行号算术 `line+1` → `line`（账本 M192）
+
+- **怎么改的**：`fmt.Errorf("读取导入文件失败(第 %d 行): %w", line+1, err)` ⇒ `…, line, err)`。
+- **红**：T2.28
+
+  ```
+      import_test.go:911: 错误文本 = "读取导入文件失败(第 1 行): bufio.Scanner: token too long", 期望含「第 2 行」(坏掉的那一行)
+  --- FAIL: TestImport_OversizedLineReportsLineNumber (0.07s)
+  FAIL	gptrgtry/internal/pool	0.286s
+  ```
+
+- **红因**：行号算术错 ⇒ 报的是**已读到的那一行**，不是**坏掉的那一行**。
+- **还原后**：`ok  	gptrgtry/internal/pool	0.272s` ✅ 绿。
+
+### S5 · 每条记录各开一个事务（**复核 R6**：T2.13 是不是也红）
+
+- **怎么改的**：写库循环里每条记录单独 `WithTx` 一次（prepare 仍在事务外）；**把 T2.13 也加进 `-run` 过滤**。
+- **红**：T2.25 + **T2.13**
+
+  ```
+      import_test.go:186: WithTx 被调用 3 次, 期望 1(整批一个事务)
+  --- FAIL: TestImport_UsesExactlyOneTransaction (0.02s)
+      import_test.go:629: 库里 2 个账号, 期望 1(第 1 条也必须被回滚 —— 不留半批状态)
+      import_test.go:633: 第 1 条记录留在了库里 —— 整批必须回滚,不留半批状态
+  --- FAIL: TestImport_DuplicateEmailInDB_RollsBackWholeBatch (0.02s)
+  FAIL	gptrgtry/internal/pool	0.282s
+  ```
+
+- **红因**：T2.25 抓「不是一个记录一个事务」；**T2.13 抓「半批状态」**（第 1 条被单独提交、留在库里）
+  ⇒ 初版报告漏列的这条已补（账本 M193）。
+- **还原后**：`ok  	gptrgtry/internal/pool	0.338s` ✅ 绿。
+
+## 修复轮 2 · 没有验证、但我认为有风险的地方
+
+1. **T2.26 只覆盖两条记录**：两条不同的值已经能排掉「写死常量」，但**三条及以上**、以及
+   「按邮箱取值」的实现（比如按记录序号取值）仍不在断言覆盖内 ⇒ 极端情况下
+   「值取错行」这类缺陷要靠人工看。
+2. **BOM 的边界只测了两种形态**：首行带 BOM（要剥）、中间行带 BOM（不许剥）。
+   **「文件开头有空行、BOM 落在第 2 行」**这个形态没有测（我的实现按「第一个非空行」剥，
+   那种情况会被剥掉 —— 但没有测试证明它）。
+3. **T2.28 的行号算术只在「坏行是第 2 行」时验证过**：`line+1` 改成 `line` 会红（已证），
+   但「坏行是第 1 行」（首行就超长）时 `line+1` 会算出 `1` —— 正确吗？**没有测**（首行超长时
+   `line` 是 0 ⇒ `line+1` = 1 ⇒ 报「第 1 行」是对的，但这条路径没有测试）。
+4. **1MB 上限的边界值本身没测**：只测了「明显超长」（1MB+16 字节）。**恰好 1048575 / 1048576 字节**
+   这两个值的行为（一个 OK、一个被拒）**没有写成测试** —— 账本 M190 只记了实测结论。
+5. **T2.26/T2.27 改名后**，方案 §五 的 T2.27/T2.28 行已同步（协调方做的）⇒ 测试名与方案一致；
+   但**卡片 §五**是否同步由协调方负责，实施者没碰卡片。
+6. 上一轮列的风险（真分配器只有编译期断言 M182、大批量无压测 M183、端到端未验证 M187、
+   `ImportOptions.Templates` 两套坐标系 M177 只补注释）**本轮没有新增验证手段**，仍以账本登记为准。
+
+## 修复轮 2 · 自检清单（增量）
+
+| 项 | 结果 |
+|---|---|
+| 没碰 `internal/pool/sqlite/sqlite.go`、`internal/proxy/**`、`internal/browserfp` | ✅ `git status` 只有 `internal/pool/import.go`、`internal/pool/import_test.go`、本报告 |
+| 没碰 `docs/orchestration/deferred-minors.md` | ✅ |
+| 没改卡片状态 | ✅ 未改 `docs/orchestration/tasks/P3-5.md`、未改 `status.json` |
+| 本轮实现只改了**一行注释**（N-2），行为零变更 | ✅ `git diff` 里 `import.go` 只有注释行变化 |
+| 无真实凭据进代码 / 测试 / 文档 / 提交信息 | ✅ 全部占位值（`test-access-token-A/B`、`test-refresh-token-A/B`、`*.example.invalid`） |
+| 测试全部离线 | ✅ 无任何网络调用 |
+| 错误文本不回显凭据 | ✅ T2.18 两个子用例守着邮箱 / access token / refresh token |
 | 索引里的 .go 文件 `gofmt -d` 为空 | ✅ `git show :internal/pool/import.go \| gofmt -d` 与 `git show :internal/pool/import_test.go \| gofmt -d` 均为空 |
 | `go build ./... && go vet ./... && go test ./... -count=1` 全绿 | ✅（`internal/pool` 28 条 `TestImport_*` 全绿） |
 | 提交用显式路径、末尾带 Co-Authored-By | ✅ 无 `git add -A` |

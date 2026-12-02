@@ -762,20 +762,30 @@ func TestImport_MissingEmail_ReportsLineNumber(t *testing.T) {
 
 // T2.26 导入器**唯一的业务载荷就是凭据** ⇒ 落库必须原样带着它们。
 //
-// ⚠️ 断言的是**具体的值**,不是「不为空」——
-// 「不为空」在「把凭据写死成一个常量」的实现下也成立 ⇒ 恒真(账本 M176)。
-// ⚠️ 这条数据带 `refresh_token` ⇒ JSON tag 拼错(如 refreshToken)也会红。
+// ⚠️ **必须导入两条带不同值的记录**并**分别**断言(账本 M189):
+// 只有一条记录时,「把落库写成写死的一个常量」也能过 ⇒ 那条断言验不到「原样落库」。
+// ⇒ 两条不同的值 ⇒ 写死常量的实现**至少有一条会红**。
+// ⚠️ 断言的是**具体的值**,不是「不为空」——「不为空」在写死常量的实现下也成立 ⇒ 恒真(账本 M176)。
+// ⚠️ 数据带 `refresh_token` ⇒ JSON tag 拼错(如 refreshToken)也会红。
 func TestImport_PersistsCredentials(t *testing.T) {
 	st := newStore(t)
 	imp := pool.NewImporter(st, defaultAlloc(), pool.ImportOptions{})
 
-	const access = "test-access-token"
-	const refresh = "test-refresh-token"
+	const accessA = "test-access-token-A"
+	const refreshA = "test-refresh-token-A"
+	const accessB = "test-access-token-B"
+	const refreshB = "test-refresh-token-B"
+
 	if _, err := imp.Import(testCtx(), strings.NewReader(jsonl(
 		recordLine(t, map[string]any{
 			"email":         "acct-1@example.invalid",
-			"access_token":  access,
-			"refresh_token": refresh,
+			"access_token":  accessA,
+			"refresh_token": refreshA,
+		}),
+		recordLine(t, map[string]any{
+			"email":         "acct-2@example.invalid",
+			"access_token":  accessB,
+			"refresh_token": refreshB,
 		}),
 	))); err != nil {
 		t.Fatalf("导入: %v", err)
@@ -784,43 +794,95 @@ func TestImport_PersistsCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("列账号: %v", err)
 	}
-	if len(accounts) != 1 {
-		t.Fatalf("库里 %d 个账号, 期望 1", len(accounts))
+	if len(accounts) != 2 {
+		t.Fatalf("库里 %d 个账号, 期望 2", len(accounts))
 	}
-	a := accounts[0]
-	if a.AccessToken != access {
-		t.Errorf("AccessToken = %q, 期望 %q(凭据必须原样落库)", a.AccessToken, access)
+	// ⚠️ **按邮箱分别取**:两条记录的凭据值不同 ⇒ 写死常量的实现至少有一条会红。
+	want := map[string][2]string{
+		"acct-1@example.invalid": {accessA, refreshA},
+		"acct-2@example.invalid": {accessB, refreshB},
 	}
-	if a.RefreshToken != refresh {
-		t.Errorf("RefreshToken = %q, 期望 %q(凭据必须原样落库)", a.RefreshToken, refresh)
+	for _, a := range accounts {
+		exp, ok := want[a.Email]
+		if !ok {
+			t.Errorf("库里出现了意外的邮箱 %q", a.Email)
+			continue
+		}
+		if a.AccessToken != exp[0] {
+			t.Errorf("%s 的 AccessToken = %q, 期望 %q(凭据必须原样落库)", a.Email, a.AccessToken, exp[0])
+		}
+		if a.RefreshToken != exp[1] {
+			t.Errorf("%s 的 RefreshToken = %q, 期望 %q(凭据必须原样落库)", a.Email, a.RefreshToken, exp[1])
+		}
 	}
 }
 
 // ---- T2.27 ----
 
-// T2.27 首行带 **UTF-8 BOM** ⇒ 导入照样成功。
+// T2.27 **BOM 守卫**:首行带 UTF-8 BOM ⇒ 导入成功、且**内容**都对。
 //
 // ⚠️ Windows 侧工具导出的 JSONL 很常见带 BOM,本仓 `core.autocrlf=true` 也是 Windows 工作流
 // ⇒ 不是假想场景(账本 M179)。
-func TestImport_FirstLineBOMIsStripped(t *testing.T) {
-	st := newStore(t)
-	imp := pool.NewImporter(st, defaultAlloc(), pool.ImportOptions{})
+//
+// ⚠️ **中间行带 BOM 必须报错**:只剥**第一个非空行**的 BOM ——
+// 把每一行的 BOM 都剥掉会**掩盖数据损坏**(账本 M191)。
+func TestImport_FirstLineBOMIsTolerated(t *testing.T) {
+	t.Run("首行带 BOM ⇒ 成功且内容正确", func(t *testing.T) {
+		st := newStore(t)
+		imp := pool.NewImporter(st, defaultAlloc(), pool.ImportOptions{})
 
-	input := "\uFEFF" + recordLine(t, map[string]any{"email": "acct-1@example.invalid"}) + "\n"
-	res, err := imp.Import(testCtx(), strings.NewReader(input))
-	if err != nil {
-		t.Fatalf("导入(首行带 BOM): %v", err)
-	}
-	if res.Imported != 1 {
-		t.Errorf("Imported = %d, 期望 1", res.Imported)
-	}
-	accounts, err := st.ListAccounts(testCtx())
-	if err != nil {
-		t.Fatalf("列账号: %v", err)
-	}
-	if len(accounts) != 1 {
-		t.Errorf("库里 %d 个账号, 期望 1", len(accounts))
-	}
+		input := "\uFEFF" + recordLine(t, map[string]any{"email": "acct-1@example.invalid"}) + "\n"
+		res, err := imp.Import(testCtx(), strings.NewReader(input))
+		if err != nil {
+			t.Fatalf("导入(首行带 BOM): %v", err)
+		}
+		if res.Imported != 1 {
+			t.Errorf("Imported = %d, 期望 1", res.Imported)
+		}
+		accounts, err := st.ListAccounts(testCtx())
+		if err != nil {
+			t.Fatalf("列账号: %v", err)
+		}
+		if len(accounts) != 1 {
+			t.Fatalf("库里 %d 个账号, 期望 1", len(accounts))
+		}
+		// ⚠️ 断言**内容**,不只是「成功 + 1 条」——
+		// 「把第一个 { 之前的内容全剥掉」的畸形实现也能过「成功 + 1 条」(账本 M192)。
+		if accounts[0].Email != "acct-1@example.invalid" {
+			t.Errorf("落库的邮箱 = %q, 期望 %q", accounts[0].Email, "acct-1@example.invalid")
+		}
+		if accounts[0].DeviceID == "" || accounts[0].SessionID == "" {
+			t.Error("落库的账号缺设备 id / 会话 id")
+		}
+	})
+
+	t.Run("中间行带 BOM ⇒ 必须报错(不许把它也剥掉)", func(t *testing.T) {
+		st := newStore(t)
+		imp := pool.NewImporter(st, defaultAlloc(), pool.ImportOptions{})
+
+		input := jsonl(
+			recordLine(t, map[string]any{"email": "acct-1@example.invalid"}),
+			"\uFEFF"+recordLine(t, map[string]any{"email": "acct-2@example.invalid"}),
+		)
+		_, err := imp.Import(testCtx(), strings.NewReader(input))
+		if err == nil {
+			t.Fatal("中间行带 BOM 应当报错(剥掉它会掩盖数据损坏), 却成功了")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "第 2 行") {
+			t.Errorf("错误文本 = %q, 期望含「第 2 行」", msg)
+		}
+		if !strings.Contains(msg, "不是合法的 JSON") {
+			t.Errorf("错误文本 = %q, 期望含「不是合法的 JSON」", msg)
+		}
+		accounts, err := st.ListAccounts(testCtx())
+		if err != nil {
+			t.Fatalf("列账号: %v", err)
+		}
+		if len(accounts) != 0 {
+			t.Errorf("库里 %d 个账号, 期望 0", len(accounts))
+		}
+	})
 }
 
 // ---- T2.28 ----
@@ -828,11 +890,13 @@ func TestImport_FirstLineBOMIsStripped(t *testing.T) {
 // T2.28 超长行(单行超过 1MB 上限)⇒ 报错**必须带行号**。
 //
 // ⚠️ L1 的理由就是「一行坏掉能精确定位到**行号**」⇒ 超长行也属于「一行坏掉」(账本 M178)。
-func TestImport_OverlongLine_ReportsLineNumber(t *testing.T) {
+// ⚠️ **行号算术要真的对**:把 `line+1` 写成 `line` 必须变红(账本 M192)
+// —— 坏掉的那一行是**下一行**,不是已读到的那一行。
+func TestImport_OversizedLineReportsLineNumber(t *testing.T) {
 	st := newStore(t)
 	imp := pool.NewImporter(st, defaultAlloc(), pool.ImportOptions{})
 
-	// 单行上限是 1MB ⇒ 这一行超了 ⇒ scanner 报 token too long。
+	// 单行上限是「不到 1MB」(恰好 1MB 会被拒)⇒ 这一行超了 ⇒ scanner 报 token too long。
 	huge := strings.Repeat("x", 1024*1024+16)
 	input := jsonl(
 		recordLine(t, map[string]any{"email": "acct-1@example.invalid"}),

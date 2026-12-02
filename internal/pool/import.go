@@ -162,7 +162,9 @@ func parseRecords(r io.Reader) ([]parsedRecord, error) {
 	}
 	var out []parsedRecord
 	sc := bufio.NewScanner(r)
-	// 一行最多 1MB:够放一个账号,又不至于让恶意行吃光内存。
+	// 一行不到 1MB:够放一个账号,又不至于让恶意行吃光内存。
+	// ⚠️ **bufio 要留判定边界的余量** ⇒ 恰好 1MB(1048576 字节)的那行**会被拒**,
+	// 实际可用上限是**严格小于** 1MB(账本 M190)。
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	line := 0
 	// firstContent 记「还没遇到第一个非空行」——
