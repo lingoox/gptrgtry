@@ -6435,7 +6435,8 @@
   并按它的尺子判「够得上 **Important**」（改回 `%v` ⇒ 池/sqlite 的原始错误文本回到日志里 ⇒
   正是本卡「无法证伪就不放行」要防的事）⇒ **协调方裁决：本轮（fix 轮 2）一并补掉**
   （与复审 R-2 合并成一条用例 **T2.20**）。
-- **状态**：**fixing**（P4-1 fix 轮 2）
+- **协调方/复审确认**：scoped re-review（轮 2）**独立复现并关闭**这条 —— 把「取号失败」日志改回 `%v` ⇒ **真红**、红因正是「日志里不该有池的原始错误文本」。
+- **状态**：**fixed**（fix 轮 2；scoped re-review 轮 2 已确认关闭）
 
 ---
 
@@ -6455,8 +6456,11 @@
   ⚠️ `internal/gateway` 的 `ImageClient` 是**接口** ⇒ 测试里要**类型断言**成 `*imgapi.Client`，
   再从导出的 `Client.HTTP` 字段断言成 `*bogdanfinn.TlsClient` 读 `GetProxy()`。
 - **实施者已做**：T2.17 加了直读断言（`GetProxy()` 逐字等于账号的 `ProxyURL`）。
-- **状态**：**fixing**（P4-1 fix 轮 2 已改；⚠️ 协调方的 6 条探针**没有**覆盖「代理被篡改」这条变异
-  ⇒ 交给 scoped re-review 验 ⇒ 待其确认后转 fixed）
+- **复审确认**：scoped re-review（轮 2）跑了**两种**代理篡改写法
+  （`imgquota.NewClient` 剥 userinfo / `gateway.NewImgapiClient` 剥 userinfo）⇒ **都红**，
+  红因正是**新的直读断言**（`生效的代理 = "http://127.0.0.1:18080",想要逐字等于 "http://user:<…>@127.0.0.1:18080"`）
+  ⇒ **缺口确实补上了**。
+- **状态**：**fixed**（fix 轮 2；scoped re-review 轮 2 已确认关闭）
 
 ---
 
@@ -6478,7 +6482,7 @@
 - **协调方独立确认**：仓库外副本，去掉 `res == nil` 守卫 ⇒ **T2.18 真红**、
   红因 `handler panic: runtime error: invalid memory address or nil pointer dereference`、
   **二进制没崩**（其余用例照常出结果）⇒ **缺口确实补上了**。
-- **状态**：**fixed**（fix 轮 2；待 scoped re-review 最终确认）
+- **状态**：**fixed**（fix 轮 2；scoped re-review 轮 2 **已独立确认关闭**）
 
 ---
 
@@ -6496,7 +6500,7 @@
   + 变异 **P41-M16**。
 - **协调方独立确认**：仓库外副本，`failureSummary` 去掉状态码 ⇒ **T2.19 真红**（含 6 个子用例）、
   红因「failureSummary = unauthorized，想要 unauthorized/401」⇒ **缺口确实补上了**。
-- **状态**：**fixed**（fix 轮 2；待 scoped re-review 最终确认）
+- **状态**：**fixed**（fix 轮 2；scoped re-review 轮 2 **已独立确认关闭**）
 
 ---
 
@@ -6514,7 +6518,7 @@
   ③「生图客户端构造失败」日志整条删掉 ⇒ 红（存在性）；
   ④（实施者另跑了「归还账号失败」那条）⇒ 红。
   ⇒ **缺口确实补上了**。
-- **状态**：**fixed**（fix 轮 2；待 scoped re-review 最终确认）
+- **状态**：**fixed**（fix 轮 2；scoped re-review 轮 2 **已独立确认关闭**）
 
 ---
 
@@ -6534,7 +6538,7 @@
   **T2.14 第三子用例仍真红**、红因是正文里出现了上游原文
   （`imgapi: token 无效 (HTTP 401): …`）而不是那条已脱敏的 Message
   ⇒ **换判据后 P41-M13 的效力没丢**。
-- **状态**：**fixed**（fix 轮 2；待 scoped re-review 最终确认）
+- **状态**：**fixed**（fix 轮 2；scoped re-review 轮 2 **已独立确认关闭**）
 
 ---
 
@@ -6572,3 +6576,18 @@
   方案 §八 的 Task 2 Produces 清单**已补**上它并写明「不许删」的理由（复审 §4·2 的判断：它不是多余的）
   ⇒ 卡片内联随之更新（逐字一致）。
 - **状态**：**已裁定**（无遗留）
+
+---
+
+## M441 · T2.17 的失败信息把**带 `user:password` 的代理地址**原样打进 CI 日志
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（fix 轮 2 scoped 复审的 **M-1** —— 复审后**仅剩**的一条 Minor）
+- **问题**：T2.17 的直读断言在失败时用 `%q` 打出 `tc.GetProxy()` 的实际值与期望值，
+  而那个值就是账号的代理地址 —— 形状是 `http://user:<password>@host:port`
+  ⇒ **代理口令会进 CI 日志**。
+- **复审的判断**：**Minor** —— 今天这条用例用的全是**占位值** ⇒ 不漏真凭据，
+  所以不构成 L21 失守（真要漏凭据就是 Important 了）。
+- **处置**：**Minor 不进修复循环**（SDD 的规矩：Minor 全部留给最终评审）⇒ **记在这里**。
+  ⚠️ **将来若这条用例改指向真代理**，**先脱敏再断言**（例如只断言 `host:port` 与 user 部分逐字相等，
+  或把口令替换成 `***` 之后再比）—— 别到时候把口令打进 CI 日志。
+- **状态**：**deferred**（留给最终评审 / 整分支评审）
