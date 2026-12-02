@@ -54,7 +54,7 @@ P3-5 就是那条路径：**导入**。它要在**写入的那一刻**把身份�
 
 | # | 决定 | 理由 |
 |---|---|---|
-| **L1** | 导入格式 = **JSONL**（一行一个 JSON 对象）。字段名固定：`email`、`access_token`、`refresh_token`、`device_id`、`fingerprint_id`、`proxy_url`、`proxy_identity`。 | 批量导入是流式的；一行坏掉能精确定位到**行号**；比一个大 JSON 数组好定位。 |
+| **L1** | 导入格式 = **JSONL**（一行一个 JSON 对象）。字段名固定：`email`、`access_token`、`refresh_token`、`device_id`、`fingerprint_id`、`proxy_url`、`proxy_identity`。⚠️ **任何一行的失败都要带行号** —— 包括超长行（`sc.Err()`）与首行带 BOM 的情况（账本 M178/M179）。 | 批量导入是流式的；一行坏掉能精确定位到**行号**；比一个大 JSON 数组好定位。 |
 | **L2** | 导入器放在 **`internal/pool/import.go`（package `pool`）**，不新建包。 | 卡片交付物写死了；`pool` 已经是「账号池的契约 + 行为」的包。 |
 | **L3** | **`internal/pool` 不 import `internal/proxy`。** 代理绑定通过 `ProxyAllocator` 接口注入，接口方法**只用基本类型**（`string, string, error`）。 | ① `internal/proxy` 拖着 `internal/httpclient` + `tls-client`，让账号池核心拖着整套 TLS 客户端不合理；② 因为接口只用基本类型，`internal/proxy` 侧的实现在**不 import pool** 的前提下就能满足它（Go 的结构化接口）⇒ **两边都不新增 import 边**。 |
 | **L4** | `ProxyAllocator` 是**一次性分配器**：导入时每个账号调**一次**，绑定随账号落库，**之后由数据库保证稳定**。`EmailAllocator` **额外**保证「同一 email 多次调用给出同一身份」（身份由邮箱哈希派生 —— 粘性网关的性质）；`PoolAllocator` **不**保证跨调用稳定（它是顺序发牌：「一号一未用出口」靠 `Pool.Next` 在**分配那一刻**的出口去重）。返回的 error **不得含任何凭据**（口令 / token / 邮箱）；**代理 URL 也不许以带口令的形态出现**，但**已脱敏**的 URL（`Redact()` 把口令抹成 `xxxxx`）是允许的。 | 代理 URL 带口令；「稳定」的载体是**数据库里那一行**，不是分配器的内存状态。（⚠️ 本条在 2026-12-02 实施后订正过两次 —— ① 原措辞要求「同一 email 重复调用必须给出同一个绑定」，与 §4.2 的 `PoolAllocator` 直接冲突，账本 M147；② 原措辞要求 error「不得含代理 URL」，但 `internal/proxy` 的探活错误会回显一个**已脱敏**的 URL（口令被 `Redact` 抹成 `xxxxx`），字面强度高于实现的实际行为，账本 M158。） |
@@ -206,6 +206,10 @@ type ImportOptions struct {
 	// 测试用替身注入。
 	UUID func() string
 	// Templates 是可选的模板候选;nil = browserfp.Templates()。
+	//
+	// ⚠️ **它只影响「轮询」的候选集**(记录没给 fingerprint_id 时用)。
+	// 记录**指定**了 fingerprint_id 时,一律按**全局** browserfp.TemplateByID 校验 ——
+	// 模板库是画像的唯一事实源,注入一份候选列表不该另起一套编号体系(账本 M177)。
 	Templates []browserfp.Template
 }
 
@@ -563,7 +567,7 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 | T2.10 | `TestImport_UsesAllocatorForProxy` | 假分配器返回 `("http://proxy.local:8080", "acct-xyz")` ⇒ 落库的 `proxy_url` / `proxy_identity` 就是它们 |
 | T2.11 | `TestImport_RecordProxyOverridesAllocator` | 记录里带了 `proxy_url` ⇒ **分配器一次都没被调用**（断言调用次数为 0），落库用的是记录里的 |
 | T2.12 | `TestImport_AllocatorFailureAbortsEverything` | 分配器返回错误 ⇒ 导入报错，且 `ListAccounts` **为空** |
-| T2.13 | `TestImport_DuplicateEmailInDB_RollsBackWholeBatch` | 先插一条邮箱 X；再导入 2 条（含 X）⇒ 报错含 `邮箱已存在`，且**第二条没被写进去**（`ListAccounts` 数量不变） |
+| T2.13 | `TestImport_DuplicateEmailInDB_RollsBackWholeBatch` | 先插一条邮箱 X；再导入 **2 条**：**第 1 条是别的邮箱、第 2 条才是 X** ⇒ 报错含 `邮箱已存在`，且 `ListAccounts` 数量与导入前**相同**（**第 1 条也必须被回滚**）。⚠️ **重复邮箱必须在第二条** —— 放第一条时失败发生在事务的第一次 INSERT，库里本来就没东西可回滚 ⇒ 这条断言**恒真**、验不到「半批状态」（账本 M175） |
 | T2.14 | `TestImport_DuplicateDeviceInBatch_NamesBothLines` | 两条记录给了同一个 `device_id` ⇒ 报错文本**同时含两条的行号**（断言 `第 1 条` 与 `第 2 条`），且什么都没写 |
 | T2.15 | `TestImport_DuplicateSessionInBatch_NamesBothLines` | 同上，会话 id 撞车 |
 | T2.16 | `TestImport_MalformedJSONLine_ReportsLineNumber` | 第 2 行是垃圾 ⇒ 报错含 `第 2 行`，且**不含**那一行的原文 |
@@ -576,6 +580,7 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 | T2.23 | `TestImport_DefaultAllocatorNil_IsRejected` | 分配器为 nil 且记录没给 `proxy_url` ⇒ 报错含 `没有代理绑定` |
 | T2.24 | `TestImport_ProxyAllocationHappensOutsideTransaction` | **L11 的守卫**（实施者自加）：分配器被调用时**事务还没开** ⇒ 断言分配器替身看到的「事务深度」为 0。⚠️ 事务里放网络调用 = 一次长时间写锁（账本 M91）—— 这条硬约束此前只有注释里的承诺 |
 | T2.25 | `TestImport_UsesExactlyOneTransaction` | **L10 的守卫**（实施者自加）：导入 N 条 ⇒ `WithTx` **只被调一次**（不是一个记录一个事务） |
+| T2.26 | `TestImport_PersistsCredentials` | **导入器唯一的业务载荷就是凭据** ⇒ 记录里带 `access_token` / `refresh_token` ⇒ 落库的账号**原样带着这两个字段**（`AccessToken` / `RefreshToken` 都不为空、且等于输入值）。⚠️ 缺这条 ⇒ 把落库那两行改成 `""` 全套测试**照样全绿**（账本 M176） |
 
 
 ---
