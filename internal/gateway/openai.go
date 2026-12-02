@@ -41,6 +41,12 @@ const (
 // 所以明确 400,而不是糊一个 data: URL 过去。
 const ResponseFormatB64 = "b64_json"
 
+// MaxImages 是一次请求最多要几张图。
+//
+// ⚠️ 10 与 OpenAI 的接口约定一致;上限存在的实质理由是**账号额度** ——
+// 每张图都要烧一个号的额度,n 越大越快把池子打空。
+const MaxImages = 10
+
 // ImageRequest 是 OpenAI 兼容的生图请求。
 //
 // ⚠️ **字段名照 OpenAI 规范**(别自造)。
@@ -49,9 +55,10 @@ type ImageRequest struct {
 	Model string `json:"model"`
 	// Prompt 是提示词。
 	Prompt string `json:"prompt"`
-	// N 是要几张图;<= 0 ⇒ 1。
+	// N 是要几张图;<= 0 ⇒ 1;> MaxImages ⇒ 400。
 	//
-	// ⚠️ **n > 1 本卡不支持**(多图拆分是 P4-2)⇒ 校验时直接 400。
+	// ⚠️ **上游没有 n 这个旋钮** ⇒ n > 1 由网关**拆成 n 个单图子请求**去拼
+	// (见 internal/gateway/images.go)。
 	N int `json:"n"`
 	// Size 是尺寸;上游没有这个旋钮 ⇒ **接受但忽略**。
 	Size string `json:"size"`
@@ -156,10 +163,10 @@ func (r ImageRequest) Validate() error {
 	default:
 		return badRequest("不支持的 model: %q", r.Model)
 	}
-	if r.N > 1 {
-		// ⚠️ **不许静默只返一张** —— 客户端要 3 张却只拿到 1 张,比直接报错难查得多。
+	if r.N > MaxImages {
+		// ⚠️ **不许静默只返几张** —— 客户端要 11 张却只拿到 1 张,比直接报错难查得多。
 		return &BadRequest{
-			Message: fmt.Sprintf("n=%d 暂不支持(只支持 n=1)", r.N),
+			Message: fmt.Sprintf("n=%d 超出上限(最多 %d 张)", r.N, MaxImages),
 			Type:    "invalid_request_error",
 			Code:    "unsupported_n",
 		}

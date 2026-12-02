@@ -234,7 +234,7 @@ func TestServerBadRequestReturns400WithoutAcquiring(t *testing.T) {
 		{"空提示词", `{"prompt":""}`},
 		{"纯空白提示词", `{"prompt":"   \n\t "}`},
 		{"不认识的 model", `{"prompt":"x","model":"gpt-image-9"}`},
-		{"n 大于 1", `{"prompt":"x","n":2}`},
+		{"n 大于 10", `{"prompt":"x","n":11}`},
 		{"不支持的 response_format", `{"prompt":"x","response_format":"url"}`},
 	}
 	for _, c := range cases {
@@ -292,8 +292,11 @@ func TestServerMapsUpstreamUnauthorized(t *testing.T) {
 	if p.lastTrigger != pool.TriggerUnauthorized {
 		t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, pool.TriggerUnauthorized)
 	}
-	if client.calls != 1 {
-		t.Fatalf("生图被调 %d 次,想要 1 次", client.calls)
+	if client.calls != DefaultMaxAttempts {
+		t.Fatalf("生图被调 %d 次,想要 %d 次(上游失败会换号重试)", client.calls, DefaultMaxAttempts)
+	}
+	if p.acquireCalls != DefaultMaxAttempts {
+		t.Fatalf("Acquire 被调 %d 次,想要 %d 次(每次重试都重新取号)", p.acquireCalls, DefaultMaxAttempts)
 	}
 }
 
@@ -380,22 +383,29 @@ func TestServerReleasesAccountOnEveryPath(t *testing.T) {
 		factory    ClientFactory
 		wantStatus int
 		wantTrig   pool.Trigger
+		// wantReleases 是这次请求该归还几次。
+		//
+		// ⚠️ **可重试的失败路径会重试** ⇒ 归还次数不再是 1,
+		// 而是「尝试次数」(成功 1 次 / 上游失败 DefaultMaxAttempts 次)。
+		wantReleases int
 	}{
 		{
 			name: "成功",
 			factory: func(pool.Account) (ImageClient, error) {
 				return &fakeImageClient{result: &imgapi.Result{Images: []imgapi.Image{{Data: []byte{1}}}}}, nil
 			},
-			wantStatus: http.StatusOK,
-			wantTrig:   pool.TriggerSuccess,
+			wantStatus:   http.StatusOK,
+			wantTrig:     pool.TriggerSuccess,
+			wantReleases: 1,
 		},
 		{
 			name: "上游失败",
 			factory: func(pool.Account) (ImageClient, error) {
 				return &fakeImageClient{err: &imgapi.Error{Kind: imgapi.ErrUnauthorized, Status: 401}}, nil
 			},
-			wantStatus: http.StatusBadGateway,
-			wantTrig:   pool.TriggerUnauthorized,
+			wantStatus:   http.StatusBadGateway,
+			wantTrig:     pool.TriggerUnauthorized,
+			wantReleases: DefaultMaxAttempts,
 		},
 		{
 			name: "客户端构造失败",
@@ -406,14 +416,17 @@ func TestServerReleasesAccountOnEveryPath(t *testing.T) {
 			// 上游**根本没被访问**,502(「上游坏了」)是误导。
 			wantStatus: http.StatusInternalServerError,
 			wantTrig:   pool.TriggerTransient,
+			// ⚠️ 建客户端失败**不重试**(网关侧的问题,重试只会白烧额度)⇒ 只归还一次。
+			wantReleases: 1,
 		},
 		{
 			name: "上游没给图",
 			factory: func(pool.Account) (ImageClient, error) {
 				return &fakeImageClient{result: &imgapi.Result{}}, nil
 			},
-			wantStatus: http.StatusBadGateway,
-			wantTrig:   pool.TriggerTransient,
+			wantStatus:   http.StatusBadGateway,
+			wantTrig:     pool.TriggerTransient,
+			wantReleases: DefaultMaxAttempts,
 		},
 	}
 	for _, c := range cases {
@@ -425,8 +438,8 @@ func TestServerReleasesAccountOnEveryPath(t *testing.T) {
 			if rec.Code != c.wantStatus {
 				t.Fatalf("状态码 = %d,想要 %d;正文: %s", rec.Code, c.wantStatus, rec.Body.String())
 			}
-			if p.releaseCalls != 1 {
-				t.Fatalf("Release 被调 %d 次,想要 1 次(只归还一次,且不能一次都不归还)", p.releaseCalls)
+			if p.releaseCalls != c.wantReleases {
+				t.Fatalf("Release 被调 %d 次,想要 %d 次(每次尝试都归还一次,且不能一次都不归还)", p.releaseCalls, c.wantReleases)
 			}
 			if p.lastTrigger != c.wantTrig {
 				t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, c.wantTrig)
@@ -854,8 +867,8 @@ func TestServerHandlesNilResultWithoutPanic(t *testing.T) {
 	if resp.Error.Message != "上游没有返回图片" {
 		t.Fatalf("error.message = %q,想要固定文案 %q", resp.Error.Message, "上游没有返回图片")
 	}
-	if p.releaseCalls != 1 {
-		t.Fatalf("Release 被调 %d 次,想要 1 次", p.releaseCalls)
+	if p.releaseCalls != DefaultMaxAttempts {
+		t.Fatalf("Release 被调 %d 次,想要 %d 次(上游没给图是可重试的瞬时失败)", p.releaseCalls, DefaultMaxAttempts)
 	}
 }
 

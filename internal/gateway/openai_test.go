@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -158,18 +159,59 @@ func TestParseImageRequestRejectsUnknownModel(t *testing.T) {
 	}
 }
 
-// T1.5 —— n=2 ⇒ *BadRequest 且 Code == "unsupported_n";缺省/0/负数 ⇒ 当 1。
-func TestParseImageRequestRejectsNGreaterThanOne(t *testing.T) {
+// T1.5 —— n=2 被接受;n=11 ⇒ *BadRequest 且 Code == "unsupported_n"。
+//
+// ⚠️ **P4-2 起 n > 1 合法了** —— 网关把 n 张图拆成 n 个单图子请求去拼。
+// 缺的「n <= 0 ⇒ 1」那段搬进 T42.2 了。
+func TestParseImageRequestRejectsNGreaterThanMax(t *testing.T) {
 	req, err := ParseImageRequest([]byte(`{"prompt": "x", "n": 2}`))
+	if err != nil {
+		t.Fatalf("n=2 应当被接受,实际 %v", err)
+	}
+	if req.N != 2 {
+		t.Errorf("n=2 的 n = %d,想要 2", req.N)
+	}
+
+	_, err = ParseImageRequest([]byte(`{"prompt": "x", "n": 11}`))
 	if err == nil {
-		t.Fatalf("n=2 不该被接受,实际解析成 %+v", req)
+		t.Fatalf("n=11 不该被接受,实际解析成 %+v", req)
 	}
 	br := p41BadRequest(t, err)
 	if br.Code != "unsupported_n" {
-		t.Errorf("n=2 的 Code = %q,想要 unsupported_n", br.Code)
+		t.Errorf("n=11 的 Code = %q,想要 unsupported_n", br.Code)
+	}
+}
+
+// T42.1 —— n 的取值范围:1..MaxImages 都放行,超过就是 400。
+//
+// ⚠️ **上限是 MaxImages(10)** —— 上限存在的实质理由是账号额度:
+// 每张图都要烧一个号的额度,n 越大越快把池子打空。
+func TestParseImageRequestAcceptsNUpToMax(t *testing.T) {
+	for _, n := range []int{2, MaxImages} {
+		req, err := ParseImageRequest([]byte(`{"prompt": "x", "n": ` + strconv.Itoa(n) + `}`))
+		if err != nil {
+			t.Fatalf("n=%d 应当被接受,实际 %v", n, err)
+		}
+		if req.N != n {
+			t.Errorf("n=%d 解析后 = %d,想要 %d", n, req.N, n)
+		}
 	}
 
-	// 缺省 / 0 / 负数 ⇒ 当 1。
+	_, err := ParseImageRequest([]byte(`{"prompt": "x", "n": 11}`))
+	if err == nil {
+		t.Fatal("n=11 不该被接受")
+	}
+	br := p41BadRequest(t, err)
+	if br.Code != "unsupported_n" {
+		t.Errorf("n=11 的 Code = %q,想要 unsupported_n", br.Code)
+	}
+}
+
+// T42.2 —— 缺省 / 0 / 负数 ⇒ 落定成 1。
+//
+// ⚠️ **P4-1 的行为不许变** —— 缺省落定在 ParseImageRequest 里做一次,
+// 下游只读确定的值。
+func TestParseImageRequestDefaultsNToOne(t *testing.T) {
 	for _, body := range []string{
 		`{"prompt": "x"}`,
 		`{"prompt": "x", "n": 0}`,

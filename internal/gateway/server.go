@@ -11,7 +11,6 @@ import (
 
 	"gptrgtry/internal/imgapi"
 	"gptrgtry/internal/pool"
-	"gptrgtry/internal/pool/errmap"
 	"gptrgtry/internal/pool/imgquota"
 )
 
@@ -65,6 +64,10 @@ type Server struct {
 	client ClientFactory
 	now    func() time.Time
 	logger *log.Logger
+	// maxAttempts 是一个子请求最多试几次(含第一次);<= 0 ⇒ DefaultMaxAttempts。
+	//
+	// ⚠️ 落定在 generateWithRetry 里(唯一的消费点)⇒ 零值 Server 也能跑。
+	maxAttempts int
 }
 
 // ServerOptions 是网关的可调项;零值即可用。
@@ -73,6 +76,10 @@ type ServerOptions struct {
 	Now func() time.Time
 	// Logger 是日志;nil ⇒ 丢弃(测试用)。
 	Logger *log.Logger
+	// MaxAttempts 是**每个子请求**最多试几次(含第一次);<= 0 ⇒ DefaultMaxAttempts。
+	//
+	// ⚠️ 3 = 首发 + 2 次重试(规格 §5.1 的内部重试)。
+	MaxAttempts int
 }
 
 // NewServer 构造网关。
@@ -87,7 +94,13 @@ func NewServer(p AccountPool, c ClientFactory, opts ServerOptions) (*Server, err
 	if now == nil {
 		now = time.Now
 	}
-	return &Server{pool: p, client: c, now: now, logger: opts.Logger}, nil
+	return &Server{
+		pool:        p,
+		client:      c,
+		now:         now,
+		logger:      opts.Logger,
+		maxAttempts: opts.MaxAttempts,
+	}, nil
 }
 
 // ServeHTTP 是路由。
@@ -123,66 +136,20 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 取号。
-	lease, err := s.pool.Acquire(ctx, nil)
+	// ⚠️ **n > 1 ⇒ 拆成 n 个单图子请求**(见 images.go);
+	// n == 1 走的是同一条路径(只有一个子请求)⇒ 行为与 P4-1 一致。
+	images, err := s.generateAll(ctx, req)
 	if err != nil {
-		if errors.Is(err, pool.ErrNoAvailableAccount) {
-			// ⚠️ 503 = 「等一会儿再来」(池里没号了),**不是** 502(上游坏了)。
-			writeError(w, http.StatusServiceUnavailable, "no_account_available", "当前没有可用的账号")
+		var ge *gatewayError
+		if errors.As(err, &ge) {
+			writeError(w, ge.status, ge.kind, ge.message)
 			return
 		}
-		// ⚠️ **L21:日志里也不回显原始错误** ⇒ 只记错误**类型**
-		// (池/sqlite 的错误文本是否带凭据**本卡判不了**,无法证伪就不放行)。
-		s.logf("取号失败: 类型=%T", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "网关内部错误")
+		writeError(w, http.StatusInternalServerError, kindInternalError, "网关内部错误")
 		return
 	}
 
-	// ⚠️ **账号无论成败都归还,而且只归还一次** —— defer 保证早退路径也归还。
-	trigger := pool.TriggerSuccess
-	params := pool.Params{Now: s.now()}
-	defer func() {
-		// ⚠️ **归还用不带取消的 context** ——
-		// 客户端断连不该让号一直挂在 in_use(要等租约到期才回收)。
-		if _, err := s.pool.Release(context.WithoutCancel(ctx), lease, trigger, params); err != nil {
-			// 归还失败 ⇒ 号会挂在 in_use,到期由回收器收回来。
-			// ⚠️ **L21:日志里也不回显原始错误** ⇒ 只记错误**类型** + 账号 id。
-			s.logf("归还账号失败: id=%d 类型=%T", lease.Account.ID, err)
-		}
-	}()
-
-	client, err := s.client(lease.Account)
-	if err != nil {
-		trigger = pool.TriggerTransient
-		// ⚠️ **L12:「网关内部错误(建客户端失败等)」⇒ 500**,不是 502 ——
-		// 上游**根本没被访问**,502(「上游坏了」)是误导。
-		// ⚠️ 错误文本**不回显原始错误**(可能带代理口令)⇒ 只给固定文案。
-		s.logf("生图客户端构造失败: id=%d 类型=%T", lease.Account.ID, err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "生图客户端构造失败")
-		return
-	}
-
-	res, err := client.Generate(ctx, req.GenerateOptions())
-	if err != nil {
-		// ⚠️ 上游错误 ⇒ 池的触发(换号/冷却/待续期/打标签)。
-		if tr, p, ok := errmap.Map(err); ok {
-			trigger = tr
-			params = p
-		} else {
-			trigger = pool.TriggerTransient
-		}
-		s.logf("生图失败: id=%d %s", lease.Account.ID, failureSummary(err))
-		writeError(w, http.StatusBadGateway, "upstream_error", upstreamMessage(err))
-		return
-	}
-	if res == nil || len(res.Images) == 0 {
-		// ⚠️ 上游说成功了却没给图(或给了个 nil)⇒ 算系统级失败(换号),不是调用方的锅。
-		trigger = pool.TriggerTransient
-		writeError(w, http.StatusBadGateway, "upstream_error", "上游没有返回图片")
-		return
-	}
-
-	writeJSON(w, http.StatusOK, buildImageResponse(s.now().Unix(), res.Images))
+	writeJSON(w, http.StatusOK, buildImageResponse(s.now().Unix(), images))
 }
 
 // ⚠️ writeError 在**协议层**(openai.go)—— 本文件直接用它,不要再定义一份。
