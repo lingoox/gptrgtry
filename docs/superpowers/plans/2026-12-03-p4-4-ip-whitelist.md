@@ -131,12 +131,19 @@ P4-3 的 `defaultRateLimitKey` 改为调用它 ⇒ **白名单与限流看的是
 - ⚠️ **代价**：名单没推下来 ⇒ 白名单**静默失效** ⇒ 所以**必须**在第一次命中空名单时打一条**告警日志**
   （`⚠️ 白名单为空 ⇒ 白名单不生效(放行一切)`），让运维看得见。
 - 名单**一旦非空** ⇒ **严格生效**（fail-closed）。
+- ⚠️ **按状态翻转告警,不是「一辈子只告警一次」** —— 「**空 → 有 → 空**」的**第二次变空必须再告警一次**,
+  否则白名单**静默 fail-open**(放行一切)而日志里一条新告警都没有。
+  ⇒ 同一个「空」状态只告警一次;**翻转**时再告警。
 
 **L7 —— 名单条目分两类：CIDR 与精确身份。**
 - 含 `/` ⇒ 必须是**合法的 CIDR**（`netip.ParsePrefix`）⇒ **v4 或 v6**；
   ⚠️ **不接受 `::ffff:…` 那种 v4-mapped 写法**（少见的歧义）⇒ 直接报错，让人改写成 v4。
-- 不含 `/` ⇒ 若是合法 IP ⇒ **归一化**（`Unmap`）后当**精确条目**；
+- 不含 `/` ⇒ 若是合法 IP ⇒ **归一化**（`Unmap` + **去 IPv6 zone**）后当**精确条目**；
   否则 ⇒ 当作**精确身份**原样保留（**留给 P4-5 的 token id**）。
+- ⚠️ **精确条目也要去掉 IPv6 zone**（`fe80::1%eth0` ⇒ `fe80::1`）—— 客户端侧的 zone 已被
+  `clientAddr` 剥掉（Task 1 的修复轮 1）⇒ 名单侧不剥就是**两边口径不对称**
+  ⇒ 那种条目**永远匹配不上**客户端 ⇒ 该客户端被**永久 403**。
+- ⚠️ **CIDR 条目带 zone 是不合法的**（`netip.ParsePrefix` 直接报错）⇒ 整份名单不生效。
 ⇒ 一份名单同时支持「按网段放行」与「按身份放行」。
 
 **L8 —— 热更新：整份原子替换，解析失败则整份不生效。**
@@ -313,8 +320,14 @@ type Whitelist struct {
 	key WhitelistKeyFunc
 	// logger 是告警日志;nil ⇒ 丢弃。
 	logger *log.Logger
-	// emptyWarn 保证「名单为空」的告警只打一次。
-	emptyWarn sync.Once
+	// emptyWarned 记录「当前这份名单是空的」这件事**告警过没有**。
+	//
+	// ⚠️ **按状态翻转告警,不是「一辈子只告警一次」** ——
+	// 「空 → 有 → 空」这**第二次变空必须再告警一次**,
+	// 否则白名单**静默 fail-open**(放行一切)而日志里一条新告警都没有。
+	//
+	// ⚠️ **受 mu 保护** —— 它是会被写的状态,不能当只读字段。
+	emptyWarned bool
 }
 
 // NewWhitelist 造白名单。
@@ -347,6 +360,11 @@ func (w *Whitelist) SetWhitelist(items []string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.entries = entries
+	// ⚠️ **名单非空 ⇒ 把「已经告警过空」这个状态清掉** ——
+	// 下一次再变空时必须**再**告警一次(L6)。
+	if len(entries) > 0 {
+		w.emptyWarned = false
+	}
 	return nil
 }
 
@@ -363,8 +381,8 @@ func (w *Whitelist) Allowed(r *http.Request) bool {
 	w.mu.RUnlock()
 	// ⚠️ **条目一旦建好就不再改** ⇒ 拿着这份切片出锁是安全的(L10)。
 	if len(entries) == 0 {
-		// ⚠️ **名单为空 ⇒ 白名单静默失效** ⇒ 必须告警一次,让运维看得见(L6)。
-		w.warnEmptyOnce()
+		// ⚠️ **名单为空 ⇒ 白名单静默失效** ⇒ 必须告警,让运维看得见(L6)。
+		w.warnEmpty()
 		return true
 	}
 	addr, id, err := w.identity(r)
@@ -388,14 +406,19 @@ func (w *Whitelist) identity(r *http.Request) (netip.Addr, string, error) {
 	return key(r)
 }
 
-// warnEmptyOnce 打一次「名单为空」的告警。
-func (w *Whitelist) warnEmptyOnce() {
-	w.emptyWarn.Do(func() {
-		if w.logger == nil {
-			return
-		}
-		w.logger.Printf("⚠️ 白名单为空 ⇒ 白名单不生效(放行一切);请确认名单是否已下发")
-	})
+// warnEmpty 告警「名单为空」。
+//
+// ⚠️ **按状态翻转告警** —— 同一个「空」状态只告警一次,
+// 但「空 → 有 → 空」的**第二次变空**要**再**告警一次(L6)。
+func (w *Whitelist) warnEmpty() {
+	w.mu.Lock()
+	already := w.emptyWarned
+	w.emptyWarned = true
+	w.mu.Unlock()
+	if already || w.logger == nil {
+		return
+	}
+	w.logger.Printf("⚠️ 白名单为空 ⇒ 白名单不生效(放行一切);请确认名单是否已下发")
 }
 
 // parseWhitelistEntries 把名单条目解析成内部条目。
@@ -424,6 +447,10 @@ func parseWhitelistEntries(items []string) ([]whitelistEntry, error) {
 			if addr.Is4In6() {
 				return nil, fmt.Errorf("白名单第 %d 条用了 v4-mapped 写法,请改写成 v4", i+1)
 			}
+			// ⚠️ **剥掉 zone** —— 客户端侧的 zone 已被 clientAddr 剥掉,
+			// 名单侧不剥 ⇒ **两边口径不对称** ⇒ `fe80::1%eth0` 这种条目
+			// **永远匹配不上**客户端(客户端那边是 `fe80::1`)。
+			addr = addr.WithZone("")
 			out = append(out, whitelistEntry{addr: addr})
 			continue
 		}
@@ -602,6 +629,8 @@ handleImages:
 | T44.18 | `TestWhitelistNormalizesV4MappedAddr` | 名单 `["192.0.2.0/24"]` | 分别从 `192.0.2.7` / `[::ffff:192.0.2.7]` 发 | **两次都 200**(两种写法是同一个客户端) |
 | T44.19 | `TestWhitelistAndLimiterShareClientAddr` | 装了限流器 + 白名单 `["192.0.2.0/24"]` | 从 `192.0.2.7` 发一次 | **200**;**限流器的桶键就是 `"192.0.2.7"`** |
 | T44.20 | `TestWhitelistMatchesExactIdentity` | 自定义 key 返回 `(零地址, "tok_abc", nil)` | 名单 `["tok_abc"]` 与 `["tok_xyz"]` 各发一次 | 前者 **200**,后者 **403**(P4-5 的口子) |
+| T44.21 | 精确 IP 条目**剥掉 IPv6 zone** ⇒ 名单写 `fe80::1%eth0` 也能匹配上客户端 | `whitelist_test.go`:白名单 `["fe80::1%eth0"]`,客户端 `[fe80::1%eth0]:1234` | T44.21 | 带 zone 的精确条目没剥 zone ⇒ 客户端侧已被剥 ⇒ **匹配不上** ⇒ 403 断言失败 |
+| T44.22 | 名单「空 → 有 → 空」⇒ **第二次变空要再告警一次** | `whitelist_test.go`:空名单 ⇒ 推一份有效名单 ⇒ 再清空 | T44.22 | 告警只打「一辈子一次」⇒ 第二次变空**静默 fail-open** ⇒ 告警次数断言失败 |
 
 ### 5.2 **不许改**的既有用例
 
@@ -1008,6 +1037,50 @@ func TestWhitelistAndLimiterShareClientAddr(t *testing.T) {
 	}
 }
 
+// T44.21 —— 精确 IP 条目**剥掉 IPv6 zone**。
+//
+// ⚠️ **客户端侧的 zone 已被 clientAddr 剥掉** ⇒ 名单侧也要剥 ⇒ 两边口径一致。
+func TestWhitelistStripsZoneFromExactEntry(t *testing.T) {
+	s := wlServer(t, []string{"fe80::1%eth0"}, WhitelistOptions{})
+	if rec := postFrom(t, s, "[fe80::1%eth0]:1234", `{"prompt":"一只猫"}`); rec.Code != http.StatusOK {
+		t.Fatalf("带 zone 的精确条目没匹配上,状态码 = %d", rec.Code)
+	}
+}
+
+// T44.22 —— 名单「空 → 有 → 空」⇒ **第二次变空要再告警一次**。
+//
+// ⚠️ **白名单静默 fail-open 必须看得见** —— 只告警「一辈子一次」的话,
+// 「空 → 有 → 空」的第二次变空就是**静默失效**,日志里一条新告警都没有。
+func TestWhitelistWarnsAgainWhenListBecomesEmpty(t *testing.T) {
+	var buf bytes.Buffer
+	logger := log.New(&buf, "", 0)
+	s := wlServer(t, nil, WhitelistOptions{Logger: logger})
+	// 第一次为空 ⇒ 告警一次。
+	if rec := postFrom(t, s, "198.51.100.9:1234", `{"prompt":"一只猫"}`); rec.Code != http.StatusOK {
+		t.Fatalf("空名单时请求被拒了,状态码 = %d", rec.Code)
+	}
+	if n := strings.Count(buf.String(), "白名单为空"); n != 1 {
+		t.Fatalf("第一次为空时告警打了 %d 次,想要 1 次", n)
+	}
+	// 推一份有效名单 ⇒ 名单生效。
+	if err := s.whitelist.SetWhitelist([]string{"192.0.2.1"}); err != nil {
+		t.Fatalf("热更新: %v", err)
+	}
+	if rec := postFrom(t, s, "198.51.100.9:1234", `{"prompt":"一只猫"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("名单生效后不该放行,状态码 = %d", rec.Code)
+	}
+	// 再清空 ⇒ 必须**再**告警一次。
+	if err := s.whitelist.SetWhitelist(nil); err != nil {
+		t.Fatalf("热更新: %v", err)
+	}
+	if rec := postFrom(t, s, "198.51.100.9:1234", `{"prompt":"一只猫"}`); rec.Code != http.StatusOK {
+		t.Fatalf("名单又空了却没放行,状态码 = %d", rec.Code)
+	}
+	if n := strings.Count(buf.String(), "白名单为空"); n != 2 {
+		t.Fatalf("第二次变空后告警一共打了 %d 次,想要 2 次", n)
+	}
+}
+
 // T44.20 —— 精确身份条目生效(P4-5 的接入口)。
 func TestWhitelistMatchesExactIdentity(t *testing.T) {
 	key := func(r *http.Request) (netip.Addr, string, error) {
@@ -1042,7 +1115,7 @@ func TestWhitelistMatchesExactIdentity(t *testing.T) {
 | P44-M1 | 白名单判定**跑到限流之后** | `internal/gateway/server.go`:把 `if s.whitelist != nil && !s.whitelist.Allowed(r) {` 那一块**移到**限流判定块**之后** | T44.14 | 限流器建了桶、全局令牌被扣 ⇒ `len(lim.buckets) != 0` 断言失败 |
 | P44-M2 | 白名单判定**跑到取号之后** | 同上:把那一块**移到** `s.generateAll(ctx, req)` **之后** | T44.15（**连带 T44.14**：整块挪到取号之后 ⇒ 也落到了限流之后） | 请求真的领了号 ⇒ `acquireCalls` 断言失败 |
 | P44-M3 | **空名单改成拒一切** | `internal/gateway/whitelist.go`:锚点 `w.warnEmptyOnce()\n\t\treturn true` ⇒ 改成 `return false` | T44.10 | 空名单时请求变 403 ⇒ 状态码断言失败 |
-| P44-M4 | **非法条目被跳过**(整份不生效的保证没了) | `internal/gateway/whitelist.go`:锚点 `entries, err := parseWhitelistEntries(items)\n\tif err != nil {\n\t\treturn err\n\t}` ⇒ 去掉这个错误分支 | T44.13 | `SetWhitelist` 不再报错 ⇒ `err == nil` 断言失败 |
+| P44-M4 | **非法条目被跳过**(整份不生效的保证没了) | `internal/gateway/whitelist.go`:锚点 `entries, err := parseWhitelistEntries(items)\n\tif err != nil {\n\t\treturn err\n\t}` ⇒ **整块**换成 `entries, _ := parseWhitelistEntries(items)` ⚠️ **不能只删 `return err`** —— 那样 `err` 声明了却没用 ⇒ **编译失败 = 假红**(硬约束 #13) | T44.13 | `SetWhitelist` 不再报错 ⇒ `err == nil` 断言失败 |
 | P44-M5 | **非 IP 条目被忽略**(P4-5 的口子没了) | `internal/gateway/whitelist.go`:锚点 `out = append(out, whitelistEntry{id: item})` ⇒ 改成 `continue` | T44.20 | 身份名单变空 ⇒ 空名单放行一切 ⇒ 本该 403 的那个变成了 200 |
 | P44-M6 | **clientAddr 认 X-Forwarded-For** | `internal/gateway/clientaddr.go`:锚点 **整块四行**<br>`host, _, err := net.SplitHostPort(r.RemoteAddr)`<br>`if err != nil {`<br>`	return netip.Addr{}, errNoClientAddr`<br>`}`<br>⇒ **整块**换成<br>`host := r.Header.Get("X-Forwarded-For")`<br>`if host == "" {`<br>`	h, _, err := net.SplitHostPort(r.RemoteAddr)`<br>`	if err != nil {`<br>`		return netip.Addr{}, errNoClientAddr`<br>`	}`<br>`	host = h`<br>`}`<br>⚠️ **必须整块换** —— 只换第一行会留下 `err` 未定义 ⇒ **编译失败 = 假红** | T44.4 / T44.16 | 地址变成了 XFF 里的那个 ⇒ 地址断言失败 / 请求被放行 |
 | P44-M7 | **网段条目恒真** | `internal/gateway/whitelist.go`:锚点 `return addr.IsValid() && e.prefix.Contains(addr)` ⇒ 改成 `return true` | T44.8 / T44.9 | 网段外的地址被放行 ⇒ 403 断言失败 |
@@ -1052,7 +1125,11 @@ func TestWhitelistMatchesExactIdentity(t *testing.T) {
 | P44-M13 | **退化分支把源端口带上** | `internal/gateway/limiter.go`:锚点 `return clientHost(r)` ⇒ 改成 `return r.RemoteAddr` | T44.5 | 同一个主机的不同源端口拿到**不同的桶** ⇒ 键断言失败 |
 | P44-M14 | **不退掉 IPv6 zone** | `internal/gateway/clientaddr.go`:锚点 `addr = addr.WithZone("")` ⇒ 改成 `addr = addr.WithZone(addr.Zone())`（= 原样保留 zone） | T44.1 | 带 zone 的地址原样返回 ⇒ `fe80::1` 断言失败 |
 
+| P44-M15 | **精确 IP 条目不剥 zone**(名单侧与客户端侧口径不对称) | `internal/gateway/whitelist.go`:锚点 `addr = addr.WithZone("")` ⇒ 删掉这一行 | T44.21 | 名单写 `fe80::1%eth0`、客户端是 `fe80::1` ⇒ 匹配不上 ⇒ 403 断言失败 |
+| P44-M16 | **空名单告警的状态翻转失效**(空名单时**每次请求都告警**) | `internal/gateway/whitelist.go`:锚点 **整块**<br>`already := w.emptyWarned`<br>`w.emptyWarned = true`<br>`w.mu.Unlock()`<br>`if already \|\| w.logger == nil {`<br>`\treturn`<br>`}`<br>⇒ **整块**换成<br>`w.mu.Unlock()`<br>`if w.logger == nil {`<br>`\treturn`<br>`}`<br>⚠️ **必须整块换** —— 只把 `if already \|\| w.logger == nil {` 改成 `if w.logger == nil {` 会留下 `already` 声明了却没用 ⇒ **编译失败 = 假红**(硬约束 #13) | T44.10 | 「一直为空 + 两次请求」告警打了 2 次 ⇒ 「只打一次」断言失败 |
+
 ⇒ **10 条,一条都不能少。** 每条都要在报告里留下：**锚点命中次数 / 变异后的真实失败输出 / 还原后的 md5**。
+（**修复轮 1（Task 2）** 新增 **P44-M15 / P44-M16** ⇒ Task 2 的八条变 **10 条**。）
 
 ---
 
@@ -1262,6 +1339,45 @@ Task 2（白名单本体 + 接线）依赖它 —— 但两者**都能单独过�
 
 ---
 
+### 修复轮 1（Task 2 的任务评审 + 协调方独立验收：**Important 2 + Minor 4**）
+
+**必修 1（评审 I-1 · Important）—— 名单条目侧没剥 IPv6 zone ⇒ 两边口径不对称**
+
+客户端侧 `clientAddr` 已在 **Task 1 的修复轮 1** 里 `WithZone("")`；名单侧 `parseWhitelistEntries`
+**没有** ⇒ 运维写 `fe80::1%eth0` ⇒ 客户端侧是 `fe80::1` ⇒ **永不相等** ⇒ 该客户端被**永久 403**，
+而 403 文案固定、名单里也没日志 ⇒ 运维无从定位。
+（**失败方向是 fail-closed，不是安全绕过**；影响面仅 link-local v6 的精确条目 ——
+CIDR 条目根本不能带 zone，`netip.ParsePrefix` 直接报错。）
+
+⇒ 修法：`parseWhitelistEntries` 的精确 IP 分支加 `addr = addr.WithZone("")`
+（`WithZone` 对 v4 是 **no-op** ⇒ 安全）；**加 T44.21**；**加 P44-M15**。
+
+**必修 2（评审 I-2 · Important）—— 空名单告警是 `sync.Once` ⇒ 第二次变空不告警 ⇒ 白名单静默 fail-open**
+
+⚠️ **触发条件要说准**（评审订正了实施者与协调方的措辞）：
+「**从未为空**直接清空 ⇒ **告警照样会打**（1 次）」；
+真正的缺口是「**曾经为空过**（`Once` 已烧掉）**再变回空** ⇒ **不再告警**」。
+
+⇒ 修法：把 `sync.Once` 换成「**上次观测到的空/非空状态**」比较 ——
+空状态**首次被观测到**时告警、之后**只在状态翻转**时告警；
+`SetWhitelist` 在**名单非空**时把「已经告警过空」清掉。
+⇒ **T44.10 仍然绿**（「一直为空 + 两次请求 ⇒ 只打一次」不变）；
+**加 T44.22**（「空 → 有 → 空 ⇒ 第二次变空**再**告警一次」）；**加 P44-M16**。
+
+**次要项（M-1 ~ M-4）—— 不进修复循环**，记进 `docs/orchestration/deferred-minors.md`：
+
+- **M-1** 非 IP 条目静默变成「精确身份」条目 ⇒ 一份格式错的名单会**全站锁死且毫无提示**
+  ⇒ **P5-2 定文件格式时明确「无表头 / 无注释行」**，或给白名单加一条
+  「解析出 N 条 IP 条目 / M 条身份条目」的日志。
+- **M-2** 白名单的告警日志与 `Server.Logger` 是**两条独立通道** ⇒ 接线卡强制「同一个 logger」。
+- **M-3** T44.10 把「只打一次」钉进了断言 ⇒ 按必修 2 的修法**不用改它**。
+- **M-4** 变异 P44-M4 的等价写法比字面更「狠」（`entries, _ := …` ⇒ 整份被清空）⇒ **可接受**。
+
+**本轮范围**：§三·3.2（zone + 告警状态翻转）、§二 L6 / L7、§五.1 两行、§5.5 两条用例、
+§六（P44-M4 锚点订正 + 新增 P44-M15 / P44-M16）、§八 本小节。
+
+---
+
 ## 明确**不做**的事（本卡范围外）
 
 - ❌ **per-token 白名单** —— P4-5 的活；本卡只留接入口（`WhitelistOptions.Key` + 非 IP 的身份条目）。
@@ -1322,6 +1438,23 @@ Task 2（白名单本体 + 接线）依赖它 —— 但两者**都能单独过�
 **未向仓库提交任何临时文件**。
 
 ### 第二轮（2026-12-03 06:5x）：Task 1 实施者交回 ⇒ 协调方独立验收 + 任务评审 ⇒ **修复轮 1**
+
+### 第三轮（2026-12-03 07:2x）：Task 2 实施者交回 ⇒ 协调方独立验收 + 任务评审 ⇒ **修复轮 1（Task 2）**
+
+- **实施者交回**：**DONE_WITH_CONCERNS**，代码 `c06447f`（**只含** `whitelist.go` / `whitelist_test.go` /
+  `server.go` 三个文件）、报告 `5917d67`。
+- **协调方独立验收**（不信报告，信命令）：build / vet / test **全 rc=0**（22 包全绿）；
+  `whitelist.go` 与 §3.2 **逐字一致**、`whitelist_test.go` 与 §5.5 **逐字一致**、
+  `server.go` 的**四处**与 §3.4 **逐字一致**；索引版 gofmt 三处**干净**；越权文件**一个没动**。
+- **协调方在「已提交的真实代码」上按 §六 的原锚点复跑八条变异 ⇒ 8/8 真红**（锚点命中全 1、
+  **全是断言失败**、无编译失败、无 panic、md5 还原一致、还原后全绿）。
+  ⚠️ **第一遍**复跑时 M1/M2/M8/M9 的锚点是协调方**自己猜的**（不是 §六 的原锚点）
+  ⇒ M1/M2 编译失败、M8 没红 ⇒ **重跑**才得到上面的结果 ⇒ **教训：变异锚点必须用 §六 的原文**。
+- **任务评审**：**规格符合性 ✅**；质量 **Critical 0 / Important 2 / Minor 4**。
+- **两条 Important 的根因都在方案的参考实现里**（不是实施者写错）⇒ 按 P4-3 的先例：
+  **先订正方案，再修代码**。
+- **本轮订正**：§二 L6 / L7、§三·3.2（zone + 告警状态翻转）、§五.1 两行、§5.5 两条用例、
+  §六（P44-M4 锚点订正 + 新增 P44-M15 / P44-M16）、§八 新增「修复轮 1（Task 2）」。
 
 **实施者交回**：**DONE**，代码 `0eb1bce`（`clientaddr.go` + `clientaddr_test.go` + `limiter.go`）／报告 `2f87a23`。
 
