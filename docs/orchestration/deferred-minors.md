@@ -6011,3 +6011,60 @@
 - **裁定**：**deferred** ⇒ 生产不可达（池侧 `internal/pool/refresh.go` 已先判空 rt 并判死，桥包拿不到空 rt）。
 - **状态**：**deferred**
 
+---
+
+## M404 · `internal/imgapi` 的代理错误分支没有脱敏 ⇒ 代理口令可能进错误文本
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（协调方写方案时查代码发现）
+- **位置**：`internal/imgapi/imgapi.go:122-124` —— `imgapi.New` 的 `"imgapi: set proxy: %w"`
+- **问题**：这个分支把**原始代理地址**（可能带 `user:pass@` 的**代理口令**）原样包进错误文本。
+  `internal/imgapi` 自己在别处会调 `redactProxy`，但**这一条路径没调**。
+- **为什么重要**：生产可达 —— 网关/池/巡检任何一处把 `imgapi.New` 的错误往上带，
+  代理口令就进了日志或对外响应。
+- **P4-1 里的处置**：网关**自己不回显原始错误**（只给固定文案 / 已脱敏的 `imgapi.Error.Message`）
+  ⇒ 这只是**兜底**，**根因还在上游那个包里**。
+- **裁定**：**deferred** ⇒ 根因另开一张卡修（`internal/imgapi` + `internal/auth` 的代理错误分支统一脱敏）。
+- **状态**：**deferred**
+
+---
+
+## M405 · `internal/auth` 的代理错误分支同样没有脱敏
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（协调方写方案时查代码发现）
+- **位置**：`internal/auth/auth.go:153-156` —— `auth.NewClient` 的 `"auth: invalid proxy: %w"`
+- **问题**：同 M404 —— 原始代理地址（含可能的口令）原样进错误文本。
+- **为什么重要**：生产可达 —— 续期链（`internal/pool/authrefresh`）会把这个错误带进巡检报告。
+  ⚠️ 桥包 `internal/pool/authrefresh` 的 `redactCredentials` **已经按值把 `acc.ProxyURL` 抹掉**了
+  ⇒ **续期链这一段是安全的**，但 `internal/auth` 自己被别处直接调用时**没有**这层保护。
+- **裁定**：**deferred** ⇒ 与 M404 合并成一张卡修。
+- **状态**：**deferred**
+
+---
+
+## M406 · `errmap.Map` 在 `err != nil` 时永远返回 `ok=true` ⇒ 网关里的一个分支不可达
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（协调方写方案时查代码发现）
+- **位置**：`internal/pool/errmap/errmap.go:60-73` —— `From` 对**分不出来的错**（5xx / 网络错 / 别的包的错）
+  一律映射成 `FailureTransient`，**不是**返回 `false`。
+- **问题**：`Map` 的 `ok` 只在 `err == nil` 时是 `false` ⇒ 网关里
+  `if tr, p, ok := errmap.Map(err); ok { … } else { trigger = pool.TriggerTransient }`
+  的 `else` 分支**实际不可达**。
+- **为什么重要**：不是缺陷，是**可读性**问题 —— 那段代码读起来像「分不出来就换号」，
+  而真实语义是「**什么都分不出来 ⇒ 换号**」（`errmap` 自己兜底了）。
+  实现者若照抄，会以为 `else` 有意义。
+- **P4-1 里的处置**：方案里已**明写**这个分支不可达、留着只是防御性的。
+- **裁定**：**deferred** ⇒ `errmap.Map` 的三返回值语义有点反直觉（`ok` 只表示「err==nil」），
+  将来若要改 API 契约，要连带看所有调用方。
+- **状态**：**deferred**
+
+---
+
+## M407 · `internal/gateway` 没有 `cmd/` 入口 —— 谁起进程、配置从哪读还没定
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（协调方写方案时发现的范围缺口）
+- **问题**：P4-1 交付的是 `internal/gateway` 这个**包**（`Server` + `ServeHTTP`），
+  **没有人起进程**：监听哪个地址、账号池的 DB 文件在哪、并发数与限流参数怎么配，都还没有落点。
+- **为什么重要**：P4-1 的端点**没有 `cmd/` 入口就对外不可用** —— P4-4（IP 白名单）与 P4-5（访问 token）
+  落地之前它也不该上公网 ⇒ 这两条合起来意味着「网关能跑起来」这件事**还没人负责**。
+- **裁定**：**deferred** ⇒ 另开一张卡（P4-8 或类似）做 `cmd/gateway` 入口 + 配置装配。
+- **状态**：**deferred**

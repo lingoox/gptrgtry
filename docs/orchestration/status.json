@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 01:40:22",
+  "generated_at": "2026-12-03 01:50:58",
   "counts": {
     "done": 24,
     "doing": 0,
@@ -503,7 +503,7 @@
       "result": "客户端能按 OpenAI 的请求/响应格式调用并拿到图片。",
       "human_only": false,
       "agent": "",
-      "updated": "2026-12-01",
+      "updated": "2026-12-03",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-1.md"
     },
