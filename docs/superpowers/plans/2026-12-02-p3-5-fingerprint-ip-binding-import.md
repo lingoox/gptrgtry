@@ -543,6 +543,7 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 | T1.11 | `TestEmailAllocator_ConfigErrorDoesNotLeakToken` | endpoint 写成**内嵌凭据**且解析失败的形态（如 `http://user:<token>@127.0.0.1:not-a-port`）⇒ 返回错误，且错误文本**既不含**那个 token、**也不含** `user:<token>` 这一整段内嵌凭据。⚠️ **endpoint 必须内嵌凭据**：口令不在这条路径上时，「文本不含口令」是**恒真**的断言 ⇒ 验不到任何东西（账本 M153）。⚠️ 断言里**不许用 `"user:"` 这种通用子串**（会误伤未来的英文错误文本），且契约（L4）允许**已脱敏**的 URL ⇒ 这条只守「带口令的那一段不许出现」，**不**守「用户名不许出现」（账本 M162）。判别力由 **M19** 证明 |
 | T1.12 | `TestPoolAllocator_ReturnsURLFromPool` | 用一个假 provider（假 `Provider` 实现）⇒ `Allocate` 返回池子里的那条 URL，**身份为空串** |
 | T1.13 | `TestPoolAllocator_NilPoolErrors` | `NewPoolAllocator(nil)` ⇒ 报错，不 panic |
+| T1.14 | `TestProber_ProbeErrorDoesNotLeakPassword` | 用**死端口**当代理（`http://user:<占位口令>@127.0.0.1:9`）、回显地址也只给 `127.0.0.1` ⇒ `Prober.Probe` 报错，且错误文本**含** `xxxxx`（口令已抹成 xxxxx）、**不含**那个占位口令。⚠️ 这是 `ExitProber` 契约里那句「✅ 默认的 `Prober` 已经这么做」的**唯一自动化守卫**（账本 **M163**）—— 注释里的承诺不能只靠人读。判别力由 **M20** 证明 |
 
 ### Task 2 的测试（`internal/pool/import_test.go`，**包名 `pool_test`**）
 
@@ -614,6 +615,10 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 「错误文本不含口令」这条断言是**空的**，给人「口令泄漏这条路验过了」的错觉。
 ⇒ T1.11 改成「endpoint **内嵌凭据**且解析失败」的形态，让口令**真的进过**那条错误路径；
 M19 就是给这条断言装上牙的变异。账本 **M153**。
+
+| **M20** | `internal/proxy/probe.go` 的 `Prober.Probe` 里 `Redact(proxyURL)` 改成 `proxyURL` | T1.14 | 错误文本里出现了代理口令（原文带 `user:<占位口令>@`） |
+
+⚠️ **2026-12-02 追加（M20）**：scoped re-review 指出，`ExitProber` 契约里那句「✅ 默认的 `Prober` 已经这么做（它用 `Redact(proxyURL)`）」**没有任何自动化守卫** —— 而它恰是那条契约里**唯一带具体行为承诺**的一句。注释里的承诺不能只靠人读 ⇒ 补 **T1.14**（死端口 + `127.0.0.1`，全程离线），**M20** 就是把 `Redact(proxyURL)` 改成 `proxyURL` 的那条变异。账本 **M163**。
 
 ---
 
