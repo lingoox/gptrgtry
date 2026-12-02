@@ -8,6 +8,7 @@
 /outlook.txt
 /gptfree*.txt
 /accounts*.txt
+/accounts*.jsonl
 /credentials*.txt
 /tokens*.txt
 *.secret

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"gptrgtry/internal/auth"
 	"gptrgtry/internal/register"
 )
 
@@ -633,5 +635,186 @@ func TestExitCode_ValidationError(t *testing.T) {
 	}
 	if n := strings.Count(buf.String(), "mutually exclusive"); n != 1 {
 		t.Errorf("error printed %d times, want 1 (output: %q)", n, buf.String())
+	}
+}
+
+// testToken 造一组占位 token(不是真凭据)。
+func testToken() *auth.TokenResponse {
+	return &auth.TokenResponse{
+		AccessToken:  "test-access-token",
+		RefreshToken: "test-refresh-token",
+		IDToken:      "test-id-token",
+	}
+}
+
+// TestPrintTokensTextIncludesDeviceID 文本输出里要有一行设备 id,
+// 且与 token 三行同在 —— 运营靠它把导入文件里的 device_id 原样填回去。
+func TestPrintTokensTextIncludesDeviceID(t *testing.T) {
+	var buf bytes.Buffer
+
+	printTokensTo(&buf, testToken(), "dev-1")
+
+	out := buf.String()
+	if !strings.Contains(out, "device_id    : dev-1") {
+		t.Errorf("output = %q, want it to contain the device id line", out)
+	}
+	for _, want := range []string{
+		"access_token : test-access-token",
+		"refresh_token: test-refresh-token",
+		"id_token     : test-id-token",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output = %q, want it to contain %q", out, want)
+		}
+	}
+}
+
+// TestPrintTokensJSONIncludesDeviceID JSON 输出里要有 device_id 字段,
+// 且**顶层**仍有 access_token / refresh_token / id_token
+// ⇒ 内嵌写法没改顶层字段名(运营的 `jq .access_token` 脚本还能用)。
+func TestPrintTokensJSONIncludesDeviceID(t *testing.T) {
+	var printErr error
+	stdout, _ := captureStdoutStderr(t, func() {
+		printErr = printTokens(testToken(), "dev-1", true)
+	})
+	if printErr != nil {
+		t.Fatalf("printTokens() error = %v", printErr)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+		t.Fatalf("stdout = %q, want valid JSON: %v", stdout, err)
+	}
+	if got["device_id"] != "dev-1" {
+		t.Errorf("json device_id = %v, want %q", got["device_id"], "dev-1")
+	}
+	for _, key := range []string{"access_token", "refresh_token", "id_token"} {
+		if _, ok := got[key]; !ok {
+			t.Errorf("json top level is missing %q (output: %q)", key, stdout)
+		}
+	}
+}
+
+// TestPrintTokensOmitsDeviceIDWhenEmpty 设备 id 为空时**不许**出现这一行/这个键
+// —— 登录、刷新、巡检都拿不到「账号注册时的那个设备 id」,打出来只会误导。
+func TestPrintTokensOmitsDeviceIDWhenEmpty(t *testing.T) {
+	var buf bytes.Buffer
+
+	printTokensTo(&buf, testToken(), "")
+
+	if strings.Contains(buf.String(), "device_id") {
+		t.Errorf("output = %q, want no device id line when the device id is empty", buf.String())
+	}
+
+	var printErr error
+	stdout, _ := captureStdoutStderr(t, func() {
+		printErr = printTokens(testToken(), "", true)
+	})
+	if printErr != nil {
+		t.Fatalf("printTokens() error = %v", printErr)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+		t.Fatalf("stdout = %q, want valid JSON: %v", stdout, err)
+	}
+	if _, ok := got["device_id"]; ok {
+		t.Errorf("json has a device_id key (output: %q), want none when the device id is empty", stdout)
+	}
+}
+
+// TestParseFlagsDeviceIDExplicit -device-id 只有**命令行显式给了**才算数。
+//
+// ⚠️ 环境变量 OPENAI_DEVICE_ID 是给 -image 用的:注册跟着它走会让
+// 批量注册的所有账号共用一个设备 id ⇒ 「每号一个」就破了。
+func TestParseFlagsDeviceIDExplicit(t *testing.T) {
+	t.Setenv("OPENAI_DEVICE_ID", "env-device-id")
+
+	opts, err := parseFlags([]string{"-email", "user@example.com", "-device-id", "flag-device-id"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags() error = %v", err)
+	}
+	if !opts.deviceIDSet {
+		t.Error("opts.deviceIDSet = false, want true for an explicit -device-id")
+	}
+	if opts.deviceID != "flag-device-id" {
+		t.Errorf("opts.deviceID = %q, want %q from the flag", opts.deviceID, "flag-device-id")
+	}
+	if got := registerDeviceID(*opts); got != "flag-device-id" {
+		t.Errorf("registerDeviceID() = %q, want %q", got, "flag-device-id")
+	}
+
+	// 没给 -device-id:哪怕环境变量里有值,也不算数。
+	opts, err = parseFlags([]string{"-email", "user@example.com"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags() error = %v", err)
+	}
+	if opts.deviceIDSet {
+		t.Error("opts.deviceIDSet = true, want false when -device-id is not given")
+	}
+	if got := registerDeviceID(*opts); got != "" {
+		t.Errorf("registerDeviceID() = %q, want empty (the env var only serves -image)", got)
+	}
+}
+
+// TestValidateManifestOnlyWithRegister -manifest 配非注册动作要报错,
+// 不是静默忽略 —— 登录时那个设备 id 不是账号注册时的那个。
+func TestValidateManifestOnlyWithRegister(t *testing.T) {
+	o := options{doLogin: true, email: "user@example.com", manifestPath: "accounts-test.jsonl"}
+	err := o.validate()
+	if err == nil {
+		t.Fatal("validate() error = nil, want an error for -manifest with -login")
+	}
+	if !strings.Contains(err.Error(), "-manifest") {
+		t.Errorf("validate() error = %v, want it to mention -manifest", err)
+	}
+
+	// 注册动作下清单是合法的。
+	o = options{email: "user@example.com", manifestPath: "accounts-test.jsonl"}
+	if err := o.validate(); err != nil {
+		t.Errorf("validate() error = %v, want nil for the register action", err)
+	}
+}
+
+// TestRunPassesDeviceIDToRegister 命令行显式给了 -device-id 时,
+// 注册入口收到的 register.Config.DeviceID 就是它。
+func TestRunPassesDeviceIDToRegister(t *testing.T) {
+	t.Setenv("OPENAI_PASSWORD", "")
+	opts, err := parseFlags([]string{"-email", "user@example.com", "-device-id", "dev-1"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags() error = %v", err)
+	}
+	calls := stubEntryPoints(t)
+
+	if err := run(*opts); err == nil {
+		t.Fatal("run() error = nil, want the stub error")
+	}
+	if calls.startCalls != 1 {
+		t.Fatalf("register.Start called %d times, want 1", calls.startCalls)
+	}
+	if calls.startCfg.DeviceID != "dev-1" {
+		t.Errorf("register config device id = %q, want %q", calls.startCfg.DeviceID, "dev-1")
+	}
+}
+
+// TestRunIgnoresEnvDeviceIDForRegister 环境变量里的设备 id **不许**进注册链路
+// ⇒ 批量注册时每个账号仍然各有各的设备 id(每号一个)。
+func TestRunIgnoresEnvDeviceIDForRegister(t *testing.T) {
+	t.Setenv("OPENAI_PASSWORD", "")
+	t.Setenv("OPENAI_DEVICE_ID", "env-device-id")
+	opts, err := parseFlags([]string{"-email", "user@example.com"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags() error = %v", err)
+	}
+	calls := stubEntryPoints(t)
+
+	if err := run(*opts); err == nil {
+		t.Fatal("run() error = nil, want the stub error")
+	}
+	if calls.startCalls != 1 {
+		t.Fatalf("register.Start called %d times, want 1", calls.startCalls)
+	}
+	if calls.startCfg.DeviceID != "" {
+		t.Errorf("register config device id = %q, want empty (the env var only serves -image)",
+			calls.startCfg.DeviceID)
 	}
 }

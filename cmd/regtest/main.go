@@ -219,6 +219,17 @@ type options struct {
 	skipSO       bool
 	asJSON       bool
 
+	// manifestPath 是落盘清单的路径(JSONL);留空 = 不落盘。
+	//
+	// ⚠️ **清单里不放 token** —— 它只有邮箱与设备 id(见 manifest.go)。
+	manifestPath string
+	// deviceIDSet 记录 -device-id 是不是**命令行显式给了**。
+	//
+	// ⚠️ 为什么要有这个标志:-device-id 的默认值来自环境变量 OPENAI_DEVICE_ID,
+	// 而那个环境变量是给 -image 用的。若注册也读它 ⇒ 批量注册时
+	// **所有账号共用一个设备 id** ⇒ 正好违反「每号一个」。
+	deviceIDSet bool
+
 	// -image 的参数
 	doImage       bool
 	imageToken    string
@@ -307,6 +318,11 @@ func (o options) validate() error {
 	}
 	if o.mailIndexSet && o.mailFile == "" {
 		return errors.New("-mail-index requires -mail-file")
+	}
+	// ⚠️ **清单只在注册动作下有意义** —— 登录时打印的设备 id 是
+	// 「本次登录新生成」的那个,不是账号注册时的那个 ⇒ 写进清单会误导。
+	if o.manifestPath != "" && o.resolveAction() != actionRegister {
+		return errors.New("-manifest only applies to the register action")
 	}
 	// 代理池:一个池子一个来源。给了 -proxy 又给池子,到底走哪条代理
 	// 全靠猜 —— 这种时候直接报错,让人把话说清楚。
@@ -454,6 +470,7 @@ func parseFlags(args []string, out io.Writer) (*options, error) {
 	fs.StringVar(&o.imageToken, "image-token", os.Getenv("OPENAI_ACCESS_TOKEN"), "生图用的 access_token")
 	fs.StringVar(&o.fingerprintID, "fingerprint-id", "", "指纹模板 id(见 internal/browserfp 模板库);-image 时必填(指纹按账号绑定)")
 	fs.StringVar(&o.deviceID, "device-id", os.Getenv("OPENAI_DEVICE_ID"), "账号级唯一的设备 id(每号一个,不要复用)")
+	fs.StringVar(&o.manifestPath, "manifest", "", "注册结果清单(JSONL,每行一个账号的 email 与 device_id);留空不落盘")
 	fs.StringVar(&o.prompt, "prompt", "a red apple on a wooden table", "生图提示词")
 	fs.StringVar(&o.outDir, "out", "", "图片输出目录;留空只打印信息")
 
@@ -480,8 +497,26 @@ func parseFlags(args []string, out io.Writer) (*options, error) {
 		if f.Name == "mail-index" {
 			o.mailIndexSet = true
 		}
+		// ⚠️ 只有**命令行/配置文件里显式给了**才算数:
+		// -device-id 的默认值来自环境变量 OPENAI_DEVICE_ID,
+		// 那个是给 -image 用的,注册不能跟着它走(每号一个)。
+		if f.Name == "device-id" {
+			o.deviceIDSet = true
+		}
 	})
 	return &o, nil
+}
+
+// registerDeviceID 返回**注册动作**要用的设备 id。
+//
+// ⚠️ 只有命令行显式给了 -device-id 才用它 ——
+// 环境变量 OPENAI_DEVICE_ID 是给 -image 用的(那个动作要的就是
+// 「这个账号的设备 id」),注册跟着它走会让批量注册的所有账号共用一个。
+func registerDeviceID(o options) string {
+	if !o.deviceIDSet {
+		return ""
+	}
+	return o.deviceID
 }
 
 // run 按参数跑一次注册或登录,并把 token 打到标准输出。
@@ -567,6 +602,9 @@ func run(o options) error {
 		Name:       o.name,
 		Birthdate:  o.birthdate,
 		SkipSO:     o.skipSO,
+		// ⚠️ **只在显式给了 -device-id 时才传** —— 环境变量里的那个
+		// 是给 -image 用的,注册跟着它走会让所有账号共用一个设备 id。
+		DeviceID: registerDeviceID(o),
 	}
 
 	if o.resolveAction() == actionSetPassword {
@@ -599,7 +637,7 @@ func run(o options) error {
 				return errors.New("no state returned")
 			}
 			progress(o, "[1/1] stage=%s, login done\n", st.Stage())
-			return printTokens(st.Tokens(), o.asJSON)
+			return printTokens(st.Tokens(), "", o.asJSON)
 		}
 		return loginWithCode(o, cfg, provider, mailParams, start)
 	}
@@ -659,7 +697,13 @@ func run(o options) error {
 			recordExit(st)
 			if tok := st.Tokens(); tok != nil {
 				fmt.Fprintln(os.Stderr, "notice: 账号已经建好并且拿到了 token(下面这组),这一步失败不影响这个号")
-				printTokensTo(os.Stderr, tok)
+				// ⚠️ 账号真的建好了 ⇒ 它的设备 id 正是运营要的那个 ⇒ 照样交出去。
+				printTokensTo(os.Stderr, tok, st.DeviceID())
+				// 清单写失败只告警:这次动作**本来就是**失败的,
+				// 原来的错误更有价值,不能被清单错误盖掉。
+				if err := writeManifest(o, st.DeviceID()); err != nil {
+					fmt.Fprintf(os.Stderr, "warning: 写清单失败: %s\n", err)
+				}
 			}
 			return fmt.Errorf("submit otp failed: %w", err)
 		}
@@ -669,7 +713,17 @@ func run(o options) error {
 	for _, w := range st.Warnings() {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
 	}
-	return printTokens(st.Tokens(), o.asJSON)
+	// ⚠️ 注册成功 ⇒ 设备 id 必须交出去(它不是凭据,运营要靠它把
+	// 导入文件里的 device_id 原样填回去)。
+	if err := printTokens(st.Tokens(), st.DeviceID(), o.asJSON); err != nil {
+		return err
+	}
+	// ⚠️ 清单写失败要让整个动作失败:运营拿到「注册成功」的信号却没拿到
+	// 设备 id,下游导入就会用另一个设备 id ⇒ 与本卡要解决的问题一模一样。
+	if err := writeManifest(o, st.DeviceID()); err != nil {
+		return err
+	}
+	return nil
 }
 
 // loginWithCode 走「邮箱验证码登录」:先让服务端发码,再等邮箱里的码,校验后换 token。
@@ -724,14 +778,14 @@ func finishWithOTP(o options, st *register.State, provider mailbox.Provider, mai
 	if err != nil {
 		if tok := st.Tokens(); tok != nil {
 			fmt.Fprintln(os.Stderr, "notice: 已经拿到 token(下面这组),这一步失败不影响已有的凭据")
-			printTokensTo(os.Stderr, tok)
+			printTokensTo(os.Stderr, tok, "")
 		}
 		return fmt.Errorf("submit otp failed: %w", err)
 	}
 	for _, w := range st.Warnings() {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
 	}
-	return printTokens(st.Tokens(), o.asJSON)
+	return printTokens(st.Tokens(), "", o.asJSON)
 }
 
 // waitForOTP 拿验证码:命令行给了 -code 就用它,否则用邮箱清单等邮件。
@@ -804,7 +858,7 @@ func setPassword(o options, cfg register.Config, provider mailbox.Provider, mail
 	// password/add 的响应里带 OAuth code,换到 token 说明新密码已经生效
 	// (服务端不再要求 password_reset)。换不到也不影响「密码已设上」这个结论。
 	if tok := st.Tokens(); tok != nil {
-		return printTokens(tok, o.asJSON)
+		return printTokens(tok, "", o.asJSON)
 	}
 	return nil
 }
@@ -853,7 +907,7 @@ func refreshTokens(o options) error {
 		fmt.Println(string(out))
 		return nil
 	}
-	printTokensTo(os.Stdout, &resp.TokenResponse)
+	printTokensTo(os.Stdout, &resp.TokenResponse, "")
 	if resp.EarliestRefreshAt > 0 {
 		fmt.Printf("earliest_refresh_at: %d\n", resp.EarliestRefreshAt)
 	}
@@ -916,7 +970,7 @@ func emitTokens(o options, tok *auth.TokenResponse) error {
 		fmt.Println(string(out))
 		return nil
 	}
-	printTokensTo(os.Stdout, tok)
+	printTokensTo(os.Stdout, tok, "")
 	return nil
 }
 
@@ -933,29 +987,47 @@ func progress(o options, format string, args ...any) {
 }
 
 // printTokens 把 token 打到标准输出;-json 时输出 JSON。
-func printTokens(tok *auth.TokenResponse, asJSON bool) error {
+//
+// deviceID 是**注册那一次真正用的**设备 id;空 = 不打印
+// (登录/刷新动作拿不到「账号注册时的那个设备 id」,别误导)。
+func printTokens(tok *auth.TokenResponse, deviceID string, asJSON bool) error {
 	if tok == nil {
 		return errors.New("no tokens returned")
 	}
 	if asJSON {
-		out, err := json.MarshalIndent(tok, "", "  ")
+		// ⚠️ **用内嵌的方式加字段**:直接改成 {"tokens":{...}} 会破坏
+		// 运营已有的 `-json | jq .access_token` 脚本 ⇒ 顶层字段名必须不变。
+		out, err := json.MarshalIndent(struct {
+			*auth.TokenResponse
+			DeviceID string `json:"device_id,omitempty"`
+		}{TokenResponse: tok, DeviceID: deviceID}, "", "  ")
 		if err != nil {
 			return fmt.Errorf("marshal tokens: %w", err)
 		}
 		fmt.Println(string(out))
 		return nil
 	}
-	printTokensTo(os.Stdout, tok)
+	printTokensTo(os.Stdout, tok, deviceID)
 	return nil
 }
 
 // printTokensTo 把 token 打到指定流(纯文本格式)。
 //
+// deviceID 非空时先打一行设备 id —— 它不是凭据(不是邮箱/token/口令),
+// 但运营要靠它把导入文件里的 device_id 原样填回去。
+//
 // 失败路径上用它把「已经拿到的 token」交给用户:
 // 流程走到一半失败时,账号可能已经建好了,token 丢了就等于白烧一个号。
-func printTokensTo(w io.Writer, tok *auth.TokenResponse) {
+//
+// ⚠️ **不要给它加 error 返回值**:失败路径上(账号已经建好、后一步失败)
+// 它只是「把已经拿到的 token 交给用户」,那里拿不到错误。
+func printTokensTo(w io.Writer, tok *auth.TokenResponse, deviceID string) {
 	if tok == nil {
 		return
+	}
+	// ⚠️ **字段名对齐到 13 字符**(与 access_token / refresh_token / id_token 同一列)。
+	if deviceID != "" {
+		fmt.Fprintf(w, "device_id    : %s\n", deviceID)
 	}
 	fmt.Fprintf(w, "access_token : %s\n", tok.AccessToken)
 	fmt.Fprintf(w, "refresh_token: %s\n", tok.RefreshToken)
