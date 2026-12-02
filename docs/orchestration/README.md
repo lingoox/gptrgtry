@@ -177,16 +177,18 @@ acceptance:
 | P0 | gptrgtry 注册/代理底座 | 6 | 0 | 1 | 0 | 1 | 8 |
 | P1 | v6-proxy（独立仓库） | 0 | 0 | 3 | 0 | 0 | 3 |
 | P2 | imgapi 纯协议生图核心 | 6 | 0 | 3 | 0 | 2 | 11 |
-| P3 | 账号池 | 10 | 0 | 3 | 0 | 0 | 13 |
+| P3 | 账号池 | 10 | 1 | 2 | 0 | 0 | 13 |
 | P4 | 网关 | 0 | 0 | 7 | 0 | 0 | 7 |
 | P5 | 分布式控制面 | 0 | 0 | 3 | 0 | 0 | 3 |
 | X | 横切 | 0 | 0 | 2 | 0 | 1 | 3 |
 
-**合计 48 张卡片**：✅ done 22 · 🔄 doing 0 · ⬜ todo 22 · ⚠️ blocked 0 · 👤 human 4
+**合计 48 张卡片**：✅ done 22 · 🔄 doing 1 · ⬜ todo 21 · ⚠️ blocked 0 · 👤 human 4
 
-**正在做（loop 优先处理）**：无
+**正在做（loop 优先处理）**：`P3-11`
 
 **下一个该干的任务**：`P3-11`
+
+（队列里排在下一个的待办卡：`P3-13`）
 
 ## 全量任务表
 
@@ -215,7 +217,7 @@ acceptance:
 | [`P3-8`](tasks/P3-8.md) | 🟡 next | 429 / 401 / 403 分级动作 | ✅ done | P3-3 | 按状态码分流处理：429 切号并打冷却标记；401 切号并走 refresh 或后台重登；… |
 | [`P3-9`](tasks/P3-9.md) | 🟡 next | 403 次数累计与阈值隔离 | ✅ done | P3-8 | 累计账号的 403 次数，超过阈值打标隔离。 |
 | [`P3-10`](tasks/P3-10.md) | 🟡 next | 额度用尽标记与恢复时间 | ✅ done | P3-6, P3-8 | 额度耗尽的账号标记并记录恢复时间，到期自动回池。 |
-| [`P3-11`](tasks/P3-11.md) | 🟡 next | 注册结果落盘清单（device_id + 指纹模板 id） | ⬜ todo | P2-6, P2-1 | 注册成功后把这个账号的 device_id（以及将来绑定的指纹模板 id）一起输出/落盘，… |
+| [`P3-11`](tasks/P3-11.md) | 🟡 next | 注册结果落盘清单（device_id + 指纹模板 id） | 🔄 doing | P2-6, P2-1 | 注册成功后把这个账号的 device_id（以及将来绑定的指纹模板 id）一起输出/落盘，… |
 | [`P3-13`](tasks/P3-13.md) | 🟡 next | 后台续期工作者（need_refresh → fresh / dead） | ⬜ todo | P3-8, P0-2 | 把 need_refresh 的账号用 refresh_token 续期：成功回池，失败打… |
 | [`P4-1`](tasks/P4-1.md) | 🟡 next | POST /v1/images/generations（OpenAI 兼容接口） | ⬜ todo | P3-4, P2-4 | 对外暴露 OpenAI 兼容的生图接口。 |
 | [`P4-2`](tasks/P4-2.md) | 🟡 next | 多图拆分（n 次单请求） | ⬜ todo | P4-1 | 用户一次要 n 张图时，拆成 n 次单请求打到下游再聚合。 |

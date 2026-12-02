@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-02 22:26:59",
+  "generated_at": "2026-12-02 22:45:15",
   "counts": {
     "done": 22,
-    "doing": 0,
-    "todo": 22,
+    "doing": 1,
+    "todo": 21,
     "blocked": 0,
     "human": 4
   },
   "next": "P3-11",
-  "next_todo": "P3-11",
-  "in_flight": [],
+  "next_todo": "P3-13",
+  "in_flight": [
+    "P3-11"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -452,18 +454,18 @@
       "title": "注册结果落盘清单（device_id + 指纹模板 id）",
       "phase": "P3",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P2-6",
         "P2-1"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "注册成功后把这个账号的 device_id（以及将来绑定的指纹模板 id）一起输出/落盘，供批量导入时原样填回去。",
       "result": "运营拿得到「注册时用的那一个设备 id」，P3-5 导入文件里的 device_id 字段不用手填。",
       "human_only": false,
-      "agent": "",
-      "updated": "2026-12-02",
+      "agent": "impl1=subagent(a990096b13bfaf065)",
+      "updated": "2026-12-02 22:45",
       "commit": "",
       "file": "docs/orchestration/tasks/P3-11.md"
     },
