@@ -72,6 +72,8 @@ type Server struct {
 	limiter *Limiter
 	// rateLimitKey 决定请求算在哪个桶上;nil ⇒ 用远端 IP(L2)。
 	rateLimitKey RateLimitKeyFunc
+	// whitelist 是白名单;nil ⇒ **不启用白名单**(放行一切)。
+	whitelist *Whitelist
 }
 
 // ServerOptions 是网关的可调项;零值即可用。
@@ -90,6 +92,11 @@ type ServerOptions struct {
 	//
 	// ⚠️ **P4-5 会把它换成按 token id** —— 那是「per-token 限流」的接入口(L2/L13)。
 	RateLimitKey RateLimitKeyFunc
+	// Whitelist 是白名单;nil ⇒ **不启用白名单**(放行一切)。
+	//
+	// ⚠️ **判定主体在白名单自己身上**(WhitelistOptions.Key)——
+	// P4-5 造一个按 token id 判定的白名单塞进来即可。
+	Whitelist *Whitelist
 }
 
 // NewServer 构造网关。
@@ -116,6 +123,7 @@ func NewServer(p AccountPool, c ClientFactory, opts ServerOptions) (*Server, err
 		maxAttempts:  opts.MaxAttempts,
 		limiter:      opts.Limiter,
 		rateLimitKey: key,
+		whitelist:    opts.Whitelist,
 	}, nil
 }
 
@@ -135,6 +143,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // handleImages 处理一次生图请求。
 func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+
+	// ⚠️ **白名单在最前面** —— 不在名单里的请求连请求体都不读(L4):
+	// 不消耗限流令牌、不领号、不解析参数。
+	if s.whitelist != nil && !s.whitelist.Allowed(r) {
+		writeIPNotAllowed(w)
+		return
+	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody))
 	if err != nil {
