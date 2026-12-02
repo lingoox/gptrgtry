@@ -5942,3 +5942,51 @@
 - **裁定**：**deferred（Minor）** ⇒ 不影响护栏有效性（其余六项断言已足够定位）⇒ 补两行即可。
 - **状态**：**deferred（Minor）**
 
+---
+
+## M398 · `redactCredentials` 是「按值抹」，上游把凭据拆开回显就挡不住
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 2 任务评审 · M-2）
+- **问题**：桥包按**值**抹掉账号自己的邮箱 / token / 代理 URL ⇒ 上游把凭据**拆开**
+  （中间插空格/换行/转义）就抹不掉；`APIError.Raw` 仍能通过 `errors.As` 拿到未脱敏原文
+  （这符合 `internal/auth` 自己的契约 —— `Raw` 是给排查用的，不是给日志用的）。
+- **裁定**：**accepted（已知限制）** ⇒ 权威修法在 **`internal/auth` 那一层**
+  （给 `sanitizeBody` 加自由文本的兜底脱敏）⇒ **另开一张卡**，本卡不改 `internal/auth`。
+- **状态**：**accepted（另开卡）**
+
+---
+
+## M399 · 空 token 的错误文案不区分缺哪一个（access 还是 refresh）
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 2 任务评审 · M-5）
+- **问题**：桥包那道守卫只说「续期响应里没有新 token」，不说是缺 access 还是缺 refresh ⇒
+  排查时要多读一层。⚠️ 但**两道守卫的文案必须不同**（池侧「续期结果里没有新 token」/
+  桥包「续期响应里没有新 token」）⇒ 巡检报告里看到哪句就知道是哪一道拦的。
+- **裁定**：**deferred（可选优化）** ⇒ 可改成 `fmt.Errorf("续期响应里没有新 token(access=%t refresh=%t)", ...)`
+  （只带布尔、不带值）。
+- **状态**：**deferred（可选优化）**
+
+---
+
+## M400 · 空 device_id / 空 proxy 的账号，桥包不校验（实际不可达）
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 2 任务评审 · M-6）
+- **问题**：`acc.DeviceID` 为空 ⇒ `internal/auth` **每次生成一个新 UUID**（等于「换设备 id」）；
+  `acc.ProxyURL` 为空 ⇒ 直连 ⇒ 出口 IP 变了。L12 说「换设备 id 等于换了一台设备登这个号」。
+- **为什么只是 Minor**：存储层已经挡住了空 device_id（`internal/pool/sqlite/sqlite.go` 的插入与更新都直接报错）
+  ⇒ 库里的账号不可能为空。
+- **裁定**：**deferred** ⇒ 将来若允许手工导入空 device id 的账号，这里要补守卫。
+- **状态**：**deferred**
+
+---
+
+## M401 · 「请求真的带上 oai-did」与「真的走了账号自己的代理」离线不可验
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 2 任务评审 · 顾虑 3）
+- **问题**：`oai-did` cookie 的 Domain 是 `.openai.com`，而 httptest 假服务器是 `127.0.0.1`
+  ⇒ 假服务器**收不到**这个 cookie ⇒ 端到端「请求真的带上 oai-did」离线不可验；
+  同理「假服务器真的走了账号自己的代理」也不可验（只能验到 `c.Cfg.Proxy`）。
+- **裁定**：**accepted（测试边界）** ⇒ 两条断言改成「cookie jar 里 `oai-did` 的值 == 账号的 device id」
+  与「`c.Cfg.Proxy` == 账号的代理 URL」；真端到端验证要等有真环境的验收卡（P2-7）。
+- **状态**：**accepted（测试边界）**
+
