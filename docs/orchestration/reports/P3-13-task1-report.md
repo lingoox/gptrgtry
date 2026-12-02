@@ -4,8 +4,9 @@
 - **Task**:Task 1(池侧)。**Task 2(桥包 `internal/pool/authrefresh`)**不是本 Task 的,未做、目录未创建。
 - **brief**:`.superpowers/sdd/2026-12-02-p3-13-refresh-worker/task-1-brief.md`
 - **commit**:`8aa0f26` —— `feat(pool): 后台续期工作者 —— need_refresh 的号自动续期回来`
+  / **`0d96000`** —— `fix(pool): 空 token 守卫 + RefreshOne 的返回值语义(评审 I-1 / I-2)`(fix 轮 1,见 §十一)
 - **工作目录**:`D:/lingoox_workspace/gptrgtry/.claude/worktrees/feature+p2-imgapi-fingerprint-templates`
-- **状态**:`DONE_WITH_CONCERNS`(顾虑见 §九;实现本身与 brief 一致,顾虑主要是 brief 侧的**红因描述**与一条**下游语义**)
+- **状态**:`DONE_WITH_CONCERNS`(顾虑见 §九 与 §十一·6;实现本身与 brief 一致,顾虑主要是 brief 侧的**红因描述**与一条**下游语义**)
 
 ---
 
@@ -536,3 +537,246 @@ $ git show :internal/pool/sqlite/sqlite.go | gofmt -d
   网络错 / 5xx / 解析错 ⇒ 不死)只写在桥包的 `deadCode` 里**一份**。
 - **P4-1(网关)**:`go worker.Run(ctx, report)`;`report` 回调可以给 nil。
 - **P5(分布式)**:见 §九·7。
+
+---
+---
+
+# 十一、fix 轮 1 —— 评审的 2 条 Important
+
+- **评审**:`docs/orchestration/reports/P3-13-task1-review.md`(规格符合性 ✅ / 代码质量 ❌;0 Critical、**2 Important**)
+- **本轮 commit**:`0d96000` —— `fix(pool): 空 token 守卫 + RefreshOne 的返回值语义(评审 I-1 / I-2)`
+- **改动文件**:`internal/pool/refresh.go` / `internal/pool/refresh_test.go` / `internal/pool/sqlite/sqlite.go`
+  (+ 本报告文件)。**没动**:`internal/auth/**`、`internal/pool/state.go`、`internal/pool/errmap/**`、
+  `internal/pool/imgquota/**`;**没创建** `internal/pool/authrefresh/`;**没改**卡片的状态字段。
+- **8 条 Minor**:按协调方指示**一条都不改代码**(入账本由协调方统一记)。
+
+---
+
+## 十一·1 I-1 —— 池侧缺「新 token 为空」的守卫(会把**好号**打死)
+
+### 改法与改完后的代码位置
+
+| 位置 | 改了什么 |
+|---|---|
+| `internal/pool/refresh.go:251-261`(`refreshOne`) | 在 `if outcome.Dead { ... }` **之后**、`return w.applyTokens(...)` **之前**插入空 token 守卫:`if outcome.AccessToken == "" \|\| outcome.RefreshToken == "" { return refreshOutcome{}, errors.New("续期结果里没有新 token") }` —— **当作系统级失败**,状态与凭据**都不动**,下一轮再来。错误文本是固定文案,**不带任何 token 值** |
+| `internal/pool/sqlite/sqlite.go:523-528`(`SetTokens`) | **根因**上的第二道防线:开头挡一道 `if accessToken == "" \|\| refreshToken == "" { return fmt.Errorf("账号 id=%d: 新 token 不能为空", id) }` —— 任何调用方都写不进空 token。错误文本里**只有账号 id**,不带 token 值 |
+
+**为什么两道都要**:池侧那道决定「**这是系统级失败,状态不动**」(语义);
+存储层那道保证「**凭据永远不会被写成 NULL**」(根因)。
+只加存储层那道 ⇒ 空 token 会变成一次**事务里的失败**(状态倒是不变,但错误语义含糊、而且判死原因会变成存储层的报错);
+只加池侧那道 ⇒ 别的调用方仍可能把 token 写空。**两道都在,链就断了。**
+
+### 新增测试
+
+| 编号 | 测试名 | 位置 | 断言的是什么 |
+|---|---|---|---|
+| **T1.16** | `TestRefreshWorkerRejectsEmptyRefreshToken` | `refresh_test.go:920` | 续期返回 `outcome{AccessToken:"new-access-token", RefreshToken:""}` ⇒ 报告 **`Failed=1`**、`Refreshed=0`、`Dead=0`、`Failures[0].ID` 是那个 id、**失败原因是池侧守卫那句固定文案**;**状态仍是 `need_refresh`**;**库里两个 token 一个字节都没变**(`old-access-token` / `old-refresh-token`);**续期器被调了 1 次**(不是 0 次 —— 续期**试过了**,只是结果不完整) |
+| **T1.17** | `TestRefreshWorkerRejectsEmptyAccessToken` | `refresh_test.go:982` | 同上,只是空的是 **access_token**(`outcome{AccessToken:"", RefreshToken:"new-refresh-token"}`) |
+| **T1.18** | `TestSetTokensRejectsEmptyTokens` | `refresh_test.go:1036` | `SetTokens` 传空 token(**空 access / 空 refresh / 两个都空**三种)⇒ **报错**;错误里**有账号 id**、**没有任何 token 值**;**库里的行一个字段都没变**(access_token / refresh_token / status / last_error / updated_at 前后全等) |
+| **T1.19** | `TestRefreshWorkerRefreshOneReportsCurrentFreshness` | `refresh_test.go:1101` | I-2 新语义的断言:点名一个 **`fresh`** 的号 ⇒ 返回 **`true`**、**续期器一次都没被调**、token 没被动;点名一个 **`dead`** 的号 ⇒ 返回 **`false`**、续期器 0 次;点名一个 `need_refresh` 的号而续期说它死了 ⇒ 返回 **`false`**、号被打成 `dead` |
+
+> ⚠️ **T1.14 的原有断言一条都没改弱**:它仍然断言「续期成功 ⇒ 返回 `true` + token 更新 + 状态 `fresh`」,
+> 现在**继续要过**(已实测 PASS)。T1.19 是**新增**的一条,专门覆盖新语义。
+
+### P313-M10 变异自证
+
+**变异**:把 `refreshOne` 里那条空 token 守卫**整段删掉**。
+**做法**:锚点与替换文本在**仓库外** `D:/tmp/p313-task1/anchors/`,脚本做**精确一次**替换(命中数 ≠ 1 立即中止);
+还原用 **pristine 副本 `cp` 回去 + `md5sum` 校验**(全程**没用** `git checkout --`)。
+
+```
+=================== P313-M10 ===================
+目标文件: internal/pool/refresh.go
+--- 变异前 md5 ---
+da0ff91755ebf49e3b24eb1106e242a1 *.../internal/pool/refresh.go
+--- 锚点命中次数(必须 = 1)---
+锚点命中次数: 1
+变异已写入: .../internal/pool/refresh.go
+--- 变异后 go test -run 'TestRefreshWorkerRejectsEmpty' ---
+=== RUN   TestRefreshWorkerRejectsEmptyRefreshToken
+    refresh_test.go:960: Failures[0].Reason="账号 id=1: 新 token 不能为空",想要 "续期结果里没有新 token"(池侧的空 token 守卫)
+--- FAIL: TestRefreshWorkerRejectsEmptyRefreshToken (0.07s)
+=== RUN   TestRefreshWorkerRejectsEmptyAccessToken
+    refresh_test.go:1015: Failures[0].Reason="账号 id=1: 新 token 不能为空",想要 "续期结果里没有新 token"
+--- FAIL: TestRefreshWorkerRejectsEmptyAccessToken (0.07s)
+FAIL
+FAIL	gptrgtry/internal/pool	0.371s
+FAIL
+--- 还原(cp pristine)+ md5 校验 ---
+da0ff91755ebf49e3b24eb1106e242a1 *.../internal/pool/refresh.go
+da0ff91755ebf49e3b24eb1106e242a1 */d/tmp/p313-task1/pristine/refresh.go
+```
+
+**红因**:池侧守卫没了 ⇒ 改成**存储层**那道在挡(错误文案从「续期结果里没有新 token」变成「账号 id=1: 新 token 不能为空」)⇒ 用例红。
+
+> ⚠️ **与协调方给的红因有出入(重要,记录在此)**:协调方写的红因是
+> 「空 token 被落库(`refresh_token` 变成 NULL)⇒ **状态却回了 `fresh`** ⇒ 断言『状态仍是 need_refresh』红」。
+> **在 I-1 的第二道防线(存储层守卫)存在的前提下,这个红因发生不了** ——
+> 两道守卫都会挡住落库,库里那份凭据**在任何一种情况下都不会被写成 NULL**,
+> 状态也不会回到 `fresh` ⇒ 差异只在**是哪一道在挡**(错误文案)。
+> ⇒ 所以 **T1.16/T1.17 额外断言了「失败原因是池侧守卫那句固定文案」** ——
+> 那是「池侧守卫在不在」**唯一的可观测抓手**(断言的是池自己的文案,不含任何凭据)。
+>
+> 为了把协调方说的那条链**完整演示**一遍(证明它真能走通),补跑了**一条补充变异 P313-M10b**:
+> **两道守卫都删掉** ⇒ 这时红因就是协调方写的那一条:
+
+```
+=================== P313-M10b(补充)===================
+--- 锚点命中次数(两个都必须 = 1)---
+锚点命中次数: 1
+锚点命中次数: 1
+--- 变异后 go test -run 'TestRefreshWorkerRejectsEmpty' ---
+=== RUN   TestRefreshWorkerRejectsEmptyRefreshToken
+    refresh_test.go:942: Failed=0,想要 1(空 token 是系统级失败)
+    refresh_test.go:945: Refreshed=1,想要 0(空 token 不许落库)
+    refresh_test.go:953: Failures 有 0 条,想要 1
+    refresh_test.go:970: status="fresh",想要 "need_refresh"(空 token 不许改状态)
+    refresh_test.go:973: access_token="new-access-token",想要 "old-access-token"(库里那份凭据一个字节都不能变)
+    refresh_test.go:976: refresh_token="",想要 "old-refresh-token"(空 token 落库会把这份**还有效**的凭据写成 NULL)
+--- FAIL: TestRefreshWorkerRejectsEmptyRefreshToken (0.03s)
+=== RUN   TestRefreshWorkerRejectsEmptyAccessToken
+    refresh_test.go:1003: Failed=0,想要 1
+    refresh_test.go:1006: Refreshed=1,想要 0
+    refresh_test.go:1012: Failures 有 0 条,想要 1
+    refresh_test.go:1023: status="fresh",想要 "need_refresh"(空 token 不许改状态)
+    refresh_test.go:1026: access_token="",想要 "old-access-token"
+    refresh_test.go:1029: refresh_token="new-refresh-token",想要 "old-refresh-token"
+--- FAIL: TestRefreshWorkerRejectsEmptyAccessToken (0.02s)
+FAIL
+FAIL	gptrgtry/internal/pool	0.270s
+FAIL
+--- 还原(cp pristine)+ md5 校验 ---
+da0ff91755ebf49e3b24eb1106e242a1 *.../internal/pool/refresh.go
+da0ff91755ebf49e3b24eb1106e242a1 */d/tmp/p313-task1/pristine/refresh.go
+91d490e08aeb0a662256ee6a7804abd9 *.../internal/pool/sqlite/sqlite.go
+91d490e08aeb0a662256ee6a7804abd9 */d/tmp/p313-task1/pristine/sqlite.go
+```
+
+⇒ `status="fresh"` + `refresh_token=""`(= NULL)—— 评审 I-1 说的那条链**确实能走通**,
+两道守卫把它堵住了。**P313-M10b 是补充证据,不在 brief 的变异清单里**(编号沿用 M10b 以免与账本的 Mnnn 混)。
+
+---
+
+## 十一·2 I-2 —— `RefreshOne` 的文档注释与代码行为相反
+
+### 改法与改完后的代码位置
+
+| 位置 | 改了什么 |
+|---|---|
+| `internal/pool/refresh.go:193-204`(`RefreshOne` 的文档注释) | **整体重写**:返回值看的是「**这个号现在的状态**(`fresh` ⇒ 能取号 ⇒ true)」;「续期成功 ⇒ fresh ⇒ true」;「被判死 ⇒ dead ⇒ false」;「已经不是 need_refresh ⇒ 什么都没做,返回值按它现在的状态算」;「点名了一个不是 need_refresh 的号**不算错误**,这与 Sweep 的语义一致」 |
+| `internal/pool/refresh.go:205-227`(`RefreshOne` 的函数体) | **API 形态不变**(仍是 `(bool, error)`),但 bool 的含义定死成「现在是不是 fresh」:调完 `refreshOne` 之后**重读一次账号**,`return cur.Status == StatusFresh, nil`。原实现返回 `!outcome.skipped && !outcome.dead` ⇒ `false + err == nil` 有**两种**含义(判死 / 跳过),调用方分不清 —— 现在**没有**这种歧义了 |
+
+**为什么这么定**:下游(P4-1)最需要回答的问题是「**这个号现在还能不能取号**」,
+而不是「它是被判死了还是被跳过了」—— 后者要回答得再查一次库。
+`RefreshOne` 直接把「现在是不是 fresh」这个**最有用的答案**给出去,歧义自然消失。
+
+### 连带影响
+
+- `RefreshOne` 对**一个不是 `need_refresh` 的号** ⇒ **什么都不做**(续期器 0 次),
+  返回值按它现在的状态算(`fresh` ⇒ true,`dead` ⇒ false)。**不算错误**。
+- `T1.14`(原有)的断言一条没改弱,继续 PASS。
+
+---
+
+## 十一·3 fix 轮 1 的 build / vet / test 真实输出
+
+```
+$ go build ./...
+BUILD OK
+
+$ go vet ./...
+VET OK
+
+$ go test ./... -count=1
+ok  	gptrgtry/cmd/regtest	0.560s
+ok  	gptrgtry/internal/auth	0.298s
+ok  	gptrgtry/internal/browserfp	0.645s
+ok  	gptrgtry/internal/fingerprint	0.654s
+ok  	gptrgtry/internal/httpclient	0.892s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.430s
+ok  	gptrgtry/internal/mailbox	1.828s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.615s
+ok  	gptrgtry/internal/pool	4.757s
+ok  	gptrgtry/internal/pool/errmap	0.620s
+ok  	gptrgtry/internal/pool/imgquota	0.254s
+ok  	gptrgtry/internal/pool/sqlite	2.934s
+ok  	gptrgtry/internal/prooftoken	0.744s
+ok  	gptrgtry/internal/proxy	0.213s
+ok  	gptrgtry/internal/register	0.325s
+ok  	gptrgtry/internal/sentinel	0.366s
+ok  	gptrgtry/internal/so	0.588s
+ok  	gptrgtry/internal/totp	0.485s
+ok  	gptrgtry/internal/turnstile	0.774s
+ok  	gptrgtry/internal/util	0.623s
+```
+
+本卡 **19 条**测试(15 条原有 + 4 条新增)逐条:
+
+```
+--- PASS: TestRefreshWorkerRefreshesNeedRefreshAccount (0.06s)
+--- PASS: TestRefreshWorkerMarksDeadOnDeadOutcome (0.07s)
+--- PASS: TestRefreshWorkerKeepsStatusOnTransientFailure (0.07s)
+--- PASS: TestRefreshWorkerOnlyTouchesNeedRefreshAccounts (0.07s)
+--- PASS: TestRefreshWorkerSkipsWhenStatusChanged (0.06s)
+--- PASS: TestRefreshWorkerDoesNotMarkDeadWhenAlreadyFresh (0.07s)
+--- PASS: TestRefreshWorkerRotatesRefreshToken (0.08s)
+--- PASS: TestSetTokensOnlyWritesTokenFields (0.07s)
+--- PASS: TestListByStatusFiltersAndLimits (0.17s)
+--- PASS: TestRefreshWorkerOneFailureDoesNotStopSweep (0.03s)
+--- PASS: TestRefreshWorkerRunSweepsImmediatelyAndStopsOnContext (0.02s)
+--- PASS: TestRefreshWorkerMarksDeadWhenNoRefreshToken (0.02s)
+--- PASS: TestRefreshWorkerRefreshesOutsideTransaction (0.02s)
+--- PASS: TestRefreshWorkerRefreshOne (0.03s)
+--- PASS: TestRefreshWorkerEndToEndAfterUnauthorized (0.03s)
+--- PASS: TestRefreshWorkerRejectsEmptyRefreshToken (0.02s)
+--- PASS: TestRefreshWorkerRejectsEmptyAccessToken (0.02s)
+--- PASS: TestSetTokensRejectsEmptyTokens (0.03s)
+--- PASS: TestRefreshWorkerRefreshOneReportsCurrentFreshness (0.03s)
+PASS
+ok  	gptrgtry/internal/pool	1.211s
+```
+
+## 十一·4 fix 轮 1 的索引版 gofmt 真实输出
+
+```
+$ git show :internal/pool/refresh.go | gofmt -d
+$ git show :internal/pool/refresh_test.go | gofmt -d
+$ git show :internal/pool/sqlite/sqlite.go | gofmt -d
+(三个都**没有任何输出** = 索引版全部干净)
+```
+
+## 十一·5 fix 轮 1 的约束自查
+
+| 约束 | 结果 |
+|---|---|
+| 只动允许的文件 | ✅ `internal/pool/refresh.go` / `internal/pool/refresh_test.go` / `internal/pool/sqlite/sqlite.go` + 本报告;**没动** `internal/auth/**`、`state.go`、`errmap/**`、`imgquota/**`;**没创建** `internal/pool/authrefresh/` |
+| 8 条 Minor 不改代码 | ✅ 一条都没改 |
+| 错误信息里不回显凭据 | ✅ 池侧固定文案「续期结果里没有新 token」不含任何值;存储层「账号 id=%d: 新 token 不能为空」**只有 id**。T1.18 专门断言错误里**不出现任何 token 值** |
+| 测试不许 `time.Sleep` / 不许访问真实域名 | ✅ 新增 4 条测试没有 `Sleep`、不发任何请求(续期器是注入的假实现) |
+| 注释中文;句号全角、逗号冒号半角 | ✅ |
+| 提交用显式路径,带 `Co-Authored-By` | ✅ `git add -- <3 个路径>` + `git commit -F <msgfile> -- <3 个路径>` |
+| 变异还原用 pristine + md5,不用 `git checkout --` | ✅ P313-M10 / M10b 各跑一轮,还原后 md5 与 pristine 一致(输出见 §十一·1) |
+| 临时工具用完即删 | ✅ 全部在仓库外 `D:/tmp/p313-task1/`,跑完已删 |
+
+## 十一·6 fix 轮 1 的顾虑
+
+1. **P313-M10 的红因与协调方给的不一样(见 §十一·1 的说明)**:因为 I-1 同时要求了存储层那道,
+   「空 token 落库 ⇒ 状态却回了 fresh」这个红因**在有存储层守卫时发生不了**;
+   池侧守卫在不在的唯一可观测抓手是**失败原因的文案** ⇒ T1.16/T1.17 断言了那句固定文案。
+   **这不是为了让用例变红而写死文案**:那句文案是池侧守卫**自己**的契约(固定、不含凭据),
+   且断言的是**错误原因**而不是行为后果 —— 行为后果(状态不动、凭据不变)在**两道守卫都在**时本来就一样。
+   为把协调方说的链完整演示,补跑了 P313-M10b(两道都删)⇒ 红因与协调方写的**逐字对上**。
+2. **`SetTokens` 从此不能用来「清空」token**(评审已预告这个代价)。当前**没有**这种需求;
+   若将来要「注销一个号的凭据」,得另开一条**语义不同**的方法(比如 `ClearTokens`),
+   不要把 `SetTokens` 的守卫放宽 —— 放宽就会把「空 rt ⇒ 判死」那条规则重新变成自噬。
+3. **`RefreshOne` 的返回语义变了**(`false` 现在唯一意味着「这个号现在不是 fresh」):
+   下游(P4-1)若按旧语义理解「false = 号死了」,行为会变 —— 但**旧语义本来就是错的**
+   (它分不清「判死」和「跳过」)⇒ 这次是**修正**,不是**破坏**。
+   ⚠️ Task 2 若已经按旧语义写了调用方,需要同步改。
+4. **`RefreshOne` 现在会多查一次库**(续期后再 `GetAccount` 一次)。sqlite 连接池上限 1,
+   这次查询在事务**外**(续期事务已提交/回滚)⇒ 不会死锁;代价是每调用一次多一次本地读。
+5. **存量数据**:`accounts` 表里若已有 `refresh_token` 为 NULL 的账号,它们一旦落 `need_refresh`
+   仍会按 L11 判死(设计如此)⇒ 上线前值得先查一遍存量,否则会出现一批「上线即死」的号
+   (评审 §六·4 提过,本卡改不了数据)。
