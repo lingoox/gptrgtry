@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-03 01:50:58",
+  "generated_at": "2026-12-03 02:15:17",
   "counts": {
     "done": 24,
-    "doing": 0,
-    "todo": 20,
+    "doing": 1,
+    "todo": 19,
     "blocked": 0,
     "human": 4
   },
   "next": "P4-1",
-  "next_todo": "P4-1",
-  "in_flight": [],
+  "next_todo": null,
+  "in_flight": [
+    "P4-1"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -492,18 +494,18 @@
       "title": "POST /v1/images/generations（OpenAI 兼容接口）",
       "phase": "P4",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P3-4",
         "P2-4"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "对外暴露 OpenAI 兼容的生图接口。",
       "result": "客户端能按 OpenAI 的请求/响应格式调用并拿到图片。",
       "human_only": false,
-      "agent": "",
-      "updated": "2026-12-03",
+      "agent": "subagent(a32d869dfeed602a3)",
+      "updated": "2026-12-03 02:15",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-1.md"
     },

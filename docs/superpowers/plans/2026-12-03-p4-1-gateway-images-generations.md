@@ -32,7 +32,7 @@
 | 生图客户端的入口已经就位：`Generate(ctx, GenerateOptions) (*Result, error)` | `internal/imgapi/conversation.go:50` |
 | `GenerateOptions` 只有两个字段：**`Prompt`** 与 **`Model`**（空 ⇒ `auto`） | `internal/imgapi/conversation.go:18-26` |
 | `Result{ConversationID, Images []Image, Text}`；`Image{FileID, Filename, MIME, Data []byte}` | `internal/imgapi/conversation.go:28-48` |
-| ⚠️ **上游只认 `auto`**（`gpt-image-2` 这类名字会被换算成 auto） | `internal/imgapi/conversation.go:22-26` |
+| ⚠️ **上游只认 `auto`，但代码没保证这一点** —— `model()` **只把空串换成 `"auto"`**，别的字符串**原样下发**（`gpt-image-2` 不会被换算） | `internal/imgapi/conversation.go:222-227` |
 | ⚠️ **`imgapi.GenerateOptions` 里没有 `size` / `n` / `quality`** —— 上游根本没有这些旋钮 | `internal/imgapi/conversation.go:18-26` |
 | 上游错误的五种语义分类：`ErrUnauthorized` / `ErrRateLimited` / `ErrForbidden` / `ErrQuotaExhausted` / `ErrContentPolicy` | `internal/imgapi/errors.go:16-30` |
 | `imgapi.Error{Kind, Status, RetryAfter, ResetAt, Message}`；**`Message` 已脱敏且截断** | `internal/imgapi/errors.go:30-44`、`:378`（`redactSecrets`） |
@@ -79,7 +79,9 @@
 严格解析会让它们**全部失败** ⇒ **不许**用 `json.Decoder.DisallowUnknownFields()`。
 
 **L5 —— `model` 只接受 `gpt-image-2` 与 `auto`，其余 400。**
-上游只认 `auto`（`internal/imgapi/conversation.go:22-26`）⇒ 网关把这两个名字都换算成 `auto` 下发。
+上游只认 `auto`（**代码事实**：`internal/imgapi/conversation.go:222-227` 的 `model()` **只把空串换成 `"auto"`**，
+`"gpt-image-2"` 会**原样下发** ⇒ 上游大概率不认）⇒ **网关必须自己**把这两个名字都换算成 `auto` 下发，
+**不能指望 `internal/imgapi` 替它换**。
 ⚠️ **不认识的 model 直接 400**，而不是「照样生图」—— 静默换一个模型是最难查的一类错。
 
 **L6 —— `prompt` 为空（空串或纯空白）⇒ 400，本地拦。**
@@ -201,8 +203,9 @@ const ImagesPath = "/v1/images/generations"
 
 // 支持的 model。
 //
-// ⚠️ 上游只认 "auto"(internal/imgapi 会把别的名字换算成 auto),
-// 这里只放行两个公开名字,其余 400 —— 静默换一个模型是最难查的一类错。
+// ⚠️ 上游只认 "auto",而 internal/imgapi 的 model() **只把空串换成 auto**
+// (别的名字原样下发)⇒ **换算必须在这里做**,网关只放行两个公开名字,
+// 其余 400 —— 静默换一个模型是最难查的一类错。
 const (
 	// ModelGPTImage2 是公开的模型名。
 	ModelGPTImage2 = "gpt-image-2"
@@ -341,7 +344,7 @@ func (r ImageRequest) Validate() error {
 
 // UpstreamModel 把公开的 model 名换算成上游认识的 slug。
 //
-// ⚠️ 上游只认 "auto" ⇒ 这里两个公开名都换算成它。
+// ⚠️ 上游只认 "auto",而 internal/imgapi 不会替我们换 ⇒ 这里两个公开名都换算成它。
 func (r ImageRequest) UpstreamModel() string {
 	return ModelAuto
 }

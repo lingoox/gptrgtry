@@ -178,13 +178,13 @@ acceptance:
 | P1 | v6-proxy（独立仓库） | 0 | 0 | 3 | 0 | 0 | 3 |
 | P2 | imgapi 纯协议生图核心 | 6 | 0 | 3 | 0 | 2 | 11 |
 | P3 | 账号池 | 12 | 0 | 1 | 0 | 0 | 13 |
-| P4 | 网关 | 0 | 0 | 7 | 0 | 0 | 7 |
+| P4 | 网关 | 0 | 1 | 6 | 0 | 0 | 7 |
 | P5 | 分布式控制面 | 0 | 0 | 3 | 0 | 0 | 3 |
 | X | 横切 | 0 | 0 | 2 | 0 | 1 | 3 |
 
-**合计 48 张卡片**：✅ done 24 · 🔄 doing 0 · ⬜ todo 20 · ⚠️ blocked 0 · 👤 human 4
+**合计 48 张卡片**：✅ done 24 · 🔄 doing 1 · ⬜ todo 19 · ⚠️ blocked 0 · 👤 human 4
 
-**正在做（loop 优先处理）**：无
+**正在做（loop 优先处理）**：`P4-1`
 
 **下一个该干的任务**：`P4-1`
 
@@ -217,7 +217,7 @@ acceptance:
 | [`P3-10`](tasks/P3-10.md) | 🟡 next | 额度用尽标记与恢复时间 | ✅ done | P3-6, P3-8 | 额度耗尽的账号标记并记录恢复时间，到期自动回池。 |
 | [`P3-11`](tasks/P3-11.md) | 🟡 next | 注册结果落盘清单（device_id + 指纹模板 id） | ✅ done | P2-6, P2-1 | 注册成功后把这个账号的 device_id（以及将来绑定的指纹模板 id）一起输出/落盘，… |
 | [`P3-13`](tasks/P3-13.md) | 🟡 next | 后台续期工作者（need_refresh → fresh / dead） | ✅ done | P3-8, P0-2 | 把 need_refresh 的账号用 refresh_token 续期：成功回池，失败打… |
-| [`P4-1`](tasks/P4-1.md) | 🟡 next | POST /v1/images/generations（OpenAI 兼容接口） | ⬜ todo | P3-4, P2-4 | 对外暴露 OpenAI 兼容的生图接口。 |
+| [`P4-1`](tasks/P4-1.md) | 🟡 next | POST /v1/images/generations（OpenAI 兼容接口） | 🔄 doing | P3-4, P2-4 | 对外暴露 OpenAI 兼容的生图接口。 |
 | [`P4-2`](tasks/P4-2.md) | 🟡 next | 多图拆分（n 次单请求） | ⬜ todo | P4-1 | 用户一次要 n 张图时，拆成 n 次单请求打到下游再聚合。 |
 | [`P4-3`](tasks/P4-3.md) | 🟡 next | 令牌桶限流 | ⬜ todo | P4-1 | 对 gpt-img2 网关接口做基础限流。 |
 | [`P4-4`](tasks/P4-4.md) | 🟡 next | IP 白名单 | ⬜ todo | P4-1 | 对接口做 IP 白名单防护，防刷接口与爆破。 |
