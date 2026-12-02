@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -48,14 +49,21 @@ func newStoreClocked(t *testing.T) (*Store, *time.Time) {
 	return st, &now
 }
 
-// insertFresh 插一个 fresh 账号,返回它的 id。
-func insertFresh(t *testing.T, st *Store, email string) int64 {
+// insertWithStatus 插一个**指定状态**的账号,返回它的 id。
+//
+// ⚠️ **只有一个插号 helper** —— 早先这里有 `insertFresh` 与 `insertWithStatus`
+// 两个几乎**逐字相同**的函数(评审 M240):除了 Status 之外一模一样,
+// 将来给插号加字段(加 token、加列)只改一处 ⇒ 少一处漂移。
+//
+// ⚠️ 状态是**参数**而不是写死的:候选查询要验「只返回 fresh」,
+// 测试就得能造出**非 fresh**的号(冷却中、被封禁的)。
+func insertWithStatus(t *testing.T, st *Store, email string, status pool.Status) int64 {
 	t.Helper()
 	id, err := st.InsertAccount(context.Background(), pool.Account{
 		Email:         email,
 		AccessToken:   "test-access-token",
 		RefreshToken:  "test-refresh-token",
-		Status:        pool.StatusFresh,
+		Status:        status,
 		FingerprintID: 1,
 		DeviceID:      "test-device-" + email,
 	})
@@ -168,7 +176,7 @@ func TestImageRemaining_NilAndZeroDistinct(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	idNil := insertFresh(t, st, "nil@example.com")
+	idNil := insertWithStatus(t, st, "nil@example.com", pool.StatusFresh)
 	got, err := st.GetAccount(ctx, idNil)
 	if err != nil {
 		t.Fatalf("GetAccount(nil): %v", err)
@@ -227,7 +235,7 @@ func TestInsertAccount_DuplicateEmail(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	insertFresh(t, st, "test@example.com")
+	insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	_, err := st.InsertAccount(ctx, pool.Account{
 		Email:         "test@example.com",
 		Status:        pool.StatusFresh,
@@ -245,7 +253,7 @@ func TestInsertAccount_EmailCaseInsensitive(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	insertFresh(t, st, "test@example.com")
+	insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	_, err := st.InsertAccount(ctx, pool.Account{
 		Email:         "Test@Example.com",
 		Status:        pool.StatusFresh,
@@ -270,7 +278,7 @@ func TestUpdateAccount_KeepsStatus(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
 		t.Fatalf("AcquireLease: %v", err)
@@ -314,9 +322,9 @@ func TestListAccounts_OrderedByID(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id1 := insertFresh(t, st, "a@example.com")
-	id2 := insertFresh(t, st, "b@example.com")
-	id3 := insertFresh(t, st, "c@example.com")
+	id1 := insertWithStatus(t, st, "a@example.com", pool.StatusFresh)
+	id2 := insertWithStatus(t, st, "b@example.com", pool.StatusFresh)
+	id3 := insertWithStatus(t, st, "c@example.com", pool.StatusFresh)
 
 	list, err := st.ListAccounts(ctx)
 	if err != nil {
@@ -373,7 +381,7 @@ func TestAcquireLease_SetsInUse(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
 		t.Fatalf("AcquireLease: %v", err)
@@ -402,8 +410,8 @@ func TestAcquireLease_SecondCallTakesAnother(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id1 := insertFresh(t, st, "a@example.com")
-	id2 := insertFresh(t, st, "b@example.com")
+	id1 := insertWithStatus(t, st, "a@example.com", pool.StatusFresh)
+	id2 := insertWithStatus(t, st, "b@example.com", pool.StatusFresh)
 
 	first, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
@@ -439,7 +447,7 @@ func TestAcquireLease_SecondCallTakesAnother(t *testing.T) {
 func staleCandidateIsRejected(t *testing.T, st *Store) {
 	t.Helper()
 	ctx := context.Background()
-	id := insertFresh(t, st, "stale@example.com")
+	id := insertWithStatus(t, st, "stale@example.com", pool.StatusFresh)
 
 	err := st.runInTx(ctx, func(q querier) error {
 		ids, err := candidateIDs(ctx, q, nil)
@@ -478,8 +486,8 @@ func TestAcquireLease_RespectsCandidates(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	insertFresh(t, st, "a@example.com")
-	id2 := insertFresh(t, st, "b@example.com")
+	insertWithStatus(t, st, "a@example.com", pool.StatusFresh)
+	id2 := insertWithStatus(t, st, "b@example.com", pool.StatusFresh)
 
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{
 		Candidates: []int64{id2},
@@ -524,7 +532,7 @@ func TestRenewLease_Extends(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	insertFresh(t, st, "test@example.com")
+	insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
 		t.Fatalf("AcquireLease: %v", err)
@@ -561,7 +569,7 @@ func TestRenewLease_StaleToken(t *testing.T) {
 func TestRenewLease_ExpiredLeaseIsRejected(t *testing.T) {
 	st, clock := newStoreClocked(t)
 	ctx := context.Background()
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 
 	// 领 1 分钟的租约 ⇒ 到期时刻 = baseTime+1m。
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
@@ -591,7 +599,7 @@ func TestReleaseLease_BackToFresh(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
 		t.Fatalf("AcquireLease: %v", err)
@@ -628,7 +636,7 @@ func TestReleaseLease_WithNextStatus(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
 		t.Fatalf("AcquireLease: %v", err)
@@ -654,7 +662,7 @@ func TestReleaseLease_StaleToken(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
 		t.Fatalf("AcquireLease: %v", err)
@@ -688,7 +696,7 @@ func TestReleaseLease_StaleToken(t *testing.T) {
 func TestReleaseLease_ABAStaleTokenCannotReleaseNewLease(t *testing.T) {
 	st, clock := newStoreClocked(t)
 	ctx := context.Background()
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 
 	// 1. A 领号,拿到 tokenA。
 	tokenA, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
@@ -744,8 +752,8 @@ func TestReclaimExpiredLeases(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	idExpired := insertFresh(t, st, "expired@example.com")
-	idAlive := insertFresh(t, st, "alive@example.com")
+	idExpired := insertWithStatus(t, st, "expired@example.com", pool.StatusFresh)
+	idAlive := insertWithStatus(t, st, "alive@example.com", pool.StatusFresh)
 
 	if _, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute}); err != nil {
 		t.Fatalf("AcquireLease(短租约): %v", err)
@@ -804,7 +812,7 @@ func TestSetStatus(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	until := baseTime.Add(10 * time.Minute)
 	if err := st.SetStatus(ctx, id, pool.StatusCooldown, until, "upstream 429"); err != nil {
 		t.Fatalf("SetStatus: %v", err)
@@ -829,7 +837,7 @@ func TestSetStatus_RejectsUnknownStatus(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	if err := st.SetStatus(ctx, id, pool.Status("bogus"), time.Time{}, ""); err == nil {
 		t.Fatal("词表外的状态居然被接受了")
 	}
@@ -866,7 +874,7 @@ func TestSetStatus_LeavingInUseClearsLease(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
 		t.Fatalf("AcquireLease: %v", err)
@@ -898,7 +906,7 @@ func TestSetStatus_ToInUseKeepsLease(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
 		t.Fatalf("AcquireLease: %v", err)
@@ -928,7 +936,7 @@ func TestReleaseLease_FromNonInUseStatusIsRejected(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
 		t.Fatalf("AcquireLease: %v", err)
@@ -956,7 +964,7 @@ func TestReleaseLease_FromFreshAccountIsRejected(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	if err := st.ReleaseLease(ctx, "no-such-token", pool.StatusFresh, time.Time{}); !errors.Is(err, pool.ErrLeaseLost) {
 		t.Fatalf("错误 = %v,想要 ErrLeaseLost", err)
 	}
@@ -980,7 +988,7 @@ func TestReleaseLease_FreshAccountWithRealTokenIsRejected(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	const token = "tok-x"
 	if _, err := st.db.Exec(
 		`UPDATE accounts SET lease_token = ?, lease_expires_at = ? WHERE id = ?`,
@@ -1011,7 +1019,7 @@ func TestSetStatus_ReasonStillRecorded(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	if err := st.SetStatus(ctx, id, pool.StatusSuspect, baseTime.Add(10*time.Minute), "http_403"); err != nil {
 		t.Fatalf("SetStatus: %v", err)
 	}
@@ -1037,7 +1045,7 @@ func TestSetStatus_NonInUseWithResidualTokenClearsLease(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	const token = "tok-y"
 	if _, err := st.db.Exec(
 		`UPDATE accounts SET status = 'suspect', lease_token = ?, lease_expires_at = ? WHERE id = ?`,
@@ -1068,7 +1076,7 @@ func TestIncrementForbidden_ReturnsNewCount(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	for i := 1; i <= 3; i++ {
 		n, err := st.IncrementForbidden(ctx, id)
 		if err != nil {
@@ -1091,7 +1099,7 @@ func TestIncrementUsed(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	if err := st.IncrementUsed(ctx, id); err != nil {
 		t.Fatalf("IncrementUsed: %v", err)
 	}
@@ -1123,7 +1131,7 @@ func TestSetQuota(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	resetAt := baseTime.Add(time.Hour)
 	fortyTwo := 42
 	if err := st.SetQuota(ctx, id, &fortyTwo, resetAt); err != nil {
@@ -1150,7 +1158,7 @@ func TestSetQuota_NilRemainingStoresNull(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	resetAt := baseTime.Add(time.Hour)
 	if err := st.SetQuota(ctx, id, nil, resetAt); err != nil {
 		t.Fatalf("SetQuota: %v", err)
@@ -1169,7 +1177,7 @@ func TestSetQuota_ZeroRemainingStoresZero(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	resetAt := baseTime.Add(time.Hour)
 	zero := 0
 	if err := st.SetQuota(ctx, id, &zero, resetAt); err != nil {
@@ -1192,7 +1200,7 @@ func TestSetQuota_WritesResetAtAndCheckedAt(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	resetAt := baseTime.Add(time.Hour)
 	five := 5
 	if err := st.SetQuota(ctx, id, &five, resetAt); err != nil {
@@ -1231,7 +1239,7 @@ func TestSetQuota_OverwritesPreviousValue(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	five := 5
 	if err := st.SetQuota(ctx, id, &five, baseTime.Add(time.Hour)); err != nil {
 		t.Fatalf("第一次 SetQuota: %v", err)
@@ -1308,7 +1316,7 @@ func TestWithTx_Rollback(t *testing.T) {
 func TestWithTx_AcquireLeaseWorks(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 
 	var lease pool.Lease
 	err := st.WithTx(ctx, func(tx pool.Store) error {
@@ -1343,7 +1351,7 @@ func TestWithTx_AcquireLeaseWorks(t *testing.T) {
 func TestWithTx_AcquireLeaseRollsBack(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 
 	boom := errors.New("boom")
 	err := st.WithTx(ctx, func(tx pool.Store) error {
@@ -1376,7 +1384,7 @@ func TestWithTx_AcquireLeaseRollsBack(t *testing.T) {
 func TestWithTx_IncrementForbiddenWorks(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 
 	var got int
 	err := st.WithTx(ctx, func(tx pool.Store) error {
@@ -1406,7 +1414,7 @@ func TestWithTx_IncrementForbiddenWorks(t *testing.T) {
 func TestWithTx_IncrementForbiddenRollsBack(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 
 	boom := errors.New("boom")
 	err := st.WithTx(ctx, func(tx pool.Store) error {
@@ -1431,7 +1439,7 @@ func TestWithTx_IncrementForbiddenRollsBack(t *testing.T) {
 func TestWithTx_RenewLeaseWorks(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
@@ -1564,7 +1572,7 @@ func TestInsertGet_EmptySessionIDRoundTripsAsEmpty(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "nosess@example.com")
+	id := insertWithStatus(t, st, "nosess@example.com", pool.StatusFresh)
 	a, err := st.GetAccount(ctx, id)
 	if err != nil {
 		t.Fatalf("GetAccount: %v", err)
@@ -1630,7 +1638,7 @@ func TestUpdateAccount_EmptyDeviceIDRejected(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	a, err := st.GetAccount(ctx, id)
 	if err != nil {
 		t.Fatalf("GetAccount: %v", err)
@@ -1650,7 +1658,7 @@ func TestUpdateAccount_WhitespaceDeviceIDRejected(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	a, err := st.GetAccount(ctx, id)
 	if err != nil {
 		t.Fatalf("GetAccount: %v", err)
@@ -1673,7 +1681,7 @@ func TestUpdateAccount_EmptyDeviceID_NoRowTouched(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	id := insertFresh(t, st, "test@example.com")
+	id := insertWithStatus(t, st, "test@example.com", pool.StatusFresh)
 	a, err := st.GetAccount(ctx, id)
 	if err != nil {
 		t.Fatalf("GetAccount: %v", err)
@@ -1828,26 +1836,6 @@ func TestSchema_NoExitIPColumn(t *testing.T) {
 
 // ---- P3-7 Task 1:有界候选查询 ListCandidates ----
 
-// insertWithStatus 插一个**指定状态**的账号,返回它的 id。
-//
-// ⚠️ 候选查询要验「只返回 fresh」,测试就得能造出**非 fresh**的号
-// (冷却中、被封禁的)—— 这就是它存在的理由。
-func insertWithStatus(t *testing.T, st *Store, email string, status pool.Status) int64 {
-	t.Helper()
-	id, err := st.InsertAccount(context.Background(), pool.Account{
-		Email:         email,
-		AccessToken:   "test-access-token",
-		RefreshToken:  "test-refresh-token",
-		Status:        status,
-		FingerprintID: 1,
-		DeviceID:      "test-device-" + email,
-	})
-	if err != nil {
-		t.Fatalf("插入账号: %v", err)
-	}
-	return id
-}
-
 // setUsedCount 把某个号的 used_count 累加到 n。
 //
 // ⚠️ 走的是**公开原语** IncrementUsed,不用裸 SQL ——
@@ -1878,9 +1866,9 @@ func TestListCandidates_OnlyFresh(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	fresh1 := insertFresh(t, st, "fresh1@example.com")
-	fresh2 := insertFresh(t, st, "fresh2@example.com")
-	fresh3 := insertFresh(t, st, "fresh3@example.com")
+	fresh1 := insertWithStatus(t, st, "fresh1@example.com", pool.StatusFresh)
+	fresh2 := insertWithStatus(t, st, "fresh2@example.com", pool.StatusFresh)
+	fresh3 := insertWithStatus(t, st, "fresh3@example.com", pool.StatusFresh)
 	insertWithStatus(t, st, "cooldown@example.com", pool.StatusCooldown)
 	insertWithStatus(t, st, "banned@example.com", pool.StatusBanned)
 
@@ -1889,7 +1877,7 @@ func TestListCandidates_OnlyFresh(t *testing.T) {
 		t.Fatalf("ListCandidates: %v", err)
 	}
 	want := []int64{fresh1, fresh2, fresh3}
-	if !idsEqual(idsOf(got), want) {
+	if !slices.Equal(idsOf(got), want) {
 		t.Errorf("候选 id = %v,想要 %v", idsOf(got), want)
 	}
 	for _, a := range got {
@@ -1908,13 +1896,13 @@ func TestListCandidates_OrdersByUsedCountThenID(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	used3 := insertFresh(t, st, "used3@example.com")
+	used3 := insertWithStatus(t, st, "used3@example.com", pool.StatusFresh)
 	setUsedCount(t, st, used3, 3)
-	used1a := insertFresh(t, st, "used1a@example.com")
+	used1a := insertWithStatus(t, st, "used1a@example.com", pool.StatusFresh)
 	setUsedCount(t, st, used1a, 1)
-	used1b := insertFresh(t, st, "used1b@example.com")
+	used1b := insertWithStatus(t, st, "used1b@example.com", pool.StatusFresh)
 	setUsedCount(t, st, used1b, 1)
-	used0 := insertFresh(t, st, "used0@example.com")
+	used0 := insertWithStatus(t, st, "used0@example.com", pool.StatusFresh)
 	setUsedCount(t, st, used0, 0)
 
 	got, err := st.ListCandidates(ctx, 10)
@@ -1923,7 +1911,7 @@ func TestListCandidates_OrdersByUsedCountThenID(t *testing.T) {
 	}
 	// used0(0) → used1a(1, id 小) → used1b(1, id 大) → used3(3)
 	want := []int64{used0, used1a, used1b, used3}
-	if !idsEqual(idsOf(got), want) {
+	if !slices.Equal(idsOf(got), want) {
 		t.Errorf("候选 id = %v,想要 %v", idsOf(got), want)
 	}
 }
@@ -1935,7 +1923,7 @@ func TestListCandidates_RespectsLimit(t *testing.T) {
 
 	var ids []int64
 	for _, name := range []string{"a", "b", "c", "d", "e"} {
-		ids = append(ids, insertFresh(t, st, name+"@example.com"))
+		ids = append(ids, insertWithStatus(t, st, name+"@example.com", pool.StatusFresh))
 	}
 
 	got, err := st.ListCandidates(ctx, 2)
@@ -1947,7 +1935,7 @@ func TestListCandidates_RespectsLimit(t *testing.T) {
 	}
 	// 还得是**排序后的前两条**(used_count 相同 ⇒ id 小的在前)。
 	want := ids[:2]
-	if !idsEqual(idsOf(got), want) {
+	if !slices.Equal(idsOf(got), want) {
 		t.Errorf("候选 id = %v,想要 %v", idsOf(got), want)
 	}
 }
@@ -1961,7 +1949,7 @@ func TestListCandidates_LimitNonPositiveMeansUnlimited(t *testing.T) {
 	ctx := context.Background()
 
 	for _, name := range []string{"a", "b", "c", "d", "e"} {
-		insertFresh(t, st, name+"@example.com")
+		insertWithStatus(t, st, name+"@example.com", pool.StatusFresh)
 	}
 
 	for _, limit := range []int{0, -1} {
@@ -1996,9 +1984,9 @@ func TestListCandidates_ExcludesLeasedAccounts(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
-	insertFresh(t, st, "a@example.com")
-	insertFresh(t, st, "b@example.com")
-	insertFresh(t, st, "c@example.com")
+	insertWithStatus(t, st, "a@example.com", pool.StatusFresh)
+	insertWithStatus(t, st, "b@example.com", pool.StatusFresh)
+	insertWithStatus(t, st, "c@example.com", pool.StatusFresh)
 
 	lease, err := st.AcquireLease(ctx, pool.AcquireRequest{Now: baseTime, TTL: time.Minute})
 	if err != nil {
@@ -2022,15 +2010,56 @@ func TestListCandidates_ExcludesLeasedAccounts(t *testing.T) {
 	}
 }
 
-// idsEqual 比较两个 id 列表是否**逐个相同**(顺序也要一样)。
-func idsEqual(got, want []int64) bool {
-	if len(got) != len(want) {
-		return false
+// T1.7 复合索引 `idx_accounts_status_used` 必须存在(且列顺序要对)。
+//
+// ⚠️ 为什么要有这条:索引一没,DB 侧就退回 O(账号数) ——
+// SQLite 会把所有 fresh 行取出来做**临时 B 树排序**再截 LIMIT,
+// 「有界」就只兑现了一半(Go 侧有界、DB 侧无界)。
+//
+// ⚠️ 索引没了**不会**让任何现有测试变红(查询结果完全一样,只是慢一点)
+// ⇒ 必须有这条**专门**钉住它。
+//
+// ⚠️ **不断言查询计划**:SQLite 各版本的 `EXPLAIN QUERY PLAN` 文本会变
+// (brief §2.1)⇒ 查询计划只当**证据**写进报告,测试只断言「索引存在且列对」。
+func TestListCandidates_CompositeIndexExists(t *testing.T) {
+	st := newStore(t)
+
+	const wantIndex = "idx_accounts_status_used"
+	var name string
+	err := st.db.QueryRow(
+		`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, wantIndex,
+	).Scan(&name)
+	if err != nil {
+		t.Fatalf("查 sqlite_master 里的复合索引 %s: %v", wantIndex, err)
 	}
-	for i := range got {
-		if got[i] != want[i] {
-			return false
+	if name != wantIndex {
+		t.Errorf("索引名 = %q,想要 %q", name, wantIndex)
+	}
+
+	// 列顺序必须是 (status, used_count, id) —— 顺序错了 ORDER BY 就走不上索引。
+	rows, err := st.db.Query(`PRAGMA index_info(` + wantIndex + `)`)
+	if err != nil {
+		t.Fatalf("查 PRAGMA index_info(%s): %v", wantIndex, err)
+	}
+	defer rows.Close()
+
+	var cols []string
+	for rows.Next() {
+		var (
+			seqno int
+			cid   int
+			col   string
+		)
+		if err := rows.Scan(&seqno, &cid, &col); err != nil {
+			t.Fatalf("扫描索引列信息: %v", err)
 		}
+		cols = append(cols, col)
 	}
-	return true
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历索引列信息: %v", err)
+	}
+	want := []string{"status", "used_count", "id"}
+	if !slices.Equal(cols, want) {
+		t.Errorf("索引 %s 的列 = %v,想要 %v", wantIndex, cols, want)
+	}
 }

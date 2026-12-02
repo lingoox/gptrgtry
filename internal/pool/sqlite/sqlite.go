@@ -382,6 +382,28 @@ WHERE id = ?`,
 	return checkAffected(res, a.ID)
 }
 
+// scanAccountRows 把查询结果扫成账号切片。
+//
+// ⚠️ **ListAccounts 与 ListCandidates 共用它** —— 两段扫描代码逐字相同,
+// 抄两份的话,将来加列/换扫描策略容易只改一处。
+//
+// ⚠️ errPrefix 只进**错误文本**(「账号」/「候选账号」),
+// **不带邮箱/token/任何行内容**。
+func scanAccountRows(rows *sql.Rows, errPrefix string) ([]pool.Account, error) {
+	out := make([]pool.Account, 0, 8)
+	for rows.Next() {
+		a, err := scanAccount(rows)
+		if err != nil {
+			return nil, fmt.Errorf("扫描%s行: %w", errPrefix, err)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历%s行: %w", errPrefix, err)
+	}
+	return out, nil
+}
+
 // ListAccounts 列出全部账号,按 id 升序。
 func (s *Store) ListAccounts(ctx context.Context) ([]pool.Account, error) {
 	rows, err := s.q.QueryContext(ctx, `SELECT `+accountColumns+` FROM accounts ORDER BY id`)
@@ -389,23 +411,19 @@ func (s *Store) ListAccounts(ctx context.Context) ([]pool.Account, error) {
 		return nil, fmt.Errorf("列账号: %w", err)
 	}
 	defer rows.Close()
-	out := make([]pool.Account, 0, 8)
-	for rows.Next() {
-		a, err := scanAccount(rows)
-		if err != nil {
-			return nil, fmt.Errorf("扫描账号行: %w", err)
-		}
-		out = append(out, a)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("遍历账号行: %w", err)
-	}
-	return out, nil
+	return scanAccountRows(rows, "账号")
 }
 
 // ListCandidates 列出 fresh 的候选账号,按 (used_count, id) 升序,最多 limit 条。
 //
-// ⚠️ **有界**:limit > 0 时 SQL 里带 LIMIT ⇒ 内存与 I/O 都与账号总数无关。
+// ⚠️ **有界**:limit > 0 时 SQL 里带 LIMIT ⇒ **Go 侧**只有 limit 行进内存,
+// 与账号总数无关。
+//
+// ⚠️ **DB 侧要靠索引**:只有 `idx_accounts_status(status)` 的话,SQLite 会把
+// **所有 fresh 行**取出来做**临时 B 树排序**再截 LIMIT ⇒ DB 侧仍是 O(账号数)。
+// 所以 schema_index.sql 里必须有复合索引 **(status, used_count, id)** ——
+// 有了它,ORDER BY 直接走索引,不用临时 B 树,读取量也只到 limit 行。
+// (实测证据:EXPLAIN QUERY PLAN 里 **不该再出现** `USE TEMP B-TREE FOR ORDER BY`)
 //
 // ⚠️ 排序与 Scheduler.pickCandidates 的轮换规则一致(被用得最少的先出去),
 // 只不过这里把它**下推到 SQL**,不必把整表读进内存再排。
@@ -421,18 +439,7 @@ func (s *Store) ListCandidates(ctx context.Context, limit int) ([]pool.Account, 
 		return nil, fmt.Errorf("列候选账号: %w", err)
 	}
 	defer rows.Close()
-	out := make([]pool.Account, 0, 8)
-	for rows.Next() {
-		a, err := scanAccount(rows)
-		if err != nil {
-			return nil, fmt.Errorf("扫描候选账号行: %w", err)
-		}
-		out = append(out, a)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("遍历候选账号行: %w", err)
-	}
-	return out, nil
+	return scanAccountRows(rows, "候选账号")
 }
 
 // ---- 租约原语 ----
