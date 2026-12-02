@@ -571,3 +571,447 @@ fab25b3aa1d19b9ae49fc20ae89d98fd *internal/gateway/server.go
 - **commit SHA**：`c06447f`（代码）；本报告另有一次 docs 提交（见下）
 - **测试摘要**：`go build ./... && go vet ./... && go test ./... -count=1` 全绿；新增 T44.6~T44.20 共 15 条用例全绿；八条变异（P44-M1~M5、M7~M9）锚点命中数均为 1、全部红在**断言失败**、pristine 副本 `cp` 还原后 md5 一致且全绿。
 - **顾虑要点**：C-1（名单里的带 zone 精确 IP 永远匹配不上，按 brief 要求未擅改）、C-2（空名单告警只打一次，「后来被清空」不再告警）、C-3（P44-M4 字面删除会编译失败，改用等价可编译写法）、C-4（含 `/` 的 token id 会被当网段）。
+
+---
+---
+
+# 修复轮 1（1/5）—— Task 2 的任务评审 Important 2
+
+- **轮次**：P4-4 · Task 2 · **修复轮 1 / 5**
+- **实施者**：原实施者（Task 2 的实施者）
+- **需求书**：`.superpowers/sdd/2026-12-03-p4-4-ip-whitelist/task-2-fix1-brief.md`
+- **依据**：方案已订正并提交（`cf1cb76` `docs(plan): P4-4 Task 2 的方案订正(修复轮 1)`）⇒ **这一轮照订正后的方案改**
+- **commit SHA**：代码 `b573a42`（`fix(gateway): 白名单条目侧剥 IPv6 zone + 空名单告警按状态翻转(修复轮 1)`）；
+  本节（修复轮 1 报告）另有一次 docs 提交
+- **状态**：**DONE**
+
+> 上一轮我交回 **DONE_WITH_CONCERNS**，两条 Important 的**根因在方案的参考实现里**（不是我写错）；
+> 我当时在顾虑清单里如实写出来，做得对。这一轮按订正后的方案逐字对齐。
+
+## R1-〇、这一轮改了什么
+
+| 文件 | 动作 | 说明 |
+|---|---|---|
+| `internal/gateway/whitelist.go` | **改** | ① 精确 IP 条目剥 zone；② 空名单告警改成**按状态翻转**（`sync.Once` → `emptyWarned bool`） |
+| `internal/gateway/whitelist_test.go` | **改** | 新增 **T44.21**（精确条目剥 zone）与 **T44.22**（空 → 有 → 空要再告警一次） |
+| `internal/gateway/server.go` | **没改** | 本轮两处都在 `whitelist.go` 里（brief §2.1 末尾明确） |
+
+`git show --stat b573a42`：
+
+```
+ internal/gateway/whitelist.go      | 40 +++++++++++++-----------
+ internal/gateway/whitelist_test.go | 36 ++++++++++++++++++++++
+ 2 files changed, 76 insertions(+), 12 deletions(-)
+```
+
+**两条必修的实现落点**（逐字照抄订正后的方案 §2.1）：
+
+- **必修 1（I-1）**：客户端侧 `clientAddr` 已在 Task 1 的修复轮 1 里 `WithZone("")`，**名单侧没有**
+  ⇒ 两边口径不对称 ⇒ 运维写 `fe80::1%eth0` **永远匹配不上**客户端（客户端那边是 `fe80::1`）
+  ⇒ 该合法客户端被**永久 403**，而 403 文案固定、名单里也没日志 ⇒ 运维无从定位。
+  ⇒ 修法：`parseWhitelistEntries` 的精确 IP 分支加 `addr = addr.WithZone("")`
+  （`WithZone` 对 v4 是 **no-op** ⇒ 安全）。
+  （失败方向是 **fail-closed**，不是安全绕过；影响面仅 link-local v6 的**精确**条目 ——
+  CIDR 条目根本不能带 zone，`netip.ParsePrefix` 直接报错。）
+- **必修 2（I-2）**：`sync.Once` ⇒ 「**曾经为空过**（Once 已烧掉）**再变回空** ⇒ **不再告警**」
+  ⇒ 白名单**静默 fail-open**（放行一切）而日志里一条新告警都没有。
+  ⚠️ 触发条件要说准：「**从未为空**直接清空 ⇒ **告警照样会打**（1 次）」；真正的缺口是
+  「曾经为空过 ⇒ 再变回空 ⇒ 不再告警」。
+  ⇒ 修法：`sync.Once` 换成「**上次观测到的空/非空状态**」比较 —— 空状态**首次被观测到**时告警、
+  之后**只在状态翻转**时告警；`SetWhitelist` 在**名单非空**时把「已经告警过空」清掉。
+
+**次要项 M-1 ~ M-4 不进修复循环**（brief §一已记进 `docs/orchestration/deferred-minors.md`），
+这一轮**没有**碰它们。
+
+## R1-一、T44.21 / T44.22 逐条
+
+| 用例 | 断言什么 | 真实结果 |
+|---|---|---|
+| **T44.21** `TestWhitelistStripsZoneFromExactEntry` | 名单 `["fe80::1%eth0"]`，客户端 `[fe80::1%eth0]:1234` ⇒ **200**（名单侧与客户端侧都剥 zone ⇒ 两边口径一致） | ✅ PASS |
+| **T44.22** `TestWhitelistWarnsAgainWhenListBecomesEmpty` | 空名单 ⇒ 告警 1 次；推有效名单 ⇒ 名单生效（403）；**再清空 ⇒ 必须再告警一次**（一共 2 次） | ✅ PASS |
+
+同时确认 **T44.10 不用改、且仍然绿**（「一直为空 + 两次请求 ⇒ 只打一次」）—— 按必修 2 的修法，
+`emptyWarned` 记住「这份名单是空的，已经告警过」，所以同一个「空」状态只打一次。
+
+白名单用例逐条（`go test ./internal/gateway/ -run 'TestWhitelist' -count=1 -v`）：
+
+```
+--- PASS: TestWhitelistRejectsUnknownIP (0.00s)
+--- PASS: TestWhitelistAllowsListedIP (0.00s)
+--- PASS: TestWhitelistMatchesIPv4CIDR (0.00s)
+--- PASS: TestWhitelistMatchesIPv6CIDR (0.00s)
+--- PASS: TestWhitelistEmptyListAllowsAll (0.00s)
+--- PASS: TestWhitelistHotUpdateAddsEntry (0.00s)
+--- PASS: TestWhitelistHotUpdateRemovesEntry (0.00s)
+--- PASS: TestWhitelistRejectsInvalidEntryAndKeepsOld (0.00s)
+--- PASS: TestWhitelistCheckHappensBeforeRateLimit (0.00s)
+--- PASS: TestWhitelistCheckHappensBeforeAcquire (0.00s)
+--- PASS: TestWhitelistIgnoresForwardedFor (0.00s)
+--- PASS: TestWhitelistDeniesUnparseableClientAddr (0.00s)
+--- PASS: TestWhitelistNormalizesV4MappedAddr (0.00s)
+--- PASS: TestWhitelistAndLimiterShareClientAddr (0.00s)
+--- PASS: TestWhitelistStripsZoneFromExactEntry (0.00s)      ← T44.21(新)
+--- PASS: TestWhitelistWarnsAgainWhenListBecomesEmpty (0.00s) ← T44.22(新)
+--- PASS: TestWhitelistMatchesExactIdentity (0.00s)
+ok  	gptrgtry/internal/gateway	0.213s
+```
+
+（17 条：T44.6~T44.19、T44.20、T44.21、T44.22。）
+
+## R1-二、红 → 绿（真实输出）
+
+### Step 1 —— 先把**订正后的测试全文**（含 T44.21 / T44.22）落到**旧实现**上 ⇒ **红（断言级）**
+
+```
+$ go test ./internal/gateway/ -run 'TestWhitelist' -count=1
+--- FAIL: TestWhitelistStripsZoneFromExactEntry (0.00s)
+    whitelist_test.go:278: 带 zone 的精确条目没匹配上,状态码 = 403
+--- FAIL: TestWhitelistWarnsAgainWhenListBecomesEmpty (0.00s)
+    whitelist_test.go:312: 第二次变空后告警一共打了 1 次,想要 2 次
+FAIL
+FAIL	gptrgtry/internal/gateway	0.222s
+```
+
+（**只有新加的两条红**，其余 15 条仍绿 ⇒ 红的正是这次要修的两件事。）
+
+### Step 2 —— 落**订正后的 `whitelist.go` 全文** ⇒ **绿**
+
+```
+$ go test ./internal/gateway/ -count=1
+ok  	gptrgtry/internal/gateway	0.280s
+```
+
+### Step 3 —— 全量 build · vet · test
+
+```
+$ go build ./...
+BUILD_OK
+$ go vet ./...
+VET_OK
+$ go test ./... -count=1
+$ go test ./... -count=1 | grep -Ev '^ok|no test files'
+(上面空 = 全绿)
+```
+
+（全量逐包输出与上一轮一致、全部 `ok`；**跑测试前已 `unset` 掉全部 `OPENAI_*`**；全部离线。）
+
+### Step 4 —— 索引版 gofmt（`core.autocrlf=true` ⇒ 看索引）
+
+```
+internal/gateway/whitelist.go => 干净(gofmt -d 空)
+internal/gateway/whitelist_test.go => 干净(gofmt -d 空)
+internal/gateway/server.go => 干净(gofmt -d 空)
+```
+
+（**没有**对全仓库跑 `gofmt -w`。）
+
+## R1-三、十条变异自证（真实输出）
+
+### 协议与现场
+
+- **副本位置**：`D:\tmp\p44f1`（**仓库外**、**不在 `%TEMP%` 底下**）；pristine 副本 `D:\tmp\p44f1_base`。
+- **全程没用 `git checkout --`**：还原一律 `cp <pristine>/<file> <work>/<file>` + `md5sum` 比对。
+- 每条：**先打印锚点命中次数（≠ 1 立即中止）** ⇒ 打变异 ⇒ `go build ./...`（必须过）
+  ⇒ `go test ./internal/gateway/ -count=1` ⇒ **红的原因必须是「断言失败」**（脚本自动检查
+  `panic:` 与 `[build failed]` ⇒ 有就判失败）⇒ `cp` 还原 + md5 比对 ⇒ 还原后仍全绿。
+- 驱动脚本逐条打印 `ANCHOR_HIT_COUNT` / `FAIL_COUNT` / `PANIC` / `BUILD_FAILED` /
+  `RESTORE_MD5` / `PRISTINE_MD5` / 还原后的测试结果；**十条全部通过**（末尾 `ALL_10_MUTATIONS_OK`）。
+- **副本与辅助脚本已删除**（`rm -rf D:/tmp/p44f1 D:/tmp/p44f1_base` + 驱动/工具脚本），**未提交**。
+
+### pristine md5（worktree 与副本一致）
+
+```
+8e25e6fe59be6d5e076d292a374610e3 *internal/gateway/whitelist.go
+96f17b018296ae4a5090d0c5abcd190e *internal/gateway/whitelist_test.go
+fab25b3aa1d19b9ae49fc20ae89d98fd *internal/gateway/server.go
+```
+
+### 汇总表
+
+| 变异 | 锚点命中次数 | 红的原因 | 失败的用例 | 还原后 md5 | 还原后 |
+|---|---|---|---|---|---|
+| **P44-M1** 白名单跑到限流之后 | **1** | 断言失败 | T44.14 | `fab25b3a…`（一致） | ✅ 全绿 |
+| **P44-M2** 白名单跑到取号之后 | **1** | 断言失败 | T44.14 + T44.15 | `fab25b3a…`（一致） | ✅ 全绿 |
+| **P44-M3** 空名单改成拒一切 | **1** | 断言失败 | T44.10 + T44.22 | `8e25e6fe…`（一致） | ✅ 全绿 |
+| **P44-M4** 非法条目被跳过 | **1** | 断言失败 | T44.13 | `8e25e6fe…`（一致） | ✅ 全绿 |
+| **P44-M5** 非 IP 条目被忽略 | **1** | 断言失败 | T44.20 | `8e25e6fe…`（一致） | ✅ 全绿 |
+| **P44-M7** 网段条目恒真 | **1** | 断言失败 | T44.8 + T44.9 | `8e25e6fe…`（一致） | ✅ 全绿 |
+| **P44-M8** 403 与限流的 429 混用 | **1** | 断言失败 | T44.6 + **连带 11 条**（共 12） | `8e25e6fe…`（一致） | ✅ 全绿 |
+| **P44-M9** 认不出身份改成放行 | **1** | 断言失败 | T44.17 | `8e25e6fe…`（一致） | ✅ 全绿 |
+| **P44-M15**（新）精确 IP 条目不剥 zone | **1** | 断言失败 | T44.21 | `8e25e6fe…`（一致） | ✅ 全绿 |
+| **P44-M16**（新）空名单告警的状态翻转失效 | **1** | 断言失败 | T44.10 | `8e25e6fe…`（一致） | ✅ 全绿 |
+
+### 逐条的真实输出
+
+#### P44-M1 —— 白名单判定跑到限流之后
+
+```
+### P44-M1  (file: internal/gateway/server.go)
+ANCHOR_HIT_COUNT=1
+MUTATION_APPLIED
+BUILD_OK
+--- FAIL: TestWhitelistCheckHappensBeforeRateLimit (0.00s)
+    whitelist_test.go:193: 被白名单拒的请求还是走了限流(桶数 = 1)
+FAIL
+FAIL	gptrgtry/internal/gateway	0.448s
+FAIL
+FAIL_COUNT=1  PANIC=False  BUILD_FAILED=False
+RESTORE_MD5=fab25b3aa1d19b9ae49fc20ae89d98fd  PRISTINE_MD5=fab25b3aa1d19b9ae49fc20ae89d98fd  一致=True
+RESTORED: ok  	gptrgtry/internal/gateway	0.417s
+```
+
+#### P44-M2 —— 白名单判定跑到取号之后
+
+```
+### P44-M2  (file: internal/gateway/server.go)
+ANCHOR_HIT_COUNT=1
+MUTATION_APPLIED
+BUILD_OK
+--- FAIL: TestWhitelistCheckHappensBeforeRateLimit (0.00s)
+    whitelist_test.go:193: 被白名单拒的请求还是走了限流(桶数 = 1)
+--- FAIL: TestWhitelistCheckHappensBeforeAcquire (0.00s)
+    whitelist_test.go:214: 被白名单拒的请求还是领了号(Acquire 0 -> 1)
+FAIL
+FAIL	gptrgtry/internal/gateway	0.414s
+FAIL
+FAIL_COUNT=2  PANIC=False  BUILD_FAILED=False
+RESTORE_MD5=fab25b3aa1d19b9ae49fc20ae89d98fd  PRISTINE_MD5=fab25b3aa1d19b9ae49fc20ae89d98fd  一致=True
+RESTORED: ok  	gptrgtry/internal/gateway	0.274s
+```
+
+#### P44-M3 —— 空名单改成拒一切
+
+```
+### P44-M3  (file: internal/gateway/whitelist.go)
+ANCHOR_HIT_COUNT=1
+MUTATION_APPLIED
+BUILD_OK
+--- FAIL: TestWhitelistEmptyListAllowsAll (0.00s)
+    whitelist_test.go:113: 空名单时请求被拒了,状态码 = 403
+--- FAIL: TestWhitelistWarnsAgainWhenListBecomesEmpty (0.00s)
+    whitelist_test.go:292: 空名单时请求被拒了,状态码 = 403
+FAIL
+FAIL	gptrgtry/internal/gateway	0.394s
+FAIL
+FAIL_COUNT=2  PANIC=False  BUILD_FAILED=False
+RESTORE_MD5=8e25e6fe59be6d5e076d292a374610e3  PRISTINE_MD5=8e25e6fe59be6d5e076d292a374610e3  一致=True
+RESTORED: ok  	gptrgtry/internal/gateway	0.414s
+```
+
+（连带 T44.22 也红 —— 两条新用例都在「空名单 ⇒ 放行」这条语义上。）
+
+#### P44-M4 —— 非法条目被跳过（整份不生效的保证没了）
+
+锚点：`entries, err := parseWhitelistEntries(items)\n\tif err != nil {\n\t\treturn err\n\t}`
+⇒ **整块**换成 `entries, _ := parseWhitelistEntries(items)`（brief 已订正：只删 `return err` ⇒ `err` 声明了却没用
+⇒ **编译失败 = 假红**）。
+
+```
+### P44-M4  (file: internal/gateway/whitelist.go)
+ANCHOR_HIT_COUNT=1
+MUTATION_APPLIED
+BUILD_OK
+--- FAIL: TestWhitelistRejectsInvalidEntryAndKeepsOld (0.00s)
+    whitelist_test.go:160: 非法网段却收下了
+FAIL
+FAIL	gptrgtry/internal/gateway	0.288s
+FAIL
+FAIL_COUNT=1  PANIC=False  BUILD_FAILED=False
+RESTORE_MD5=8e25e6fe59be6d5e076d292a374610e3  PRISTINE_MD5=8e25e6fe59be6d5e076d292a374610e3  一致=True
+RESTORED: ok  	gptrgtry/internal/gateway	0.413s
+```
+
+#### P44-M5 —— 非 IP 条目被忽略（P4-5 的口子没了）
+
+```
+### P44-M5  (file: internal/gateway/whitelist.go)
+ANCHOR_HIT_COUNT=1
+MUTATION_APPLIED
+BUILD_OK
+--- FAIL: TestWhitelistMatchesExactIdentity (0.00s)
+    whitelist_test.go:327: 身份不匹配却放行了,状态码 = 200
+FAIL
+FAIL	gptrgtry/internal/gateway	0.292s
+FAIL
+FAIL_COUNT=1  PANIC=False  BUILD_FAILED=False
+RESTORE_MD5=8e25e6fe59be6d5e076d292a374610e3  PRISTINE_MD5=8e25e6fe59be6d5e076d292a374610e3  一致=True
+RESTORED: ok  	gptrgtry/internal/gateway	0.440s
+```
+
+#### P44-M7 —— 网段条目恒真
+
+```
+### P44-M7  (file: internal/gateway/whitelist.go)
+ANCHOR_HIT_COUNT=1
+MUTATION_APPLIED
+BUILD_OK
+--- FAIL: TestWhitelistMatchesIPv4CIDR (0.00s)
+    whitelist_test.go:90: 网段外的地址没被拒,状态码 = 200
+--- FAIL: TestWhitelistMatchesIPv6CIDR (0.00s)
+    whitelist_test.go:101: v6 网段外的地址没被拒,状态码 = 200
+FAIL
+FAIL	gptrgtry/internal/gateway	0.405s
+FAIL
+FAIL_COUNT=2  PANIC=False  BUILD_FAILED=False
+RESTORE_MD5=8e25e6fe59be6d5e076d292a374610e3  PRISTINE_MD5=8e25e6fe59be6d5e076d292a374610e3  一致=True
+RESTORED: ok  	gptrgtry/internal/gateway	0.426s
+```
+
+#### P44-M8 —— 403 与限流的 429 混用（状态码 **与** type/code 两处都改）
+
+```
+### P44-M8  (file: internal/gateway/whitelist.go)
+ANCHOR_HIT_COUNT=1
+MUTATION_APPLIED
+BUILD_OK
+--- FAIL: TestWhitelistRejectsUnknownIP (0.00s)
+    whitelist_test.go:56: 状态码 = 429,想要 403
+--- FAIL: TestWhitelistMatchesIPv4CIDR (0.00s)
+    whitelist_test.go:90: 网段外的地址没被拒,状态码 = 429
+--- FAIL: TestWhitelistMatchesIPv6CIDR (0.00s)
+    whitelist_test.go:101: v6 网段外的地址没被拒,状态码 = 429
+--- FAIL: TestWhitelistHotUpdateAddsEntry (0.00s)
+    whitelist_test.go:128: 更新前不该放行,状态码 = 429
+--- FAIL: TestWhitelistHotUpdateRemovesEntry (0.00s)
+    whitelist_test.go:150: 更新后不该放行,状态码 = 429
+--- FAIL: TestWhitelistRejectsInvalidEntryAndKeepsOld (0.00s)
+    whitelist_test.go:171: 旧名单没保留,状态码 = 429
+--- FAIL: TestWhitelistCheckHappensBeforeRateLimit (0.00s)
+    whitelist_test.go:189: 状态码 = 429,想要 403
+--- FAIL: TestWhitelistCheckHappensBeforeAcquire (0.00s)
+    whitelist_test.go:211: 状态码 = 429,想要 403
+--- FAIL: TestWhitelistIgnoresForwardedFor (0.00s)
+    whitelist_test.go:227: 带 XFF 的请求不该被放行,状态码 = 429
+--- FAIL: TestWhitelistDeniesUnparseableClientAddr (0.00s)
+    whitelist_test.go:236: 认不出客户端地址却放行了,状态码 = 429
+--- FAIL: TestWhitelistWarnsAgainWhenListBecomesEmpty (0.00s)
+    whitelist_test.go:302: 名单生效后不该放行,状态码 = 429
+--- FAIL: TestWhitelistMatchesExactIdentity (0.00s)
+    whitelist_test.go:327: 身份不匹配却放行了,状态码 = 429
+FAIL
+FAIL	gptrgtry/internal/gateway	0.425s
+FAIL
+FAIL_COUNT=12  PANIC=False  BUILD_FAILED=False
+RESTORE_MD5=8e25e6fe59be6d5e076d292a374610e3  PRISTINE_MD5=8e25e6fe59be6d5e076d292a374610e3  一致=True
+RESTORED: ok  	gptrgtry/internal/gateway	0.287s
+```
+
+（上一轮是连带 11 条，本轮多出 **T44.22** 那条 ⇒ 共 **12** 条。）
+
+#### P44-M9 —— 认不出身份改成放行
+
+```
+### P44-M9  (file: internal/gateway/whitelist.go)
+ANCHOR_HIT_COUNT=1
+MUTATION_APPLIED
+BUILD_OK
+--- FAIL: TestWhitelistDeniesUnparseableClientAddr (0.00s)
+    whitelist_test.go:236: 认不出客户端地址却放行了,状态码 = 200
+FAIL
+FAIL	gptrgtry/internal/gateway	0.281s
+FAIL
+FAIL_COUNT=1  PANIC=False  BUILD_FAILED=False
+RESTORE_MD5=8e25e6fe59be6d5e076d292a374610e3  PRISTINE_MD5=8e25e6fe59be6d5e076d292a374610e3  一致=True
+RESTORED: ok  	gptrgtry/internal/gateway	0.300s
+```
+
+#### P44-M15（新）—— 精确 IP 条目不剥 zone
+
+锚点：`addr = addr.WithZone("")` ⇒ 删掉这一行。
+
+```
+### P44-M15  (file: internal/gateway/whitelist.go)
+ANCHOR_HIT_COUNT=1
+MUTATION_APPLIED
+BUILD_OK
+--- FAIL: TestWhitelistStripsZoneFromExactEntry (0.00s)
+    whitelist_test.go:278: 带 zone 的精确条目没匹配上,状态码 = 403
+FAIL
+FAIL	gptrgtry/internal/gateway	0.420s
+FAIL
+FAIL_COUNT=1  PANIC=False  BUILD_FAILED=False
+RESTORE_MD5=8e25e6fe59be6d5e076d292a374610e3  PRISTINE_MD5=8e25e6fe59be6d5e076d292a374610e3  一致=True
+RESTORED: ok  	gptrgtry/internal/gateway	0.460s
+```
+
+#### P44-M16（新）—— 空名单告警的状态翻转失效（空名单时每次请求都告警）
+
+锚点：**整块六行**
+`already := w.emptyWarned` / `w.emptyWarned = true` / `w.mu.Unlock()` / `if already || w.logger == nil {` / `return` / `}`
+⇒ **整块**换成 `w.mu.Unlock()` / `if w.logger == nil {` / `return` / `}`
+（brief 已订正：只把 `if already || …` 改成 `if …` ⇒ `already` 声明了却没用 ⇒ **编译失败 = 假红**）。
+
+```
+### P44-M16  (file: internal/gateway/whitelist.go)
+ANCHOR_HIT_COUNT=1
+MUTATION_APPLIED
+BUILD_OK
+--- FAIL: TestWhitelistEmptyListAllowsAll (0.00s)
+    whitelist_test.go:120: 告警打了 2 次,想要 1 次
+FAIL
+FAIL	gptrgtry/internal/gateway	0.415s
+FAIL
+FAIL_COUNT=1  PANIC=False  BUILD_FAILED=False
+RESTORE_MD5=8e25e6fe59be6d5e076d292a374610e3  PRISTINE_MD5=8e25e6fe59be6d5e076d292a374610e3  一致=True
+RESTORED: ok  	gptrgtry/internal/gateway	0.418s
+```
+
+### 脚本自检汇总（末尾）
+
+```
+======================================================================
+ALL_10_MUTATIONS_OK
+```
+
+### 副本清理（跑完即删、不提交）
+
+```
+$ rm -rf D:/tmp/p44f1 D:/tmp/p44f1_base D:/tmp/p44f1_driver.py D:/tmp/p44f1_tool.py
+$ md5sum internal/gateway/whitelist.go internal/gateway/whitelist_test.go internal/gateway/server.go
+8e25e6fe59be6d5e076d292a374610e3 *internal/gateway/whitelist.go
+96f17b018296ae4a5090d0c5abcd190e *internal/gateway/whitelist_test.go
+fab25b3aa1d19b9ae49fc20ae89d98fd *internal/gateway/server.go
+```
+
+**worktree 里的三个文件自始至终没被变异碰过**（md5 与 pristine 一致）⇒ 变异全部发生在仓库外的副本上。
+
+## R1-四、约束自查
+
+| 约束 | 自查 | 证据 |
+|---|---|---|
+| 照订正后的方案改 | ✅ | `whitelist.go` / `whitelist_test.go` **逐字照抄** brief §2.1 / §2.2；`server.go` **没改** |
+| 只改该改的文件 | ✅ | `git show --stat b573a42` 只有 `whitelist.go` / `whitelist_test.go` |
+| Task 1 的文件一个字没动 | ✅ | `clientaddr.go` / `clientaddr_test.go` / `limiter.go` 未动（本轮连 `server.go` 都没动） |
+| 不引入新依赖 / 不动 `go.mod`·`go.sum` | ✅ | 只用标准库 `net/netip` |
+| 测试全部离线 | ✅ | 全部 `httptest` + 假池 + 假客户端；无真实域名 |
+| 跑测试前剥掉 `OPENAI_*` | ✅ | 驱动脚本在 `subprocess` 的 env 里**显式删掉全部 `OPENAI_*`** |
+| **错误信息不回显凭据** | ✅ | 403 文案固定；`SetWhitelist` 错误只说「第 N 条非法」 |
+| **错误信息不回显客户端 IP** | ✅ | 403 响应体固定文案（无 IP）；告警日志只有一句固定文案（无 IP） |
+| 中文注释；句号全角、逗号/冒号/分号/括号半角 | ✅ | 照抄订正后的方案 |
+| 不实现短信验证码 / 不用 `time.Sleep` | ✅ | 用注入的假时钟 |
+| 临时工具用完即删、不提交 | ✅ | 副本 + 驱动/工具脚本已删；`git status` 干净 |
+| 验格式**看索引** | ✅ | `git show :<file> \| gofmt -d` 三条全空；**没有**对全仓库跑 `gofmt -w` |
+| **不许 `git add -A`**；提交用显式路径 | ✅ | `git commit -F <msgfile> -- internal/gateway/whitelist.go internal/gateway/whitelist_test.go` |
+| 提交信息末尾带 `Co-Authored-By` | ✅ | 见 `b573a42` |
+| 不改卡片状态字段 / `status.json` / `README.md` | ✅ | 本 Task 的提交只含 2 个代码文件 + 本报告文件 |
+
+> ⚠️ 说明：worktree 里 `docs/orchestration/tasks/P4-4.md` 与 `docs/orchestration/logs/2026-12-03.md`
+> 有**协调方未提交的改动** ⇒ 本轮的提交**一律用显式路径**，**没有**碰这两个文件。
+
+## R1-五、顾虑清单（修复轮 1）
+
+| # | 顾虑 | 状态 |
+|---|---|---|
+| ~~C-1~~ | 名单里的带 zone 精确 IP 永远匹配不上（两边口径不对称） | ✅ **已修**（必修 1：条目侧 `WithZone("")`；新增 T44.21 / P44-M15） |
+| ~~C-2~~ | 空名单告警只打一次，「后来被清空」不再告警 | ✅ **已修**（必修 2：按状态翻转告警；新增 T44.22 / P44-M16） |
+| **R1-C-1** | **CIDR 条目仍然不能带 zone**（`netip.ParsePrefix` 对带 zone 的前缀直接报错）⇒ 名单写 `fe80::/64%eth0` 会被判非法并让**整份不生效** | 保持现状（**方案层面**的既有取舍，不在本次两条必修范围内）；已在 `parseWhitelistEntries` 的错误文案里让运维看到「第 N 条不是合法网段」 |
+| **R1-C-2** | **`emptyWarned` 只在 `SetWhitelist` 名单非空时被清掉** ⇒ 若白名单是**直接构造**成非空（`NewWhitelist`）再被 `SetWhitelist` 成非空，`emptyWarned` 仍是 `false`（本来的语义就成立）⇒ 无缺口 | 已核对，无问题 |
+| **R1-C-3** | **`warnEmpty` 在空名单的热路径上要拿写锁**（`mu.Lock`）⇒ 空名单期间所有请求串行化 | 影响面很小（空名单 ⇒ 本来就在放行一切、且此时**根本不该有生产流量**）；方案给定实现，**未擅改** |
+| **R1-C-4** | 上一轮的 **C-4**（含 `/` 的 token id 会被当网段）与 **M-1 ~ M-4**（次要项）**仍未处理** | 按 brief §一，**不进修复循环**，已记进 `docs/orchestration/deferred-minors.md` |
+
+## R1-六、回传
+
+- **状态**：**DONE**
+- **commit SHA**：代码 `b573a42`；本节（修复轮 1 报告）另有一次 docs 提交
+- **测试摘要**：`go build ./... && go vet ./... && go test ./... -count=1` 全绿；白名单用例 **17 条**（新增 T44.21 / T44.22）全绿；**十条变异**（P44-M1/M2/M3/M4/M5/M7/M8/M9 + 新增 M15/M16）锚点命中数均为 **1**、全部红在**断言失败**（无编译失败、无 panic）、pristine 副本 `cp` 还原后 md5 一致且全绿。
+- **顾虑要点**：两条 Important（C-1 名单条目侧剥 zone、C-2 空名单告警按状态翻转）**已修**；余下 R1-C-1（CIDR 条目不能带 zone，属方案层面取舍）、R1-C-3（空名单热路径取写锁，量级可忽略）、以及上一轮遗留的 C-4 与 M-1~M-4（按 brief 不进修复循环）。
