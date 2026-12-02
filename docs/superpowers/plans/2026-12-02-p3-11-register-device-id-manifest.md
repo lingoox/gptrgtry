@@ -63,7 +63,7 @@
 | **L2** | **`register.Config` 加 `DeviceID` 字段**，并传进 `auth.Config`。 | 这是「指定了就用指定的那个」的唯一落点；也让 `-device-id` 在注册链路里不再是死的。 |
 | **L3** | **`State.DeviceID()` 从 `s.client.Cfg.DeviceID` 读**，**不是**从 `s.cfg.DeviceID` 读。 | 自动生成时 `cfg.DeviceID` 是**空的** ⇒ 从 cfg 读会返回空字符串。设备 id 的事实只存在于客户端里。 |
 | **L4** | ⚠️ **两段式注册的设备 id 必须全程同一个** ⇒ `startPasswordSetPhase` 把它**带回**下一段的 `Config.DeviceID`。 | 第二段是**另起的一条会话**（另一个客户端）⇒ 不带过去就会自己生成一个新的 ⇒ 同一个账号两个设备 id，运营手上拿到哪个都不对。 |
-| **L5** | **`-device-id` 只在「命令行显式给了」时才进注册链路**；`OPENAI_DEVICE_ID` 这个环境变量**不**参与。 | 环境变量是给 `-image` 用的（"账号级唯一的设备 id"）。若注册也读它 ⇒ 批量注册时**所有账号共用一个设备 id** ⇒ 正好违反「每号一个」。⚠️ 用 `fs.Visit` 判断「显式给了」（仓库既有做法见 `mailIndexSet`）。 |
+| **L5** | **`-device-id` 只在「显式给了」时才进注册链路**（**命令行或配置文件**里给了都算）；`OPENAI_DEVICE_ID` 这个环境变量**不**参与。 | 环境变量是给 `-image` 用的（"账号级唯一的设备 id"）。若注册也读它 ⇒ 批量注册时**所有账号共用一个设备 id** ⇒ 正好违反「每号一个」。⚠️ 用 `fs.Visit` 判断「显式给了」（仓库既有做法见 `mailIndexSet`）—— 配置文件里的开关也是走同一个 flag 包解析的 ⇒ `fs.Visit` 同样看得到 ⇒ **配置文件里写了 `device-id` 也算数**（那是运营明确写的，不是环境变量默认值）。 |
 | **L6** | **设备 id 只在**注册**动作下打印**（含「账号已建好但第二段失败」那条分支）。**登录不打印。** | 登录时那个设备 id 是**本次登录新生成**的，**不是**账号注册时的那个 ⇒ 打出来会误导运营去填导入文件。 |
 | **L7** | **文本输出多一行 `device_id    : xxx`；JSON 输出多一个 `device_id` 字段**（空则不出现）。 | 设备 id **不是凭据**（不是邮箱/token/口令）⇒ 卡片明文允许打印。 |
 | **L8** | ⚠️ **JSON 输出用「内嵌」的方式加字段**（`struct { *auth.TokenResponse; DeviceID string }`）⇒ **顶层字段名不变**。 | 直接换成 `{"tokens":{...}}` 会**破坏**运营已有的 `-json | jq` 脚本。 |
@@ -242,6 +242,12 @@ func (s *State) startPasswordSetPhase() (*State, error) {
 	// 「本次登录新生成」的那个,不是账号注册时的那个 ⇒ 写进清单会误导。
 	if o.manifestPath != "" && o.resolveAction() != actionRegister {
 		return errors.New("-manifest only applies to the register action")
+	}
+	// ⚠️ **-list-proxies 要单独拒** —— 它落到 resolveAction() 的默认分支
+	// (actionRegister),但 run() 里它是**最先返回**的分支 ⇒ 清单永远不会被写
+	// ⇒ 给了 -manifest 却什么都没发生,正是 L13 要避免的「静默忽略」。
+	if o.manifestPath != "" && o.listProxies {
+		return errors.New("-manifest does not apply to -list-proxies")
 	}
 ```
 
@@ -487,6 +493,9 @@ regtest -register -email a@b.com -mail-file outlook.txt -mail-index 7 \
 | T2.7 | `TestValidateManifestOnlyWithRegister` | `-manifest` 配 `-login` ⇒ `validate()` 报错 |
 | T2.8 | `TestRunPassesDeviceIDToRegister` | `run()` 时注册入口收到的 `register.Config.DeviceID` == 命令行给的那个 |
 | T2.9 | ⚠️ `TestRunIgnoresEnvDeviceIDForRegister` | 环境变量 `OPENAI_DEVICE_ID` 有值但**命令行没给** `-device-id` ⇒ 注册入口收到的 `Config.DeviceID == ""`（⇒ 每号一个） |
+| T2.10 | ⚠️ `TestValidateManifestRejectedWithListProxies` | `-manifest` 配 `-list-proxies` ⇒ `validate()` **报错**（补 L13 的洞：`resolveAction()` 落到默认的 `actionRegister`，而 `run()` 里 `-list-proxies` 是**最先返回**的分支 ⇒ 只判 `resolveAction()` 会让它**静默无效**） |
+| T2.11 | `TestWriteManifestWritesOneLineWithoutTokens` | `writeManifest` 路径为空 ⇒ **不建文件**；非空 ⇒ 追加**一行** `{"email":…,"device_id":…}`，且**不含** `access_token` / `refresh_token` 键（⚠️ T2.4/T2.5 测的是 `appendManifest`，**`writeManifest` 自己一条测试都没有**） |
+| T2.12 | ⚠️ `TestRunOfflineEnvNeutralized` | 用 `parseFlags` 造 options 后 ⇒ `opts.refreshToken == ""` 且 `opts.resolveAction() == actionRegister`（⇒ 测试**不会**继承 `OPENAI_REFRESH_TOKEN` 去真的打 `auth.openai.com` 换 token） |
 
 ---
 
@@ -584,6 +593,15 @@ regtest -register -email a@b.com -mail-file outlook.txt -mail-index 7 \
 - ⚠️ **清单的错误不许带路径**（L12）⇒ 用 `manifestError` 剥掉 `*fs.PathError` 的路径。
 - ⚠️ **只有注册动作打印/写清单**（L6）⇒ 登录、刷新、巡检、设密码一律传 `""`。
 - ⚠️ **`-manifest` 配非注册动作要报错**（L13），不是静默忽略。
+- ⚠️ **`-list-proxies` 要单独拒** —— 它落到 `resolveAction()` 的默认分支（`actionRegister`），
+  但 `run()` 里它是**最先返回**的分支 ⇒ 只判 `resolveAction()` 会让它**静默无效**（账本 **M365**）。
+- ⚠️ **测试不许让 `parseFlags` 继承环境变量。** `parseFlags` 把 `OPENAI_REFRESH_TOKEN`
+  当 `-refresh-token` 的默认值 ⇒ `run()` 一看到 refreshToken 非空就走 refresh 分支，
+  **真的**拿它去 `auth.openai.com` 换 token（服务端会**轮换并作废**旧 token）
+  ⇒ 在运营机器上跑一次 `go test ./...` 就可能把人家的号搞掉；
+  同理 `OPENAI_PROXY_FILE` / `OPENAI_PROXY_API` 会让 `resolveProxy` 去**探活**出口 IP。
+  ⇒ 测试要么手搓 `options{...}` 字面量（既有测试就是这么干的），
+  要么先把相关环境变量清掉（`t.Setenv(..., "")`）。
 
 - [ ] **Step 1: 写失败的测试**（T2.1~T2.9）
 - [ ] **Step 2: 跑测试确认失败**：`go test ./cmd/regtest/ -count=1` ⇒ 期望 FAIL

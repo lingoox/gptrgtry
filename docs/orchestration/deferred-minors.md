@@ -5495,3 +5495,172 @@
   ⇒ 进整枝评审 triage。
 - **状态**：**accepted**
 
+---
+
+## M367 · ⚠️⚠️ **Critical**：T2.8/T2.9 让 `parseFlags` 继承环境变量 ⇒ 测试会**真的**打到 `auth.openai.com` 并**轮换掉运营的 refresh_token**
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审发现；协调方逐行核对确认）
+- **成因链**：
+  1. `cmd/regtest/main.go:439` `fs.StringVar(&o.refreshToken, "refresh-token", os.Getenv("OPENAI_REFRESH_TOKEN"), ...)`
+     ⇒ `parseFlags` 把环境变量当旗标**默认值**；
+  2. `main.go:367-368` `if o.refreshToken != "" { return actionRefresh }`
+     ⇒ `resolveAction()` 变成 refresh；
+  3. `main.go:553-554` `if o.resolveAction() == actionRefresh { return refreshTokens(o) }`
+     ⇒ `run()` 走 refresh 分支，**根本没进注册链路**，而是拿 refresh_token 去**真的**换 token。
+- **后果**：仓库文档里运营的正常工作流就是 `export OPENAI_REFRESH_TOKEN=...`
+  （`docs/orchestration/tasks/P2-6.md`、`docs/proxy-pool.md`）
+  ⇒ 在运营机器上跑一次 `go test ./...` 就可能把真号搞掉
+  （服务端换 token 会**轮换并作废**旧的 refresh_token），
+  同时**违反「测试全部离线」这条硬约束**。
+- **同类风险**：`OPENAI_PROXY_FILE` / `OPENAI_PROXY_API` 有值时 `resolveProxy` 会去**探活**出口 IP。
+- **为什么以前没暴露**：既有测试都是**手搓 `options{...}` 字面量**，不经过 `parseFlags`
+  ⇒ 第一次把 env 默认值带进 `run()` 的就是本卡这两条新测试。
+- **裁定**：**accepted（本卡修 —— 修复轮 1）**：测试要么不经过 `parseFlags`，
+  要么先把相关环境变量 `t.Setenv(..., "")` 清掉；**必须留一道自证断言**
+  （`opts.refreshToken == ""` 且 `resolveAction() == actionRegister`），
+  以后有人新加 env 默认值忘了清，测试会**当场红**。
+  ⚠️ 顺带要求审计整个 `cmd/regtest` 测试包。
+- **状态**：**accepted（本卡修）**
+- ⚠️ **教训（写进整枝评审的 checklist）**：**「测试用 `parseFlags` 造 options」这条路径
+  本身就是一条雷** —— 它把**开发机/运营机的环境**带进了测试。
+  凡是「`parseFlags` → `run()`」的测试，都必须显式中和 env，
+  或者干脆手搓 `options{...}` 字面量。
+
+---
+
+## M365 · ⚠️ `-manifest` 配 `-list-proxies` **静默无效**（L13 未满足）
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审发现；实施者的顾虑 #1 描述准确）
+- **成因**：`validate()` 判的是 `o.resolveAction() != actionRegister`，
+  而 `-list-proxies` 时 `resolveAction()` 落到**默认分支**（`actionRegister`）⇒ 校验放行；
+  但 `run()` 里 `-list-proxies` 是**最先返回**的分支 ⇒ 清单永远不会被写
+  ⇒ 「给了 `-manifest` 却什么都没发生」，**正是 L13 要避免的静默忽略**。
+- **裁定**：**accepted（本卡修 —— 修复轮 1）**：`validate()` 加一条
+  `if o.manifestPath != "" && o.listProxies { return errors.New(...) }`；
+  补 T2.10。**方案 §3.2(c) 的参考实现已同步订正**（参考代码本身就有洞，
+  而 L13 的**决策**是对的 ⇒ 改代码去满足决策，不是改决策迁就代码）。
+- **状态**：**accepted（本卡修）**
+
+---
+
+## M366 · `cmd/regtest` 的包注释「本工具不写任何凭据到磁盘」**已经不准确**
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审的 Minor 4；协调方**升级为 Important**）
+- **现状**：`cmd/regtest/main.go:33` 的包注释写着
+  「凭据只从命令行、邮箱清单或环境变量来;**本工具不写任何凭据到磁盘**。」
+  但本卡新增的 `-manifest` **就是把账号邮箱写到磁盘**（本项目把邮箱当凭据看 ——
+  `outlook.txt` 不入库就是这个原因）。
+- **为什么升级**：这条注释是**安全相关**的 —— 操作者读 `-h` 会拿它判断「什么能落盘」。
+  注释骗人比没有注释更糟。
+- **裁定**：**accepted（本卡修 —— 修复轮 1）**：改成准确表述 ——
+  **token / 口令仍然不落盘**，但**账号邮箱会落进清单**；
+  写明清单权限 0600、文件名建议 `accounts*.jsonl`、**别提交**。
+- **状态**：**accepted（本卡修）**
+
+---
+
+## M368 · `writeManifest` **一条测试都没有**（删掉两处调用，9 条测试仍然全绿）
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审的 Minor 1；协调方**升级为 Important**）
+- **问题**：T2.4/T2.5 测的是 `appendManifest`；**`writeManifest` 自己没有任何测试**。
+  ⇒ 把 `run()` 里两处 `writeManifest(...)` 调用删掉，9 条测试仍然全绿
+  ⇒ 本卡的核心交付没有端到端断言。
+- **裁定**：**accepted（本卡修 —— 修复轮 1）**：补 T2.11
+  （`writeManifest` 路径为空 ⇒ 不建文件；非空 ⇒ 追加一行 `{email, device_id}` 且不含 token）。
+  ⚠️ **「`run()` → `writeManifest` 的接线」本轮不测** —— 见 **M364**。
+- **状态**：**accepted（本卡修）**
+
+---
+
+## M364 · ⚠️ `run()` → `writeManifest` 的**接线**无测试（要另搭假账号创建服务器）
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审的 Minor 1；协调方裁定）
+- **问题**：注册成功那条路径上「打印设备 id + 写清单」这**两行接线**没有端到端断言。
+- **为什么不测**：`cmd/regtest` 现有的 `fakeAuthServer` 只覆盖 passwordless **登录**链路；
+  要端到端跑完**注册**链路（含建号、换 token、两段式）得**另搭一个假账号创建端点**
+  ⇒ 成本与本卡不成比例。
+- **部分缓解**：链条的每一段都有断言 ——
+  `State.DeviceID()` 读的是**发到上游的那一个**（Task 1 的 T1.1~T1.4）；
+  `printTokens`/`printTokensTo` 打设备 id（T2.1~T2.3）；
+  `writeManifest` 写一行不含 token（T2.11，本次补）。
+  ⇒ 缺的是**那两行接线**。
+- **裁定**：**accepted**，**本轮不做**，留给整枝评审 triage（账本里记着，别让它悄悄溜过去）。
+- **状态**：**accepted**
+
+---
+
+## M363 · 方案 L5 的措辞与 §3.2(b) 的注释**互相矛盾**（配置文件里的 `device-id` 算不算「显式给了」）
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审的「无法判定」条目）
+- **矛盾**：L5 写「只在**命令行**显式给了时」；§3.2(b) 的注释写「只有**命令行/配置文件里**显式给了才算数」。
+- **意图（从代码事实推出）**：L5 要防的是**环境变量默认值**（`OPENAI_DEVICE_ID`）被注册链路继承。
+  配置文件里的 `device-id` 是**运营明确写的**，不是环境变量默认值
+  ⇒ 应当算数。配置文件里的开关与命令行开关走**同一个 flag 包**解析
+  ⇒ `fs.Visit` 天然看得到 ⇒ 实现是对的。
+- **裁定**：**fixed**（方案的 L5 措辞改成「命令行**或配置文件**里给了都算」，
+  并把理由写进决策表）。**实现不动**。
+- **状态**：**fixed**
+
+---
+
+## M369 · T2.5 只覆盖了「打开失败」，没覆盖「写失败」
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审的 Minor 2）
+- **问题**：「写不进清单文件」那条错误路径与「打不开」共用 `manifestError`，但没有独立断言。
+- **裁定**：**accepted**（覆盖度小缺口）⇒ 进整枝评审 triage。
+- **状态**：**accepted**
+
+---
+
+## M370 · T2.7 只测了 `-login` 一个非注册动作
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审的 Minor 3）
+- **问题**：`-image` / `-refresh` / `-set-password` / `-watch` 没测
+  （评审者用矩阵探针核实过：实现上确实都会报错）。
+- **裁定**：**accepted**（覆盖度小缺口）⇒ 进整枝评审 triage。
+- **状态**：**accepted**
+
+---
+
+## M371 · `writeManifest` 写的是 `o.email`，**没做大小写归一**
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审的 Minor 5）
+- **问题**：`run()` 里的邮箱比对用 `strings.EqualFold`（大小写不敏感），
+  但清单里写的是命令行给的那个大小写 ⇒ 若导入文件里邮箱大小写与命令行不同，
+  L11 的「靠邮箱对上号」会失效。
+- **裁定**：**accepted**（影响很小）⇒ 进整枝评审 triage。
+- **状态**：**accepted**
+
+---
+
+## M372 · 清单文件名约定只靠 `.gitignore` + 注释，**代码不强制**
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审的 Minor 6）
+- **问题**：运营用 `alice@example.com.jsonl` 这种名字会**绕过** `.gitignore` 的 `/accounts*.jsonl`
+  ⇒ 清单（有账号邮箱）可能被误提交。
+- **裁定**：**accepted**（L11 本身只要求「约定 + 文档写明别提交」）⇒ 进整枝评审 triage。
+  ⚠️ 与 **M355**（路径可能含邮箱 ⇒ 错误文本不许带路径）同源。
+- **状态**：**accepted**
+
+---
+
+## M373 · 注册成功但**清单写失败** ⇒ 退出码 1，而 token **已经**打到 stdout 了
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审的 Minor 7；实施者的顾虑 #4）
+- **问题**：脚本化调用方得分清「注册失败」与「清单写失败」两种失败。
+- **裁定**：**accepted（有意设计）** —— brief §3.3 明文要求「失败就让动作失败」
+  （运营拿到「注册成功」的信号却没拿到设备 id ⇒ 下游导入会用另一个设备 id
+  ⇒ 与本卡要解决的问题一模一样）。⇒ **提醒**，建议在操作手册里提一句。
+- **状态**：**accepted**
+
+---
+
+## M374 · 清单权限 0600 在 **Windows 上不生效**（Linux/WSL 才有效）
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（Task 2 任务评审的「无法判定」条目；实施者的顾虑 #2）
+- **事实**：Windows 只把 mode 映射成只读属性，**ACL 不受 mode 控制**；
+  且 mode **只在文件首次创建时**生效（实施者的顾虑 #3）。
+- **裁定**：**accepted（观察项）** —— Go 语义正确，不是缺陷。
+  ⇒ 若在意 Windows 上的实际权限，需要一次目标机器上的 `icacls` 实测 ⇒ 进整枝评审 triage。
+- **状态**：**accepted**
+
