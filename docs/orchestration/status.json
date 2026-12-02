@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 03:34:15",
+  "generated_at": "2026-12-03 03:45:09",
   "counts": {
     "done": 24,
     "doing": 1,
@@ -499,14 +499,14 @@
         "P3-4",
         "P2-4"
       ],
-      "stage": "impl",
+      "stage": "review",
       "fix_round": "",
       "goal": "对外暴露 OpenAI 兼容的生图接口。",
       "result": "客户端能按 OpenAI 的请求/响应格式调用并拿到图片。",
       "human_only": false,
-      "agent": "subagent(ac61597a97ef04743)",
-      "updated": "2026-12-03 03:32",
-      "commit": "cb9ea5c,c7b7d7a,8dece31,963b771,c985d35,df2cacc",
+      "agent": "subagent(a5471aac1cfafb4f2)",
+      "updated": "2026-12-03 03:44",
+      "commit": "cb9ea5c,c7b7d7a,8dece31,963b771,c985d35,df2cacc,5645efa",
       "file": "docs/orchestration/tasks/P4-1.md"
     },
     {
