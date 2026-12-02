@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-02 13:50:55",
+  "generated_at": "2026-12-02 15:12:55",
   "counts": {
-    "done": 17,
-    "doing": 1,
+    "done": 18,
+    "doing": 0,
     "todo": 25,
     "blocked": 0,
     "human": 4
   },
-  "next": "P3-6",
+  "next": "P3-7",
   "next_todo": "P3-7",
-  "in_flight": [
-    "P3-6"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -357,19 +355,19 @@
       "title": "额度巡检（conversation/init）",
       "phase": "P3",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P3-3",
         "P2-3"
       ],
-      "stage": "impl",
+      "stage": "",
       "fix_round": "",
       "goal": "定时调 conversation/init 读取各账号 image_gen 的 remaining 与 reset_after。",
       "result": "账号额度能被定期刷新并落库。",
       "human_only": false,
-      "agent": "subagent(ae7fc934b1a177929)",
+      "agent": "impl1=subagent(ae7fc934b1a177929); review1=subagent(a666130f8472957d0); fix1=subagent(ae7fc934b1a177929); re-review1=subagent(a44f340e9dd1c06ef); fix2=subagent(ae7fc934b1a177929); re-review2=subagent(aabf29fba8a0bc440); impl2=subagent(a6f5ea6815e9865d2); review2=subagent(af16855295bdf8ac6); fix3=subagent(a6f5ea6815e9865d2); re-review3=subagent(a1e227499d5af31c0)",
       "updated": "2026-12-02",
-      "commit": "",
+      "commit": "0b4d2ce,620a810,e867cfa,3ead30d,15a0ded,dfdff98,6edea29",
       "file": "docs/orchestration/tasks/P3-6.md"
     },
     {
