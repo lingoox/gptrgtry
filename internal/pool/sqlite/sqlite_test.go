@@ -1107,13 +1107,26 @@ func TestIncrementUsed(t *testing.T) {
 	}
 }
 
+// remainingValue 把 *int 变成可读的值(nil 显示成 "nil")。
+//
+// ⚠️ 直接 %v 打指针只会打出一串地址 —— 失败信息里看不出
+//
+//	「未知被写成了 0」还是「写成了 5」,那就白红了。
+func remainingValue(v *int) any {
+	if v == nil {
+		return "nil"
+	}
+	return *v
+}
+
 func TestSetQuota(t *testing.T) {
 	st := newStore(t)
 	ctx := context.Background()
 
 	id := insertFresh(t, st, "test@example.com")
 	resetAt := baseTime.Add(time.Hour)
-	if err := st.SetQuota(ctx, id, 42, resetAt); err != nil {
+	fortyTwo := 42
+	if err := st.SetQuota(ctx, id, &fortyTwo, resetAt); err != nil {
 		t.Fatalf("SetQuota: %v", err)
 	}
 	a, err := st.GetAccount(ctx, id)
@@ -1121,13 +1134,117 @@ func TestSetQuota(t *testing.T) {
 		t.Fatalf("GetAccount: %v", err)
 	}
 	if a.ImageRemaining == nil || *a.ImageRemaining != 42 {
-		t.Errorf("image_remaining = %v,想要 42", a.ImageRemaining)
+		t.Errorf("image_remaining = %v,想要 42", remainingValue(a.ImageRemaining))
 	}
 	if !a.ImageResetAt.Equal(resetAt) {
 		t.Errorf("image_reset_at = %v,想要 %v", a.ImageResetAt, resetAt)
 	}
 	if !a.QuotaCheckedAt.Equal(baseTime) {
 		t.Errorf("quota_checked_at = %v,想要 %v", a.QuotaCheckedAt, baseTime)
+	}
+}
+
+// TestSetQuota_NilRemainingStoresNull 「额度未知」必须落成 SQL NULL ——
+// ⚠️ 写成 0 就等于把「没查到额度」的号当成「额度用完」,好号会被白下架。
+func TestSetQuota_NilRemainingStoresNull(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	resetAt := baseTime.Add(time.Hour)
+	if err := st.SetQuota(ctx, id, nil, resetAt); err != nil {
+		t.Fatalf("SetQuota: %v", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.ImageRemaining != nil {
+		t.Errorf("image_remaining = %d,想要 nil(未知)", *a.ImageRemaining)
+	}
+}
+
+// TestSetQuota_ZeroRemainingStoresZero 「额度用完了」(0)与「未知」(nil)必须能分开。
+func TestSetQuota_ZeroRemainingStoresZero(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	resetAt := baseTime.Add(time.Hour)
+	zero := 0
+	if err := st.SetQuota(ctx, id, &zero, resetAt); err != nil {
+		t.Fatalf("SetQuota: %v", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.ImageRemaining == nil {
+		t.Fatal("image_remaining 是 nil,想要 0(用完了,不是未知)")
+	}
+	if *a.ImageRemaining != 0 {
+		t.Errorf("image_remaining = %d,想要 0", *a.ImageRemaining)
+	}
+}
+
+// TestSetQuota_WritesResetAtAndCheckedAt 额度重置时刻与「上次查到的时刻」都要落库。
+func TestSetQuota_WritesResetAtAndCheckedAt(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	resetAt := baseTime.Add(time.Hour)
+	five := 5
+	if err := st.SetQuota(ctx, id, &five, resetAt); err != nil {
+		t.Fatalf("SetQuota: %v", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if !a.ImageResetAt.Equal(resetAt) {
+		t.Errorf("image_reset_at = %v,想要 %v", a.ImageResetAt, resetAt)
+	}
+	if a.QuotaCheckedAt.IsZero() {
+		t.Error("quota_checked_at 是零值,想要非零(记下查过额度)")
+	}
+}
+
+// TestSetQuota_UnknownAccount 不存在的账号要报错,而不是静默成功。
+func TestSetQuota_UnknownAccount(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	five := 5
+	err := st.SetQuota(ctx, 9999, &five, baseTime.Add(time.Hour))
+	if err == nil {
+		t.Fatal("SetQuota 对不存在的账号没报错")
+	}
+	if !errors.Is(err, pool.ErrNotFound) {
+		t.Errorf("错误 = %v,想要 pool.ErrNotFound", err)
+	}
+}
+
+// TestSetQuota_OverwritesPreviousValue 重写时不能留残值 ——
+// ⚠️ 写 nil 必须把之前的 5 抹成 NULL,否则「未知」会变成「上次的额度」。
+func TestSetQuota_OverwritesPreviousValue(t *testing.T) {
+	st := newStore(t)
+	ctx := context.Background()
+
+	id := insertFresh(t, st, "test@example.com")
+	five := 5
+	if err := st.SetQuota(ctx, id, &five, baseTime.Add(time.Hour)); err != nil {
+		t.Fatalf("第一次 SetQuota: %v", err)
+	}
+	if err := st.SetQuota(ctx, id, nil, baseTime.Add(2*time.Hour)); err != nil {
+		t.Fatalf("第二次 SetQuota: %v", err)
+	}
+	a, err := st.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if a.ImageRemaining != nil {
+		t.Errorf("image_remaining = %d,想要 nil(不是残留的 5)", *a.ImageRemaining)
 	}
 }
 

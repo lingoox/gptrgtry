@@ -753,12 +753,12 @@ UPDATE accounts SET used_count = used_count + 1, updated_at = ? WHERE id = ?`,
 // ⚠️ remaining 传 0 是「额度用完了」,**不是**「未知」——
 //
 //	未知走 nil,SQL 里是 NULL,两者必须能分开。
-func (s *Store) SetQuota(ctx context.Context, id int64, remaining int, resetAt time.Time) error {
+func (s *Store) SetQuota(ctx context.Context, id int64, remaining *int, resetAt time.Time) error {
 	now := s.nowSec()
 	res, err := s.q.ExecContext(ctx, `
 UPDATE accounts SET image_remaining = ?, image_reset_at = ?, quota_checked_at = ?, updated_at = ?
 WHERE id = ?`,
-		remaining, toDBTime(resetAt), toDBTime(now), toDBTime(now), id,
+		nullInt(remaining), toDBTime(resetAt), toDBTime(now), toDBTime(now), id,
 	)
 	if err != nil {
 		return fmt.Errorf("写额度 id=%d: %w", id, err)

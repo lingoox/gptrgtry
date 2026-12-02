@@ -217,7 +217,12 @@ type Store interface {
 	// IncrementUsed 把使用次数 +1。
 	IncrementUsed(ctx context.Context, id int64) error
 	// SetQuota 记一次额度查询结果。
-	SetQuota(ctx context.Context, id int64, remaining int, resetAt time.Time) error
+	//
+	// ⚠️ **remaining 是指针**:nil = 未知(还没查过,或上游没报限额),
+	// 0 = 额度用完了 —— **两者必须能分开**。
+	// 把它写成普通 int 的话,「未知」只能落成 0,
+	// 于是「没查到额度」的号会被当成「额度用完」而白下架。
+	SetQuota(ctx context.Context, id int64, remaining *int, resetAt time.Time) error
 
 	// ---- 事务 ----
 
