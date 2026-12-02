@@ -7,8 +7,8 @@ import (
 	"gptrgtry/internal/pool"
 )
 
-// errBase 是本文件用的固定基准时刻 —— 一律不 sleep,断言可以断具体值。
-var errBase = time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+// errBaseTime 是本文件用的固定基准时刻 —— 一律不 sleep,断言可以断具体值。
+var errBaseTime = time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
 
 // T1.1 —— 401 ⇒ TriggerUnauthorized。
 // 断言的是「401 的失败分类映射到待续期那个触发」,不是别的(比如直接判死)。
@@ -47,7 +47,7 @@ func TestClassify_Forbidden(t *testing.T) {
 // T1.4 —— 额度用完 ⇒ TriggerQuotaExhausted,且恢复时刻(ResetAt)**不丢**。
 // 断言的是「额度恢复时刻原样传下去」—— 丢了就退化成兜底的 6 小时。
 func TestClassify_QuotaExhaustedCarriesResetAt(t *testing.T) {
-	want := errBase.Add(3 * time.Hour)
+	want := errBaseTime.Add(3 * time.Hour)
 	f := pool.Failure{Kind: pool.FailureQuotaExhausted, Status: 200, ResetAt: want}
 	tr, p := f.Classify()
 	if tr != pool.TriggerQuotaExhausted {
@@ -66,9 +66,9 @@ func TestClassify_ContentPolicy(t *testing.T) {
 	if tr != pool.TriggerContentPolicy {
 		t.Fatalf("策略拒绝 ⇒ TriggerContentPolicy;实际得到 %v", tr)
 	}
-	if tr == pool.TriggerForbidden {
-		t.Fatal("策略拒绝绝不能映射成 TriggerForbidden(那会进 403 计数)")
-	}
+	// ⚠️ 为什么策略拒绝**不能**等于 TriggerForbidden:
+	//	Forbidden 那条路会 forbidden_count +1,超阈值封号 —— 一句违禁 prompt 就烧掉一个好号。
+	//	(策略拒绝 ⇒ TriggerContentPolicy 这条断言本身就钉住了它;这里不再写一条恒假的断言。)
 }
 
 // T1.6 —— 瞬时故障与「还没分类」(FailureUnknown)⇒ TriggerTransient。
@@ -107,7 +107,7 @@ func TestClassify_TwoTimelinesNeverCross(t *testing.T) {
 		Kind:       pool.FailureRateLimited,
 		Status:     429,
 		RetryAfter: 30 * time.Second,
-		ResetAt:    errBase.Add(6 * time.Hour),
+		ResetAt:    errBaseTime.Add(6 * time.Hour),
 	}
 	_, p := rateLimited.Classify()
 	if !p.ResetAt.IsZero() {
@@ -122,13 +122,13 @@ func TestClassify_TwoTimelinesNeverCross(t *testing.T) {
 		Kind:       pool.FailureQuotaExhausted,
 		Status:     200,
 		RetryAfter: 30 * time.Second,
-		ResetAt:    errBase.Add(3 * time.Hour),
+		ResetAt:    errBaseTime.Add(3 * time.Hour),
 	}
 	_, p = quota.Classify()
 	if p.RetryAfter != 0 {
 		t.Fatalf("额度用完不许带出 Params.RetryAfter(两套时间线不能串);实际得到 %v", p.RetryAfter)
 	}
-	if !p.ResetAt.Equal(errBase.Add(3 * time.Hour)) {
+	if !p.ResetAt.Equal(errBaseTime.Add(3 * time.Hour)) {
 		t.Fatalf("额度用完应带出 Params.ResetAt;实际得到 %v", p.ResetAt)
 	}
 }
@@ -172,7 +172,7 @@ func TestClassify_LeavesNowAndThresholdsToCaller(t *testing.T) {
 		pool.FailureTransient,
 	}
 	for _, k := range kinds {
-		f := pool.Failure{Kind: k, RetryAfter: 30 * time.Second, ResetAt: errBase}
+		f := pool.Failure{Kind: k, RetryAfter: 30 * time.Second, ResetAt: errBaseTime}
 		_, p := f.Classify()
 		if !p.Now.IsZero() {
 			t.Fatalf("%v 的映射不许设置 Params.Now;实际得到 %v", k, p.Now)
