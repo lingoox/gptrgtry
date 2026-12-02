@@ -175,17 +175,25 @@ func (l *Limiter) Allow(key string, cost int) (bool, time.Duration) {
 	if !ok {
 		kb = &bucket{tokens: float64(l.cfg.PerKeyBurst), last: now}
 		l.buckets[key] = kb
-		l.evictIfNeeded(now)
+		// ⚠️ **protect = key** —— 正在服务的新桶绝不能被回收:
+		// 回收掉 ⇒ 这个 key 的下一次请求又是一个满桶 ⇒ **per-key 限流被绕过**。
+		l.evictIfNeeded(now, key)
 	}
 	l.refill(kb, now, l.cfg.PerKeyRate, float64(l.cfg.PerKeyBurst))
 	kb.lastUsed = now
 
 	// ⚠️ **先看够不够,够才扣**(L8)—— 拒绝不扣令牌。
-	if kb.tokens < float64(cost) {
-		return false, waitFor(kb, cost, l.cfg.PerKeyRate)
-	}
-	if l.global.tokens < float64(cost) {
-		return false, waitFor(l.global, cost, l.cfg.GlobalRate)
+	//
+	// ⚠️ **两层都算等待时长, 取长的那个** —— 只算一层会让 `Retry-After` 偏乐观
+	// (客户端按提示等完, 回来还是被拒)。
+	if kb.tokens < float64(cost) || l.global.tokens < float64(cost) {
+		waitDur := waitFor(kb, cost, l.cfg.PerKeyRate)
+		if l.global.tokens < float64(cost) {
+			if globalWait := waitFor(l.global, cost, l.cfg.GlobalRate); globalWait > waitDur {
+				waitDur = globalWait
+			}
+		}
+		return false, waitDur
 	}
 	kb.tokens -= float64(cost)
 	l.global.tokens -= float64(cost)
@@ -218,12 +226,21 @@ func waitFor(b *bucket, cost int, rate float64) time.Duration {
 }
 
 // evictIfNeeded 在桶太多的时候回收 —— **不许让恶意方拿一堆假 IP 把内存吃光**。
-func (l *Limiter) evictIfNeeded(now time.Time) {
+// evictIfNeeded 回收桶, 保证桶的个数不超过上界。
+//
+// ⚠️ **protect 是「正在服务」的那个 key**(通常就是刚建出来的新桶) —— 它绝不能被回收:
+// 回收掉 ⇒ 这个 key 的下一次请求又是一个满桶 ⇒ **per-key 限流被绕过**。
+// ⚠️ 新桶刚建出来时 `lastUsed` 还是零值 ⇒ 闲置扫描会把它当成「闲置了几十年」删掉;
+// 所以**两处扫描都必须跳过 protect**。
+func (l *Limiter) evictIfNeeded(now time.Time, protect string) {
 	if len(l.buckets) <= l.cfg.MaxBuckets {
 		return
 	}
 	// 先扫闲置超时的。
 	for k, b := range l.buckets {
+		if k == protect {
+			continue
+		}
 		if now.Sub(b.lastUsed) >= l.cfg.IdleTTL {
 			delete(l.buckets, k)
 		}
@@ -236,6 +253,9 @@ func (l *Limiter) evictIfNeeded(now time.Time) {
 	var oldest time.Time
 	found := false
 	for k, b := range l.buckets {
+		if k == protect {
+			continue
+		}
 		if !found || b.lastUsed.Before(oldest) {
 			oldestKey, oldest, found = k, b.lastUsed, true
 		}

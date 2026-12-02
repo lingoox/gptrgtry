@@ -442,3 +442,68 @@ func TestServerRateLimitCheckHappensBeforeAcquire(t *testing.T) {
 		t.Fatalf("被限流的请求还是领了号(Acquire %d -> %d)", before, p.acquireCalls)
 	}
 }
+
+// T43.16 —— **新桶不许被回收掉**: 桶数到了上界之后, 新 key 的 per-key 限流必须仍然生效。
+//
+// ⚠️ 这条钉的是评审发现的 C-1: 新桶建出来时 `lastUsed` 是零值 ⇒ 闲置扫描把它当成
+// 「闲置了几十年」先删掉 ⇒ 这个 key 下次请求又是一个满桶 ⇒ per-key 限流被绕过。
+func TestLimiterNewBucketSurvivesEviction(t *testing.T) {
+	clk := newFakeClock()
+	l, err := NewLimiter(LimiterConfig{
+		PerKeyRate:  0.0001,
+		PerKeyBurst: 10,
+		GlobalRate:  0.0001,
+		GlobalBurst: 1000,
+		MaxBuckets:  1,
+	}, clk.now)
+	if err != nil {
+		t.Fatalf("造限流器: %v", err)
+	}
+	if ok, _ := l.Allow("a", 1); !ok {
+		t.Fatalf("a 第一次应该放行")
+	}
+	if ok, _ := l.Allow("b", 10); !ok {
+		t.Fatalf("b 第一次应该放行")
+	}
+	// 白盒: b 的桶必须还在(没被当成闲置桶回收掉)。
+	if _, ok := l.buckets["b"]; !ok {
+		t.Fatalf("b 的桶被回收掉了 => 它的 per-key 限流会被绕过")
+	}
+	// 同一个 key 再来一次同样大的请求 ⇒ 必须被 per-key 层拒掉。
+	if ok, _ := l.Allow("b", 10); ok {
+		t.Fatalf("b 的第二次请求竟然放行了 => per-key 限流被绕过")
+	}
+	if len(l.buckets) > 1 {
+		t.Fatalf("桶的个数 = %d,想要 <= 1", len(l.buckets))
+	}
+}
+
+// T43.17 —— **`Retry-After` 要把两层都算上**, 取长的那个。
+//
+// ⚠️ 这条钉的是评审发现的 I-1: 两层同时不足时只按 per-key 层算等待时长 ⇒
+// `Retry-After` 偏乐观(客户端按提示等完, 回来还是被拒)。
+func TestLimiterRetryAfterCoversBothLayers(t *testing.T) {
+	clk := newFakeClock()
+	l, err := NewLimiter(LimiterConfig{
+		PerKeyRate:  1.0,
+		PerKeyBurst: 10,
+		GlobalRate:  0.1,
+		GlobalBurst: 10,
+	}, clk.now)
+	if err != nil {
+		t.Fatalf("造限流器: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		if ok, _ := l.Allow("k", 1); !ok {
+			t.Fatalf("第 %d 次应该放行", i+1)
+		}
+	}
+	ok, retryAfter := l.Allow("k", 1)
+	if ok {
+		t.Fatalf("两层都耗尽了,应该被拒")
+	}
+	// global 层速率 0.1 ⇒ 补满一个令牌要 10s ⇒ `Retry-After` 至少要 10s。
+	if retryAfter < 10*time.Second {
+		t.Fatalf("Retry-After = %v,想要 >= 10s(global 速率 0.1)", retryAfter)
+	}
+}
