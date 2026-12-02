@@ -526,52 +526,130 @@ func TestDefaultPolicyBansOnThirdForbidden(t *testing.T) {
 //
 // ⚠️ 断言的是「隔离真的生效」,不是「状态字段写对了」——
 // 落库是 banned 但取号路径没看这个状态,等于没隔离。
+//
+// ⚠️⚠️ **必须覆盖两条取号路径**(任务评审 Important-1):
+//
+//	① 候选源(loader)路径:`opts.Candidates` 接上 `pool.NewLoader`
+//	   ⇒ 候选来自 sqlite 的 `ListCandidates` SQL(SQL 侧过滤 `status = 'fresh'`);
+//	② 默认路径:**不接**候选源 ⇒ `ListAccounts` + Go 侧 `Status != StatusFresh` 过滤
+//	   (internal/pool/lease.go 的 pickCandidates)。
+//
+//	⚠️ **只覆盖①的后果**:Go 侧那道过滤**没有任何断言咬它** ——
+//	把它删掉,全套测试照样全绿 ⇒ 它是「L11 承重实现」却没人钉住。
+//	两个子场景**各自自建 fixture** —— 不许共用一个被候选源污染的调度器。
 func TestBannedAccountIsNotPicked(t *testing.T) {
-	opts := pool.SchedulerOptions{}
-	// ⚠️ 用候选源(loader)⇒ 取号路径会走到 sqlite 的 ListCandidates SQL ——
-	// 「banned 不在候选里」这条**结构上的**保证才有端到端的覆盖。
-	opts.Candidates = pool.NewLoader(pool.LoaderOptions{Concurrency: 1, Multiplier: 3})
-	// 阈值 1 ⇒ 第一次 403 就封,便于构造被封的号。
-	policy := pool.ForbiddenPolicy{Threshold: 1, Window: thrWindow}
-	if err := policy.Apply(&opts); err != nil {
-		t.Fatalf("策略注入: %v", err)
-	}
-	f := newThrFixture(t, opts)
-
-	// ⚠️ 先插 A 再插 B ⇒ A 的 id 更小;「先领到的应是 A」才有确定答案。
-	idA := f.insert(t, "acct-a@example.invalid", 0)
-	idB := f.insert(t, "acct-b@example.invalid", 0)
-
-	l := f.acquire(t)
-	if l.Account.ID != idA {
-		t.Fatalf("先领到的应是 A(id=%d); 实际领到 id=%d", idA, l.Account.ID)
-	}
-	f.releaseForbidden(t, l)
-
-	row := f.raw(t, idA)
-	if row.status != string(pool.StatusBanned) {
-		t.Fatalf("A 的状态 = %q; 想要 banned", row.status)
-	}
-
-	// ① ListCandidates 的结果不含被封的号。
-	cands, err := f.st.ListCandidates(context.Background(), 0)
-	if err != nil {
-		t.Fatalf("列候选账号: %v", err)
-	}
-	for _, c := range cands {
-		if c.ID == idA {
-			t.Fatalf("候选里出现了被封的号 id=%d", idA)
+	// ---- ① 候选源(loader)路径 ----
+	t.Run("候选源路径", func(t *testing.T) {
+		opts := pool.SchedulerOptions{}
+		// ⚠️ 用候选源(loader)⇒ 取号路径会走到 sqlite 的 ListCandidates SQL ——
+		// 「banned 不在候选里」这条**结构上的**保证才有端到端的覆盖。
+		opts.Candidates = pool.NewLoader(pool.LoaderOptions{Concurrency: 1, Multiplier: 3})
+		// 阈值 1 ⇒ 第一次 403 就封,便于构造被封的号。
+		policy := pool.ForbiddenPolicy{Threshold: 1, Window: thrWindow}
+		if err := policy.Apply(&opts); err != nil {
+			t.Fatalf("策略注入: %v", err)
 		}
-	}
+		f := newThrFixture(t, opts)
 
-	// ② Acquire 拿到的是**别的号**,不是被封的那个。
-	l2 := f.acquire(t)
-	if l2.Account.ID == idA {
-		t.Fatalf("Acquire 拿到了被封的号 id=%d", idA)
-	}
-	if l2.Account.ID != idB {
-		t.Fatalf("Acquire 拿到的号 id=%d; 想要 B(id=%d)", l2.Account.ID, idB)
-	}
+		// ⚠️ 先插 A 再插 B ⇒ A 的 id 更小;「先领到的应是 A」才有确定答案。
+		idA := f.insert(t, "acct-a@example.invalid", 0)
+		idB := f.insert(t, "acct-b@example.invalid", 0)
+
+		l := f.acquire(t)
+		if l.Account.ID != idA {
+			t.Fatalf("先领到的应是 A(id=%d); 实际领到 id=%d", idA, l.Account.ID)
+		}
+		f.releaseForbidden(t, l)
+
+		row := f.raw(t, idA)
+		if row.status != string(pool.StatusBanned) {
+			t.Fatalf("A 的状态 = %q; 想要 banned", row.status)
+		}
+
+		// ① ListCandidates 的结果不含被封的号。
+		cands, err := f.st.ListCandidates(context.Background(), 0)
+		if err != nil {
+			t.Fatalf("列候选账号: %v", err)
+		}
+		for _, c := range cands {
+			if c.ID == idA {
+				t.Fatalf("候选里出现了被封的号 id=%d", idA)
+			}
+		}
+
+		// ② Acquire 拿到的是**别的号**,不是被封的那个。
+		l2 := f.acquire(t)
+		if l2.Account.ID == idA {
+			t.Fatalf("Acquire 拿到了被封的号 id=%d", idA)
+		}
+		if l2.Account.ID != idB {
+			t.Fatalf("Acquire 拿到的号 id=%d; 想要 B(id=%d)", l2.Account.ID, idB)
+		}
+	})
+
+	// ---- ② 默认路径(不接候选源)----
+	//
+	// ⚠️ **MaxCandidates = 1 是这条用例能「咬住」Go 侧过滤的关键**:
+	//
+	//	默认路径先把候选按「最少使用」排序,**再**截到 MaxCandidates。
+	//	若 Go 侧那道 `status != fresh` 过滤被删掉,被封的 A 会混进候选列表 ——
+	//	它与 B 的 used_count 相同、id 更小 ⇒ 排在前面 ⇒ **把 MaxCandidates 的预算整个吃掉**;
+	//	`AcquireLease` 内部还有一道 `status = 'fresh'` 守卫(sqlite.go 的 claimAccount),
+	//	所以 A 最终领不走,但 **B 也轮不到** ⇒ 池子 starve ⇒ 取号直接失败。
+	//
+	//	也就是说:这道过滤不是「多此一举的重复检查」,它是**唯一**保证
+	//	「不可用的号不会吃掉取号预算」的东西。
+	t.Run("默认路径", func(t *testing.T) {
+		opts := pool.SchedulerOptions{MaxCandidates: 1}
+		// ⚠️ **opts.Candidates 必须不设** ⇒ 走默认路径(ListAccounts + Go 侧过滤)。
+		if opts.Candidates != nil {
+			t.Fatalf("默认路径子场景不许接候选源")
+		}
+		// 阈值 1 ⇒ 第一次 403 就封,便于构造被封的号。
+		policy := pool.ForbiddenPolicy{Threshold: 1, Window: thrWindow}
+		if err := policy.Apply(&opts); err != nil {
+			t.Fatalf("策略注入: %v", err)
+		}
+		f := newThrFixture(t, opts)
+
+		// ⚠️ 先插 A 再插 B ⇒ A 的 id 更小;「先领到的应是 A」才有确定答案。
+		idA := f.insert(t, "acct-a@example.invalid", 0)
+		idB := f.insert(t, "acct-b@example.invalid", 0)
+
+		// ① 先领 A ⇒ 打 403 把它封掉(阈值 1 ⇒ 第一次就封)。
+		l := f.acquire(t)
+		if l.Account.ID != idA {
+			t.Fatalf("先领到的应是 A(id=%d); 实际领到 id=%d", idA, l.Account.ID)
+		}
+		f.releaseForbidden(t, l)
+		row := f.raw(t, idA)
+		if row.status != string(pool.StatusBanned) {
+			t.Fatalf("A 的状态 = %q; 想要 banned", row.status)
+		}
+
+		// ② 再领 B 并**正常归还** —— 让两个号的 used_count 一致(都是 1)。
+		//    ⚠️ 这一步是「让默认路径真的咬得住」的前提:
+		//    used_count 相同 + A 的 id 更小 ⇒ 若不过滤,A 会排在 B **前面**。
+		l = f.acquire(t)
+		if l.Account.ID != idB {
+			t.Fatalf("这一步该领到 B(id=%d); 实际领到 id=%d", idB, l.Account.ID)
+		}
+		if _, err := f.sch.Release(context.Background(), l, pool.TriggerSuccess, pool.Params{}); err != nil {
+			t.Fatalf("归还(成功): %v", err)
+		}
+		if got := f.get(t, idB).UsedCount; got != 1 {
+			t.Fatalf("B 的 used_count = %d; 想要 1", got)
+		}
+
+		// ③ 封禁 A 之后,默认路径取号**必须成功**,而且拿到的必须是 B。
+		l = f.acquire(t)
+		if l.Account.ID == idA {
+			t.Fatalf("默认路径拿到了被封的号 id=%d", idA)
+		}
+		if l.Account.ID != idB {
+			t.Fatalf("默认路径拿到的号 id=%d; 想要 B(id=%d)", l.Account.ID, idB)
+		}
+	})
 }
 
 // T2.7 —— banned **只能人工解禁**:TriggerManualEnable ⇒ fresh;
