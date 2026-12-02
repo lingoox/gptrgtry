@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-02 15:49:43",
+  "generated_at": "2026-12-02 16:26:58",
   "counts": {
-    "done": 18,
-    "doing": 1,
+    "done": 19,
+    "doing": 0,
     "todo": 24,
     "blocked": 0,
     "human": 4
   },
-  "next": "P3-7",
+  "next": "P3-8",
   "next_todo": "P3-8",
-  "in_flight": [
-    "P3-7"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -377,18 +375,18 @@
       "title": "动态加载账号 + 动态并发（n*2~n*3）",
       "phase": "P3",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P3-4"
       ],
-      "stage": "impl",
+      "stage": "",
       "fix_round": "1/5",
       "goal": "按设置的并发数动态加载足量账号（并发 × 2~3）而不是全量载入。",
       "result": "账号池规模随并发数动态伸缩，内存占用可控。",
       "human_only": false,
-      "agent": "aa612f5d7f3d2fc19",
+      "agent": "impl1=subagent(aa612f5d7f3d2fc19); review1=subagent(acb32823fc42c5f50); fix1=subagent(aa612f5d7f3d2fc19); re-review1=subagent(a1e7d1a8badb61899); impl2=subagent(a1b5fc17e370210cf); review2=subagent(a00c3bfea2dd49342); fix2=subagent(a1b5fc17e370210cf); re-review2=subagent(a9ba3515349cf5972)",
       "updated": "2026-12-02",
-      "commit": "",
+      "commit": "231b88f,bc5f559,9ff4fb6,f09cd53,96b0fd0,82693d1,cf9af32,fd54bb4",
       "file": "docs/orchestration/tasks/P3-7.md"
     },
     {
