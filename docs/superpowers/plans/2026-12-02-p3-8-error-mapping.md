@@ -74,7 +74,7 @@
 | **L10** | `Failure.Status` 只作**诊断信息**带过来，**不做判定依据**。 | 「HTTP 200 + 文案拒绝」那两种失败**没有**有意义的状态码；判定必须以 `Kind` 为准。 |
 | **L11** | 本卡**不实现后台续期**（401 → `need_refresh` 之后的 refresh 工作者）—— 归**新卡 P3-13**。 | 续期要动 token 落库、且 `refresh_token` **会被轮换**（`internal/auth/refresh.go` 的注释：「响应里的 refresh_token 是新的,旧的那个立刻失效」）—— 这是独立一块，塞进来会把本卡撑爆。**本卡的责任到「把它标成 `need_refresh`」为止。** |
 | **L12** | 本卡的「状态怎么变」**一个字都不重写**：`pool.Trigger` 词表（P3-3）、`Account.Step()`（P3-3）、`Scheduler.Release()`（P3-4）全部原样调用。 | 卡片「必须保证」明写：「本卡**只做映射**」。 |
-| **L13** | ⚠️ **「`internal/pool` 不 import `internal/imgapi`」要有自动化守卫**：T2.16 扫 `internal/pool/*.go` 的 import 段 + 变异 M15（临时加一行 import）证明这条守卫真的会红。 | 这条边界**最容易被破**（顺手 import 一行就完了），而破了的后果是「协议客户端」与「账号池」耦在一起 —— 分布式阶段换 Postgres 时这条边界要重画。 |
+| **L13** | ⚠️ **「`internal/pool` 不 import `internal/imgapi`」要有自动化守卫**：T2.16 查 `internal/pool` 的**本地 import 闭包**（不只自己的 import 段 —— 只看一层的话**传递依赖**会静默放行）+ 变异 M15 的**三个变体**证明这条守卫真的会红。 | 这条边界**最容易被破**（顺手 import 一行就完了），而破了的后果是「协议客户端」与「账号池」耦在一起 —— 分布式阶段换 Postgres 时这条边界要重画。 |
 | **L14** | 桥包 `internal/pool/errmap` 的测试是 **`package errmap_test`**（要 import `pool` + `imgapi` + `pool/sqlite`）。⚠️ 顺带把 `internal/pool/imgquota/imgquota.go` 的包注释里「是全仓**唯一**允许这么做的包」改成「是全仓**两个**桥包之一」—— 否则代码里留着一句假话。 | 假注释比没有注释更糟；改的是**包注释**，不改行为。 |
 
 ---
@@ -281,7 +281,10 @@ func From(err error) (pool.Failure, bool) {
 func Map(err error) (pool.Trigger, pool.Params, bool) {
 	f, ok := From(err)
 	if !ok {
-		return 0, pool.Params{}, false
+		// ⚠️ **写具名常量,不写字面量 0** ——
+		//	state.go 的 iota 顺序一变,字面量 0 就悄悄变成另一个触发信号,
+		//	而「零值 = TriggerLeased」这句话也就失真了。
+		return pool.TriggerLeased, pool.Params{}, false
 	}
 	tr, p := f.Classify()
 	return tr, p, true
@@ -356,8 +359,9 @@ Scheduler.Release(ctx, lease, trigger, params)   ← P3-4：状态/租约/last_e
 | T2.13 | `TestEndToEnd_ContentPolicyKeepsAccountAndDoesNotCount` | 策略 ⇒ 落库 `fresh`，且 **`forbidden_count == 0`**（账号无罪） |
 | T2.14 | `TestEndToEnd_TransientKeepsAccount` | 瞬时 ⇒ 落库 `fresh` |
 | T2.15 | `TestMap_CombinesFromAndClassify` | `Map` 返回的 `(Trigger, Params)` 与 `From`+`Classify` 一致；`Map(nil)` ⇒ `ok == false` |
-| T2.16 | `TestPoolPackageDoesNotImportImgapi` | **扫 `internal/pool/*.go`（不含子目录）的 import 段**，断言**没有** `gptrgtry/internal/imgapi` —— 钉住「池不依赖协议客户端」这条最容易被破的边界 |
+| T2.16 | `TestPoolPackageDoesNotImportImgapi` | ⚠️ **查 `internal/pool` 的**本地 import 闭包**：沿 `internal/pool/*.go` 的 import 递归跟进**本模块内**的包，断言闭包里任何文件都**没有** import `<module>/internal/imgapi` —— 钉住「池不依赖协议客户端」这条最容易被破的边界。⚠️ **只看直接 import 是不够的**：将来某个被池 import 的新包自己 import 了 imgapi，池就间接依赖协议客户端了，而只看一层的守卫**照样绿**（**会静默失效的守卫比没有守卫更坏**）。⚠️ 模块名**从 `go.mod` 读**（写死的话模块改名后守卫变成永绿空守卫）；⚠️ 包目录用 **`os.Getwd()` 兜底**（`go test -trimpath` 下 `runtime.Caller` 给的是模块相对路径）；⚠️ 扫不到任何文件 / 闭包里没有池自己的文件 ⇒ **硬失败**（不许变成永绿空守卫） |
 | T2.17 | `TestMap_NilErrorTriggerCannotSilentlyTransition` | 把 `Map(nil)` 返回的 `(Trigger, Params)` 喂给一个 **`in_use` 账号**的 `Account.Step` ⇒ **必须报错**（不许静默迁移）—— ⚠️ `pool.Trigger` 的**零值是 `TriggerLeased`**（iota 从 0 起），所以「忽略 `Map` 的第三个返回值」会变成一次「领用」信号 ⇒ 把这条误用钉成**响亮地失败**（评审 §4.2）。⚠️ **「响亮」的前提是账号处于 `in_use`** —— 那正是归还路径上的状态；账号若是 `fresh`，`Step(TriggerLeased)` 是**合法迁移**（fresh → in_use）⇒ 不报错，而是静默领走（账本 M285） |
+| T2.18 | `TestEndToEnd_ReleaseTouchesOnlyTheReturnedAccount` | **两个账号**（B 先插、A 后插 ⇒ A 的 id 更大；**只领 A**）⇒ 归还 A（429）后：A ⇒ `cooldown` + `last_error == "http_429"`；**B ⇒ `fresh` + `status_until` 为 NULL + `forbidden_count == 0` + `used_count == 0` + `last_error` 为空** —— 钉住「落库到**正确的那一行**」（库里只有一个号时这件事是平凡成立的）|
 
 ---
 
@@ -379,9 +383,9 @@ Scheduler.Release(ctx, lease, trigger, params)   ← P3-4：状态/租约/last_e
 | **M12** | `From` 对非 `imgapi.Error` 返回 `FailureContentPolicy` | T2.7 | 网络错被当成「不该换号」 |
 | **M13** | `From(nil)` 返回 `ok == true` | T2.8 | 「没有失败」被当成失败 |
 | **M14** | `From` 丢掉 `e.ResetAt` | T2.4 | 额度恢复时刻归零（兜底 6 小时，号白躺 6 小时） |
-| **M15** | 在 `internal/pool/errors.go` 顶部 import `gptrgtry/internal/imgapi` —— ⚠️ **分两个变体，两个都要红**：**变体 a（普通 import）** ⇒ **编译红**（`imported and not used`）；**变体 b（空白导入 `_ "gptrgtry/internal/imgapi"`）** ⇒ **编译过**，T2.16 报出边界违规 | 变体 a：池一旦 import 协议客户端，这仓根本编不过；变体 b：边界守卫发现池依赖了协议客户端（规格 §12.3 的边界被破） |
+| **M15** | 在 `internal/pool/errors.go` 顶部 import `gptrgtry/internal/imgapi` —— ⚠️ **分三个变体，三个都要红**：**变体 a（普通 import）** ⇒ **编译红**（`imported and not used`）；**变体 b（空白导入 `_ "gptrgtry/internal/imgapi"`）** ⇒ **编译过**，T2.16 报出边界违规；**变体 c（传递依赖：造一个本模块内的新包，它 import imgapi，池 import 它）** ⇒ **编译过**，T2.16 报出闭包里出现了 imgapi | 变体 a：池一旦 import 协议客户端，这仓根本编不过；变体 b：边界守卫发现池**直接**依赖了协议客户端（规格 §12.3 的边界被破）；变体 c：边界守卫发现池**间接**依赖了协议客户端（只看一层就会漏掉的那一类） |
 
-（合计 **十五条**；M1~M7 属 Task 1，M8~M15 属 Task 2。）
+（合计 **十五条**；M1~M7 属 Task 1，M8~M15 属 Task 2 —— **M15 分三个变体** ⇒ Task 2 实跑 **10 次**变异。）
 
 ⚠️ **每条变异都要**：改坏 → 跑对应测试确认**红**且**红因与上表一致** → **还原**（pristine 副本 `cp` 回去 + `md5sum` 校验）。
 ⚠️ **变异脚本必须打印 anchor 命中次数，≠1 就中止**（账本 M234）。
@@ -470,15 +474,16 @@ Scheduler.Release(ctx, lease, trigger, params)   ← P3-4：状态/租约/last_e
 - ⚠️ 端到端测试要用**注入的固定时钟**（`sqlite.WithClock` + `SchedulerOptions.Now`），
   `status_until` 落库是**整数秒**（sqlite 的 `toDBTime` 截断）⇒ 断言要按秒比。
 
-- [ ] **Step 1: 写失败的测试**（T2.1~T2.17 在 `internal/pool/errmap/errmap_test.go`）
+- [ ] **Step 1: 写失败的测试**（T2.1~T2.18 在 `internal/pool/errmap/errmap_test.go`）
 - [ ] **Step 2: 跑测试确认失败**：`go test ./internal/pool/errmap/ -count=1` ⇒ 期望 FAIL（`errmap` 还不存在）
 - [ ] **Step 3: 实施 `internal/pool/errmap/errmap.go`**（照抄 §三）
 - [ ] **Step 4: 改 `internal/pool/imgquota/imgquota.go` 的包注释**（照抄 §三 的包注释说明）
 - [ ] **Step 5: 跑测试确认通过**：`go test ./internal/pool/... -count=1` ⇒ 期望 PASS
 - [ ] **Step 6: 跑变异 M8~M15** ⇒ 每条都要**红**，且红因与 §六 表里写的一致；跑完**还原**
   ⚠️ **M15 要临时改 `internal/pool/errors.go`**（只加一行 import）—— 那是 **Task 1 的文件**，改完**立刻**用 pristine 副本 `cp` 回去 + `md5sum` 校验，**不许留在提交里**。
-  ⚠️ **M15 分两个变体，两个都要红**（详见 §六 的 M15 行）：
-  变体 a = **普通 import**（⇒ 编译红）；变体 b = **空白导入** `_ "gptrgtry/internal/imgapi"`（⇒ 编译过，T2.16 红）。
+  ⚠️ **M15 分三个变体，三个都要红**（详见 §六 的 M15 行）：
+  变体 a = **普通 import**（⇒ 编译红）；变体 b = **空白导入** `_ "gptrgtry/internal/imgapi"`（⇒ 编译过，T2.16 红）；
+  变体 c = **传递依赖**（造一个本模块内的新包 import imgapi，池 import 它 ⇒ 编译过，T2.16 红）。⚠️ 变体 c 的临时新包**必须删干净**（`git status` 干净 + `go build ./...` 通过）。
 - [ ] **Step 7: 全仓自检**：`go build ./... && go vet ./... && go test ./... -count=1` ⇒ 全绿；`git show :<file> | gofmt -d` 对改动文件为空
 - [ ] **Step 8: 提交**（显式路径）：
   ```bash
@@ -493,7 +498,7 @@ Scheduler.Release(ctx, lease, trigger, params)   ← P3-4：状态/租约/last_e
 - 分不出来的一律 transient（5xx 的 `Kind == nil` 那一支）；
 - 端到端：429→`cooldown`、401→`need_refresh`、403→`suspect`+计数、
   额度→`quota_exhausted`、策略→`fresh`+**不计数**、瞬时→`fresh`；
-- 本任务自己的 17 条测试全绿 + 8 条变异全红（M8~M15，其中 M15 有两个变体）。
+- 本任务自己的 **18 条测试**全绿 + 8 条变异全红（M8~M15，其中 M15 有**三个变体** ⇒ 实跑 10 次）。
 
 ---
 
