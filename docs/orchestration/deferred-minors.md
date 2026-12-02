@@ -3675,3 +3675,114 @@
 - **裁定**：**不修**（本卡范围外；取消路径的语义归 P3-10 / 谁起 `Run` 的那张卡一起定）。
   ⇒ 登记，最终整枝评审 triage。
 - **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M237 · **缺复合索引** ⇒ DB 侧仍 O(账号数)，「有界加载」只兑现了一半
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 实施者顾虑 1（报告 §六-1）+ 任务评审 ⚠️ 1（独立复核确认）
+- **位置**：`internal/pool/sqlite/schema_index.sql` / `ListCandidates` 的 SQL
+- **问题**：`schema_index.sql` 只有 `idx_accounts_status(status)`。
+  `WHERE status='fresh' ORDER BY used_count, id LIMIT n` 会走
+  `SEARCH accounts USING INDEX idx_accounts_status` + **`USE TEMP B-TREE FOR ORDER BY`**
+  ⇒ SQLite 把**所有 fresh 行**取出来排一遍**再**截 LIMIT ⇒ **DB 侧仍是 O(账号数)**。
+  实测（EXPLAIN QUERY PLAN，临时测试已删）：确实出现 `USE TEMP B-TREE FOR ORDER BY`。
+  ⇒ Go 侧内存是有界的（本卡目标达成），但**取号代价没有随并发走**。
+- **裁定**：**授权进修复轮 1** —— 加 `CREATE INDEX IF NOT EXISTS idx_accounts_status_used
+  ON accounts(status, used_count, id)`（幂等，且 `Open` 每次都执行 `schema_index.sql`
+  ⇒ **既有库自动补上**，不需要迁移脚本），并把「内存与 I/O 都与账号总数无关」这句**不实的注释**改准。
+  理由：卡片目标就是「让加载量跟着并发走」；DB 侧不有界 = 承诺只兑现一半。
+- **状态**：**fixed**（修复轮 1 执行）
+
+---
+
+## M238 · 实现注释「内存与 I/O 都与账号总数无关」**在 DB 侧不成立**
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 任务评审 Minor 3
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `ListCandidates` 注释
+- **问题**：这句话是**方案 §二 照抄**的（实施者没有自由发挥空间），但它**随代码进了生产文件**，
+  而它对 DB 侧是**假的**（见 M237）⇒ 注释与事实不符 = 下一个读代码的人会被误导。
+- **裁定**：**授权进修复轮 1**（**只改注释**，不单独改行为；行为由 M237 的索引解决）。
+  理由：注释承诺的东西必须成立；这是**方案缺陷**，不是实施者的错。
+- **状态**：**fixed**（修复轮 1 执行）
+
+---
+
+## M239 · `ListAccounts` 与 `ListCandidates` 的**扫描代码逐字重复**
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 任务评审 Minor 1
+- **位置**：`internal/pool/sqlite/sqlite.go` 两个方法的行扫描循环（约 10 行逐字相同）
+- **问题**：两段 `rows.Next() → scanAccount → rows.Err() → append` 完全一样，只有错误前缀不同
+  ⇒ 将来加列/换扫描策略容易只改一处。
+- **裁定**：**授权进修复轮 1** —— 抽包内 helper `scanAccountRows(rows *sql.Rows, errPrefix string)`，
+  两个方法共用。理由：与方案 **L13** 同类（**逐字重复的逻辑块**），
+  且就在本卡改动的文件里 —— 同一张卡里一处去重、另一处留重复，自相矛盾。
+  （列映射本身已由 `scanAccount` 共享兜住，残余风险不大，故原为 Minor。）
+- **状态**：**fixed**（修复轮 1 执行）
+
+---
+
+## M240 · `sqlite_test.go` 里 `insertFresh` 与 `insertWithStatus` **除 Status 外完全重复**
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 任务评审 Minor 2
+- **位置**：`internal/pool/sqlite/sqlite_test.go`（约 1835 行 vs 约 52 行）
+- **裁定**：**授权进修复轮 1** —— 让 `insertFresh` 收敛成
+  `insertWithStatus(t, st, email, pool.StatusFresh)`，只留一个插号 helper。
+  理由：同 M239，且是本卡新增的重复。
+- **状态**：**fixed**（修复轮 1 执行）
+
+---
+
+## M241 · Task 1 报告里账本路径写成 `internal/pool/deferred-minors.md`（该目录不存在）
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 任务评审 Minor 4
+- **问题**：实际路径是 `docs/orchestration/deferred-minors.md`。属文档瑕疵，不影响代码。
+- **裁定**：**接受**（报告是过程产物；已由协调方代为登记账本条目，实施者不写账本是对的 ——
+  账本 M181 的裁定）。⇒ 登记，最终整枝评审 triage。
+- **状态**：**accepted**（判定接受，不修；理由见上）
+
+---
+
+## M242 · brief 的「测试文件必须是 `package pool_test`」**适用范围写宽了**
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 实施者顾虑 1（报告 §五-1）
+- **问题**：方案 Global Constraints 那条写「本卡的测试文件必须是 `package pool_test`」，
+  但它**只约束 `internal/pool` 包内**的测试（同包测试再 import sqlite ⇒ import cycle）；
+  `internal/pool/sqlite` 包内的测试用 `package sqlite`（同包，不必 import 自己）。
+  实施者按 §五 走 `package sqlite`，**判断正确**。
+- **裁定**：**已修**（方案 Global Constraints 与 L12 都改准）。
+  ⇒ 登记为**流程经验**：「包名/包边界这类约束要写清**适用范围**，否则实施者要自己猜」。
+- **状态**：**fixed**（方案已订正）
+
+---
+
+## M243 · 方案 §六 的标题写「九条」但表里 12 条
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 实施者顾虑 2（报告 §五-2）
+- **问题**：变异表实际 12 条（M1~M12），标题写「九条」⇒ 条数对不上。
+  （账本 M231 的老教训：条数必须与表一致，否则读者按标题数会漏。）
+- **裁定**：**已修**（加 M4b 后统一改成「十三条」，并在表尾写明各 Task 的归属）。
+- **状态**：**fixed**（方案已订正）
+
+---
+
+## M244 · `status = 'fresh'` 用**字面量**而不是 `pool.StatusFresh` 常量
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 实施者顾虑 4（报告 §六-4）
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `ListCandidates`
+- **问题**：包名常量改了、SQL 里的字面量不会跟着改。
+- **裁定**：**不改**（`candidateIDs` / `claimAccount` **都是字面量**，沿用包内既有写法才是一致的；
+  改成常量是**存储层一致性重构**，超出本卡范围，且要动到多处 SQL）。
+  ⇒ 登记，最终整枝评审 triage。
+- **状态**：**accepted**（判定接受，不修；理由见上）
+
+---
+
+## M245 · 没测 `limit` 极大值（如 `math.MaxInt`）
+
+- **来源卡**：[P3-7](tasks/P3-7.md) Task 1 实施者顾虑 5（报告 §六-5）
+- **问题**：SQLite 的 `LIMIT ?` 传超大整数不报错，但没专门测过。
+- **裁定**：**不改**（`limit` 来自 `min(并发×倍数, maxCandidates)`，不会是极大值；
+  要真出问题会表现为「返回全部」而不是错 ⇒ T1.3/T1.4 已经钉住了 limit 的语义边界）。
+  ⇒ 登记，最终整枝评审 triage。
+- **状态**：**accepted**（判定接受，不修；理由见上）
