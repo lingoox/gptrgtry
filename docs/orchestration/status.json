@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-02 12:22:15",
+  "generated_at": "2026-12-02 13:40:51",
   "counts": {
-    "done": 16,
-    "doing": 1,
+    "done": 17,
+    "doing": 0,
     "todo": 26,
     "blocked": 0,
     "human": 4
   },
-  "next": "P3-5",
+  "next": "P3-6",
   "next_todo": "P3-6",
-  "in_flight": [
-    "P3-5"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -337,19 +335,19 @@
       "title": "指纹 + IP 绑定与批量导入",
       "phase": "P3",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P3-2",
         "P0-4"
       ],
-      "stage": "impl",
-      "fix_round": "1/5",
+      "stage": "",
+      "fix_round": "2/5",
       "goal": "导入账号时把模板 id、device id、出口 IP 一次性固定下来。",
       "result": "批量导入后每个账号的画像与出口稳定不变。",
       "human_only": false,
-      "agent": "subagent(a927a748a40f42f54)",
+      "agent": "impl1=subagent(a119d7a82bc5a1216); review1=subagent(a82ef92877978a256); fix1=subagent(a119d7a82bc5a1216); re-review1=subagent(adbf8049464723651); fix2=subagent(a119d7a82bc5a1216); re-review2=subagent(adbf8049464723651); fix3=subagent(a119d7a82bc5a1216); re-review3=subagent(adbf8049464723651); impl2=subagent(a927a748a40f42f54); review2=subagent(a7493b27fa37889e0); fix4=subagent(a927a748a40f42f54); re-review4=subagent(a7493b27fa37889e0); fix5=subagent(a927a748a40f42f54); re-review5=subagent(a7493b27fa37889e0)",
       "updated": "2026-12-02",
-      "commit": "",
+      "commit": "7bf8402,cb5e26b,ecbf52c,7fccf21,8d2801a,7d81d33,48942c2",
       "file": "docs/orchestration/tasks/P3-5.md"
     },
     {

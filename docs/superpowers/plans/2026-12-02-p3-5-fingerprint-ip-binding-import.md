@@ -584,7 +584,7 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 | T2.25 | `TestImport_UsesExactlyOneTransaction` | **L10 的守卫**（实施者自加）：导入 N 条 ⇒ `WithTx` **只被调一次**（不是一个记录一个事务） |
 | T2.26 | `TestImport_PersistsCredentials` | **导入器唯一的业务载荷就是凭据** ⇒ 记录里带 `access_token` / `refresh_token` ⇒ 落库的账号**原样带着这两个字段**。⚠️ **必须导入两条带不同值的记录**（如 `token-A` / `token-B`）并**分别**断言落库值 ⇒ 只有一条记录时，「把落库写成写死的常量」也能过（账本 **M189**）。缺这条 ⇒ 把落库那两行改成 `""` 全套测试**照样全绿**（账本 M176） |
 | T2.27 | `TestImport_FirstLineBOMIsTolerated` | **BOM 守卫**（实施者自加）：首行带 UTF-8 BOM ⇒ 导入**成功**、且落库的**邮箱与内容都对**（断言到具体值，不只是「成功 + 1 条」）。⚠️ **中间行带 BOM 必须报错**（「第 2 行不是合法的 JSON」）—— 不许把它也剥掉，那会**掩盖**数据损坏（账本 **M191**） |
-| T2.28 | `TestImport_OversizedLineReportsLineNumber` | **行号守卫**（实施者自加）：某一行超长（>1MB）⇒ 报错**带那一行的行号**（如「第 3 行」）。⚠️ 行号算术要**真的对**：`line+1` 改成 `line` 必须变红（账本 **M192**） |
+| T2.28 | `TestImport_OversizedLineReportsLineNumber` | **行号守卫**（实施者自加）：某一行超长（>1MB）⇒ 报错**带那一行的行号**（例：坏行是第 2 行 ⇒ 报「第 2 行」）。⚠️ 行号算术要**真的对**：`line+1` 改成 `line` 必须变红（账本 **M192**） |
 
 
 ---
