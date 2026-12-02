@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-02 10:38:20",
+  "generated_at": "2026-12-02 12:22:15",
   "counts": {
     "done": 16,
     "doing": 1,
@@ -342,12 +342,12 @@
         "P3-2",
         "P0-4"
       ],
-      "stage": "review",
-      "fix_round": "",
+      "stage": "impl",
+      "fix_round": "1/5",
       "goal": "导入账号时把模板 id、device id、出口 IP 一次性固定下来。",
       "result": "批量导入后每个账号的画像与出口稳定不变。",
       "human_only": false,
-      "agent": "subagent(a119d7a82bc5a1216)",
+      "agent": "subagent(a927a748a40f42f54)",
       "updated": "2026-12-02",
       "commit": "",
       "file": "docs/orchestration/tasks/P3-5.md"
