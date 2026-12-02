@@ -268,3 +268,137 @@ $ git commit -m "style(pool): threshold 注释标点归一为仓库风格(句号
 **未碰**：`internal/pool/errmap/errmap.go`（协调方已归一）、`internal/pool/state.go`、`internal/pool/lease.go`、
 `internal/pool/errors.go`、`internal/pool/sqlite/**`、`internal/imgapi/**`、卡片 `docs/orchestration/tasks/P3-9.md`（状态由协调方改写）。
 **临时工具**：`D:/tmp/p39style/`（style_fix.py + mutate.py + pristine 副本）已删除。
+
+---
+
+## 九、修复轮 2 —— 加固 T1.4（I-1）+ 补 M1b 变异 + 文档措辞（M-1）
+
+**触发**：Task 1 任务评审（规格 ✅ / 质量 ✅ / 无 Critical）开了 **1 条 Important（I-1）** ⇒ 修复轮 2。
+评审结论是「**实现本身落地正确**，问题在测试强度」⇒ **实现逻辑一个字没改**。
+
+**commit**：`0154ba26242bd39baf531d1c9128d170f4c34569`
+（`test(pool): 加固 T1.4(预填非零阈值才断言被清零)并补 M1b 变异`，2 files changed, 13 insertions(+), 5 deletions(-)）
+
+### 9.1 I-1 —— 加固 T1.4（`internal/pool/threshold_test.go`）
+
+**问题**：原 T1.4 用**零值** `opts := pool.SchedulerOptions{}` 起手，断言「Apply 后阈值 == 0」。
+⇒ 断言在两种实现下**都成立**：原实现（无条件写 0）⇒ 0 ✓；变异体「只在 `> 0` 时写」⇒ **不写、仍是 0** ⇒ **照样绿**。
+⇒ 评审推演：T1.1/T1.2 根本不调 `Apply`；T1.3 的阈值取 5 和 2（都 > 0）、负阈值那条走报错分支
+⇒ **该变异体会让 4 条测试全绿**，而它恰恰违反 L6 的明文（「把阈值**原样**写进 `SchedulerOptions`，**包括 0**」）。
+
+**改法**（评审给的一行方案，实现照此落地）：
+
+```go
+// 改前：opts := pool.SchedulerOptions{}
+// 改后：opts := pool.SchedulerOptions{ForbiddenThreshold: pool.DefaultForbiddenThreshold}
+opts := pool.SchedulerOptions{ForbiddenThreshold: pool.DefaultForbiddenThreshold}
+p := pool.ForbiddenPolicy{Threshold: 0, Window: 10 * time.Minute}
+// Apply 之后断言 opts.ForbiddenThreshold == 0
+```
+
+**为什么这样才有鉴别力**：零值起步时「写 0」与「不写」的**可观测结果完全相同**（都是 0）⇒ 断言没区分力；
+预填 3 之后，**只有「原样写 0」才能把 3 清掉**，「不写」的实现会把 3 留在原地 ⇒ 被断言抓住。
+现实场景正是评审说的那个：网关先用默认值建好 `opts`（3），再拿配置里的 `ForbiddenPolicy{Threshold: 0}` 去 `Apply`
+⇒ 变异体下 3 被留下 ⇒ 用户明确要的「永不封号」变成「第 3 次 403 封号」，且**没有任何报错**。
+
+**同时补了意图注释**（在 T1.4 的函数注释里，写明「为什么必须预填」，避免后人「顺手」改回零值）：
+「⚠️ **opts 必须预填成非零阈值**：从零值起步的话,断言「Apply 之后是 0」在「原样写 0」与「压根不写」两种实现下**都成立** ⇒ 没有鉴别力。」
+
+**失败文案**同步改成能一眼看出「本该被清成 0，却留了 3」：
+`阈值 0 必须原样写下去,把调用方已有的 3 清成 0；实际得到 3`（字符串，非注释）。
+
+### 9.2 新增变异 **M1b**（方案 §六 已加进规格）
+
+**变异**：`Apply` 里改成「**只在 `> 0` 时**才写阈值」
+（`opts.ForbiddenThreshold = p.Threshold` ⇒ `if p.Threshold > 0 { opts.ForbiddenThreshold = p.Threshold }`）。
+**锚点命中次数：1**。
+
+**结果**：
+
+```
+[M1b] 变异：Apply 里改成「只在 > 0 时才写阈值」
+    预期变红的测试：TestForbiddenPolicy_ApplyKeepsZeroThreshold
+    预期红因：0 被忽略（不写 ⇒ 调用方已有的阈值留在原地）
+    锚点命中次数：1
+    go test 退出码：1
+    断言失败详情：threshold_test.go:145: 阈值 0 必须原样写下去,把调用方已有的 3 清成 0；实际得到 3
+    --- FAIL: TestForbiddenPolicy_ApplyKeepsZeroThreshold (0.00s)
+    ✓ 变异后测试变红
+    还原校验: target=a04a7f733ac642d0a77be18abb0caef3 pristine=a04a7f733ac642d0a77be18abb0caef3 一致 OK
+```
+
+⇒ **断言级红因**（不是编译失败、不是「没报错」），与 §六 一致。
+
+⚠️ **一条要说明的事实**：M1 与 M1b 红在**同一条断言、同一句失败信息**（都是「实际得到 3」）。
+**这不是漏网**：两者的**可观测状态确实相同**（阈值都停在 3 —— M1 是「写了默认值 3」，M1b 是「没写、预填的 3 还在」），
+但它们是**两个不同的失败模式**（一个把 0 换成默认值，一个把 0 忽略掉），**两个都被抓住**。
+（若要靠失败信息区分这两者，需要预填一个**不等于** `DefaultForbiddenThreshold` 的值；评审给的一行方案用的是 3，本卡照办。）
+
+### 9.3 M-1 —— 两处**文档措辞**（`internal/pool/threshold.go`，**只改注释**）
+
+**问题**：实际行为是 `Apply` 在 `Window == 0` 时**根本不动** `opts.SuspectWindow`；
+只有当调用方的 `opts.SuspectWindow` 本来就是 0 时，结果才是 `DefaultSuspectWindow`（`lease.go:64-66` 兜底）。
+⇒ 原措辞「`0 ⇒ DefaultSuspectWindow`」/「`0` 表示「用兜底」」**会误导调用方**（下一个消费者就是 P4-1 网关接线）。
+
+**改前 → 改后**（两处，均为注释）：
+
+| 位置 | 改前 | 改后 |
+|---|---|---|
+| `ForbiddenPolicy.Window` 字段注释 | `// ⚠️ 0 ⇒ DefaultSuspectWindow(state.go 里已有)。` | `// ⚠️ 0 ⇒ **不动** opts.SuspectWindow(调用方没设过时,`<br>`// 由 NewScheduler 兜底为 DefaultSuspectWindow)。` |
+| `Apply` 的函数注释 | `// ⚠️ **窗口只在 > 0 时写** —— 0 表示「用兜底」,不是「窗口为零」。` | `// ⚠️ **窗口只在 > 0 时写** —— 0 表示**不动**调用方设的值,不是「窗口为零」。` |
+
+**标识符、字符串、逻辑一个字都没动**（本轮 diff：`threshold.go` 5 行改动 = 2 处注释各删 1 行/增 1~2 行；无代码行变化）。
+
+⚠️ 改完之后 `threshold.go` **不再与方案 §三 逐字相同** —— 这是**预期的**；
+协调方会在交回后把方案 §三 同步成本卡这份（保持「方案 == 实现」不变式）。**本卡没有改任何方案/卡片文件。**
+
+### 9.4 跑了哪些命令、输出
+
+```
+$ gofmt -l internal/pool/threshold.go internal/pool/threshold_test.go
+（空 ⇒ 工作区格式干净）
+
+$ go build ./...                      → 通过（无输出）
+$ go vet ./...                        → 通过（无输出）
+$ go test ./... -count=1              → 全部 ok（过滤 ok/no test files 后无任何 FAIL 行）
+$ go test ./internal/pool/... -count=1 → internal/pool 3.395s / errmap 0.541s / imgquota 0.175s / sqlite 2.899s，全 ok
+
+$ git show :internal/pool/threshold.go | gofmt -d       → 空
+$ git show :internal/pool/threshold_test.go | gofmt -d  → 空
+```
+
+**变异 M1 / M1b / M2 / M3 / M4 五条全跑**（脚本 `D:/tmp/p39fix2/mutate.py`，pristine md5 = `a04a7f733ac642d0a77be18abb0caef3`，
+**全程未用 `git checkout --`**，每条都打印锚点命中次数且命中数 = 1）：
+
+```
+[M1 ] 锚点命中次数：1 → --- FAIL: TestForbiddenPolicy_ApplyKeepsZeroThreshold
+      阈值 0 必须原样写下去,把调用方已有的 3 清成 0；实际得到 3
+      还原校验: target=a04a7f733ac642d0a77be18abb0caef3 pristine=… 一致 OK
+[M1b] 锚点命中次数：1 → --- FAIL: TestForbiddenPolicy_ApplyKeepsZeroThreshold
+      阈值 0 必须原样写下去,把调用方已有的 3 清成 0；实际得到 3
+      还原校验: target=a04a7f733ac642d0a77be18abb0caef3 pristine=… 一致 OK
+[M2 ] 锚点命中次数：1 → --- FAIL: TestForbiddenPolicy_Validate（+ TestForbiddenPolicy_Apply）
+      负阈值必须报错；实际校验通过 / 负阈值必须报错；实际返回 nil
+      还原校验: target=a04a7f733ac642d0a77be18abb0caef3 pristine=… 一致 OK
+[M3 ] 锚点命中次数：1 → --- FAIL: TestDefaultForbiddenPolicy
+      默认 403 阈值应为 3；实际得到 2
+      还原校验: target=a04a7f733ac642d0a77be18abb0caef3 pristine=… 一致 OK
+[M4 ] 锚点命中次数：1 → --- FAIL: TestForbiddenPolicy_Apply
+      窗口应写进 opts.SuspectWindow（45m）；实际得到 0s
+      还原校验: target=a04a7f733ac642d0a77be18abb0caef3 pristine=… 一致 OK
+全部 5 条变异均已变红并还原
+```
+
+**提交**（显式路径spec，未用 `git add -A`）：
+
+```
+$ git add internal/pool/threshold.go internal/pool/threshold_test.go
+$ git commit -m "test(pool): 加固 T1.4(预填非零阈值才断言被清零)并补 M1b 变异
+    Co-Authored-By: Claude Code <noreply@anthropic.com>"
+[worktree-feature+p2-imgapi-fingerprint-templates 0154ba2] test(pool): 加固 T1.4(预填非零阈值才断言被清零)并补 M1b 变异
+ 2 files changed, 13 insertions(+), 5 deletions(-)
+```
+
+**未碰**：`internal/pool/errmap/**`、`internal/pool/errors.go`、`internal/pool/state.go`、`internal/pool/lease.go`、
+`internal/pool/sqlite/**`、`internal/imgapi/**`、任何方案/卡片文件（`docs/superpowers/plans/**`、`docs/orchestration/tasks/**`）。
+**临时工具**：`D:/tmp/p39fix2/`（mutate.py + pristine 副本）已删除。
