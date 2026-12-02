@@ -156,6 +156,13 @@ type Config struct {
 	Proxy string
 	// UserAgent 是浏览器 UA。
 	UserAgent string
+	// DeviceID 是设备 id。
+	//
+	// ⚠️ 留空则由 auth 客户端自动生成一个 UUID(见 internal/auth 的 NewClient)。
+	// ⚠️ 一次流程里必须始终是同一个:两段式注册(注册 → 设密码)会另起一条会话,
+	// 那条会话必须继承第一段的设备 id —— 否则同一个账号会有两个设备 id,
+	// 运营手上拿到哪个都不对。
+	DeviceID string
 	// SkipSO 为 true 时不发 openai-sentinel-so-token 头。
 	SkipSO bool
 	// BaseURL 是服务地址,测试时可改写。
@@ -214,6 +221,23 @@ func (s *State) Stage() Stage { return s.stage }
 // Tokens 返回换到的 token(未完成时为 nil)。
 func (s *State) Tokens() *auth.TokenResponse { return s.tokens }
 
+// DeviceID 返回本次流程**真正用的**设备 id。
+//
+// ⚠️ 运营要把它填进导入文件(账本 M145):它进了 oai-did cookie、
+// authorize 的 device_id 查询参数,以及 chatgpt.com 域 25 字段的 [14]。
+//
+// ⚠️ 从 client.Cfg 读,不是从 cfg 读 —— cfg.DeviceID 留空时
+// 真正生效的那个是 auth 客户端自动生成的 UUID,cfg 里是空的。
+//
+// ⚠️ 登录流程也会返回一个设备 id,但那是本次登录新生成的,
+// 不是账号注册时的那个 ⇒ 别拿它填导入文件。
+func (s *State) DeviceID() string {
+	if s == nil || s.client == nil {
+		return ""
+	}
+	return s.client.Cfg.DeviceID
+}
+
 // Warnings 返回流程中遇到的、不影响成功但值得知道的告警。
 //
 // 返回一份拷贝:把内部 slice 直接交出去,调用方就能改到我们的状态。
@@ -227,6 +251,9 @@ func newClient(cfg Config) (*auth.Client, error) {
 		Proxy:     cfg.Proxy,
 		UserAgent: cfg.UserAgent,
 		SkipSO:    cfg.SkipSO,
+		// ⚠️ 设备 id 必须传下去 —— 不传的话 auth 客户端会自己生成一个,
+		// 运营指定的设备 id 就被丢掉了(这正是本卡要修的那件事)。
+		DeviceID: cfg.DeviceID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("register: new client: %w", err)
@@ -533,6 +560,10 @@ func (s *State) SubmitOTP(code string) (*State, error) {
 func (s *State) startPasswordSetPhase() (*State, error) {
 	cfg := s.cfg
 	cfg.Password = s.password
+	// ⚠️ 把设备 id 带回下一段:第二段是另一条会话(另一个客户端),
+	// 不带的话它会自己生成一个新的 ⇒ 同一个账号两个设备 id,
+	// 运营手上拿到哪个都不对(账本 M145 的下半截)。
+	cfg.DeviceID = s.DeviceID()
 	next, err := StartPasswordSet(cfg)
 	if err != nil {
 		return s, fmt.Errorf("register: start password set: %w", err)
