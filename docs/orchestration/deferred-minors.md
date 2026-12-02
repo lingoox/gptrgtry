@@ -5103,6 +5103,9 @@
   （那时放行条件是 `now >= 101` ⇒ 晚整整 1 秒，安全但更保守）。
 - **裁定**：**accepted（待整枝评审 triage）**。实现正确，缺的是**一条边界用例**。
   ⇒ 整枝评审补一条：`true` 是整秒时也**不早放**。
+  ✅ **Task 3 评审者独立复核并确认**：它把余量数学重推了一遍
+  （`floor(true) ≤ floor(now)−1` ⇔ `floor(true) < floor(now)` ⇒ `true < now` ⇒ **恒不早放**），
+  结论与实施者一致 ⇒ **缺口只在测试覆盖，不在实现**。
 - **状态**：**accepted**（待整枝评审 triage）
 
 ---
@@ -5189,3 +5192,80 @@
   Task 2 的实现提交 `2b65559` 同例（实现 + 报告同一提交）⇒ **仓库惯例**。
   ⇒ 记一笔，避免以后被误判为「实施者越界提交了文档」。
 - **状态**：**accepted**（记一笔）
+
+---
+
+## M346 · `ExpiryScanner` **零值构造会 panic**（`time.NewTicker(0)`）+ 零值 `limit` 变成「不限」
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 3 任务评审 **Minor-1**
+- **问题**：`internal/pool/expiry.go:181` —— `ExpiryScanner` 是**导出**结构体但字段全未导出
+  ⇒ 外部可以写 `&pool.ExpiryScanner{}`：
+  ① `interval == 0` ⇒ `time.NewTicker(0)` **panic**；
+  ② `limit == 0` ⇒ 传给 `ListExpired` 被解释成「**不限**」⇒ 一轮**无界**地捞候选。
+  参考实现同形 ⇒ **brief §3.4 拍板的形状**。
+- **裁定**：**accepted（待整枝评审 triage）**。理由：
+  ① **方案拍板的形状** —— 不是实施者的自由发挥；
+  ② 现状**全仓没有任何地方**用零值构造（唯一构造点是 `NewExpiryScanner`，它把 `limit`/`interval` 都兜底了）
+  ⇒ 风险是「将来误用」，不是「现在就会炸」。
+  ⇒ 整枝评审若要修，**改 `Run` 一行**即可：入口补 `if s.interval <= 0 { s.interval = DefaultExpiryInterval }`
+  （`limit` 同理兜底），或把结构体改成不可外部构造。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M347 · `ExpiryFailure.Reason` **原样存 `err.Error()`**（不做脱敏）⇒ 潜在凭据泄漏路径
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 3 任务评审 **Minor-2**
+- **问题**：`internal/pool/expiry.go:119` 把 `err.Error()` **原样**存进报告的 `Reason`。
+  brief §3.4 明文拍板「本扫描器**不做脱敏** —— 脱敏是**存储层实现方**的责任」。
+  现状**安全**（评审核过 sqlite 侧的错误文本 `sqlite.go:315` / `:479` / `:764` **只含 id**，不含邮箱/代理口令）。
+  ⚠️ 但扫描报告会进 **P4-x 的可观测链路** ⇒ 一旦将来某个存储层实现把凭据写进错误文本，
+  报告会**泄凭据** ⇒ 违反全局硬约束「错误信息里不回显凭据」。
+- **裁定**：**accepted（待整枝评审 triage）**。理由：
+  ① **brief 拍板**（责任划分：存储层负责脱敏）⇒ 不是实施者的自由发挥；
+  ② 但全局硬约束与它**有张力** ⇒ 整枝评审要么在扫描器侧加一道**最小脱敏**，
+  要么在 `pool.Store` 的接口注释里**写死**「错误文本不得含凭据（邮箱/token/代理口令）」。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M348 · 四条路径零断言 ⇒ **`Skipped` 字段从未被任何测试触及**
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 3 任务评审 **Minor-3**
+- **问题**：`internal/pool/expiry.go:99-128` 的四条路径无任何断言：
+  ① `ErrIllegalTransition` ⇒ 跳过（不算失败）；
+  ② `tr.Next == acc.Status` ⇒ 跳过（`Skipped` 计数 +1）；
+  ③ `store == nil`；
+  ④ `ListExpired` 失败。
+  ⇒ **`ExpirySweepReport.Skipped` 字段从未被任何测试触及** ⇒ 字段语义实际未被钉住。
+  ⚠️ 而 `Skipped` 是**报告契约**里的字段（P4-x 的可观测链路要读它）。
+- **裁定**：**accepted（待整枝评审 triage）**。实现分支判**对了**（评审核过 `state.go:249-269`：
+  未到期返回 `Next==Status`、非候选状态返回 `ErrIllegalTransition`）⇒ 缺的是**断言**，不是逻辑。
+  ⇒ 整枝评审补这几条断言。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M349 · `newExpiryStore` 与 `newQuotaStore` 近乎逐字重复
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 3 任务评审 **Minor-5**
+- **问题**：`internal/pool/expiry_test.go:26` 与 `internal/pool/quota_test.go:42` 只差基准时刻。
+  ⇒ 两份夹具会**漂移**。
+- **裁定**：**accepted（待整枝评审 triage）**。纯测试夹具的 DRY，不阻塞本卡。
+  ⇒ 整枝评审可把 quota 版参数化成 `newQuotaStore(t, base)`。
+- **状态**：**accepted**（待整枝评审 triage）
+
+---
+
+## M350 · ⚠️ **Task 3 报告里的两处数据不准**（协调方已订正）
+
+- **来源卡**：[P3-10](tasks/P3-10.md) Task 3 任务评审 **Minor-6**
+- **问题**：① 报告 §一 的行数表写「`expiry.go` 236 行 / `expiry_test.go` 约 470 行」，
+  实际是 **197 / 542** 行；
+  ② 报告 §五.3 说「`Run` 在 ctx 已取消时仍会**先扫完一轮**」——
+  **不准确**：`Sweep` 的 `ListExpired` 会**立刻**返回 ctx 错误 ⇒ **并没有真的扫完一轮**，
+  真实差异只是 `report` 回调被**多调一次**（拿到一个 ctx 错误）。
+  ⇒ 结论方向不变，但**描述**要改。
+- **裁定**：**fixed**（协调方直接订正了报告文件的两处）。
+  ⚠️ 记一笔的教训：**实施者自报的行数/行为描述**也可能不准 ⇒ 协调方在归档前要**逐条核对数字**。
+- **状态**：**fixed**

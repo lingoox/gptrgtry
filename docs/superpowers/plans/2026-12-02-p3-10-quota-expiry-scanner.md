@@ -540,6 +540,15 @@ func (s *ExpiryScanner) Run(ctx context.Context, report func(ExpirySweepReport, 
 5. **P4-1（网关）**：⚠️ **`SchedulerOptions.MaxCandidates` 必须有界**（P3-9 账本 M317）。
 6. ⚠️ **整枝评审前要补的断言**（Task 1 评审的 Minor 汇总，账本 **M320~M324**）：① 「额度还有（`remaining > 0`）⇒ **不下架**」的反向护栏；② `in_use` 的号 + `remaining = 0` ⇒ 不下架（守卫在 `in_use` 上才真正承重）；③ `Refresh` 路径上的「额度事实仍落库」；④ `remaining < 0` 的行为钉死。⇒ 这四条都是**测试断言**缺口（**不是实现缺陷**），整枝评审时统一补。
 8. ⚠️ **整枝评审前要处理的 Task 2 遗留**（账本 **M329 / M331 / M333~M336**）：① `pool.ExpiringStatuses` 是**导出的可变切片**（全局可变状态 ⇒ 误加 `in_use` 就是 T2.1 要挡的事故，**本卡不改**，整枝评审时改成「未导出数组 + 导出函数返回副本」）；② T2.5 的「不含全表 `SCAN accounts`」判据**偏脆**（SQLite 文案变了会误报）；③ 两个插入 helper 逐行重复（`insertWithStatus` / `insertExpiring`）；④ 包级测试变量 `expiredAt` 命名过泛；⑤ 注释里的「本卡」在卡片归档后失去指代；⑥ 覆盖度两处小缺口（「零候选/错误路径」用例、`status_until IS NOT NULL` 没有独立断言 —— 删掉它 SQLite 恰好仍安全，但那是**巧合**不是钉住）。⇒ 六条都**不阻塞**本卡，**统一留给整枝评审 triage**。
+9. ⚠️ **整枝评审前要处理的 Task 3 遗留**（账本 **M338 / M339 / M340 / M341 / M342 / M343 / M346 / M347 / M348 / M349**）：
+   ① `ExpiryScanner` **零值构造会 panic**（`time.NewTicker(0)`）+ 零值 `limit` 变成「不限」（**M346**，改 `Run` 一行即可）；
+   ② `ExpiryFailure.Reason` **原样存 `err.Error()`**（**M347**，报告要进 P4-x 的可观测链路 ⇒ 建议加最小脱敏，或在 `pool.Store` 接口注释里写死「错误文本不得含凭据」）；
+   ③ `Skipped` 字段**从未被任何测试触及**（**M348**，而它是报告契约里的字段）；
+   ④ T3.5 只钉了 `100.7` 一个点，**整秒边界没测**（**M338**，实现已被评审独立复核为正确）；
+   ⑤ `newExpiryStore` 与 `newQuotaStore` 近乎逐字重复（**M349**）；
+   ⑥ `ExpiryGrace` 是常量不是旋钮（**M339**）、`Run` 是「至少进一次 `Sweep`」语义（**M340**）—— 两条已写进上面第 1 条的 P4-1 义务；
+   ⑦ `ExpiringStatuses` 可变切片（**M341**）与 `status_until`/`image_reset_at` 分叉（**M342**）—— 两条**优先级已提高**，Task 3 让它们第一次真的生效。
+   ⇒ 全部**不阻塞**本卡，**统一留给整枝评审 triage**。
 7. ⚠️ **`image_reset_at` 与 `status_until` 会随轮次分叉**（账本 **M325**，⚠️ **Task 3 让它第一次真的生效**，优先级已提高）：号被标成 `quota_exhausted` 之后，后续每一轮巡检仍会覆写 `image_reset_at`，而 `status_until` 保持**首次标记**时的取值 ⇒ 上游若改了 `reset_at`，库里两处恢复时刻不再同源。⇒ **Task 3 的扫描器按 `status_until` 放号**（L3）⇒ 可能早于上游实际恢复。⚠️ 这是 **L3 + L11 的直接推论**，**本卡不改**（要改就得让下架时刷新 `status_until`）。
 
 ---

@@ -13,8 +13,8 @@
 
 | 文件 | 行数 | 内容 |
 |---|---|---|
-| `internal/pool/expiry.go` | 236 | 到期扫描器本体(照抄 brief §3.4) |
-| `internal/pool/expiry_test.go` | 约 470 | T3.1~T3.11(包名 `package pool_test`) |
+| `internal/pool/expiry.go` | 197 | 到期扫描器本体(照抄 brief §3.4) |
+| `internal/pool/expiry_test.go` | 542 | T3.1~T3.11(包名 `package pool_test`) |
 
 ### 导出的新符号(与 brief 的「Produces」逐条对齐)
 
@@ -311,11 +311,12 @@ $ git show :internal/pool/expiry_test.go | gofmt -d
    **不再需要**(甚至多余 1 秒)。⇒ 扫描器没有暴露「余量」旋钮,
    改它要改常量。**本卡不改**(brief 说照抄),留给整枝评审 triage。
 3. ⚠️ **`ExpiryScanner` 没有任何「启动/停止」的护栏**:`Run` 在 `ctx` 已取消时
-   仍然会先扫**一轮**再返回 `ctx.Err()`(因为 `Sweep` 在 `ctx.Err()` 检查之前)。
-   ⚠️ 实测:`Sweep` 里的 `ListExpired` 会先跑,拿到 ctx 错误才返回;
-   但如果 ctx 是在 `Sweep` **之后**、循环开头检查之前取消的,那一轮照样做完。
-   ⇒ 这不是 bug(`Run` 的语义是「至少扫一轮」),但**调用方**若指望
-   「ctx 一取消就立刻停手」,会有最多一轮的滞后。**我没写测试钉这个行为**
+   仍会进 `Sweep` 一次再返回 `ctx.Err()`(因为 `Sweep` 在 `ctx.Err()` 检查之前)。
+   ⚠️ **准确说法**(评审订正):`Sweep` 里的 `ListExpired` 会**立刻**返回 ctx 错误
+   ⇒ **并不是真的扫完一轮**;真实差异只是 `report` 回调被**多调一次**
+   (拿到一个 ctx 错误)。
+   ⇒ 这不是 bug(`Run` 的语义是「至少进一次 `Sweep`」),但**调用方**若指望
+   「ctx 一取消就立刻停手」,会有一次回调的滞后。**我没写测试钉这个行为**
    (brief 没要求)。P4-1 起这个循环时值得知道。
 4. ⚠️ **`pool.ExpiringStatuses` 是导出的可变切片**(账本 M329 已记)。
    本卡的扫描器**依赖它**(经由 `ListExpired`)⇒ 别人往那个切片里塞 `in_use`,
