@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-02 03:41:03",
+  "generated_at": "2026-12-02 09:16:07",
   "counts": {
-    "done": 15,
-    "doing": 1,
+    "done": 16,
+    "doing": 0,
     "todo": 25,
     "blocked": 0,
     "human": 4
   },
-  "next": "P3-4",
+  "next": "P3-5",
   "next_todo": "P3-5",
-  "in_flight": [
-    "P3-4"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -318,18 +316,18 @@
       "title": "租约 / 取号 / 归还（单节点）",
       "phase": "P3",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P3-3"
       ],
-      "stage": "impl",
+      "stage": "",
       "fix_round": "1/5",
       "goal": "实现一请求一账号的取号与用完归还。",
       "result": "能借出一个账号、用完还回，租约超时自动回收。",
       "human_only": false,
-      "agent": "subagent(ace1abc9ac2306cbb)",
+      "agent": "impl1=subagent(aeba25003690c420d); fix1=subagent(aeba25003690c420d); review1=subagent(ae7a4f6fd07729651); re-review1=subagent(af7b4ad95139e2ee0); impl2=subagent(ace1abc9ac2306cbb); review2=subagent(a182b3ffc4d163796); fix2=subagent(ace1abc9ac2306cbb); re-review2=subagent(a99a6e69a8d55f1ac)",
       "updated": "2026-12-02",
-      "commit": "",
+      "commit": "3eb7d9e,4979e8c,cd7d761,8345edb",
       "file": "docs/orchestration/tasks/P3-4.md"
     },
     {
