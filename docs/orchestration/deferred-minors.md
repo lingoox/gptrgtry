@@ -6109,6 +6109,8 @@
   ⇒ **brief 与方案自相矛盾**（硬约束 #10 同款缺陷：禁令没写清方向/范围）。
 - **已做**：Task 1 的 brief 已**重新生成**，协调方补充说明第 10 条**作废**那句禁令
   （`httptest.NewRecorder()` / `httptest.NewRequest()` 允许用，真正的硬约束是「不许访问真实域名」）。
+- **补充（Task 1 评审 M-1 确认）**：评审者独立指出「`httptest` 是**标准库**、零额外依赖，『不必把测试依赖拖到 httptest 上』这个理由**站不住**」⇒ 与本条判断一致；
+  「**不许引入 httptest**」那句禁令在协调方重新生成 brief 时**已作废**，现在的 brief（补充说明 10 / 执行契约 3）写的是**允许**。
 - **裁定**：**deferred** ⇒ `p41Recorder` **本身留着**（能跑、gofmt 干净、不是缺陷），
   但 **Task 2 必须直接用 `httptest`**（它要测 HTTP 处理器，`httptest.NewRequest` +
   `httptest.NewRecorder` 正好对口）。
@@ -6132,3 +6134,110 @@
   **这类「参考实现 vs 用例表」的自相矛盾在方案层出现过一次** —— 下次写方案时，
   参考实现必须**先自己跑一遍**它要求的断言。
 - **状态**：**fixed**
+
+---
+
+## M411 · 实施者报告里有两处失准（httptest 禁令已作废 / `writeError` 已被补进参考实现）
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（Task 1 任务评审的 Minor M-2 / M-3）
+- **问题**：
+  - 报告 §3 末段与 §7 约束表把「**不许用 `net/http/httptest`**」当成硬约束来自查 ⇒
+    但那句禁令是**协调方自己写错**的（见 **M409**），在协调方重新生成 brief 时就**已作废**。
+  - 报告 §2.3「偏离 ② —— 参考实现的代码块里**没有** `writeError`」——
+    这条在**实施时是真的**（当时 §3·3.1 确实没有 `writeError`），
+    协调方随后在 `f99cb1b` 里把它补进了 §3·3.1 ⇒ **报告写于补齐之前，当时准确**。
+- **裁定**：**deferred（不追改历史文档）** ⇒ 报告是**当时的记录**，改写它会丢掉「当时到底怎么回事」；
+  fix 轮 1 只在报告**末尾追加一条勘误**，不改正文。
+- **为什么仍然要记**：账本里若留一条「自查通过」的**相反**口径，后续 Task 2 的实施者读到会以为规则还在。
+- **状态**：**deferred**
+
+---
+
+## M412 · `writeJSON` 的序列化失败分支没设 `Content-Type`，且错误体字面量与 `ErrorResponse` 重复维护
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（Task 1 任务评审的 Minor M-4）
+- **位置**：`internal/gateway/openai.go:211-222`（`writeJSON` 的 500 分支）
+- **问题**：序列化失败时直接写一段**裸 JSON 字符串**：
+  ① **没设 `Content-Type`** ⇒ 客户端拿到的是 `text/plain` 的 500（按 JSON 解析会炸）；
+  ② 这段字面量与 `ErrorResponse` 的形状**重复维护** ⇒ 将来给 `ErrorDetail` 加/改字段，这里不会跟着变。
+- **为什么重要**：这条分支**只在 `json.Marshal` 失败时**触发（对当前这几个固定结构体几乎不可能）⇒
+  **实际风险低**，但「错误体有两种写法」这件事本身就是维护坑。
+- **裁定**：**deferred** ⇒ 等 P4-7（对外错误码映射）动错误体时一起收口 —— 那时它本来就要改这块。
+- **状态**：**deferred**
+
+---
+
+## M413 · 坏请求的文案把「JSON 语法错」与「JSON 类型错」混为一谈
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（Task 1 任务评审的 Minor M-5）
+- **位置**：`internal/gateway/openai.go:128` —— `"请求体不是合法的 JSON"`
+- **问题**：`{"n": "2"}`、`[1,2]`、`"x"` 都是**合法 JSON**，却也被说成「不是合法的 JSON」。
+- **为什么重要**：客户端/运维看到「不是合法 JSON」会去查网络层（截断 / 编码 / 代理），
+  而真实原因是**字段类型不对** ⇒ **查错方向**，白花时间。
+- **裁定**：**deferred** ⇒ 文案改动不破坏任何断言（T1.2 只断言「是不是 `*BadRequest`」）⇒
+  可以改，但**不是必须**；等 P4-7 统一错误文案时一起改。
+- **状态**：**deferred**
+
+---
+
+## M414 · 测试里用 `string(got) != string(raw)` 比字节切片
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（Task 1 任务评审的 Minor M-6）
+- **位置**：`internal/gateway/openai_test.go:254`
+- **问题**：惯用法应是 `bytes.Equal(got, raw)`；`string()` 转换每次都分配一份。
+- **为什么重要**：不是缺陷，是**示范作用** —— 这是全仓第一个 `internal/gateway` 的测试，
+  后面的人会照着这个写法写。
+- **裁定**：**deferred** ⇒ 一行改动，顺手改掉即可；但它不阻塞任何东西。
+- **状态**：**deferred**
+
+---
+
+## M415 · `"invalid_request_error"` 这个字面量散在三处
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（Task 1 任务评审的 Minor M-7）
+- **位置**：`internal/gateway/openai.go:114-119`（`badRequest` 助手）、`:161-165`、`:170-174`
+- **问题**：两条走助手、两条手写 `&BadRequest{… Type: "invalid_request_error" …}` ⇒ **字面量三处**。
+- **为什么重要**：错误类型改口径时要改三处，漏一处就会出现「有的 400 是 `invalid_request_error`、有的是别的」。
+- **裁定**：**deferred** ⇒ 给 `badRequest` 加一个带 code 的变体即可（顺手就改）；
+  **但不要动 `BadRequest` 的字段与构造方式** —— `Code` 字段已被 T1.5 / T1.6 断言着。
+- **状态**：**deferred**
+
+---
+
+## M416 · `ImageData.B64JSON` 带 `omitempty` ⇒ 空图会让整个字段消失
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（Task 1 任务评审的 Minor M-8）
+- **位置**：`internal/gateway/openai.go:71-73`
+- **问题**：若某张图的 `Data` 为空（上游给了空字节），`b64_json` 会被**整个省略** ⇒
+  客户端收到 `{}` 而不是 `{"b64_json":""}`。
+- **为什么重要**：客户端按 `data[0].b64_json` 取值会拿到 `undefined` 而不是空串 ⇒
+  **解码报错的位置离原因很远**。
+- **裁定**：**deferred** ⇒ 参考实现就是这样（故只记账）；去掉 `omitempty` 是一行改动。
+- **状态**：**deferred**
+
+---
+
+## M417 · 包文档注释提到尚不存在的 `server.go` 与 pool 包
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（Task 1 任务评审的 Minor M-9）
+- **位置**：`internal/gateway/openai.go:1-10`（包文档）
+- **问题**：文档提到「编排层(server.go)」「`internal/pool/imgquota.NewClient`」「`errmap.Map`」，
+  但**本包此刻**既没有 `server.go`、也不依赖那两个包。
+- **裁定**：**accepted** ⇒ **Task 2 会建 `server.go`** ⇒ 这段注释**马上就会成立**；
+  Task 2 完成时顺带核对一次即可，**现在不必改**（改了反而与 Task 2 的参考实现不一致）。
+- **状态**：**accepted**
+
+---
+
+## M418 · `BadRequest.Code`（`unsupported_n` 等）没有下发到 HTTP 响应体的入口
+
+- **来源卡**：[P4-1](tasks/P4-1.md)（Task 1 任务评审的「⚠️ 需要协调方裁决」项 1）
+- **问题**：协议层辛苦区分了 `unsupported_n` / `unsupported_response_format`，
+  但 `ErrorDetail.Code` 恒为 `nil` ⇒ 这些机器码**到不了客户端**。
+- **协调方裁决（已在派 Task 2 之前拍板）**：**不下发**。
+  - 方案的 **L11** 明确 OpenAI 的错误体里 `code` 就是 `null` ⇒ 现状**合规**；
+  - 「把机器码下发」是 **P4-7**（对外错误码映射）的活 ⇒ 已写进方案的 **L23** 与 **§七·5**；
+  - ⚠️ **`writeError` 的四参签名（`w, status, errType, message`）不许改** ——
+    Task 2 已按四参写好调用点 ⇒ P4-7 若要下发**自己加变体**。
+- **裁定**：**deferred** ⇒ 归 P4-7。
+- **状态**：**deferred**

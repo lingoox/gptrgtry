@@ -166,6 +166,12 @@ sched, err := gateway.NewScheduler(store, pool.SchedulerOptions{...}, policy)
 日志里只记**分类 + 状态码 + 账号 id**（`failureSummary`）。
 ⚠️ 这是本卡的一条**安全底线**，不是风格问题。
 
+**L23 —— 协议层的 `BadRequest.Code`（`unsupported_n` / `unsupported_response_format`）**只进内部与日志，不下发到响应体**。
+`ErrorDetail.Code` 恒为 `null`（L11：OpenAI 的错误体里 `code` 就是 `null`）。
+⚠️ **`writeError` 的四参签名（`w, status, errType, message`）不许改** ——
+「把机器码下发到响应体」是 **P4-7**（对外错误码映射）的活，它自己加变体，别在这里抢先改签名。
+（这条是 Task 1 评审提出来的「⚠️ 需要协调方裁决」项，**已在派 Task 2 之前拍板**。）
+
 **L22 —— 提示词：**检查用 `TrimSpace`，下发用原文。**
 纯空白 ⇒ 400；但**首尾的换行与缩进要原样发给上游** —— 提示词里的空白是有意义的。
 
@@ -690,13 +696,13 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
 | T1.1 | `TestParseImageRequestReadsOpenAIFields` | `model` / `prompt` / `n` / `size` / `response_format` 全部**按 OpenAI 的字段名**读对（不是自造字段） |
 | T1.2 | `TestParseImageRequestRejectsBadJSON` | body 不是合法 JSON ⇒ `*BadRequest` |
 | T1.3 | `TestParseImageRequestRejectsBlankPrompt` | `prompt` 为空串 / 纯空白 ⇒ `*BadRequest` |
-| T1.4 | `TestParseImageRequestRejectsUnknownModel` | `model` 不在 {`gpt-image-2`, `auto`, 空} ⇒ `*BadRequest`；空 model ⇒ **接受**（当 auto） |
+| T1.4 | `TestParseImageRequestRejectsUnknownModel` | `model` 不在 {`gpt-image-2`, `auto`, 空} ⇒ `*BadRequest`；空 model ⇒ **接受**，且**解析后 `req.Model` 就是 `auto`** —— ⚠️ **这条断言不能省**：没有它，删掉「缺省落定」那三行，**十条用例仍然全绿**（评审实测） |
 | T1.5 | `TestParseImageRequestRejectsNGreaterThanOne` | `n = 2` ⇒ `*BadRequest` 且 `Code == "unsupported_n"`；`n` 缺省 ⇒ 1；`n = 0` / 负数 ⇒ 当 1 |
 | T1.6 | `TestParseImageRequestRejectsUnsupportedResponseFormat` | `response_format = "url"` ⇒ `*BadRequest`；缺省 ⇒ 当 `b64_json` |
 | T1.7 | `TestParseImageRequestIgnoresUnknownFields` | body 里带 `background` / `output_format` 等**未知字段** ⇒ **不报错**（不许严格解析） |
 | T1.8 | `TestBuildImageResponseIsOpenAIShaped` | `created` 是 **unix 秒**；`data[0].b64_json` 用**标准 base64** 解回**原始字节**；`data` 是数组不是 null |
 | T1.9 | `TestErrorResponseShape` | `{"error":{"message","type","param","code"}}`，且 `param` 与 `code` 序列化出来是 **`null`**（不是空串、不是省略） |
-| T1.10 | `TestGenerateOptionsKeepsPromptVerbatim` | 提示词**首尾的空白与换行原样保留**（检查用 TrimSpace，下发用原文）；`Model` 换算成 `auto` |
+| T1.10 | `TestGenerateOptionsKeepsPromptVerbatim` | 提示词**首尾的空白与换行原样保留**（检查用 TrimSpace，下发用原文）；`Model` 换算成 `auto` —— ⚠️ **这条钉的是「公开名 → 上游名」的映射**：输入是 `gpt-image-2` 时**下发必须是 `auto`**（若 `UpstreamModel()` 改成透传，这条会红） |
 
 ### Task 2 的测试（新建 `internal/gateway/server_test.go`，**包名 `gateway`**）
 
@@ -735,14 +741,20 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
 | P41-M1 | 删掉 `Validate` 里「`n > 1` ⇒ 400」那一段 | T1.5 | `n=2` 被当成 1 放行 ⇒ 用例要的 `*BadRequest` 拿不到 |
 | P41-M2 | 删掉 `Validate` 里「`response_format` 只支持 `b64_json`」那一段 | T1.6 | `"url"` 被放行 ⇒ 用例要的 `*BadRequest` 拿不到 |
 | P41-M3 | 把 `Validate` 里 prompt 的空白检查**改成永远不成立**（`strings.TrimSpace(r.Prompt) == "\x00"`）| T1.3 | 纯空白的 prompt 被放行 |
-> ⚠️ **P41-M3 的写法说明**：**不能整段删光** —— 那样 `strings` 导入没人用 ⇒ 红的是**编译失败**而不是「用例真的变红」（硬约束 #13 反对这种假红）⇒ 改成「比较一个 `TrimSpace` 永远不等于的哨兵值」，效果相同（空白 prompt 被放行）且 `strings` 仍被用着 ⇒ 用例**真的**变红。
 | P41-M4 | 把 `Validate` 里 model 的支持集检查去掉（任何非空都接受） | T1.4 | 乱写的 model 被放行 ⇒ 用例要的 `*BadRequest` 拿不到 |
 | P41-M5 | 把 `buildImageResponse` 里的 `base64.StdEncoding` 换成 `base64.URLEncoding` | T1.8 | **标准 base64 解不开** ⇒ 解出来的字节对不上 |
+| P41-M11 | 删掉 `ParseImageRequest` 里的 `if req.Model == "" { req.Model = ModelAuto }` 这一段 | T1.4 | 空 model 解析后 `req.Model` 是空串而不是 `auto` ⇒ 用例要的 `auto` 拿不到 |
+| P41-M12 | 把 `UpstreamModel()` 改成**透传**（`return r.Model` 而不是 `return ModelAuto`） | T1.10 | 输入是 `gpt-image-2` 时下发的不再是 `auto` ⇒ 用例要的 `auto` 拿不到 |
+
 | P41-M6 | 把 `handleImages` 里的 `defer Release(...)` 整段删掉 | T2.13 | `Release` 一次都没被调 ⇒ 账号**永远挂在 `in_use`** |
 | P41-M7 | 把错误路径的 trigger 写死成 `pool.TriggerTransient` | T2.7、T2.8、T2.9、T2.10、T2.11 | 归还的 trigger 对不上（401 不再是 `TriggerUnauthorized`、策略拒绝不再是 `TriggerContentPolicy`）⇒ **好号被当成有病的号** |
 | P41-M8 | 把「`ErrNoAvailableAccount` ⇒ 503」改成 500 | T2.6 | 状态码从 503 变成 500 ⇒ 客户端**不会退避重试** |
 | P41-M9 | 把 `upstreamMessage` 改成直接返回 `err.Error()` | T2.14 | **原始错误文本（含 token / 代理口令）进了响应体** |
 | P41-M10 | 把 `NewScheduler` 里「`MaxCandidates <= 0` ⇒ 填默认值」那段删掉 | T2.16 | `MaxCandidates` 变成**无界**（0 ⇒ 不限）⇒ 断言「有界」红 |
+
+> ⚠️ **哪些变异属于哪个 Task**：**Task 1 做 P41-M1~M5、P41-M11、P41-M12**；**Task 2 做 P41-M6~P41-M10**（它们红的是 T2.x 的用例）。
+
+> ⚠️ **P41-M3 的写法说明**：**不能整段删光** —— 那样 `strings` 导入没人用 ⇒ 红的是**编译失败**而不是「用例真的变红」（硬约束 #13 反对这种假红）⇒ 改成「比较一个 `TrimSpace` 永远不等于的哨兵值」，效果相同（空白 prompt 被放行）且 `strings` 仍被用着 ⇒ 用例**真的**变红。
 
 > ⚠️ **P41-M7 的红因要写准**：错误路径的 trigger 写死成 `TriggerTransient` 时，
 > **号不会被误判死**（`TriggerTransient` 是「换号、账号无罪」）⇒ 真正的后果是
@@ -760,6 +772,10 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
 5. **P4-7（对外错误码映射）**：本卡把上游错误**一律映射成 502** ⇒ P4-7 把它拆成「策略拒绝 400 / 额度耗尽 429 / 白名单 403 / 上游故障 502」。
    ⇒ P4-7 需要一个「从错误里拿到分类」的入口 —— 本卡的 `failureSummary` **不导出**（它是日志用的），
    P4-7 应当直接用 `errmap.From(err)`（它已经导出了 `pool.Failure`）。
+   ⚠️ **P4-7 还要决定「机器码要不要下发到响应体」**（L23）——
+   协议层的 `BadRequest.Code` 已经区分好了 `unsupported_n` / `unsupported_response_format`，
+   但**本卡不把它们下发**（`ErrorDetail.Code` 恒 `null`）⇒ P4-7 若要下发，**自己加 `writeError` 的变体**，
+   **不许改现有四参签名**（Task 2 已按四参写好调用点）。
 6. **资产服务器（`response_format: "url"`）**：本卡只支持 `b64_json` ⇒ 另开一张卡做「图片资产 + 短链 URL」。
 7. **`imgapi.New` 的代理错误分支没有脱敏**（`"imgapi: set proxy: %w"`、`"auth: invalid proxy: %w"`）
    ⇒ **另开一张卡**给 `internal/imgapi` / `internal/auth` 补代理口令脱敏。本卡的做法是**网关自己不回显原始错误**（L21），
