@@ -68,6 +68,7 @@ func (s *Scheduler) pickCandidates(ctx context.Context, st Store, restrict []int
 | **L10** | **条数上界 = `min(Target(), max)`**；`max <= 0` ⇒ 不限（但仍受 `Target()` 约束）。 | `max` 是调度器的 `MaxCandidates`（P3-4 的既有旋钮）⇒ 两个上界取小的那个。 |
 | **L11** | **错误文本里只有 id / 计数，不带邮箱。** | 全局约束的延续；账号表里唯一能进错误文本的就是 id。 |
 | **L12** | **`internal/pool` 不 import `internal/pool/sqlite`** ⇒ 本卡测试文件是 **`package pool_test`**，用真 sqlite。 | 与 P3-6 同款约束（`internal/pool/sqlite` 依赖 `internal/pool`，同包测试 import sqlite ⇒ import cycle）。 |
+| **L13** | **「被用得最少优先」的排序规则**在包内**只写一处**：抽一个包内小helper `sortLeastUsedFirst([]Account)`，**加载器的 restrict 分支**与**调度器的旧路径**都用它。 | 这两处是**逐字相同**的排序代码 ⇒ 轮换规则一改就可能只改一处、两处不一致（L2 轮换直接失效）。评审规则把「逐字重复的逻辑块」列为 Important，与其等评审打回，不如方案里就定死。 |
 
 ---
 
@@ -292,12 +293,7 @@ func (l *Loader) restricted(ctx context.Context, st Store, restrict []int64, max
 		picked = append(picked, a)
 	}
 	// ⚠️ 排序规则与存储层的有界查询一致(被用得最少的先出去)。
-	sort.Slice(picked, func(i, j int) bool {
-		if picked[i].UsedCount != picked[j].UsedCount {
-			return picked[i].UsedCount < picked[j].UsedCount
-		}
-		return picked[i].ID < picked[j].ID
-	})
+	sortLeastUsedFirst(picked)
 	ids := make([]int64, 0, len(picked))
 	for _, a := range picked {
 		ids = append(ids, a.ID)
@@ -306,6 +302,20 @@ func (l *Loader) restricted(ctx context.Context, st Store, restrict []int64, max
 		}
 	}
 	return ids, nil
+}
+
+// sortLeastUsedFirst 按「被用得最少优先」排序(used_count 升序,相同则 id 升序)。
+//
+// ⚠️ **轮换规则只写这一处** —— 存储层的有界查询(SQL 的 ORDER BY)、
+// 调度器的旧路径、加载器的 restrict 分支,三处必须永远是同一条规则。
+// 抄成两份的话,规则一改就可能只改一处 ⇒ L2 轮换悄悄失效。
+func sortLeastUsedFirst(accounts []Account) {
+	sort.Slice(accounts, func(i, j int) bool {
+		if accounts[i].UsedCount != accounts[j].UsedCount {
+			return accounts[i].UsedCount < accounts[j].UsedCount
+		}
+		return accounts[i].ID < accounts[j].ID
+	})
 }
 ```
 
@@ -390,12 +400,7 @@ func (s *Scheduler) pickCandidates(ctx context.Context, st Store, restrict []int
 		}
 		picked = append(picked, a)
 	}
-	sort.Slice(picked, func(i, j int) bool {
-		if picked[i].UsedCount != picked[j].UsedCount {
-			return picked[i].UsedCount < picked[j].UsedCount
-		}
-		return picked[i].ID < picked[j].ID
-	})
+	sortLeastUsedFirst(picked)
 	ids := make([]int64, 0, len(picked))
 	for _, a := range picked {
 		ids = append(ids, a.ID)
@@ -406,6 +411,10 @@ func (s *Scheduler) pickCandidates(ctx context.Context, st Store, restrict []int
 	return ids, nil
 }
 ```
+
+⚠️ **旧路径改成调 `sortLeastUsedFirst` 之后，`lease.go` 里的 `sort` import 很可能变成没人用**
+（`lease.go` 全文只有这一处 `sort.Slice`）⇒ **必须把那个 import 删掉**，
+否则 `go build` 报 `imported and not used: "sort"`。
 
 ---
 
@@ -578,6 +587,7 @@ func (c *countingStore) WithTx(ctx context.Context, fn func(pool.Store) error) e
 - [ ] **Step 2: 跑测试确认失败**：`go test ./internal/pool/ -count=1` ⇒ 期望 FAIL（`Loader` 还不存在）
 - [ ] **Step 3: 实施 `internal/pool/loader.go`**（照抄 §4.1）
 - [ ] **Step 4: 改 `internal/pool/lease.go`**（照抄 §4.2：选项字段 + 结构体字段 + `NewScheduler` + `pickCandidates`）
+  ⚠️ 旧路径的排序改成调 `sortLeastUsedFirst`（L13）⇒ **`lease.go` 的 `sort` import 要删掉**，否则编译报「imported and not used」
 - [ ] **Step 5: 跑测试确认通过**：`go test ./internal/pool/... -count=1` ⇒ 期望 PASS
 - [ ] **Step 6: 跑变异 M5~M12** ⇒ 每条都要**红**，且红因与 §六 表里写的一致；跑完按 §六 的「还原命令的坑」**还原**（pristine 副本 + `cp` 回去 + `md5sum` 校验）
 - [ ] **Step 7: 全仓自检**：`go build ./... && go vet ./... && go test ./... -count=1` ⇒ 全绿；`git show :<file> | gofmt -d` 对每个新增/改动的 .go 文件为空
