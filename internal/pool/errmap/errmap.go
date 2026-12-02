@@ -74,7 +74,10 @@ func From(err error) (pool.Failure, bool) {
 func Map(err error) (pool.Trigger, pool.Params, bool) {
 	f, ok := From(err)
 	if !ok {
-		return 0, pool.Params{}, false
+		// ⚠️ **写具名常量,不写字面量 0** ——
+		//	state.go 的 iota 顺序一变,字面量 0 就悄悄变成另一个触发信号,
+		//	而「零值 = TriggerLeased」这句话也就失真了。
+		return pool.TriggerLeased, pool.Params{}, false
 	}
 	tr, p := f.Classify()
 	return tr, p, true

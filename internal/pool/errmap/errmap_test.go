@@ -6,9 +6,11 @@ import (
 	"errors"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,15 +105,16 @@ type rawRow struct {
 	statusUntil    sql.NullInt64
 	forbiddenCount int
 	lastError      sql.NullString
+	usedCount      int
 }
 
 // raw 直接查库读一行。
 func (f *fixture) raw(t *testing.T, id int64) rawRow {
 	t.Helper()
 	var r rawRow
-	err := f.side.QueryRow(`SELECT status, status_until, forbidden_count, last_error
+	err := f.side.QueryRow(`SELECT status, status_until, forbidden_count, last_error, used_count
 		FROM accounts WHERE id = ?`, id).
-		Scan(&r.status, &r.statusUntil, &r.forbiddenCount, &r.lastError)
+		Scan(&r.status, &r.statusUntil, &r.forbiddenCount, &r.lastError, &r.usedCount)
 	if err != nil {
 		t.Fatalf("旁路查库 id=%d: %v", id, err)
 	}
@@ -124,6 +127,16 @@ func (f *fixture) acquire(t *testing.T) pool.Lease {
 	l, err := f.sch.Acquire(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("取号: %v", err)
+	}
+	return l
+}
+
+// acquireOne 只领指定的那一个号 —— 端到端用例要确定「归还的是哪一个号」。
+func (f *fixture) acquireOne(t *testing.T, id int64) pool.Lease {
+	t.Helper()
+	l, err := f.sch.Acquire(context.Background(), []int64{id})
+	if err != nil {
+		t.Fatalf("取号 id=%d: %v", id, err)
 	}
 	return l
 }
@@ -280,6 +293,9 @@ func TestFrom_NilError(t *testing.T) {
 // ---- 端到端(T2.9 ~ T2.14):错误 → 桥 → 池侧 → 归还 → 真的落库 ----
 
 // T2.9 429 ⇒ 落库 cooldown,status_until = now + retry_after。
+//
+// ⚠️ last_error 必须是**短标签**「http_429」—— 库里只落标签,
+// **上游原文绝不进库**(原文可能带 token/cookie/邮箱)。
 func TestEndToEnd_RateLimitedGoesCooldown(t *testing.T) {
 	f := newFixture(t, pool.SchedulerOptions{})
 	id := f.insert(t, "acct-1@example.invalid")
@@ -305,6 +321,9 @@ func TestEndToEnd_RateLimitedGoesCooldown(t *testing.T) {
 	if !row.statusUntil.Valid || row.statusUntil.Int64 != want {
 		t.Fatalf("status_until = %v,想要 %d(now + retry_after)", row.statusUntil, want)
 	}
+	if !row.lastError.Valid || row.lastError.String != "http_429" {
+		t.Fatalf("last_error = %v,想要 http_429(短标签,不是上游原文)", row.lastError)
+	}
 }
 
 // T2.10 401 ⇒ 落库 need_refresh。
@@ -323,6 +342,9 @@ func TestEndToEnd_UnauthorizedGoesNeedRefresh(t *testing.T) {
 	row := f.raw(t, id)
 	if row.status != string(pool.StatusNeedRefresh) {
 		t.Fatalf("库里状态 = %q,想要 need_refresh", row.status)
+	}
+	if !row.lastError.Valid || row.lastError.String != "http_401" {
+		t.Fatalf("last_error = %v,想要 http_401(短标签,不是上游原文)", row.lastError)
 	}
 }
 
@@ -345,6 +367,9 @@ func TestEndToEnd_ForbiddenGoesSuspectAndCounts(t *testing.T) {
 	}
 	if row.forbiddenCount != 1 {
 		t.Fatalf("forbidden_count = %d,想要 1", row.forbiddenCount)
+	}
+	if !row.lastError.Valid || row.lastError.String != "http_403" {
+		t.Fatalf("last_error = %v,想要 http_403(短标签,不是上游原文)", row.lastError)
 	}
 }
 
@@ -372,12 +397,18 @@ func TestEndToEnd_QuotaExhaustedGoesQuotaExhausted(t *testing.T) {
 	if !row.statusUntil.Valid || row.statusUntil.Int64 != resetAt.Unix() {
 		t.Fatalf("status_until = %v,想要 %d(ResetAt)", row.statusUntil, resetAt.Unix())
 	}
+	if !row.lastError.Valid || row.lastError.String != "quota_exhausted" {
+		t.Fatalf("last_error = %v,想要 quota_exhausted(短标签,不是上游原文)", row.lastError)
+	}
 }
 
 // T2.13 策略拒绝 ⇒ 落库 fresh,且 **forbidden_count == 0**(账号无罪)。
 //
 // ⚠️ 这一条钉的是「一句违禁 prompt 把好账号烧掉」那个坑:
 // 策略拒绝**不许**进 403 计数,也不许把号踢下去。
+//
+// ⚠️ 另钉一条凭据约束:策略拒绝后 **last_error 必须保持空** ——
+// 落库的是「短标签」,策略文案(上游原文)绝不进库。
 func TestEndToEnd_ContentPolicyKeepsAccountAndDoesNotCount(t *testing.T) {
 	f := newFixture(t, pool.SchedulerOptions{})
 	id := f.insert(t, "acct-1@example.invalid")
@@ -396,6 +427,12 @@ func TestEndToEnd_ContentPolicyKeepsAccountAndDoesNotCount(t *testing.T) {
 	}
 	if row.forbiddenCount != 0 {
 		t.Fatalf("forbidden_count = %d,想要 0(策略拒绝不进 403 计数)", row.forbiddenCount)
+	}
+	// ⚠️ 策略拒绝 ⇒ 回到 fresh ⇒ 状态机**不写** last_error
+	//(Scheduler.Release 只在「落到非 fresh 状态」时才记 last_error)⇒
+	// 这里要断言的是「库里没有多出任何文本」。
+	if row.lastError.Valid && row.lastError.String != "" {
+		t.Fatalf("last_error = %q,想要空(策略文案绝不进库)", row.lastError.String)
 	}
 }
 
@@ -461,44 +498,93 @@ func TestMap_CombinesFromAndClassify(t *testing.T) {
 	}
 }
 
-// T2.16 **internal/pool 本体不许 import internal/imgapi**。
+// T2.16 **internal/pool 的本地 import 闭包里不许出现 internal/imgapi**。
 //
-// ⚠️ 这是规格 §12.3 / P3-2 决定 D5 的那条边界 —— 最容易被破(顺手 import 一行就完了),
-// 而破了的后果是「协议客户端」与「账号池」耦在一起。
+// ⚠️ 为什么要查「闭包」而不只是池自己的 import 段:
 //
-// ⚠️ 扫的是 **internal/pool 目录下的 .go 文件**(不含子目录):
-// 子目录里的桥包(imgquota / errmap)本来就要 import imgapi,不算破边界。
+//	只看直接 import 的话,**传递依赖**会静默放行 ——
+//	将来某个被池 import 的新包自己 import 了 imgapi,池就间接依赖协议客户端了,
+//	而守卫照样绿。**一个会静默失效的守卫比没有守卫更坏。**
+//
+// ⚠️ 边界**不扩大**:闭包里**只查 internal/imgapi 这一个包** ——
+//
+//	不是「池不许依赖任何东西」。
+//
+// ⚠️ 闭包只跟进**本模块内**的 import(别的模块的包不在本仓里,扫不到)。
 func TestPoolPackageDoesNotImportImgapi(t *testing.T) {
-	const forbidden = "gptrgtry/internal/imgapi"
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("拿不到本测试文件路径")
+	poolDir := poolPackageDir(t)
+	moduleRoot, modulePath := moduleRootAndPath(t, poolDir)
+	forbidden := forbiddenImportPath(modulePath)
+
+	closure := importClosure(t, poolDir, moduleRoot, modulePath)
+	if len(closure) == 0 {
+		t.Fatal("没扫到任何 .go 文件(路径算错了?)")
 	}
-	// 本文件在 internal/pool/errmap/ ⇒ 上两级就是 internal/pool。
-	poolDir := filepath.Dir(filepath.Dir(thisFile))
-	files, err := filepath.Glob(filepath.Join(poolDir, "*.go"))
-	if err != nil {
-		t.Fatalf("列 internal/pool 的文件: %v", err)
+	// ⚠️ 扫不到池自己的文件 ⇒ 守卫等于没跑(永绿空守卫)⇒ 必须硬失败。
+	if !containsFile(closure, poolDir) {
+		t.Fatalf("闭包里没有 internal/pool 自己的文件(扫到 %d 个文件)—— 守卫形同虚设", len(closure))
 	}
-	if len(files) == 0 {
-		t.Fatal("没扫到 internal/pool 下的任何 .go 文件(路径算错了?)")
-	}
-	for _, file := range files {
-		fset := token.NewFileSet()
-		parsed, err := parser.ParseFile(fset, file, nil, parser.ImportsOnly)
-		if err != nil {
-			t.Fatalf("解析 %s: %v", filepath.Base(file), err)
-		}
-		for _, imp := range parsed.Imports {
-			path, err := strconv.Unquote(imp.Path.Value)
-			if err != nil {
+	for _, file := range closure {
+		for _, imp := range importsOf(t, file) {
+			if !isForbiddenImport(imp, forbidden) {
 				continue
 			}
-			if path == forbidden {
-				t.Errorf("%s import 了 %s —— 池不许依赖协议客户端(规格 §12.3 / 决定 D5)",
-					filepath.Base(file), forbidden)
-			}
+			t.Errorf("%s import 了 %s —— 池(及其依赖闭包)不许依赖协议客户端(规格 §12.3 / 决定 D5)",
+				relTo(moduleRoot, file), imp)
 		}
+	}
+}
+
+// ---- 端到端:归还只碰被归还的那个号(T2.18)----
+
+// T2.18 归还**只**改被归还的那个号 —— 池里另一个号不该被顺手改掉。
+//
+// ⚠️ 库里只有一个号时,「落库到正确的行」是**平凡成立**的 ——
+//
+//	断言的是「状态变了」,不是「变的是**那一行**」。这条补上第二个号。
+func TestEndToEnd_ReleaseTouchesOnlyTheReturnedAccount(t *testing.T) {
+	f := newFixture(t, pool.SchedulerOptions{})
+	// ⚠️ **B 先插、A 后插** ⇒ A 的 id 更大。
+	//	这样「改错了行」这类错(比如改的是「第一行」而不是「被归还的那一行」)
+	//	才会被这条用例抓到 —— 若 A 的 id 最小,「改第一行」与「改被归还的行」结果一样。
+	idB := f.insert(t, "acct-b@example.invalid")
+	idA := f.insert(t, "acct-a@example.invalid")
+	// ⚠️ **只领 A** —— 否则调度器按「最少使用」挑,挑中的是哪个号就不确定了。
+	l := f.acquireOne(t, idA)
+	// ⚠️ 先确认前提:被归还的 A 是 id **较大**的那个。
+	if idA <= idB {
+		t.Fatalf("A 的 id = %d,想要比 B 的 id(%d)大", idA, idB)
+	}
+
+	f.releaseByBridge(t, l, &imgapi.Error{
+		Kind:       imgapi.ErrRateLimited,
+		Status:     429,
+		RetryAfter: 30 * time.Second,
+	})
+
+	rowA := f.raw(t, idA)
+	if rowA.status != string(pool.StatusCooldown) {
+		t.Fatalf("A 的状态 = %q,想要 cooldown", rowA.status)
+	}
+	if !rowA.lastError.Valid || rowA.lastError.String != "http_429" {
+		t.Fatalf("A 的 last_error = %v,想要 http_429", rowA.lastError)
+	}
+
+	rowB := f.raw(t, idB)
+	if rowB.status != string(pool.StatusFresh) {
+		t.Fatalf("B 的状态 = %q,想要 fresh(没被领用,不该被改动)", rowB.status)
+	}
+	if rowB.statusUntil.Valid {
+		t.Fatalf("B 的 status_until = %d,想要 NULL", rowB.statusUntil.Int64)
+	}
+	if rowB.forbiddenCount != 0 {
+		t.Fatalf("B 的 forbidden_count = %d,想要 0", rowB.forbiddenCount)
+	}
+	if rowB.usedCount != 0 {
+		t.Fatalf("B 的 used_count = %d,想要 0(B 从没被领用过)", rowB.usedCount)
+	}
+	if rowB.lastError.Valid && rowB.lastError.String != "" {
+		t.Fatalf("B 的 last_error = %q,想要空", rowB.lastError.String)
 	}
 }
 
@@ -508,6 +594,10 @@ func TestPoolPackageDoesNotImportImgapi(t *testing.T) {
 //
 //	所以「忽略 ok」会把「没有失败」变成一次「领用」信号。
 //	这条测试钉住:这种误用必须**响亮地失败**,不许静默迁移。
+//
+// ⚠️ 「响亮」的前提是账号处于 **in_use** —— 归还路径上正是如此;
+//
+//	账号若是 fresh,Step(TriggerLeased) 是**合法迁移**(fresh → in_use)⇒ 不报错。
 func TestMap_NilErrorTriggerCannotSilentlyTransition(t *testing.T) {
 	// ⚠️ 先确认前提:零值 Trigger 确实是 TriggerLeased。
 	if pool.Trigger(0) != pool.TriggerLeased {
@@ -530,4 +620,183 @@ func TestMap_NilErrorTriggerCannotSilentlyTransition(t *testing.T) {
 	if _, err := acc.Step(tr, params); !errors.Is(err, pool.ErrIllegalTransition) {
 		t.Fatalf("Step 的错误 = %v,想要 ErrIllegalTransition(不许静默迁移)", err)
 	}
+}
+
+// ---- 守卫的辅助函数 ----
+
+// poolPackageDir 定位 internal/pool 这个包目录。
+//
+// ⚠️ **主路径用 os.Getwd()** —— `go test` 的**工作目录就是包目录**,而且是绝对路径,
+//
+//	连 `go test -trimpath` 也不受影响(trimpath 只改二进制里记的源码路径)。
+//	runtime.Caller 只作兜底:`-trimpath` 下它给的是「模块/包/文件」的相对形态,
+//	拿它算目录会得到一个不存在的路径 ⇒ 守卫扫不到文件 ⇒ **误红**。
+func poolPackageDir(t *testing.T) string {
+	t.Helper()
+	var candidates []string
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(wd, ".."))
+	}
+	if _, thisFile, _, ok := runtime.Caller(0); ok {
+		candidates = append(candidates, filepath.Dir(filepath.Dir(thisFile)))
+	}
+	for _, c := range candidates {
+		abs, err := filepath.Abs(c)
+		if err != nil {
+			continue
+		}
+		if looksLikePoolDir(abs) {
+			return abs
+		}
+	}
+	t.Fatalf("定位不到 internal/pool 目录(试过 %v)", candidates)
+	return ""
+}
+
+// looksLikePoolDir 确认这个目录确实是池的包目录。
+//
+// ⚠️ 用「池自己的几个文件」做**形状检查** ——
+//
+//	免得定位到某个恰好存在、但其实不是池的目录,扫出一堆无关文件。
+func looksLikePoolDir(dir string) bool {
+	for _, name := range []string{"state.go", "lease.go", "model.go"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// moduleRootAndPath 找到 go.mod,读出仓库根与模块名。
+func moduleRootAndPath(t *testing.T, from string) (root, modulePath string) {
+	t.Helper()
+	dir := from
+	for {
+		if b, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil {
+			for _, line := range strings.Split(string(b), "\n") {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, "module ") {
+					return dir, strings.TrimSpace(strings.TrimPrefix(line, "module "))
+				}
+			}
+			t.Fatalf("go.mod 里没有 module 行(%s)", dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	t.Fatalf("找不到 go.mod(从 %s 往上找)", from)
+	return "", ""
+}
+
+// forbiddenImportPath 拼出「协议客户端」的 import 路径。
+//
+// ⚠️ **模块名从 go.mod 读,不写死** ——
+//
+//	写死的话,模块改名后这个路径永远匹配不上 ⇒ 守卫变成**永绿空守卫**。
+func forbiddenImportPath(modulePath string) string {
+	return modulePath + "/internal/imgapi"
+}
+
+// isForbiddenImport 判断一个 import 路径是不是「协议客户端」。
+//
+// ⚠️ 两道判据:精确匹配(go.mod 拼出来的)+ 后缀匹配 ——
+//
+//	后缀那条兜住「模块改名、目录没改名」的情况,也兜住「换个模块名引同一个目录」。
+func isForbiddenImport(path, forbidden string) bool {
+	return path == forbidden || strings.HasSuffix(path, "/internal/imgapi")
+}
+
+// importClosure 收集从 from 出发、沿**本模块内**的 import 递归下去的闭包文件。
+//
+// ⚠️ 递归是这条守卫的关键:只看一层 ⇒ 传递依赖静默放行。
+// ⚠️ visited 集合防环(pool 与 pool/sqlite 互相 import)。
+func importClosure(t *testing.T, from, moduleRoot, modulePath string) []string {
+	t.Helper()
+	seen := map[string]bool{}
+	var files []string
+	var walk func(dir string)
+	walk = func(dir string) {
+		if seen[dir] {
+			return
+		}
+		seen[dir] = true
+		entries, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil {
+			t.Fatalf("列目录 %s: %v", dir, err)
+		}
+		for _, file := range entries {
+			files = append(files, file)
+			for _, imp := range importsOf(t, file) {
+				sub, ok := localDirFor(imp, moduleRoot, modulePath)
+				if !ok {
+					continue
+				}
+				walk(sub)
+			}
+		}
+	}
+	walk(from)
+	return files
+}
+
+// localDirFor 把一个**本模块内**的 import 路径翻成目录。
+//
+// ⚠️ 别的模块的包(比如 modernc.org/sqlite)不在本仓里 ⇒ 扫不到 ⇒ 不跟进。
+func localDirFor(imp, moduleRoot, modulePath string) (string, bool) {
+	if !strings.HasPrefix(imp, modulePath+"/") {
+		return "", false
+	}
+	rel := strings.TrimPrefix(imp, modulePath+"/")
+	dir := filepath.Join(moduleRoot, filepath.FromSlash(rel))
+	st, err := os.Stat(dir)
+	if err != nil || !st.IsDir() {
+		return "", false
+	}
+	return dir, true
+}
+
+// importsOf 读一个 .go 文件的 import 路径。
+//
+// ⚠️ 用 go/parser 而不是文本扫描:池侧的**注释**里到处写着「internal/imgapi」这几个字,
+//
+//	文本扫描会把注释当成 import ⇒ 误报。
+//
+// ⚠️ **空白导入(`_ "..."`)照样认出来** —— 那也是一条依赖边。
+func importsOf(t *testing.T, file string) []string {
+	t.Helper()
+	parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ImportsOnly)
+	if err != nil {
+		t.Fatalf("解析 %s: %v", filepath.Base(file), err)
+	}
+	var out []string
+	for _, imp := range parsed.Imports {
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// containsFile 判断闭包里有没有某个目录下的文件。
+func containsFile(files []string, dir string) bool {
+	for _, f := range files {
+		if filepath.Dir(f) == dir {
+			return true
+		}
+	}
+	return false
+}
+
+// relTo 把绝对路径缩成相对仓库根的短路径(报错信息好看)。
+func relTo(root, file string) string {
+	rel, err := filepath.Rel(root, file)
+	if err != nil {
+		return filepath.Base(file)
+	}
+	return filepath.ToSlash(rel)
 }
