@@ -5824,3 +5824,101 @@
   ⇒ 将来换 Postgres 实现时**必须**也实现这两个（规格 §4.6 说 SQLite 与分布式互斥，必须早定契约）。
 - **裁定**：**accepted（下游义务）** ⇒ 提醒 P5-1（分布式存储选型）时把这两个方法算进契约面。
 - **状态**：**accepted（下游义务）**
+
+---
+
+## M388 · P313-M3 的红因措辞与实现不自洽（brief 侧）⇒ **已订正**
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 1 任务评审 · M-1）
+- **问题**：brief 写「去掉 `markDead` 的守卫 ⇒ 刚被另一个 worker 续期成功的号被打成 dead」，
+  但实测红因是「判死动作变成一次**系统级失败**（`Failed=1` / `Skipped=0`）」——
+  **号并没有被打死**（状态机挡住了非法迁移）。
+  ⇒ 硬约束 #13 要求「变异自证必须与实现路径自洽」，这条措辞**必须订正**，不能替它圆场。
+- **裁定**：**fixed** ⇒ 已订正方案与卡片里的 P313-M3 行，并把 §二 L8 的表述改成
+  「守卫负责『跳过』语义；**状态机**才是防止非法迁移的第二道防线」。
+  ⚠️ 连带发现：**L8 原文「若不重读，后到的那个会把刚被另一个 worker 续期成功的号打死」在当前实现下也不成立** —— 同一处订正。
+- **状态**：**fixed（2026-12-03）**
+
+---
+
+## M389 · `ListByStatus` 的 `ORDER BY id ASC` 没有对应索引 ⇒ 临时 B-tree
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 1 任务评审 · M-3）
+- **问题**：`internal/pool/sqlite/schema_index.sql` 里现有三个索引
+  （`(status)` / `(status, used_count, id)` / `(status, status_until)`），
+  **没有 `(status, id)`** ⇒ `ORDER BY id` 用不上索引顺序 ⇒ SQLite 要把符合状态的行
+  排一遍临时 B-tree 再截 `LIMIT`（与 `ListCandidates` 当初的 `(status, used_count, id)` 问题同构）。
+- **影响**：`need_refresh` 的行数通常远小于 `fresh` ⇒ 实际影响很小。
+- **裁定**：**deferred** ⇒ 彻底解决要改 `schema_index.sql`（**本卡范围外**），
+  且要确认迁移路径（现有库怎么补索引）⇒ **另开卡片**。
+- **状态**：**deferred（待另开卡）**
+
+---
+
+## M390 · 具体错误码只进内存报告，不落库
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（方案 L14 / L18）
+- **问题**：库里 `last_error` 只存状态机的短标签（`refresh_failed` / `refresh_ok`），
+  具体错误码（`refresh_token_invalidated` 之类）只在 `RefreshSweepReport.Deaths` 里
+  ⇒ **进程重启后查不到「哪个号为什么死了」**。
+- **裁定**：**accepted（既定口径）** ⇒ 要长期留痕得加列/加表 ⇒ 另开卡。
+- **状态**：**accepted（既定口径）**
+
+---
+
+## M391 · T1.9 的「毒行」手法偏白盒（SQLite 类型亲和）
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 1 任务评审 · M-5）
+- **问题**：T1.9 用「往排在上限之外的那行 `forbidden_count` 塞 `'not-a-number'`，
+  靠 SQLite 的 INTEGER 亲和把它存成 TEXT」把「上限在 SQL 里」变成可观测的
+  ⇒ 换存储实现（Postgres）这段断言要重写。
+- **裁定**：**accepted** —— 换来的是 P313-M7 **真的能变红**，且实施者加了「先验毒」防空断言。
+  ⇒ 换库时记得重写这条断言。
+- **状态**：**accepted**
+
+---
+
+## M392 · T1.13 的 200ms 超时偏紧
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 1 任务评审 · M-7）
+- **问题**：假续期器里用 200ms 超时探测「库没被锁住」；实现正确时这是一次本地 sqlite 读
+  （毫秒级），但极慢的 CI 上存在**假红**的可能。
+- **裁定**：**deferred（可选优化）** ⇒ 放宽到 1s 不会削弱护栏（锁住时是无界等待，不是慢）。
+- **状态**：**deferred（可选优化）**
+
+---
+
+## M393 · `refresh_test.go` 新增了包级符号 `mustID`
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 1 任务评审 · M-8）
+- **问题**：`mustID` 落在 `package pool_test` 的公共命名空间里 ⇒ 后续别的测试文件
+  若也定义同名 helper 会撞名。
+- **裁定**：**deferred** ⇒ 建议改名（如 `mustAccountID`）或挪进文件内作用域。
+- **状态**：**deferred**
+
+---
+
+## M394 · `internal/auth` 只校验 `access_token` 非空，不校验 `refresh_token`
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 1 任务评审 §五补充）
+- **问题**：`internal/auth/refresh.go:88-90` 只校验 `out.AccessToken != ""` ⇒
+  **上游 200 但 body 里没有 `refresh_token` 时，`auth` 层不报错** ⇒
+  「续期成功但没有新 rt」这条链**真能发生**（池侧守卫见方案 L19）。
+- **裁定**：**accepted（下游义务）** ⇒ Task 2 的桥包要加一道同样的校验（双保险），
+  但**池侧那道不能省** —— 池侧才拥有「空 rt ⇒ 判死」这条规则。
+  ⚠️ `internal/auth` 不在本卡范围，**不在本卡改**。
+- **状态**：**accepted（下游义务）**
+
+---
+
+## M395 · 存量库里 `refresh_token` 为 NULL 的账号 ⇒ 一落 `need_refresh` 就会被判死
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（Task 1 任务评审 ⚠️·4）
+- **问题**：按 L11，空 `refresh_token` 的号判死 `no_refresh_token`（设计如此）。
+  但若现网库里已有 `refresh_token` 为 NULL 的存量账号，它们**上线即死**
+  （一批号同时落 `dead`）。
+- **裁定**：**deferred** ⇒ 本卡改不了数据 ⇒ **上线前先查一遍存量**
+  （`SELECT count(*) FROM accounts WHERE refresh_token IS NULL`），
+  属于 P4-1 接线前的检查项。
+- **状态**：**deferred（上线前检查项）**
+
