@@ -5754,3 +5754,73 @@
   ⇒ 留到整枝评审时决定补法（最小可行：给 `run()` 的注册分支注入一个假注册结果，
   断言清单里确实多了一行）。
 - **状态**：**accepted（Important 级）**
+
+---
+
+## M382 · 卡片「坑」说 `UpdateAccount` 会连带写额度字段 —— **已过时**
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（补方案时读代码核对现状）
+- **事实**：`pool.Store.UpdateAccount` 的接口注释明写「**不改额度字段**
+  (image_remaining / image_reset_at / quota_checked_at):额度**只归 SetQuota 管**」，
+  sqlite 的实现也确实不写这三列 ⇒ 卡片那条理由**已经不成立**（额度口径在 P3-6/P3-10 那一轮改掉了）。
+- **裁定**：**fixed（卡片文字已订正）** ⇒ 本卡顺带把那条坑改写成「`UpdateAccount` 是宽写」的真实现状。
+- **状态**：**fixed**
+
+---
+
+## M383 · 落 token **不用** `UpdateAccount`，改用新增的窄写 `Store.SetTokens`
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（方案 L4）
+- **问题**：`UpdateAccount` 是**宽写**（连带写 fingerprint_id / device_id / session_id /
+  last_error / proxy_url / proxy_identity，还带 device_id 非空守卫）
+  ⇒「只换两个 token」用它属于**顺带改别的字段**，与本仓「一个事实只归一个方法管」的口径相反
+  （`SetQuota` 就是这个口径的先例）。
+- **裁定**：**accepted（本卡改）** ⇒ 本卡给 `pool.Store` 新增 `SetTokens(ctx, id, access, refresh)`。
+- **状态**：**accepted（本卡修）**
+
+---
+
+## M384 · `accounts` 表**没有 token 到期时刻** ⇒ 做不了「提前续期」
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（方案 §七·3）
+- **问题**：`Account` 里只有 `AccessToken` / `RefreshToken`，**没有到期时刻**；
+  `accounts` 表也没有对应列 ⇒ 续期只能等 401 之后**被动**发生，
+  没法在 access_token 过期前主动刷。
+- **裁定**：**accepted（另开卡）** ⇒ 想做「提前续期」得先给表加 `expires_at` 列
+  （连带 `Account` 字段、`SetTokens` 签名、迁移）⇒ 范围超出本卡。
+- **状态**：**accepted（下游义务）**
+
+---
+
+## M385 · 每个号每次续期都**新建一个 auth 客户端**（TLS 客户端 + PKCE + sentinel）
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（方案 §七·5）
+- **问题**：`auth.NewClient` 每次都会造一个新的 bogdanfinn TLS 客户端、PKCE 对与 sentinel 客户端
+  ⇒ 批量续期时（每轮最多 20 个号）这些都会被扔掉重来。
+- **裁定**：**accepted（观察项）** ⇒ 可以按账号缓存客户端（账号的代理与设备 id 是固定的），
+  但那是性能优化，不影响正确性 ⇒ 留给整枝评审 triage。
+- **状态**：**accepted**
+
+---
+
+## M386 · ⚠️ **多节点 / 多进程并发续期同一个号** ⇒ refresh_token 互相作废
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（方案 L8 与 §七·2）
+- **问题**：refresh_token **会被轮换** ⇒ 两个 worker 同时续期同一个号时，
+  后到的那个必然拿到 400 `invalid_grant`（前一个已经把 token 轮换走了）。
+  本卡的守卫（判死前在事务里重读状态）**能挡住**「另一个 worker 已经改完状态」这一种
+  —— 但**挡不住**「两个节点同时发起」：**前一个续期成功、写库却失败**时，
+  号会带着一份**已被作废的** refresh_token 留在 `need_refresh`。
+- **裁定**：**accepted（下游义务）** ⇒ 分布式阶段（P5）必须用**租约 / CAS 认领**来保证
+  「同一个号同一时刻只有一个节点在续期」⇒ 本卡是单机语义。
+- **状态**：**accepted（下游义务）**
+
+---
+
+## M387 · `pool.Store` 新增两个方法 ⇒ 分布式阶段的契约面变大
+
+- **来源卡**：[P3-13](tasks/P3-13.md)（方案 L3 与 L4）
+- **问题**：本卡给 `pool.Store` 加了 `ListByStatus` 与 `SetTokens`
+  ⇒ 将来换 Postgres 实现时**必须**也实现这两个（规格 §4.6 说 SQLite 与分布式互斥，必须早定契约）。
+- **裁定**：**accepted（下游义务）** ⇒ 提醒 P5-1（分布式存储选型）时把这两个方法算进契约面。
+- **状态**：**accepted（下游义务）**
