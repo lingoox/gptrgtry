@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-02 21:38:46",
+  "generated_at": "2026-12-02 22:06:17",
   "counts": {
-    "done": 21,
-    "doing": 1,
+    "done": 22,
+    "doing": 0,
     "todo": 22,
     "blocked": 0,
     "human": 4
   },
-  "next": "P3-10",
+  "next": "P3-11",
   "next_todo": "P3-11",
-  "in_flight": [
-    "P3-10"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -434,19 +432,19 @@
       "title": "额度用尽标记与恢复时间",
       "phase": "P3",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P3-6",
         "P3-8"
       ],
-      "stage": "review",
+      "stage": "archive",
       "fix_round": "",
       "goal": "额度耗尽的账号标记并记录恢复时间，到期自动回池。",
       "result": "账号能在额度耗尽后被正确下架并在 reset_after 到期后恢复。",
       "human_only": false,
-      "agent": "review2=subagent(a402443ae699e494a)",
-      "updated": "2026-12-02 21:40",
-      "commit": "2b65559",
+      "agent": "impl1=subagent(aa19edb8b5ebc0b4d); review1=subagent(a402443ae699e494a); impl2=subagent(ae6abcf0ca5a634ab); review2=subagent(a4e0b61bb8728488a)",
+      "updated": "2026-12-02 22:25",
+      "commit": "b606630,2b65559,d829094",
       "file": "docs/orchestration/tasks/P3-10.md"
     },
     {
