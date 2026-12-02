@@ -581,8 +581,10 @@ func TestImport_AllocatorFailureAbortsEverything(t *testing.T) {
 
 // T2.13 邮箱在库里已存在 ⇒ 那条失败 ⇒ **整批回滚**。
 //
-// ⚠️ 断言的是「库里数量不变」—— 不只是「第二条没写进去」。
-// 半批状态(第一条写了、第二条没写)意味着账号池状态不明。
+// ⚠️ **重复邮箱必须在第二条**(账本 M175):
+// 放在第一条时,失败发生在事务的**第一次** INSERT ⇒ 库里本来就没东西可回滚 ⇒
+// 「数量不变」这条断言**恒真**,验不到「半批状态」(第一条已写、第二条失败)这个真正危险的场景。
+// ⇒ 这里的顺序是:第 1 条是**别的邮箱**(会被写进事务)、第 2 条才是重复邮箱。
 func TestImport_DuplicateEmailInDB_RollsBackWholeBatch(t *testing.T) {
 	st := newStore(t)
 	if _, err := st.InsertAccount(testCtx(), pool.Account{
@@ -600,21 +602,36 @@ func TestImport_DuplicateEmailInDB_RollsBackWholeBatch(t *testing.T) {
 
 	imp := pool.NewImporter(st, defaultAlloc(), pool.ImportOptions{})
 	_, err = imp.Import(testCtx(), strings.NewReader(jsonl(
+		// 第 1 条:别的邮箱 —— 它会被写进事务,失败时**必须被回滚**。
+		recordLine(t, map[string]any{"email": "fresh-1@example.invalid"}),
+		// 第 2 条:重复邮箱 —— 这里失败。
 		recordLine(t, map[string]any{"email": "dup@example.invalid"}),
-		recordLine(t, map[string]any{"email": "fresh-2@example.invalid"}),
 	)))
 	if err == nil {
 		t.Fatal("导入应当失败(邮箱已存在), 却成功了")
 	}
-	if !strings.Contains(err.Error(), "邮箱已存在") {
-		t.Errorf("错误文本 = %q, 期望含「邮箱已存在」", err.Error())
+	msg := err.Error()
+	if !strings.Contains(msg, "邮箱已存在") {
+		t.Errorf("错误文本 = %q, 期望含「邮箱已存在」", msg)
+	}
+	// ⚠️ 断言**失败点落在第 2 条**:重复邮箱挪到第 1 条时这条会红 ——
+	// 它保证「报错指向真正失败的那一条记录」。
+	if !strings.Contains(msg, "第 2 条") {
+		t.Errorf("错误文本 = %q, 期望含「第 2 条」(失败的是第 2 条记录)", msg)
 	}
 	after, err := st.ListAccounts(testCtx())
 	if err != nil {
 		t.Fatalf("列账号: %v", err)
 	}
+	// ⚠️ 断言「数量不变」⇒ **第 1 条(别的邮箱)也被回滚了**。
+	//   没有事务的实现(逐条 INSERT、遇错即返)会让 fresh-1 留在库里 ⇒ 这条红。
 	if len(after) != len(before) {
-		t.Errorf("库里 %d 个账号, 期望 %d(整批回滚)", len(after), len(before))
+		t.Errorf("库里 %d 个账号, 期望 %d(第 1 条也必须被回滚 —— 不留半批状态)", len(after), len(before))
+	}
+	for _, a := range after {
+		if a.Email == "fresh-1@example.invalid" {
+			t.Error("第 1 条记录留在了库里 —— 整批必须回滚,不留半批状态")
+		}
 	}
 }
 
@@ -741,6 +758,106 @@ func TestImport_MissingEmail_ReportsLineNumber(t *testing.T) {
 	}
 }
 
+// ---- T2.26 ----
+
+// T2.26 导入器**唯一的业务载荷就是凭据** ⇒ 落库必须原样带着它们。
+//
+// ⚠️ 断言的是**具体的值**,不是「不为空」——
+// 「不为空」在「把凭据写死成一个常量」的实现下也成立 ⇒ 恒真(账本 M176)。
+// ⚠️ 这条数据带 `refresh_token` ⇒ JSON tag 拼错(如 refreshToken)也会红。
+func TestImport_PersistsCredentials(t *testing.T) {
+	st := newStore(t)
+	imp := pool.NewImporter(st, defaultAlloc(), pool.ImportOptions{})
+
+	const access = "test-access-token"
+	const refresh = "test-refresh-token"
+	if _, err := imp.Import(testCtx(), strings.NewReader(jsonl(
+		recordLine(t, map[string]any{
+			"email":         "acct-1@example.invalid",
+			"access_token":  access,
+			"refresh_token": refresh,
+		}),
+	))); err != nil {
+		t.Fatalf("导入: %v", err)
+	}
+	accounts, err := st.ListAccounts(testCtx())
+	if err != nil {
+		t.Fatalf("列账号: %v", err)
+	}
+	if len(accounts) != 1 {
+		t.Fatalf("库里 %d 个账号, 期望 1", len(accounts))
+	}
+	a := accounts[0]
+	if a.AccessToken != access {
+		t.Errorf("AccessToken = %q, 期望 %q(凭据必须原样落库)", a.AccessToken, access)
+	}
+	if a.RefreshToken != refresh {
+		t.Errorf("RefreshToken = %q, 期望 %q(凭据必须原样落库)", a.RefreshToken, refresh)
+	}
+}
+
+// ---- T2.27 ----
+
+// T2.27 首行带 **UTF-8 BOM** ⇒ 导入照样成功。
+//
+// ⚠️ Windows 侧工具导出的 JSONL 很常见带 BOM,本仓 `core.autocrlf=true` 也是 Windows 工作流
+// ⇒ 不是假想场景(账本 M179)。
+func TestImport_FirstLineBOMIsStripped(t *testing.T) {
+	st := newStore(t)
+	imp := pool.NewImporter(st, defaultAlloc(), pool.ImportOptions{})
+
+	input := "\uFEFF" + recordLine(t, map[string]any{"email": "acct-1@example.invalid"}) + "\n"
+	res, err := imp.Import(testCtx(), strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("导入(首行带 BOM): %v", err)
+	}
+	if res.Imported != 1 {
+		t.Errorf("Imported = %d, 期望 1", res.Imported)
+	}
+	accounts, err := st.ListAccounts(testCtx())
+	if err != nil {
+		t.Fatalf("列账号: %v", err)
+	}
+	if len(accounts) != 1 {
+		t.Errorf("库里 %d 个账号, 期望 1", len(accounts))
+	}
+}
+
+// ---- T2.28 ----
+
+// T2.28 超长行(单行超过 1MB 上限)⇒ 报错**必须带行号**。
+//
+// ⚠️ L1 的理由就是「一行坏掉能精确定位到**行号**」⇒ 超长行也属于「一行坏掉」(账本 M178)。
+func TestImport_OverlongLine_ReportsLineNumber(t *testing.T) {
+	st := newStore(t)
+	imp := pool.NewImporter(st, defaultAlloc(), pool.ImportOptions{})
+
+	// 单行上限是 1MB ⇒ 这一行超了 ⇒ scanner 报 token too long。
+	huge := strings.Repeat("x", 1024*1024+16)
+	input := jsonl(
+		recordLine(t, map[string]any{"email": "acct-1@example.invalid"}),
+		huge,
+	)
+	_, err := imp.Import(testCtx(), strings.NewReader(input))
+	if err == nil {
+		t.Fatal("超长行应当报错, 却成功了")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "第 2 行") {
+		t.Errorf("错误文本 = %q, 期望含「第 2 行」(坏掉的那一行)", msg)
+	}
+	if !strings.Contains(msg, "读取导入文件") {
+		t.Errorf("错误文本 = %q, 期望含「读取导入文件」", msg)
+	}
+	accounts, err := st.ListAccounts(testCtx())
+	if err != nil {
+		t.Fatalf("列账号: %v", err)
+	}
+	if len(accounts) != 0 {
+		t.Errorf("库里 %d 个账号, 期望 0", len(accounts))
+	}
+}
+
 // ---- T2.18 ----
 
 // T2.18 错误文本里**既不能有邮箱也不能有 token**。
@@ -749,9 +866,13 @@ func TestImport_MissingEmail_ReportsLineNumber(t *testing.T) {
 //   - 解析失败(行是坏的):原始行内容绝不能进错误文本 ——
 //     那行里就带着邮箱与 token;
 //   - 准备失败(模板不存在):错误文本只该有行号与模板 id。
+//
+// ⚠️ 两种用例的数据里都**带了 refresh_token** ⇒ JSON tag 拼错(如 refreshToken)
+// 会被这条的「token 不该出现」断言 + T2.26 的「值必须原样落库」一起抓到(账本 M176)。
 func TestImport_ErrorTextNeverContainsCredentials(t *testing.T) {
 	const email = "leaky@example.invalid"
 	const token = "SUPER-SECRET-TOKEN"
+	const refresh = "SUPER-SECRET-REFRESH"
 
 	cases := []struct {
 		name  string
@@ -759,8 +880,9 @@ func TestImport_ErrorTextNeverContainsCredentials(t *testing.T) {
 	}{
 		{
 			// 坏 JSON:整行(含邮箱与 token)都在输入里。
-			name:  "解析失败",
-			input: `{"email":"` + email + `","access_token":"` + token + `"`,
+			name: "解析失败",
+			input: `{"email":"` + email + `","access_token":"` + token +
+				`","refresh_token":"` + refresh + `"`,
 		},
 		{
 			// 合法 JSON 但模板不存在:错误发生在准备阶段。
@@ -768,6 +890,7 @@ func TestImport_ErrorTextNeverContainsCredentials(t *testing.T) {
 			input: recordLine(t, map[string]any{
 				"email":          email,
 				"access_token":   token,
+				"refresh_token":  refresh,
 				"fingerprint_id": 999,
 			}),
 		},
@@ -785,7 +908,10 @@ func TestImport_ErrorTextNeverContainsCredentials(t *testing.T) {
 				t.Errorf("错误文本里出现了邮箱: %q", msg)
 			}
 			if strings.Contains(msg, token) {
-				t.Errorf("错误文本里出现了 token: %q", msg)
+				t.Errorf("错误文本里出现了 access token: %q", msg)
+			}
+			if strings.Contains(msg, refresh) {
+				t.Errorf("错误文本里出现了 refresh token: %q", msg)
 			}
 		})
 	}

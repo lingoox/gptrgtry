@@ -66,6 +66,10 @@ type ImportOptions struct {
 	// 测试用替身注入。
 	UUID func() string
 	// Templates 是可选的模板候选;nil = browserfp.Templates()。
+	//
+	// ⚠️ **它只影响「轮询」的候选集**(记录没给 fingerprint_id 时用)。
+	// 记录**指定**了 fingerprint_id 时,一律按**全局** browserfp.TemplateByID 校验 ——
+	// 模板库是画像的唯一事实源,注入一份候选列表不该另起一套编号体系(账本 M177)。
 	Templates []browserfp.Template
 }
 
@@ -161,12 +165,27 @@ func parseRecords(r io.Reader) ([]parsedRecord, error) {
 	// 一行最多 1MB:够放一个账号,又不至于让恶意行吃光内存。
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	line := 0
+	// firstContent 记「还没遇到第一个非空行」——
+	// BOM 只可能出现在文件开头,给它一次机会就够了。
+	firstContent := true
 	for sc.Scan() {
 		line++
 		text := strings.TrimSpace(sc.Text())
 		if text == "" {
 			// 空行跳过(不算一条记录)。
 			continue
+		}
+		if firstContent {
+			// ⚠️ **去掉首行的 UTF-8 BOM**:Windows 侧工具导出的 JSONL 很常见带 BOM,
+			// 而 BOM **不是空白字符** ⇒ 不去掉的话首行解析直接失败、
+			// **整批导入全废**(账本 M179)。
+			// 用转义写 BOM:源码里放一个**看不见的字符**,迟早变成看不懂的乱码。
+			text = strings.TrimPrefix(text, "\uFEFF")
+			firstContent = false
+			if text == "" {
+				// 这一行只有 BOM ⇒ 同样当空行跳过。
+				continue
+			}
 		}
 		var rec ImportRecord
 		if err := json.Unmarshal([]byte(text), &rec); err != nil {
@@ -176,7 +195,10 @@ func parseRecords(r io.Reader) ([]parsedRecord, error) {
 		out = append(out, parsedRecord{line: line, rec: rec})
 	}
 	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("读取导入文件: %w", err)
+		// ⚠️ **带上行号**:L1 的理由就是「一行坏掉能精确定位到**行号**」——
+		// 超长行(单行超过 1MB 上限)也属于「一行坏掉」(账本 M178)。
+		// 此时 line 是已读到的行数,出错的行是它的下一行。
+		return nil, fmt.Errorf("读取导入文件失败(第 %d 行): %w", line+1, err)
 	}
 	return out, nil
 }

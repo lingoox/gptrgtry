@@ -91,12 +91,12 @@
 | T2.10 | `TestImport_UsesAllocatorForProxy` | 假分配器返回 `("http://proxy.local:8080", "acct-xyz")` ⇒ 分配器被调 **1** 次，落库的 `proxy_url` / `proxy_identity` 就是它们。 |
 | T2.11 | `TestImport_RecordProxyOverridesAllocator` | 记录里带了 `proxy_url` + `proxy_identity` ⇒ **分配器调用次数 == 0**，落库用的是记录里的那两个值。 |
 | T2.12 | `TestImport_AllocatorFailureAbortsEverything` | 分配器返回错误 ⇒ 导入报错（文案含「分配代理失败」），且 `ListAccounts` **为空**。 |
-| T2.13 | `TestImport_DuplicateEmailInDB_RollsBackWholeBatch` | 先插一条邮箱 X ⇒ 再导入 2 条（含 X）⇒ 报错含「邮箱已存在」，且 `ListAccounts` **数量不变**（整批回滚，不只是「第二条没写进去」）。 |
+| T2.13 | `TestImport_DuplicateEmailInDB_RollsBackWholeBatch` | 先插一条邮箱 X ⇒ 再导入 2 条：**第 1 条是别的邮箱**（会被写进事务）、**第 2 条才是 X** ⇒ 报错含「邮箱已存在」**且含「第 2 条」**（失败点指向正确的那条记录），且 `ListAccounts` **数量与导入前相同**、**库里没有第 1 条那个邮箱**（第 1 条也被回滚）。⚠️ 修复轮 1 改过：重复邮箱在**第一条**时「数量不变」这条断言**恒真**（账本 M175）。 |
 | T2.14 | `TestImport_DuplicateDeviceInBatch_NamesBothLines` | 两条记录给了同一个 `device_id` ⇒ 报错文本**同时含「第 1 条」与「第 2 条」**且含「设备 id」，且什么都没写。 |
 | T2.15 | `TestImport_DuplicateSessionInBatch_NamesBothLines` | 同上（会话 id 撞车）：报错文本同时含两条行号，且含「会话 id」。⚠️ 会话 id 永远新生成，所以要让它撞车得注入「设备 id 各不相同、会话 id 却重复」的生成器（`dev-1, sess-1, dev-2, sess-1`）。 |
 | T2.16 | `TestImport_MalformedJSONLine_ReportsLineNumber` | 第 2 行是垃圾 ⇒ 报错含「第 2 行」，且**不含**那一行的原文（原文里可能有 access_token）。 |
 | T2.17 | `TestImport_MissingEmail_ReportsLineNumber` | 记录没有邮箱 ⇒ 报错含「第 1 条」与「缺少邮箱」。 |
-| T2.18 | `TestImport_ErrorTextNeverContainsCredentials` | 两个子用例：`解析失败`（坏 JSON 行里带着邮箱与 token）与 `准备失败`（合法 JSON 但模板 999 不存在）⇒ 两种错误文本里**既不含邮箱也不含 token**。 |
+| T2.18 | `TestImport_ErrorTextNeverContainsCredentials` | 两个子用例：`解析失败`（坏 JSON 行里带着邮箱与 token）与 `准备失败`（合法 JSON 但模板 999 不存在）⇒ 两种错误文本里**既不含邮箱、也不含 access token、也不含 refresh token**（两组数据都带了 `refresh_token` ⇒ JSON tag 拼错也会被抓到）。 |
 | T2.19 | `TestImport_EmptyInput_Errors` | 空输入 ⇒ 报错，且什么都没写。 |
 | T2.20 | `TestImport_BlankLinesSkipped` | 文件里有空行与全空格行 ⇒ 空行**不算记录**（`Imported == 2`，库里 2 条）。 |
 | T2.21 | `TestImport_ResultReportsIDs` | `Imported == n`，`IDs` 长度 n 且**互不相同**，每个 id 都能 `GetAccount` 取回来且 `a.ID == id`。 |
@@ -110,7 +110,16 @@
 | `TestImport_ProxyAllocationHappensOutsideTransaction` | 分配器被调用时**不在事务里**（用一个只重写 `WithTx` 的 Store 包装记录事务边界）。 | **L11**「代理分配全部在事务之外」此前**没有任何自动化守卫**——只有注释里的承诺。同源于账本 M163 的判断：*注释里的承诺不能只靠人读*。 |
 | `TestImport_UsesExactlyOneTransaction` | 整批导入只开 **1** 个事务（`WithTx` 调用次数 == 1）。 | **L10**「整批一个事务」同上。每条记录开一个事务 = 半批状态可见，正是「要么全进要么全不进」要防的东西。 |
 
-这两条**有牙**（额外自证，见 §四-末尾）：把 prepare 挪进事务 ⇒ 两条一起红。
+### 修复轮 1 新增的 3 条
+
+| 测试名 | 断言的是什么 | 为什么加 |
+|---|---|---|
+| T2.26 `TestImport_PersistsCredentials` | 记录里带 `access_token` / `refresh_token` ⇒ 落库账号的 `AccessToken == "test-access-token"`、`RefreshToken == "test-refresh-token"`（**等值**，不是「非空」）。 | 方案 §五 补的 T2.26（账本 M176）：导入器唯一的业务载荷就是凭据，此前**零断言**。 |
+| T2.27 `TestImport_FirstLineBOMIsStripped` | 首行带 UTF-8 BOM ⇒ 导入**成功**、落库 1 条。 | 实施者自加：给 M179 的修复装上自动化守卫。 |
+| T2.28 `TestImport_OverlongLine_ReportsLineNumber` | 单行 >1MB ⇒ 报错含「第 2 行」与「读取导入文件」，且库里为空。 | 实施者自加：给 M178 的修复装上自动化守卫。 |
+
+这两条守卫（T2.24 / T2.25）**有牙**（自证见 §四-末尾的**两个最小变异**：R5 只红 T2.24、R6 只红 T2.25 —— 各自守一条，互补）。
+⚠️ 初版报告在这里贴的是「两条一起红」，评审者复现不出来 ⇒ 已按账本 **M180** 改成两个最小形态（修复轮 1 §六）。
 
 ---
 
@@ -288,16 +297,34 @@
 
 ### 额外：方案外自加的 2 条守卫也有牙
 
-把 `prepare` 挪进事务里（一次「事务内探活」的假想重构）⇒ 两条一起红：
+> ⚠️ **本节证据在修复轮 1 被改过**（账本 **M180**）：初版贴的是「把 prepare 挪进事务 ⇒ **两条一起红**、`WithTx` 被调用 2 次」，
+> 评审者按**最小形态**（prepare 挪进**同一个** `WithTx`）复现 ⇒ **只有 T2.24 红**，T2.25 仍绿
+> ⇒ 那条证据**不可复现**。下面是**两个各守一条**的最小变异，可复现。
+
+**最小形态 A · prepare 挪进同一个 `WithTx`**（改动：`Import` 里 prepare 循环移进写库那个 `WithTx` 的回调里，`WithTx` 仍然只开一次）：
 
 ```
     import_test.go:147: 分配器是在事务里被调用的 —— 探活(网络)绝不能进事务(_txlock=immediate 会长时间持写锁)
---- FAIL: TestImport_ProxyAllocationHappensOutsideTransaction (0.06s)
-    import_test.go:186: WithTx 被调用 2 次, 期望 1(整批一个事务)
---- FAIL: TestImport_UsesExactlyOneTransaction (0.06s)
+--- FAIL: TestImport_ProxyAllocationHappensOutsideTransaction (0.05s)
+--- 还原后 ---
+ok  	gptrgtry/internal/pool	0.275s
 ```
 
-还原后 md5 与 pristine 一致（`b304d6e0b792eff9722ade74770a5e21`）。
+⇒ **只有 T2.24 红**（`WithTx` 仍只开 1 次 ⇒ T2.25 绿）—— 与评审者的复现一致。
+
+**最小形态 B · 每条记录各开一个事务**（改动：写库循环里每条记录单独 `WithTx` 一次；prepare 仍在事务外）：
+
+```
+    import_test.go:186: WithTx 被调用 3 次, 期望 1(整批一个事务)
+--- FAIL: TestImport_UsesExactlyOneTransaction (0.06s)
+--- 还原后 ---
+ok  	gptrgtry/internal/pool	0.333s
+```
+
+⇒ **只有 T2.25 红**（prepare 仍在事务外 ⇒ T2.24 绿）。
+
+**结论**：两条守卫**各自有效、互补** —— T2.24 守 L11（网络不在事务里），T2.25 守 L10（整批一个事务）。
+本报告 §七「修复轮 1」一节里有这两条变异的完整可复现输出。
 
 ---
 
@@ -363,3 +390,255 @@
 | 临时辅助工具用完即删、不提交 | ✅ 变异脚本与日志在系统临时目录，**未进仓库**；已在结束时删除 |
 | 不碰 `internal/pool/sqlite/sqlite.go`、不碰 `internal/proxy` | ✅ `git status` 只有 3 个新文件 |
 | 不改卡片状态 | ✅ 未改 `docs/orchestration/tasks/P3-5.md`、未改 `status.json` |
+
+---
+
+# 修复轮 1（任务评审「通过，但附 2 条 Important 的测试补强」）
+
+> BASE = `fb66521`（协调方的方案/账本提交）。评审结论：**需求符合度 ✅ / 任务质量「通过，但附 2 条 Important 的测试补强」**。
+> 缺陷全在**测试的判别力**上；**没有一条要求改实现的架构**。
+> 本轮改动：`internal/pool/import_test.go`（T2.13 挪数据 + 新增 T2.26/T2.27/T2.28）、
+> `internal/pool/import.go`（**两处各一行**：行号 + BOM；外加一处注释）、
+> 本报告（证据改准）。
+
+## 修复轮 1 · 结论摘要
+
+| 项 | 结果 |
+|---|---|
+| 改动文件 | `internal/pool/import.go`（2 行实现 + 1 处注释）、`internal/pool/import_test.go`、本报告 |
+| 未碰 | `internal/pool/sqlite/sqlite.go`、`internal/proxy/**`、`internal/browserfp`、`docs/orchestration/deferred-minors.md`（账本归协调方）、卡片与 `status.json` |
+| 测试条数 | 25 ⇒ **28**（新增 T2.26 方案要求 + T2.27/T2.28 实施者自加） |
+| 变异自证 | 本轮 **7 条**（R1~R7）逐条红/绿，证据见下 |
+| 验收 | `go build ./... && go vet ./... && go test ./... -count=1` ⇒ **全绿**；索引里的 .go 文件 `gofmt -d` 为空 |
+
+## 修复轮 1 · 逐条改动（位置 + 为什么）
+
+### 1. [Important] 落库的**凭据**零断言 ⇒ 新增 T2.26（账本 M176）
+
+- **改动位置**：`internal/pool/import_test.go` —— 新增 `TestImport_PersistsCredentials`；
+  并把 `TestImport_ErrorTextNeverContainsCredentials`（T2.18）的**两组数据都加上 `refresh_token`**。
+- **为什么**：导入器**唯一的业务载荷就是凭据**；评审者实测把那两行改成 `""` ⇒ 全套测试照样全绿。
+  ⇒ 必须有一条测试**断言到具体值**。
+- **T2.26 断言的具体值**（不是「不为空」——「不为空」在「写死成常量」的实现下也成立 ⇒ 恒真）：
+
+  | 输入（JSONL 一行） | 期望落库 |
+  |---|---|
+  | `{"email":"acct-1@example.invalid","access_token":"test-access-token","refresh_token":"test-refresh-token"}` | `Account.AccessToken == "test-access-token"`、`Account.RefreshToken == "test-refresh-token"` |
+
+  ⚠️ 断言写成**等值**（与具体常量比），不是「非空」。
+- **为什么还要动 T2.18**：`refresh_token` 这个 **L1 钉死的字段名**此前在全仓**一次都没被用过**
+  ⇒ JSON tag 拼错（如 `refreshToken`）不会被发现。现在 T2.18 的两组数据都带 `refresh_token`，
+  T2.26 的数据也带 ⇒ tag 拼错 ⇒ T2.26 的等值断言红。
+
+### 2. [Important] T2.13 的「整批回滚」断言**恒真** ⇒ 重复邮箱挪到**第二条**（账本 M175）
+
+- **改动位置**：`internal/pool/import_test.go` —— `TestImport_DuplicateEmailInDB_RollsBackWholeBatch`。
+- **为什么**：重复邮箱放在**第一条**时，失败发生在事务的**第一次** INSERT ⇒ 库里本来就没东西可回滚
+  ⇒「数量不变」这条断言**恒真**，验不到「半批状态」（第一条已写、第二条失败）这个真正危险的场景。
+- **改动前后的数据顺序**：
+
+  ```
+  改动前(恒真):              改动后(有牙):
+    第 1 条 = dup@…(重复邮箱)     第 1 条 = fresh-1@…(别的邮箱)   ← 它会被写进事务,失败时必须被回滚
+    第 2 条 = fresh-2@…           第 2 条 = dup@…(重复邮箱)        ← 这里失败
+  ```
+- **新增的断言**（三条）：
+  1. 报错含「邮箱已存在」；
+  2. **报错含「第 2 条」** —— 失败点必须指向真正失败的那条记录
+     （⇒ 重复邮箱挪回第一条时这条会红，见 §变异自证 R2）；
+  3. `ListAccounts` **数量与导入前相同**，且**逐条检查库里没有 `fresh-1@example.invalid`**
+     —— 第 1 条也必须被回滚（⇒ 没有事务的实现会让这条红，见 §变异自证 R7）。
+- ⚠️ 实施者无过：评审者判是 brief 措辞有歧义，协调方已把方案 §五 T2.13 行钉死成「重复邮箱在第二条」。
+
+### 3. [Minor] 超长行（>1MB）的报错**没有行号**（账本 M178）
+
+- **改动位置**：`internal/pool/import.go` —— `parseRecords` 的 `sc.Err()` 分支（**一行**）。
+- **改动前**：`return nil, fmt.Errorf("读取导入文件: %w", err)`
+  ⇒ 实测 `读取导入文件: bufio.Scanner: token too long` —— 没有行号。
+- **改动后**：`return nil, fmt.Errorf("读取导入文件失败(第 %d 行): %w", line+1, err)`
+  —— `line` 是已读到的行数，出错的那一行是它的下一行。
+- **为什么**：L1 的理由恰恰是「一行坏掉能精确定位到**行号**」⇒ 超长行也属于「一行坏掉」。
+- **配套测试**：新增 **T2.28** `TestImport_OverlongLine_ReportsLineNumber`（>1MB 的一行 ⇒ 报错含「第 2 行」与「读取导入文件」，且库里为空）。
+
+### 4. [Minor] UTF-8 **BOM** 让整批导入失败（账本 M179）
+
+- **改动位置**：`internal/pool/import.go` —— `parseRecords` 的解析前（**一处**）。
+- **改动**：首行（严格说是「第一个非空行」）在解析前 `strings.TrimPrefix(text, "\uFEFF")`；
+  若该行**只有** BOM ⇒ 当空行跳过。
+- **为什么**：Windows 侧工具导出的 JSONL 很常见带 BOM，而 BOM **不是空白字符**
+  ⇒ `json.Unmarshal` 直接失败 ⇒ 报「第 1 行不是合法的 JSON」⇒ **整批导入失败**。
+  本仓 `core.autocrlf=true` 也是 Windows 工作流 ⇒ 不是假想场景。
+- **实现细节**：BOM 在源码里写成 `"\uFEFF"` **转义**而不是那个看不见的字符本身
+  —— 源码里放不可见字符，迟早变成看不懂的乱码。
+- **配套测试**：新增 **T2.27** `TestImport_FirstLineBOMIsStripped`（首行带 BOM ⇒ 导入成功、落库 1 条）。
+
+### 5. [Minor] `ImportOptions.Templates` 与 `browserfp.TemplateByID` 两套坐标系（账本 M177）
+
+- **改动位置**：`internal/pool/import.go` —— `ImportOptions.Templates` 的注释（**只补注释，不改行为**）。
+- **补的注释**（照抄方案 §4.1）：
+
+  ```
+  // ⚠️ **它只影响「轮询」的候选集**(记录没给 fingerprint_id 时用)。
+  // 记录**指定**了 fingerprint_id 时,一律按**全局** browserfp.TemplateByID 校验 ——
+  // 模板库是画像的唯一事实源,注入一份候选列表不该另起一套编号体系(账本 M177)。
+  ```
+
+- **为什么**（= 协调方的裁定理由）：**模板库是画像的唯一事实源** —— 记录指定的 id 必须按全局库校验
+  （那才是「绑到某个真实模板上」）；注入的 `Templates` 只是**轮询候选集**。
+  ⚠️ 评审者判这是 **brief §4.1 参考实现本身的缺陷**，实施者照抄**无过** ⇒ 本轮只补注释、不改行为。
+
+### 6. [Minor] 报告贴的「额外 2 条守卫也有牙」的证据**不可复现**（账本 M180）
+
+- **改动位置**：本报告 **§四 末尾**那一节（已改写）+ 本节（完整可复现输出）。
+- **初版证据的问题**：贴的是「把 prepare 挪进事务 ⇒ **两条一起红**、`WithTx` 被调用 2 次」；
+  评审者按**最小形态**（prepare 挪进**同一个** `WithTx`）复现 ⇒ **只有 T2.24 红**，T2.25 仍绿。
+- **现在的做法**：改成**两个各守一条**的最小变异（见 §变异自证 R5 / R6），可复现。
+- **结论不变**：两条守卫**各自有效、互补** —— T2.24 守 L11（网络不在事务里），T2.25 守 L10（整批一个事务）。
+
+### 7. 实施者自报的 6 条风险 —— **不用登记**
+
+协调方已把 §六 的 6 条全部登记进 `docs/orchestration/deferred-minors.md`（**M182~M187**）。
+⚠️ **本轮没有动那个文件**（账本归协调方）。
+
+## 修复轮 1 · 变异自证（7 条）
+
+做法同上一轮：临时脚本精确替换代码片段 → 跑目标测试 → **还原**（`cp` 回 pristine 副本）→ 再跑一次确认变绿。
+脚本与日志在系统临时目录，**未进仓库**，结束时删除。
+
+### R1 · 落库那两行改成空串（凭据被静默丢弃）—— 评审者的 MUT-A
+
+- **怎么改的**：`AccessToken: p.rec.AccessToken,` / `RefreshToken: p.rec.RefreshToken,` ⇒ `""` / `""`。
+- **红**：T2.26
+
+  ```
+      import_test.go:792: AccessToken = "", 期望 "test-access-token"(凭据必须原样落库)
+      import_test.go:795: RefreshToken = "", 期望 "test-refresh-token"(凭据必须原样落库)
+  --- FAIL: TestImport_PersistsCredentials (0.02s)
+  FAIL	gptrgtry/internal/pool	0.239s
+  ```
+
+- **红因**：凭据没落库（正是评审者指出的「静默丢弃凭据、全套测试照样全绿」那个洞，现在被这条抓住）。
+- **还原后**：`ok  	gptrgtry/internal/pool	0.271s` ✅ 绿。
+
+### R2 · T2.13 的数据顺序改回「重复邮箱在第一条」
+
+- **怎么改的**：**改测试数据**（把两行对调）⇒ 重复邮箱回到第 1 条。
+- **红**：T2.13
+
+  ```
+      import_test.go:620: 错误文本 = "第 1 条记录写入失败: 邮箱已存在", 期望含「第 2 条」(失败的是第 2 条记录)
+  --- FAIL: TestImport_DuplicateEmailInDB_RollsBackWholeBatch (0.07s)
+  FAIL	gptrgtry/internal/pool	0.277s
+  ```
+
+- **红因**：报错指向了错误的记录（失败点定位错）⇒ 证明新加的「第 2 条」断言有牙。
+- **还原后**：`ok  	gptrgtry/internal/pool	0.233s` ✅ 绿。
+
+### R3b · 去掉首行 BOM 的剥离
+
+- **怎么改的**：删掉 `text = strings.TrimPrefix(text, "\uFEFF")`（保留 `firstContent` 的使用，避免编译不过）。
+- **红**：T2.27
+
+  ```
+      import_test.go:812: 导入(首行带 BOM): 第 1 行不是合法的 JSON
+  --- FAIL: TestImport_FirstLineBOMIsStripped (0.05s)
+  FAIL	gptrgtry/internal/pool	0.271s
+  ```
+
+- **红因**：首行带 BOM ⇒ 解析直接失败（整批导入失败）—— 与账本 M179 描述的现象一致。
+- **还原后**：`ok  	gptrgtry/internal/pool	0.283s` ✅ 绿。
+
+### R4 · `sc.Err()` 的报错不带行号
+
+- **怎么改的**：`fmt.Errorf("读取导入文件失败(第 %d 行): %w", line+1, err)` ⇒ `fmt.Errorf("读取导入文件: %w", err)`。
+- **红**：T2.28
+
+  ```
+      import_test.go:847: 错误文本 = "读取导入文件: bufio.Scanner: token too long", 期望含「第 2 行」(坏掉的那一行)
+  --- FAIL: TestImport_OverlongLine_ReportsLineNumber (0.09s)
+  FAIL	gptrgtry/internal/pool	0.320s
+  ```
+
+- **红因**：超长行的报错没有行号（账本 M178 的现象）。
+- **还原后**：`ok  	gptrgtry/internal/pool	0.266s` ✅ 绿。
+
+### R5 · 【守卫证据·最小形态 A】prepare 挪进**同一个** `WithTx`（评审者的复现形态）
+
+- **怎么改的**：`Import` 里 prepare 循环移进**写库那个** `WithTx` 的回调里（`WithTx` 仍然只开一次）。
+- **红**：**只有 T2.24**
+
+  ```
+      import_test.go:147: 分配器是在事务里被调用的 —— 探活(网络)绝不能进事务(_txlock=immediate 会长时间持写锁)
+  --- FAIL: TestImport_ProxyAllocationHappensOutsideTransaction (0.05s)
+  --- 还原后 ---
+  ok  	gptrgtry/internal/pool	0.275s
+  ```
+
+  ⚠️ **T2.25 这次是绿的**（`WithTx` 只开 1 次）—— 与评审者的复现**完全一致**；
+  初版报告贴的「两条一起红」是**不可复现**的证据，本轮已按 M180 改成两个最小形态。
+- **还原后**：绿 ✅。
+
+### R6 · 【守卫证据·最小形态 B】每条记录各开一个事务
+
+- **怎么改的**：写库循环里每条记录单独 `WithTx` 一次（prepare 仍在事务外）。
+- **红**：**只有 T2.25**
+
+  ```
+      import_test.go:186: WithTx 被调用 3 次, 期望 1(整批一个事务)
+  --- FAIL: TestImport_UsesExactlyOneTransaction (0.06s)
+  FAIL	gptrgtry/internal/pool	0.346s
+  ```
+
+  （T2.24 这次是绿的 —— prepare 仍在事务外。）
+- **还原后**：`ok  	gptrgtry/internal/pool	0.333s` ✅ 绿。
+
+⇒ **R5 + R6 合起来证明两条守卫各自有效、互补**（一条守 L11，一条守 L10）。
+
+### R7 · 【L10 半批状态】完全不用事务：逐条 `InsertAccount`、遇错即返
+
+- **怎么改的**：`WithTx` 整块换成「直接 `im.store.InsertAccount`，遇错即返」。
+- **红**：T2.25 + **T2.13**
+
+  ```
+      import_test.go:186: WithTx 被调用 0 次, 期望 1(整批一个事务)
+  --- FAIL: TestImport_UsesExactlyOneTransaction (0.07s)
+      import_test.go:629: 库里 2 个账号, 期望 1(第 1 条也必须被回滚 —— 不留半批状态)
+      import_test.go:633: 第 1 条记录留在了库里 —— 整批必须回滚,不留半批状态
+  --- FAIL: TestImport_DuplicateEmailInDB_RollsBackWholeBatch (0.06s)
+  FAIL	gptrgtry/internal/pool	0.327s
+  ```
+
+- **红因**：**半批状态** —— 第 1 条（别的邮箱）留在了库里。
+  ⚠️ 这正是评审者指出的「同样的变异下 T2.13 依然绿」的洞：**改完数据顺序后，它红了。**
+- **还原后**：`ok  	gptrgtry/internal/pool	0.346s` ✅ 绿。
+
+## 修复轮 1 · 没有验证、但我认为有风险的地方
+
+1. **T2.28 的 1MB 边界是「拍」的**：`sc.Buffer(…, 1024*1024)` 的上限来自方案（账本 M146 只记了「1MB 是拍的」）。
+   本轮只验证了「**超过**上限时报错带行号」；**恰好等于**上限的行是否正常解析，没有测（边界值两侧行为未验证）。
+2. **BOM 只处理「第一个非空行」**：文件开头若有若干空行、BOM 落在第 2 行，我的实现也会剥掉（判据是「第一个非空行」）；
+   但**中间**的行带 BOM ⇒ 仍然报「第 N 行不是合法的 JSON」（这是合理的：中间的 BOM 是数据损坏，不是格式方言）。
+   这条分界**没有专门的测试**（只测了「首行带 BOM」这一种）。
+3. **T2.13 的「第 2 条」断言依赖错误文本格式**：导入器的包裹文案是「第 %d 条记录写入失败: %w」。
+   若将来有人改了这条文案（而不改行号语义），T2.13 会红 —— 这是**有意的**（文案里带行号是 L8 的要求），
+   但它把「文案格式」也变成了契约。
+4. **真实分配器仍只有编译期断言**（M152）、**大批量导入仍无压测**、**端到端链路仍未验证** ——
+   这三条是上一轮 §六 的 M182/M183/M187，**已由协调方登记进账本**，本轮没有新增验证手段。
+5. **`ImportOptions.Templates` 的两套坐标系**：本轮只补注释、**不改行为**（协调方裁定）。
+   ⇒ 若将来真的注入一份与全局库 id 不一致的自定义模板列表，「轮询得到的 id」会指向全局库里**不存在**的模板
+   ⇒ 落库后 `Account.Identity()` 会报「指纹模板 %d 不存在」。**这条路径没有测试**（照方案实现，未擅改）。
+
+## 修复轮 1 · 自检清单（增量）
+
+| 项 | 结果 |
+|---|---|
+| 没碰 `internal/pool/sqlite/sqlite.go`、`internal/proxy/**`、`internal/browserfp` | ✅ `git status` 只有 `internal/pool/import.go`、`internal/pool/import_test.go`、本报告 |
+| 没碰 `docs/orchestration/deferred-minors.md` | ✅ |
+| 没改卡片状态 | ✅ 未改 `docs/orchestration/tasks/P3-5.md`、未改 `status.json` |
+| 无真实凭据进代码 / 测试 / 文档 / 提交信息 | ✅ 全部占位值（`test-access-token`、`test-refresh-token`、`SUPER-SECRET-TOKEN`、`*.example.invalid`） |
+| 测试全部离线 | ✅ 无任何网络调用 |
+| 错误文本不回显凭据 | ✅ T2.18 两个子用例现在同时守着邮箱 / access token / **refresh token** |
+| 索引里的 .go 文件 `gofmt -d` 为空 | ✅ `git show :internal/pool/import.go \| gofmt -d` 与 `git show :internal/pool/import_test.go \| gofmt -d` 均为空 |
+| `go build ./... && go vet ./... && go test ./... -count=1` 全绿 | ✅（`internal/pool` 28 条 `TestImport_*` 全绿） |
+| 提交用显式路径、末尾带 Co-Authored-By | ✅ 无 `git add -A` |
+| 临时辅助工具用完即删、不提交 | ✅ 脚本与日志在系统临时目录，结束时删除 |
