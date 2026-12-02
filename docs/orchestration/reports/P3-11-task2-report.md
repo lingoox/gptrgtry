@@ -306,7 +306,7 @@ git commit -- cmd/regtest/main.go cmd/regtest/main_test.go cmd/regtest/manifest.
 
 ---
 
-# 修复轮 1（评审回来：规格 X / 质量 不通过）
+# 修复轮 1（评审回来：规格不通过 / 质量不通过）
 
 > **评审结论**：1 条 Critical + 1 条 Important（评审者判的），
 > 外加协调方把 2 条 Minor 升级成 Important 一并要修。
