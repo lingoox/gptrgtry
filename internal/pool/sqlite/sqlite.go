@@ -750,9 +750,12 @@ UPDATE accounts SET used_count = used_count + 1, updated_at = ? WHERE id = ?`,
 
 // SetQuota 记一次额度查询:remaining / reset_at / quota_checked_at。
 //
-// ⚠️ remaining 传 0 是「额度用完了」,**不是**「未知」——
+// ⚠️ remaining 是 *int,两个值必须能分开:
 //
-//	未知走 nil,SQL 里是 NULL,两者必须能分开。
+//	传 nil        = 「额度未知」(还没查过,或上游没报限额)⇒ 落成 SQL NULL;
+//	传非 nil 的 0 = 「额度用完了」                      ⇒ 落成 0。
+//
+//	把 nil 落成 0 就等于把好号当成用完的号下架了。
 func (s *Store) SetQuota(ctx context.Context, id int64, remaining *int, resetAt time.Time) error {
 	now := s.nowSec()
 	res, err := s.q.ExecContext(ctx, `

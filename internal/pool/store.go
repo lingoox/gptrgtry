@@ -222,6 +222,10 @@ type Store interface {
 	// 0 = 额度用完了 —— **两者必须能分开**。
 	// 把它写成普通 int 的话,「未知」只能落成 0,
 	// 于是「没查到额度」的号会被当成「额度用完」而白下架。
+	//
+	// ⚠️ **实现必须把 nil 落成 SQL NULL(不是 0)** ——
+	// 将来上 Postgres 时,把 nil 翻译成 0 就等于把「额度未知」写成「额度用完」,
+	// 账号会被白下架,而调用方从返回值上根本看不出来。
 	SetQuota(ctx context.Context, id int64, remaining *int, resetAt time.Time) error
 
 	// ---- 事务 ----

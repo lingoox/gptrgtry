@@ -50,7 +50,9 @@ WHERE id = ?`,
 - `nullInt` 的语义正好对上：`nil → SQL NULL`、`非 nil → *v`。SQLite 里 `NULL` 与 `0` 是两个不同的值 ⇒ 「未知」与「用完了」在**库里**就分开了。
 - 其余逻辑（`image_reset_at` / `quota_checked_at` / `updated_at` 三个时间戳、`checkAffected` 翻译 `ErrNotFound`）**一行没动** —— 它们与 `remaining` 的类型无关。
 
-⚠️ **一个容易踩的坑（顺带说明为什么用 `nullInt` 而不是 `remaining` 直接传）**：`database/sql` 传 `*int` 指针进驱动时**不会**自动变成 SQL NULL —— 驱动拿到的是指针本身的行为取决于驱动。所以必须显式用 `nullInt` 把 `nil` 翻译成 `nil`（SQL NULL）。这条是 T1.1 的断言直接盯着的。
+⚠️ **为什么显式用 `nullInt` 而不是把 `remaining` 直接传给驱动**：`database/sql` 的默认参数转换器**本来就会解引用指针**（nil 指针也照样落成 SQL NULL）⇒ 直接传 `remaining` 与传 `nullInt(remaining)` 在行为上等价。
+**显式写 `nullInt` 是为了意图明确**：这一列的语义是「nil = 未知 ⇒ NULL」,写成 `nullInt(...)` 之后，读代码的人一眼能看出「这里刻意要 NULL」,而不是「碰巧传了个指针」。
+（⚠️ 修复轮 1 更正：本段原先写成「`*int` 传进驱动不会自动变成 SQL NULL、必须显式翻译」——**那是错的**。评审者的探针 F 实测确认 `database/sql` 的默认转换器会解引用指针、nil 指针即 NULL。**代码用 `nullInt` 仍然正确，错的是理由**。）
 
 ### 3. `internal/pool/sqlite/sqlite_test.go`（改现有 `TestSetQuota` + 补 T1.1~T1.5）
 
@@ -213,7 +215,7 @@ FAIL	gptrgtry/internal/pool/sqlite	1.450s
 [sqlite.go restored OK]
 ```
 
-还原后重跑 `go test ./internal/pool/sqlite/ -count=1 -v` ⇒ **62 条全 PASS，`ok gptrgtry/internal/pool/sqlite 4.991s`**（含 6 条 SetQuota 相关）。
+还原后重跑 `go test ./internal/pool/sqlite/ -count=1 -v` ⇒ **60 条全 PASS，`ok gptrgtry/internal/pool/sqlite 4.991s`**（含 6 条 SetQuota 相关）。
 
 ---
 
@@ -365,6 +367,110 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- internal/pool/store.go i
 3. **测试摘要**：`go build ./... && go vet ./... && go test ./... -count=1` **全绿**（20 个包 / 18 个 ok + 2 个 no test files / 0 FAIL）；`internal/pool/sqlite` 包 **60 条测试全 PASS**，其中 SetQuota 相关 **6 条**（原有 1 条 + 新增 T1.1~T1.5）；变异 **M1、M2 均按预期变红**（M1 ⇒ T1.1 红 + 连带 T1.5/原 TestSetQuota 红；M2 ⇒ T1.2、T1.5 红 + 连带 T1.1/原 TestSetQuota 红），还原后 md5 校验一致、测试重新变绿；`git show :<file> | gofmt -d` 三个文件全为空。
 4. **顾虑**：
    - `UpdateAccount` 也会写 `image_remaining`（**既有问题，非本卡引入**）⇒ 巡检器落库后若被资料更新覆盖，额度可能被盖回旧值。**建议在 Task 2 / P3-10 派单时定这条**（§六.2）。
+     ✅ **已在「修复轮 1」澄清**：协调方查实**全仓目前没有 `UpdateAccount` 的生产调用方**（只有接口声明）⇒ 暂时不是活的问题 ⇒ 本轮不动该行为，交 P3-10 / 下游卡定口径。
    - `store.go` 的契约注释写了「nil = 未知」，但**没写「必须落成 NULL」** ⇒ 未来的 Postgres 实现有把 `nil` 写成 0 的风险。**要不要把这句补进契约注释，请协调方裁定**（§六.1）。
+     ✅ **已在「修复轮 1」解决**：协调方拍板要补，`store.go` 的契约注释已加上「实现必须把 nil 落成 SQL NULL(不是 0)」。本条**不再是待决项**。
    - M1 的靶子 T1.2 在 M1 变异下是绿的（写 0 的那一半是恒等的）—— 属方案设计的正常现象，我**没有**自行追加反向变异。
    - 本 Task **只有 SQLite 一份实现**，Postgres 路径上的 `*int → NULL` 翻译**未经验证**。
+
+---
+
+# 修复轮 1
+
+**评审结论**：需求符合度 ✅ / 任务质量 ✅ / Critical 0 条 / Important 1 条 / Minor 4 条。
+**本轮性质**：**只改注释与报告，不改任何行为、不动任何测试**。
+
+## 本轮改了什么（4 处）与每一处的**为什么**
+
+### 1. Important 1 —— `internal/pool/store.go`：`SetQuota` 的契约注释补「nil 必须落成 SQL NULL」
+
+**改前**：
+
+```go
+	// SetQuota 记一次额度查询结果。
+	//
+	// ⚠️ **remaining 是指针**:nil = 未知(还没查过,或上游没报限额),
+	// 0 = 额度用完了 —— **两者必须能分开**。
+	// 把它写成普通 int 的话,「未知」只能落成 0,
+	// 于是「没查到额度」的号会被当成「额度用完」而白下架。
+```
+
+**改后**（新增最后一段）：
+
+```go
+	//
+	// ⚠️ **实现必须把 nil 落成 SQL NULL(不是 0)** ——
+	// 将来上 Postgres 时,把 nil 翻译成 0 就等于把「额度未知」写成「额度用完」,
+	// 账号会被白下架,而调用方从返回值上根本看不出来。
+```
+
+**为什么**：这是我上一轮上报的**顾虑 2**，**协调方已拍板要补**（方案 §一 L3 就是这么定的，§二给的注释原文只是漏了这半句）。
+**为什么要写进「契约」而不是只写进 SQLite 实现**：`pool.Store` 是为「将来换 Postgres」而设的抽象，**Postgres 实现是照着这份契约注释写的**，不是照着 SQLite 的实现写的。
+契约里只说「nil = 未知」而不说「**必须落成 NULL**」，第二种实现很容易顺手写成 `0` —— 因为在 Go 里 `*int` 的零值读出来就是 0，写 `image_remaining = ?` 时传一个解引用后的 int 是最自然的写法。
+而一旦把 nil 写成 0，**调用方从返回值上完全看不出来**（`SetQuota` 返回 nil error，「未知」被静默降级成「用完」）⇒ 好号被白下架。这就是为什么这句必须写死。
+
+### 2. Minor 3 —— `internal/pool/sqlite/sqlite.go`：`SetQuota` 的实现注释改成能区分「传 nil」与「传非 nil 的 0」
+
+**改前**（措辞是 `int` 时代的老话，签名变成 `*int` 之后已经过时）：
+
+```go
+// ⚠️ remaining 传 0 是「额度用完了」,**不是**「未知」——
+//
+//	未知走 nil,SQL 里是 NULL,两者必须能分开。
+```
+
+**改后**：
+
+```go
+// ⚠️ remaining 是 *int,两个值必须能分开:
+//
+//	传 nil        = 「额度未知」(还没查过,或上游没报限额)⇒ 落成 SQL NULL;
+//	传非 nil 的 0 = 「额度用完了」                      ⇒ 落成 0。
+//
+//	把 nil 落成 0 就等于把好号当成用完的号下架了。
+```
+
+**为什么**：老措辞只说了「传 0 = 用完了」，**没说出「那传什么才是未知」**—— 而签名变成 `*int` 之后，「传什么」正是调用方最需要看一眼的东西。
+新措辞把**两个分支都写出来**（nil ⇒ NULL / 非 nil 的 0 ⇒ 0），读者不用回头翻接口契约就能对上。
+（实现代码**一行没动**。）
+
+### 3. Minor 1 —— 报告 §一.2：更正「`*int` 传进驱动不会自动变成 SQL NULL」这段**错误的理由**
+
+**改前**：
+
+> ⚠️ **一个容易踩的坑（顺带说明为什么用 `nullInt` 而不是 `remaining` 直接传）**：`database/sql` 传 `*int` 指针进驱动时**不会**自动变成 SQL NULL —— 驱动拿到的是指针本身的行为取决于驱动。所以必须显式用 `nullInt` 把 `nil` 翻译成 `nil`（SQL NULL）。这条是 T1.1 的断言直接盯着的。
+
+**改后**：
+
+> ⚠️ **为什么显式用 `nullInt` 而不是把 `remaining` 直接传给驱动**：`database/sql` 的默认参数转换器**本来就会解引用指针**（nil 指针也照样落成 SQL NULL）⇒ 直接传 `remaining` 与传 `nullInt(remaining)` 在行为上等价。
+> **显式写 `nullInt` 是为了意图明确**：这一列的语义是「nil = 未知 ⇒ NULL」,写成 `nullInt(...)` 之后，读代码的人一眼能看出「这里刻意要 NULL」,而不是「碰巧传了个指针」。
+
+**为什么**：**我原来的理由是错的**。评审者的探针 F 实测确认：`database/sql` 的默认转换器会解引用指针，**nil 指针一样落成 SQL NULL** ⇒ 直接传 `*int` 与传 `nullInt(*int)` 行为等价。
+**代码用 `nullInt` 依然正确**（它是包内现成的辅助函数，语义显式，且方案 §二 就是这么写的）—— **错的只是我给出的理由**。
+把错误的理由留在报告里，会让后来的实施者以为「不用 `nullInt` 就会写出错误的 NULL」⇒ 可能引发一次不必要的「防御性改造」。所以更正。
+
+### 4. Minor 2 —— 报告里的测试条数不一致（§三 说 62 / §八 说 60）⇒ 统一成 **60**
+
+**为什么**：§三 那句「62 条全 PASS」是我按 `go test -v` 输出的**可见行数**数的，漏算了被 `tail` 截掉的部分；实际 `grep -c '^--- PASS'` 的结果是 **60**。§八 当时是用 `grep -c` 数的（60）—— 两处口径不同。
+报告里的条数是**给人核对的证据**，两个数字不一致就等于没有证据。已把 §三 改成 60，与 §八 一致。
+
+## 本轮**没有**改的（按协调方的口径）
+
+- **顾虑 1（`UpdateAccount` 也会写 `image_remaining`）**：协调方已查实 **全仓目前没有 `UpdateAccount` 的生产调用方**（只有接口声明）⇒ **暂时不是活的问题** ⇒ **本轮不动 `UpdateAccount` 的行为**，交 P3-10 / 下游卡定口径。
+  ⚠️ **账本登记本轮没做** —— 本轮授权改动的路径只有 `internal/pool/store.go`、`internal/pool/sqlite/sqlite.go`、本报告三个，`docs/orchestration/deferred-minors.md` **不在授权范围内**，故未擅自写入。**请协调方补登记，或另行授权。**
+- **Minor 4（`remainingValue` 风格不统一）**：按协调方口径 **不进本轮** ⇒ 留给最终整枝评审 triage。
+- **卡片状态**（`docs/orchestration/tasks/P3-6.md`）：**未改**。
+
+## 验收
+
+```
+$ go build ./...                    → OK
+$ go vet ./...                      → OK
+$ go test ./... -count=1            → 全绿（20 个包 / 18 ok + 2 no test files / 0 FAIL）
+
+$ git show HEAD:internal/pool/store.go            | gofmt -d   → 空
+$ git show HEAD:internal/pool/sqlite/sqlite.go     | gofmt -d   → 空
+$ git show HEAD:docs/.../P3-6-task1-report.md      → （md，不适用）
+```
+
+**提交**：显式路径 `git add internal/pool/store.go internal/pool/sqlite/sqlite.go docs/orchestration/reports/P3-6-task1-report.md` + `git commit -- <同三路径>`，**没有 `git add -A`**。
