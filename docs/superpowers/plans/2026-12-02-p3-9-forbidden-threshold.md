@@ -252,6 +252,7 @@ accounts 表:status / status_until / forbidden_count
 3. **P4-x（可观测性）**：封禁事件要能查（`forbidden_count` + `banned` 状态 + `last_error`）—— 本卡不产出日志。
 4. **P3-10（额度）**：⚠️ **两条时间线不许串**（L8）——额度到期回 `fresh` 时**不许**清 `forbidden_count`，
    也不许因为 403 计数高就把额度恢复提前。
+5. **P4-1（网关）**：⚠️ **`SchedulerOptions.MaxCandidates` 必须有界**（不能是 0/负数 ⇒ 候选不限量）——`pickCandidates` **默认路径**里 Go 侧那道 `status != fresh` 过滤的作用是「**不可用的号不会吃掉取号预算**」；候选预算**无界**时这个效应显现不出来，隔离保证就只剩 `claimAccount` 那道 SQL 守卫兜着。⇒ 网关接线时**必须**给一个有界的候选上限（账本 M317 / Task 2 评审 ⚠️ 项）。
 
 ---
 

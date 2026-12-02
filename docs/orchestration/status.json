@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-02 20:00:06",
+  "generated_at": "2026-12-02 20:29:10",
   "counts": {
-    "done": 20,
-    "doing": 1,
+    "done": 21,
+    "doing": 0,
     "todo": 23,
     "blocked": 0,
     "human": 4
   },
-  "next": "P3-9",
+  "next": "P3-10",
   "next_todo": "P3-10",
-  "in_flight": [
-    "P3-9"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -415,18 +413,18 @@
       "title": "403 次数累计与阈值隔离",
       "phase": "P3",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P3-8"
       ],
-      "stage": "review",
-      "fix_round": "2/5",
+      "stage": "archive",
+      "fix_round": "1/5",
       "goal": "累计账号的 403 次数，超过阈值打标隔离。",
       "result": "阈值可配置，超阈账号被隔离且不再被取号。",
       "human_only": false,
-      "agent": "ae8c8e06636c954fd",
+      "agent": "impl1=subagent(a920c235e5d49584b); impl2=subagent(af909746326a8d638); review=subagent(ae2b1ceaff72ac48f)",
       "updated": "2026-12-02",
-      "commit": "",
+      "commit": "5bbddc4",
       "file": "docs/orchestration/tasks/P3-9.md"
     },
     {
