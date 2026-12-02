@@ -3,6 +3,7 @@
 - **卡**：`docs/orchestration/tasks/P3-6.md`（额度巡检）
 - **Task**：Task 1（存储层地基）—— 让存储层能表达「额度未知」
 - **实现提交**：`0b4d2ce417208aae1608788e6413569dcedfd93f`
+- **后续修复**：修复轮 1 `e867cfae7e3cc543005cab645e6341c518a94600`（Important 1 的契约注释 + 报告订正）；修复轮 2（**仅本报告的文字**，SHA 见 `git log -1 -- <本文件>`）。⚠️ **交接请三个都取** —— 只取 `0b4d2ce` 会漏掉 Important 1 的修复，见 §八 第 2 项。
 - **状态**：`DONE`
 - **范围声明**：**只做 Task 1**。`internal/pool/quota.go`、`internal/pool/imgquota/`、`internal/pool` 里的其它文件一概没碰（那是 Task 2）。
 
@@ -319,6 +320,7 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- internal/pool/store.go i
    `pool.Store` 是为「换 Postgres」而设的契约，**本仓现在只有 SQLite 一份实现**。我改了契约签名 ⇒ **将来写 Postgres 实现时，`remaining *int` 必须翻译成 `NULL` 而不是 `0`**（Postgres 的 `NULL` 语义与 SQLite 一致，照 `nullInt` 的语义翻译即可）。
    ⚠️ 我**无法**在本次验证这一点（没有 Postgres 实现，也没装 Postgres）。**风险**：下游若照着旧签名 `int` 写，会把「未知」变成 0。
    **建议**：P3-6 Task 2 或后续 Postgres 卡开工时，把「`*int` ⇒ `NULL` 的翻译」写进实现契约（现在的 `store.go` 注释里已经写了「nil = 未知」，但**没写「必须落成 NULL」**）。**要不要现在就把这句加进 `store.go` 的契约注释，请协调方裁定** —— 我没自行加，因为它超出方案给的注释原文。
+   ✅ **已在「修复轮 1」解决**：协调方拍板要补，`store.go` 的契约注释现已写上「实现必须把 nil 落成 SQL NULL（不是 0）」。**本条剩下的只有「Postgres 实现本身没写、没验」这一半**（见 §八 顾虑 4 与账本 M202）。
 
 2. **`nullInt` 在 `InsertAccount` / `UpdateAccount` 路径上的既有行为**。
    `UpdateAccount` 也用 `nullInt(a.ImageRemaining)`，而 `UpdateAccount` 的注释明确说「不改 forbidden_count / used_count」但**确实改 image_remaining**。
@@ -362,12 +364,15 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- internal/pool/store.go i
 ## 八、回给协调方的四样
 
 1. **状态**：`DONE`
-2. **commit SHA**：`0b4d2ce417208aae1608788e6413569dcedfd93f`
+2. **commit SHA**：
+   - **代码提交**：`0b4d2ce417208aae1608788e6413569dcedfd93f` —— `feat(pool): SetQuota 的 remaining 改成 *int`（含 `store.go` / `sqlite.go` / `sqlite_test.go` 三个文件）。
+   - **修复轮 1 提交**：`e867cfae7e3cc543005cab645e6341c518a94600` —— `docs(pool): SetQuota 契约补「nil 必须落成 SQL NULL」，订正实现注释措辞与报告的错误理由`。
+     ⚠️ **只取 `0b4d2ce` 会漏掉 Important 1 的修复**（契约注释里「实现必须把 nil 落成 SQL NULL」那句在 `e867cfa` 里）⇒ 交接请取**两个提交都要**。
    （代码提交；本报告文件另起一个 `docs(...)` 提交，因为方案的 Task 1 Step 6 只让提交那三个代码文件）
 3. **测试摘要**：`go build ./... && go vet ./... && go test ./... -count=1` **全绿**（20 个包 / 18 个 ok + 2 个 no test files / 0 FAIL）；`internal/pool/sqlite` 包 **60 条测试全 PASS**，其中 SetQuota 相关 **6 条**（原有 1 条 + 新增 T1.1~T1.5）；变异 **M1、M2 均按预期变红**（M1 ⇒ T1.1 红 + 连带 T1.5/原 TestSetQuota 红；M2 ⇒ T1.2、T1.5 红 + 连带 T1.1/原 TestSetQuota 红），还原后 md5 校验一致、测试重新变绿；`git show :<file> | gofmt -d` 三个文件全为空。
 4. **顾虑**：
    - `UpdateAccount` 也会写 `image_remaining`（**既有问题，非本卡引入**）⇒ 巡检器落库后若被资料更新覆盖，额度可能被盖回旧值。**建议在 Task 2 / P3-10 派单时定这条**（§六.2）。
-     ✅ **已在「修复轮 1」澄清**：协调方查实**全仓目前没有 `UpdateAccount` 的生产调用方**（只有接口声明）⇒ 暂时不是活的问题 ⇒ 本轮不动该行为，交 P3-10 / 下游卡定口径。
+     ✅ **已在「修复轮 1」澄清**：协调方查实**全仓目前没有 `UpdateAccount` 的生产调用方**（只有接口声明 + SQLite 实现 `internal/pool/sqlite/sqlite.go:355`，**无生产调用方**）⇒ 暂时不是活的问题 ⇒ 本轮不动该行为，交 P3-10 / 下游卡定口径。
    - `store.go` 的契约注释写了「nil = 未知」，但**没写「必须落成 NULL」** ⇒ 未来的 Postgres 实现有把 `nil` 写成 0 的风险。**要不要把这句补进契约注释，请协调方裁定**（§六.1）。
      ✅ **已在「修复轮 1」解决**：协调方拍板要补，`store.go` 的契约注释已加上「实现必须把 nil 落成 SQL NULL(不是 0)」。本条**不再是待决项**。
    - M1 的靶子 T1.2 在 M1 变异下是绿的（写 0 的那一半是恒等的）—— 属方案设计的正常现象，我**没有**自行追加反向变异。
@@ -456,8 +461,8 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- internal/pool/store.go i
 
 ## 本轮**没有**改的（按协调方的口径）
 
-- **顾虑 1（`UpdateAccount` 也会写 `image_remaining`）**：协调方已查实 **全仓目前没有 `UpdateAccount` 的生产调用方**（只有接口声明）⇒ **暂时不是活的问题** ⇒ **本轮不动 `UpdateAccount` 的行为**，交 P3-10 / 下游卡定口径。
-  ⚠️ **账本登记本轮没做** —— 本轮授权改动的路径只有 `internal/pool/store.go`、`internal/pool/sqlite/sqlite.go`、本报告三个，`docs/orchestration/deferred-minors.md` **不在授权范围内**，故未擅自写入。**请协调方补登记，或另行授权。**
+- **顾虑 1（`UpdateAccount` 也会写 `image_remaining`）**：协调方已查实 **全仓目前没有 `UpdateAccount` 的生产调用方**（只有接口声明 + SQLite 实现 `internal/pool/sqlite/sqlite.go:355`，**无生产调用方**）⇒ **暂时不是活的问题** ⇒ **本轮不动 `UpdateAccount` 的行为**，交 P3-10 / 下游卡定口径。
+  ✅ **账本已登记** —— 协调方已在 `630c26d`（`docs(ledger): P3-6 Task 1 登记 M201~M207`）登记 **M201~M207**（其中 M204 状态已写 `fixed（修复轮 1 执行）`）⇒ 本条**不再是待办**。
 - **Minor 4（`remainingValue` 风格不统一）**：按协调方口径 **不进本轮** ⇒ 留给最终整枝评审 triage。
 - **卡片状态**（`docs/orchestration/tasks/P3-6.md`）：**未改**。
 
@@ -474,3 +479,91 @@ $ git show HEAD:docs/.../P3-6-task1-report.md      → （md，不适用）
 ```
 
 **提交**：显式路径 `git add internal/pool/store.go internal/pool/sqlite/sqlite.go docs/orchestration/reports/P3-6-task1-report.md` + `git commit -- <同三路径>`，**没有 `git add -A`**。
+
+---
+
+# 修复轮 2
+
+**定向复审结论**：Important 1 / Minor 1 / Minor 2 / Minor 3 **全部 ADDRESSED**，无 Critical、无 Important，**零行为改动**，注释与代码逐字相符。
+**本轮性质**：**只改本报告的文字**，**不动任何 `.go` 文件**、不动行为、不动测试。
+
+## 本轮改了什么（3 处 + 2 处顺带订正）与每一处的**为什么**
+
+本轮授权的 3 处，问题都是**同一类**：**这份报告已入库当归档证据，而里面的文字已经不反映仓库的现状** ⇒ 下一个照着它交接的人会被误导。
+
+### 1. §八 第 2 项的 `commit SHA` 只有 `0b4d2ce` ⇒ 补上修复轮 1 的提交
+
+**改前**：
+
+```
+2. **commit SHA**：`0b4d2ce417208aae1608788e6413569dcedfd93f`
+```
+
+**改后**：
+
+```
+2. **commit SHA**：
+   - **代码提交**：`0b4d2ce417208aae1608788e6413569dcedfd93f` —— feat(pool): SetQuota 的 remaining 改成 *int（含 store.go / sqlite.go / sqlite_test.go 三个文件）。
+   - **修复轮 1 提交**：`e867cfae7e3cc543005cab645e6341c518a94600` —— docs(pool): SetQuota 契约补「nil 必须落成 SQL NULL」，订正实现注释措辞与报告的错误理由。
+     ⚠️ **只取 0b4d2ce 会漏掉 Important 1 的修复**（契约注释里「实现必须把 nil 落成 SQL NULL」那句在 e867cfa 里）⇒ 交接请取两个提交都要。
+```
+
+**为什么**：§八 是**给人交接用的摘要**。只写 `0b4d2ce` 的话，接手的人 checkout 到那一个提交，就会**拿不到 Important 1 的修复** —— 契约注释里「实现必须把 nil 落成 SQL NULL（不是 0）」那句话是在 `e867cfa` 里加的。
+**这个坑很隐蔽**：代码能编译、测试全绿，看着一切正常，缺的是那句给**未来的 Postgres 实现**看的契约 ⇒ 缺陷会一路潜伏到分布式阶段才爆。所以必须把两个 SHA 都写出来，并明说「只取一个会漏」。
+
+### 2. 「修复轮 1」小节末尾「账本登记本轮没做……请协调方补登记」⇒ 已过时，改成「✅ 已登记」
+
+**改前**：
+
+> ⚠️ **账本登记本轮没做** —— 本轮授权改动的路径只有 `internal/pool/store.go`、`internal/pool/sqlite/sqlite.go`、本报告三个，`docs/orchestration/deferred-minors.md` **不在授权范围内**，故未擅自写入。**请协调方补登记，或另行授权。**
+
+**改后**：
+
+> ✅ **账本已登记** —— 协调方已在 `630c26d`（`docs(ledger): P3-6 Task 1 登记 M201~M207`）登记 **M201~M207**（其中 M204 状态已写 `fixed（修复轮 1 执行）`）⇒ 本条**不再是待办**。
+
+**为什么**：协调方**已经登记了**（`630c26d`，M201~M207，我已核对过该提交确实新增了这 7 条条目，M204 的状态写的是 `fixed（修复轮 1 执行）`）。
+报告里留着「请协调方补登记」会让下一个读它的人**以为账本还缺东西**，可能重复登记、或把 M201~M207 再追一遍。
+**这一条必须订正**：它是**待办**，而过期的待办比过期的描述更有害 —— 过期描述会被忽略，过期待办会占掉别人的时间。
+
+### 3. §八 顾虑 1 的括注「（只有接口声明）」写窄了 ⇒ 改成「（只有接口声明 + SQLite 实现，**无生产调用方**）」
+
+**改前**：
+
+> 协调方查实**全仓目前没有 `UpdateAccount` 的生产调用方**（只有接口声明）⇒ …
+
+**改后**：
+
+> 协调方查实**全仓目前没有 `UpdateAccount` 的生产调用方**（只有接口声明 + SQLite 实现 `internal/pool/sqlite/sqlite.go:355`，**无生产调用方**）⇒ …
+
+**为什么**：复审确认**实质主张「无生产调用方」成立**，只是括注写窄了。
+「只有接口声明」这句话**字面上是错的** —— 仓库里明明有 SQLite 实现（`internal/pool/sqlite/sqlite.go:355` 的 `func (s *Store) UpdateAccount(...)`）。
+**为什么这个错值得改**：读者看到「只有接口声明」，会去 `grep "UpdateAccount"` 找到一个**实现**，然后以为协调方的结论（「无生产调用方」）是假的 ⇒ **把一个正确的结论当成错误的重新提一遍**。
+括注要写成「有实现，但**没有调用方**」—— 结论与事实都准确。
+
+### 顺带订正 2 处（**不在协调方列的 3 处里，本轮一并订正**，请复审时一并核对）
+
+这两处与上面 3 处是**同一类问题**（报告文字已不反映仓库现状），改起来同样便宜，故一并订正，**没有动任何 `.go` 文件**。
+
+**顺带 1（§六.1）**：那段结尾原本写着「现在的 `store.go` 注释里已经写了「nil = 未知」，但**没写「必须落成 NULL」**」—— 修复轮 1 已经把那句补上了，**这句现在是陈旧的**。
+⇒ 加了一行标记：「✅ **已在「修复轮 1」解决**：协调方拍板要补，`store.go` 的契约注释现已写上「实现必须把 nil 落成 SQL NULL（不是 0）」。**本条剩下的只有「Postgres 实现本身没写、没验」这一半**（见 §八 顾虑 4 与账本 M202）。」
+**为什么**：§六 是「我没有验证但认为有风险的地方」清单。留着一句已经不成立的事实，会让人以为**契约注释还没补**（其实补了）⇒ 可能重复提一条已经关掉的发现。
+
+**顺带 2（§八 顾虑 1 的新增行 与「修复轮 1」小节里同一处措辞）**：两处的括注都是「（只有接口声明）」⇒ **两处都**按第 3 条改法改了。
+**为什么**：协调方只点了 §八 那一处，但「修复轮 1」小节里**同一句话也写着「（只有接口声明）」** —— 只改一处会留下一处同样的错字，属于治标不治本。
+
+## 本轮**没有**改的
+
+- **任何 `.go` 文件**：**一个字节都没动**（`git show --stat` 里只有本报告一个文件）。
+- **任何测试**、**任何行为**、**任何卡片状态**（`docs/orchestration/tasks/P3-6.md` 未改）。
+- **Minor 4（`remainingValue` 风格不统一）**：按协调方口径 **不进本轮** ⇒ 已登记为账本 **M203**（`630c26d`），留待最终整枝评审 triage。
+
+## 验收
+
+```
+$ git show --stat HEAD     → 只有 docs/orchestration/reports/P3-6-task1-report.md 一个文件
+$ go build ./...           → OK
+$ go vet ./...             → OK
+$ go test ./... -count=1   → 全绿（18 个包 ok / 0 FAIL；本轮零行为变化）
+```
+
+**提交**：显式路径 `git add docs/orchestration/reports/P3-6-task1-report.md` + `git commit -- <同一路径>`，**没有 `git add -A`**。
