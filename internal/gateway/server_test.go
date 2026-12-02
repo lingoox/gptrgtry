@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"gptrgtry/internal/httpclient/bogdanfinn"
 	"gptrgtry/internal/imgapi"
 	"gptrgtry/internal/pool"
 	"gptrgtry/internal/pool/sqlite"
@@ -507,13 +508,17 @@ func TestServerNeverEchoesCredentials(t *testing.T) {
 		if !strings.Contains(body, safeMessage) {
 			t.Fatalf("响应体应出现已脱敏的 Message %q;实际: %s", safeMessage, body)
 		}
-		// ⚠️ 且**只能是 Message 本身** —— 不是 err.Error()
-		// (那会把「imgapi: token 无效 (HTTP 401): …」也带出来 ⇒ 原始错误文本外泄)。
-		if strings.Contains(body, "imgapi: ") {
-			t.Fatalf("响应体不该带原始错误文本;实际: %s", body)
+		// ⚠️ **逐字相等**:网关下发的必须**就是** `e.Message` 本身。
+		//   为什么不用「不含某段文字」这种否定判据:那种判据依赖
+		//   internal/imgapi 的 `Error()` 拼装形状(前缀 / 状态码修饰)——
+		//   那边一改形状,否定判据就落空(上游原文进了响应体却全绿)。
+		//   逐字相等只依赖一条语义:「网关下发的是 e.Message 本身」。
+		var resp ErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("解响应体: %v;正文: %s", err, body)
 		}
-		if strings.Contains(body, "HTTP 401") {
-			t.Fatalf("响应体不该带原始错误的状态码修饰;实际: %s", body)
+		if resp.Error.Message != safeMessage {
+			t.Fatalf("error.message = %q,想要逐字等于 %q(不能是上游原文)", resp.Error.Message, safeMessage)
 		}
 		assertNoSecrets(t, "响应体", body, secrets)
 		assertNoSecrets(t, "日志", buf.String(), secrets)
@@ -793,6 +798,186 @@ func TestNewImgapiClientCarriesAccountProxy(t *testing.T) {
 	if _, err := NewImgapiClient(acc); err != nil {
 		t.Fatalf("清空代理后不该报错,实际: %v", err)
 	}
+
+	// ⚠️ **直读**:用**有效**代理建客户端,再把「**生效的**代理」从真客户端里读出来,
+	//   断言它**逐字等于**账号的 ProxyURL(含 user:password)。
+	//   前面那条只能抓住「代理被**丢掉**」;这一条才抓得住「代理被**篡改/裁剪**」
+	//   (例如有人以为凭据不该往下游传,把 user:password 剥掉)。
+	const goodProxy = "http://user:placeholder-pw@127.0.0.1:18080"
+	acc.ProxyURL = goodProxy
+	c, err := NewImgapiClient(acc)
+	if err != nil {
+		t.Fatalf("造客户端: %v", err)
+	}
+	ic, ok := c.(*imgapi.Client)
+	if !ok {
+		t.Fatalf("客户端类型 = %T,想要 *imgapi.Client", c)
+	}
+	tc, ok := ic.HTTP.(*bogdanfinn.TlsClient)
+	if !ok {
+		t.Fatalf("HTTP 客户端类型 = %T,想要 *bogdanfinn.TlsClient", ic.HTTP)
+	}
+	if got := tc.GetProxy(); got != goodProxy {
+		t.Fatalf("生效的代理 = %q,想要逐字等于 %q", got, goodProxy)
+	}
+}
+
+// ─── T2.18 —— (nil, nil) 的结果不许 panic ───────────────────────────
+
+// TestServerHandlesNilResultWithoutPanic 钉住「res == nil 守卫」。
+//
+// ⚠️ `ImageClient` 是接口 ⇒ 实现**可能**返回 `(nil, nil)`;
+// 没有守卫时 `len(res.Images)` 会 panic ⇒ net/http 会吞掉这个 panic
+// 并**掐断连接**(客户端拿不到任何 HTTP 响应,而不是干净的 502)。
+func TestServerHandlesNilResultWithoutPanic(t *testing.T) {
+	// ⚠️ **先把 panic 变成一条干净的断言失败** ——
+	// 否则 panic 会冒出去,把**整个测试二进制**带崩(所有用例的结果都没了)。
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("handler panic: %v", r)
+		}
+	}()
+
+	// ⚠️ result 与 err 都是 nil ⇒ Generate 返回 (nil, nil)。
+	client := &fakeImageClient{}
+	p := &fakePool{account: pool.Account{ID: 7}}
+	s := newTestServer(t, p, okFactory(client))
+
+	rec := postJSON(t, s, `{"prompt":"一只猫"}`)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("状态码 = %d,想要 502(不是 panic、不是 200)", rec.Code)
+	}
+	var resp ErrorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解响应体: %v;正文: %s", err, rec.Body.String())
+	}
+	if resp.Error.Message != "上游没有返回图片" {
+		t.Fatalf("error.message = %q,想要固定文案 %q", resp.Error.Message, "上游没有返回图片")
+	}
+	if p.releaseCalls != 1 {
+		t.Fatalf("Release 被调 %d 次,想要 1 次", p.releaseCalls)
+	}
+}
+
+// ─── T2.19 —— failureSummary 的输出 ────────────────────────────────
+
+// TestFailureSummaryCarriesCategoryAndStatus 钉住「日志里的分类 + 状态码」。
+//
+// ⚠️ 状态码是 L21 明确要求的:运营侧要能分出「401」和「5xx(Kind == nil)」。
+// 少了状态码,`unknown`(不是 imgapi.Error)与 `unknown/500`(5xx)就分不开了。
+func TestFailureSummaryCarriesCategoryAndStatus(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"401", &imgapi.Error{Kind: imgapi.ErrUnauthorized, Status: 401}, "unauthorized/401"},
+		{"429", &imgapi.Error{Kind: imgapi.ErrRateLimited, Status: 429}, "rate_limited/429"},
+		{"403", &imgapi.Error{Kind: imgapi.ErrForbidden, Status: 403}, "forbidden/403"},
+		{"额度用尽", &imgapi.Error{Kind: imgapi.ErrQuotaExhausted, Status: 429}, "quota_exhausted/429"},
+		{"策略拒绝", &imgapi.Error{Kind: imgapi.ErrContentPolicy, Status: 400}, "content_policy/400"},
+		{"5xx 且 Kind == nil", &imgapi.Error{Status: 500}, "unknown/500"},
+		{"Status <= 0 ⇒ 只给分类", &imgapi.Error{Kind: imgapi.ErrUnauthorized}, "unauthorized"},
+		{"不是 imgapi.Error", errors.New("网络错"), "unknown"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := failureSummary(c.err); got != c.want {
+				t.Fatalf("failureSummary = %q,想要 %q", got, c.want)
+			}
+		})
+	}
+}
+
+// ─── T2.20 —— 三条日志:既存在,又不回显秘密 ─────────────────────────
+
+// TestServerLogsEveryFailurePathWithoutSecrets 钉住三条失败路径的日志。
+//
+// ⚠️ 两条要求同时成立:
+//
+//	①**存在**:日志里得有那三行(不然运营侧失聪,而且重构时会被悄悄删掉);
+//	②**安全**:日志里**不许**出现原始错误文本 —— 池/sqlite 的错误文本是否带凭据
+//	  **本卡判不了** ⇒ 无法证伪就不放行(L21 是安全底线)。
+func TestServerLogsEveryFailurePathWithoutSecrets(t *testing.T) {
+	// ⚠️ 三条**各自不同**的占位秘密 ⇒ 能逐条定位是哪条日志漏了。
+	const (
+		secretAcquire = "sup3rs3cret-acquire-pw"
+		secretRelease = "sup3rs3cret-release-pw"
+		secretFactory = "sup3rs3cret-factory-pw"
+	)
+
+	t.Run("取号失败", func(t *testing.T) {
+		p := &fakePool{
+			account:    pool.Account{ID: 7},
+			acquireErr: errors.New("池的原始错误 token=" + secretAcquire),
+		}
+		var buf bytes.Buffer
+		s := newTestServerWithLogger(t, p, okFactory(&fakeImageClient{}), log.New(&buf, "", 0))
+
+		rec := postJSON(t, s, `{"prompt":"一只猫"}`)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("状态码 = %d,想要 500", rec.Code)
+		}
+		logText := buf.String()
+		if !strings.Contains(logText, "取号失败") {
+			t.Fatalf("日志里应有「取号失败」;实际: %s", logText)
+		}
+		if strings.Contains(logText, secretAcquire) {
+			t.Fatalf("日志里不该有池的原始错误文本;实际: %s", logText)
+		}
+		if strings.Contains(rec.Body.String(), secretAcquire) {
+			t.Fatalf("响应体里不该有秘密;实际: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("归还账号失败", func(t *testing.T) {
+		p := &fakePool{
+			account:    pool.Account{ID: 7},
+			releaseErr: errors.New("池的原始错误 token=" + secretRelease),
+		}
+		var buf bytes.Buffer
+		s := newTestServerWithLogger(t, p, okFactory(&fakeImageClient{
+			result: &imgapi.Result{Images: []imgapi.Image{{Data: []byte{1}}}},
+		}), log.New(&buf, "", 0))
+
+		rec := postJSON(t, s, `{"prompt":"一只猫"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("状态码 = %d,想要 200(生图本身成功)", rec.Code)
+		}
+		logText := buf.String()
+		if !strings.Contains(logText, "归还账号失败") {
+			t.Fatalf("日志里应有「归还账号失败」;实际: %s", logText)
+		}
+		if strings.Contains(logText, secretRelease) {
+			t.Fatalf("日志里不该有池的原始错误文本;实际: %s", logText)
+		}
+		if strings.Contains(rec.Body.String(), secretRelease) {
+			t.Fatalf("响应体里不该有秘密;实际: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("客户端构造失败", func(t *testing.T) {
+		p := &fakePool{account: pool.Account{ID: 7}}
+		var buf bytes.Buffer
+		s := newTestServerWithLogger(t, p, func(pool.Account) (ImageClient, error) {
+			return nil, errors.New("imgapi: set proxy: http://user:" + secretFactory + "@10.0.0.1:8080")
+		}, log.New(&buf, "", 0))
+
+		rec := postJSON(t, s, `{"prompt":"一只猫"}`)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("状态码 = %d,想要 500", rec.Code)
+		}
+		logText := buf.String()
+		if !strings.Contains(logText, "生图客户端构造失败") {
+			t.Fatalf("日志里应有「生图客户端构造失败」;实际: %s", logText)
+		}
+		if strings.Contains(logText, secretFactory) {
+			t.Fatalf("日志里不该有原始错误文本;实际: %s", logText)
+		}
+		if strings.Contains(rec.Body.String(), secretFactory) {
+			t.Fatalf("响应体里不该有秘密;实际: %s", rec.Body.String())
+		}
+	})
 }
 
 // ─── 测试用的真库辅助 ─────────────────────────────────────────────

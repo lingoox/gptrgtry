@@ -797,3 +797,274 @@ ea0d82983f105b18d2f5a277133d81a0 *-          ← 与 pristine 副本一致
 **没有** `git add -A` / `git add .`;**没有 push**;**没有改 git 历史**;
 **没有**提交 `docs/orchestration/logs/2026-12-03.md`(协调方的日志文件,不是本实施者改的)。
 
+---
+
+# fix 轮 2
+
+> 本段**追加**在上一轮内容之后(前两轮一个字没删)。
+> 依据:定向复审 `docs/orchestration/reports/P4-1-task2-rereview.md`(351 行)
+> —— **I-1 / I-2 已关闭 ✅**,但裁决 **不通过**:还有 **1 条 Important**(`res == nil` 守卫零测试保护)
+> + **4 条 Minor**(R-1 `failureSummary` 无断言 / R-2 三条日志的存在性与内容安全无保护 /
+> R-3 T2.14 第三子用例的否定断言依赖 `internal/imgapi` 的 `Error()` 拼装形状 /
+> R-4 T2.17 只**间接**证明代理被带上)。
+> - 状态:**DONE**
+> - 日期:2026-12-03
+> - BASE = `df2cacc`(fix 轮 1 的提交)
+
+## G1. 一句话总结
+
+**纯测试侧**的一轮:补 **T2.18**(钉住 `res == nil` 守卫)、**T2.19**(直接断言 `failureSummary`)、
+**T2.20**(三条日志「既存在又不回显秘密」);把 T2.14 第三子用例的两条**否定断言**换成
+**逐字相等**判据(R-3);给 T2.17 补一条**直读**断言(生效的代理逐字等于账号的 `ProxyURL`)。
+**`internal/gateway/server.go` 一个字都没改。**
+
+## G2. 本轮改了什么
+
+| 文件 | 动作 | 改了什么 |
+|---|---|---|
+| `internal/gateway/server_test.go` | 改 | ①T2.14 第三子用例:两条否定断言 ⇒ **逐字相等**②T2.17 加**直读**断言③新增 **T2.18**④新增 **T2.19**⑤新增 **T2.20**⑥import 加 `internal/httpclient/bogdanfinn` |
+| `docs/orchestration/reports/P4-1-task2-report.md` | 追加 | 本段(fix 轮 2) |
+
+> ⚠️ **`internal/gateway/server.go` 本轮一个字都没改**(`git status` 里它不在改动列表里;
+> P41-M15 / P41-M16 / P41-M13 只是**临时**变异,跑完即用 pristine 副本 `cp` 还原 + md5 校验)。
+> `openai.go` / `openai_test.go` / `scheduler.go` 同样未动。
+
+## G3. 每条要求的对应落点(用例名 + 行号)
+
+| 要求 | 落点 | 断言 |
+|---|---|---|
+| **【Important】`res == nil` 守卫要有测试保护** | **T2.18 `TestServerHandlesNilResultWithoutPanic`**(`server_test.go:832`) | 假客户端返回 `(nil, nil)` ⇒ **502**(`server_test.go:848`)+ `error.message` **逐字等于**固定文案「上游没有返回图片」(`server_test.go:855`)+ `Release` 被调 **1** 次(`server_test.go:858`);用例开头用 `defer` + `recover()` 把 panic 变成一条**干净的断言失败**(`server_test.go:835-839`) |
+| **【R-3】T2.14 第三子用例换判据** | `TestServerNeverEchoesCredentials` 的「上游 imgapi.Error」子用例(`server_test.go:508-527`) | 解 JSON 出 `ErrorResponse` ⇒ 断言 `resp.Error.Message` **逐字等于** `safeMessage`(`server_test.go:521`)+ 保留 `assertNoSecrets`;**删掉**原来那两条依赖 imgapi 文案形状的否定断言 |
+| **【R-1】`failureSummary` 的输出要有断言** | **T2.19 `TestFailureSummaryCarriesCategoryAndStatus`**(`server_test.go:868`) | 八种输入逐条断言:`unauthorized/401` / `rate_limited/429` / `forbidden/403` / `quota_exhausted/429` / `content_policy/400` / `unknown/500`(5xx 且 `Kind == nil`)/ `unauthorized`(`Status <= 0` ⇒ 只给分类)/ `unknown`(不是 `imgapi.Error`) |
+| **【R-2】三条日志的存在性与内容安全** | **T2.20 `TestServerLogsEveryFailurePathWithoutSecrets`**(`server_test.go:901`) | 三个子用例:①假池 `Acquire` 返回带占位秘密的错误 ⇒ 日志含「取号失败」(`server_test.go:923`)、**不含**那个秘密、响应体也不含 ②假池 `Release` 返回带占位秘密的错误 ⇒ 日志含「归还账号失败」(`server_test.go:949`)、不含 ③工厂返回带占位秘密的错误 ⇒ 日志含「生图客户端构造失败」(`server_test.go:972`)、不含;**响应体同样不许含那三个秘密** |
+| **【R-4】T2.17 加直读断言** | `TestNewImgapiClientCarriesAccountProxy`(`server_test.go:772`) | 用**有效**代理 `http://user:placeholder-pw@127.0.0.1:18080` 建客户端 ⇒ 类型断言成 `*imgapi.Client` ⇒ 再把 `c.HTTP` 断言成 `*bogdanfinn.TlsClient` ⇒ 断言 `GetProxy()` **逐字等于** `acc.ProxyURL`(`server_test.go:821`,含 user:password) |
+
+### G3.1 T2.18 的写法要点
+
+```go
+func TestServerHandlesNilResultWithoutPanic(t *testing.T) {
+	// ⚠️ **先把 panic 变成一条干净的断言失败** ——
+	// 否则 panic 会冒出去,把**整个测试二进制**带崩(所有用例的结果都没了)。
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("handler panic: %v", r)
+		}
+	}()
+
+	// ⚠️ result 与 err 都是 nil ⇒ Generate 返回 (nil, nil)。
+	client := &fakeImageClient{}
+	...
+}
+```
+
+⇒ 变异后(P41-M15)红的是**这一条用例**、红因是「handler panic: …」这一行,
+**不是**「用例超时」也不是「整个二进制崩了」(实测:**31 条 PASS + 1 条 FAIL**,见 §G4.1)。
+
+## G4. 变异自证(**P41-M15 / P41-M16**,外加**复跑 P41-M13**)
+
+> 流程:pristine 副本在**仓库外** `D:/tmp/p41-task2-fix2/pristine/`(用完即删),
+> 脚本 `D:/tmp/p41-task2-fix2/mutate.py` 也在**仓库外**;
+> 每条变异**先打印锚点命中次数**(≠ 1 立即中止)⇒ 改文件 ⇒ `go vet` ⇒ 跑测试 ⇒ `cp` 还原 ⇒ `md5sum -c` 校验。
+> **全程没用 `git checkout --`;仓库里零临时文件。**
+> ⚠️ 所有 `go test` 都**剥掉了 `OPENAI_*` 环境变量**(`env -u OPENAI_API_KEY …`)。
+
+**pristine 基线 md5**(本轮):
+
+```
+214fe13eb6fc4395334ce3fcb8324e19 *server.go
+03a314a4d164220badbfd64b74e2ac09 *scheduler.go
+6f3a8fdb75ba3ca752ebe151840dde1d *server_test.go
+```
+
+### P41-M15 —— 把 `if res == nil || len(res.Images) == 0 {` 改成 `if len(res.Images) == 0 {`
+
+- **锚点命中次数 = 1**(`anchor [res == nil guard] hits = 1`)
+- **变红的用例**:`TestServerHandlesNilResultWithoutPanic`(**只有这一条**)
+- **红因(真实输出)**:
+
+```
+=== RUN   TestServerHandlesNilResultWithoutPanic
+    server_test.go:837: handler panic: runtime error: invalid memory address or nil pointer dereference
+--- FAIL: TestServerHandlesNilResultWithoutPanic (0.00s)
+```
+
+  ⇒ 红因正是**handler panic**(nil 指针)—— 那个守卫要挡的故障形态。
+  ⚠️ **不是编译失败**,**也不是**「用例超时」/「二进制崩了」:同一次运行里
+  **31 条 PASS(含子用例)+ 1 条 FAIL**(`grep -c "^--- PASS" = 31`,`grep -c "^--- FAIL" = 1`)
+  ⇒ panic 被用例里的 `recover()` 收住了。
+- **还原后的 md5**:`server.go: OK` / `scheduler.go: OK` / `server_test.go: OK`
+
+### P41-M16 —— 把 `failureSummary` 的 `fmt.Sprintf("%s/%d", category, e.Status)` 改成只返回 `category`
+
+- **锚点命中次数 = 1**(`anchor [failureSummary status code] hits = 1`)
+- **变红的用例**:`TestFailureSummaryCarriesCategoryAndStatus`(**只有这一条**)
+- **红因(真实输出)**:
+
+```
+--- FAIL: TestFailureSummaryCarriesCategoryAndStatus (0.00s)
+    server_test.go:886: failureSummary = "unauthorized",想要 "unauthorized/401"
+    server_test.go:886: failureSummary = "rate_limited",想要 "rate_limited/429"
+    server_test.go:886: failureSummary = "forbidden",想要 "forbidden/403"
+    server_test.go:886: failureSummary = "quota_exhausted",想要 "quota_exhausted/429"
+```
+
+  ⇒ 实际输出少了 `/状态码` ⇒ 断言红。
+- **还原后的 md5**:`server.go: OK` / `scheduler.go: OK` / `server_test.go: OK`
+
+> ⚠️ **变异写法的一处修正(必须记下来)**:第一次跑这条时,新代码写的是裸的 `return category`
+> ⇒ `fmt` 导入**没人用** ⇒ `go vet` 直接报 `"fmt" imported and not used`
+> ⇒ **红的是编译失败,不是用例变红**(假红,违反硬约束 #13)。
+> ⇒ 改成 `return fmt.Sprintf("%s", category)`(保持 `fmt` 被使用)后重跑,才得到上面这条**真红**。
+
+### P41-M13(复跑)—— 把 `return e.Message` 改成 `return err.Error()`
+
+- **锚点命中次数 = 1**(`anchor [return e.Message] hits = 1`)
+- **变红的用例**:`TestServerNeverEchoesCredentials`(**只有「上游 imgapi.Error」那个子用例**)
+- **红因(真实输出)**:
+
+```
+    server_test.go:521: error.message = "imgapi: token 无效 (HTTP 401): 上游说 token=*** 无效",想要逐字等于 "上游说 token=*** 无效"(不能是上游原文)
+--- FAIL: TestServerNeverEchoesCredentials (0.00s)
+```
+
+  ⇒ **换判据之后 P41-M13 仍然变红** ⇒ R-3 的改法没有削弱覆盖。
+  ⇒ 而且这条判据**不再依赖** `internal/imgapi` 的 `Error()` 拼装形状:
+  即使 imgapi 改了前缀/状态码修饰(复审 §2.16 的「假绿」场景),
+  只要网关下发的不再是 `e.Message` 本身,`resp.Error.Message != safeMessage` 就成立 ⇒ 仍会红。
+- **还原后的 md5**:`server.go: OK` / `scheduler.go: OK` / `server_test.go: OK`
+
+### G4.1 变异小结
+
+| 编号 | 锚点命中 | 变红的用例 | 红因对得上? |
+|---|---|---|---|
+| P41-M15 | 1 | `TestServerHandlesNilResultWithoutPanic` | ✅「handler panic: runtime error: invalid memory address or nil pointer dereference」 |
+| P41-M16 | 1 | `TestFailureSummaryCarriesCategoryAndStatus` | ✅「failureSummary = "unauthorized",想要 "unauthorized/401"」 |
+| P41-M13(复跑) | 1 | `TestServerNeverEchoesCredentials/上游 imgapi.Error` | ✅「error.message = "imgapi: token 无效 (HTTP 401): …",想要逐字等于 "上游说 token=*** 无效"」 |
+
+## G5. build · vet · test 的真实输出(剥掉 `OPENAI_*`)
+
+```
+$ env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN -u OPENAI_REFRESH_TOKEN -u OPENAI_PASSWORD \
+      -u OPENAI_PROXY -u OPENAI_PROXY_USER -u OPENAI_PROXY_PASS -u OPENAI_PROXY_FILE \
+      -u OPENAI_PROXY_API -u OPENAI_PROXY_API_TOKEN -u OPENAI_PROXY_STICKY -u OPENAI_PROXY_TOKEN \
+      -u OPENAI_MAIL_PROXY -u OPENAI_TOTP_SECRET -u OPENAI_DEVICE_ID -u OPENAI_IMAGE_TOKEN \
+      go build ./...
+build ok
+$ ... go vet ./...
+vet ok
+$ ... go test ./... -count=1
+ok  	gptrgtry/cmd/regtest	0.544s
+ok  	gptrgtry/internal/auth	0.288s
+ok  	gptrgtry/internal/browserfp	0.650s
+ok  	gptrgtry/internal/fingerprint	0.657s
+ok  	gptrgtry/internal/gateway	0.354s
+ok  	gptrgtry/internal/httpclient	0.767s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.399s
+ok  	gptrgtry/internal/mailbox	1.528s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.612s
+ok  	gptrgtry/internal/pool	4.685s
+ok  	gptrgtry/internal/pool/authrefresh	0.194s
+ok  	gptrgtry/internal/pool/errmap	0.684s
+ok  	gptrgtry/internal/pool/imgquota	0.288s
+ok  	gptrgtry/internal/pool/sqlite	2.933s
+ok  	gptrgtry/internal/prooftoken	0.855s
+ok  	gptrgtry/internal/proxy	0.321s
+ok  	gptrgtry/internal/register	0.349s
+ok  	gptrgtry/internal/sentinel	0.383s
+ok  	gptrgtry/internal/so	0.577s
+ok  	gptrgtry/internal/totp	0.536s
+ok  	gptrgtry/internal/turnstile	0.796s
+ok  	gptrgtry/internal/util	0.648s
+```
+
+`internal/gateway` 的**顶层用例 22 条**全绿(T2.1~T2.17 + T2.18/T2.19/T2.20 + 两条补充;含子用例共 32 条 PASS):
+
+```
+--- PASS: TestServerGeneratesImage (0.00s)
+--- PASS: TestServerAcquiresAndReleasesOnce (0.00s)
+--- PASS: TestServerUnknownPathReturns404 (0.00s)
+--- PASS: TestServerWrongMethodReturns405 (0.00s)
+--- PASS: TestServerBadRequestReturns400WithoutAcquiring (0.00s)
+--- PASS: TestServerNoAccountReturns503 (0.00s)
+--- PASS: TestServerMapsUpstreamUnauthorized (0.00s)
+--- PASS: TestServerMapsUpstreamRateLimited (0.00s)
+--- PASS: TestServerMapsUpstreamForbidden (0.00s)
+--- PASS: TestServerMapsUpstreamQuotaExhausted (0.00s)
+--- PASS: TestServerMapsUpstreamContentPolicy (0.00s)
+--- PASS: TestServerMapsUpstreamServerError (0.00s)
+--- PASS: TestServerReleasesAccountOnEveryPath (0.00s)
+--- PASS: TestServerNeverEchoesCredentials (0.00s)
+--- PASS: TestServerEndToEndWithRealPool (0.04s)
+--- PASS: TestNewSchedulerBoundsMaxCandidates (0.04s)
+--- PASS: TestServerReleasesWithUncancelledContext (0.00s)
+--- PASS: TestNewImgapiClientReusesPoolMapping (0.00s)
+--- PASS: TestNewImgapiClientCarriesAccountProxy (0.00s)
+--- PASS: TestServerHandlesNilResultWithoutPanic (0.00s)
+--- PASS: TestFailureSummaryCarriesCategoryAndStatus (0.00s)
+--- PASS: TestServerLogsEveryFailurePathWithoutSecrets (0.00s)
+ok  	gptrgtry/internal/gateway	0.433s
+```
+
+## G6. 索引版 gofmt 的真实输出
+
+```
+$ git add -- internal/gateway/server_test.go
+$ git status --short
+ M internal/gateway/server_test.go        ← **只有这一个文件**(server.go 一个字没改)
+$ git show :internal/gateway/server_test.go | gofmt -d
+(无输出 = 索引干净)
+```
+
+> ⚠️ **没有对全仓库跑 `gofmt -w`**;工作区里只对**本次改动的这一个文件**跑过一次 `gofmt -w`(仅对齐)。
+> `server.go` / `scheduler.go` / `openai.go` / `openai_test.go` 的索引内容**一字未动**。
+
+## G7. 遇到的意外
+
+1. **P41-M16 的第一版写法造成「假红」** —— 裸 `return category` 让 `fmt` 导入没人用 ⇒
+   `go vet` 报 `"fmt" imported and not used` ⇒ 红的是编译失败。
+   ⇒ 改成 `fmt.Sprintf("%s", category)` 后重跑,得到真红(见 §G4)。**这一条记在这里,免得下轮再踩。**
+2. **T2.14 第三子用例的「逐字相等」判据需要解 JSON** —— 原来那两条否定断言是纯字符串匹配;
+   改成逐字相等后要解出 `ErrorResponse` ⇒ 用了**协议层已有的** `ErrorResponse` / `ErrorDetail`
+   (不新增结构体、不动 `openai.go`)。
+3. **T2.17 的直读断言要多绑一层内部实现**(`internal/httpclient/bogdanfinn`)——
+   这是复审建议里的已知代价;`imgapi.Client.HTTP` 的静态类型是接口 `httpclient.AuroraHttpClient`,
+   **接口里没有** `GetProxy()` ⇒ 必须先类型断言成 `*bogdanfinn.TlsClient` 才能调。
+   ⇒ 代价:网关的测试从此多依赖一层内部实现(若 `internal/httpclient` 换实现,这条用例要跟着改)。
+
+## G8. 顾虑清单
+
+1. **T2.18 的 `recover()` 把 panic 变成 `t.Fatalf`** —— `t.Fatalf` 在 `defer` 里调用会
+   `runtime.Goexit`,**该用例后续的断言不会执行**(这是**故意的**:panic 之后状态不可信)。
+   ⇒ 代价:变异(P41-M15)下这条用例只报「handler panic」这一条红因,不再报状态码/文案那几条。
+   若评审希望「panic 之后仍继续断言其它维度」,需要改成 `t.Errorf` + `return` 的写法 ——
+   本实施者选了协调方给的写法(`t.Fatalf`),因为它更接近「这条用例整体失败」。
+2. **T2.20 的三条日志断言用的是 `strings.Contains`** —— 断言的是**消息片段**
+   (`取号失败` / `归还账号失败` / `生图客户端构造失败`)。
+   ⇒ 若将来日志文案改了措辞(比如「取号失败」改成「取号出错」),这三条会**误报**;
+   换来的好处是:文案里**多出来的任何原始错误文本**都会被抓到(这才是这条用例的本意)。
+3. **T2.20 的「归还账号失败」子用例断言响应是 200** —— 因为生图本身成功、只是**归还**失败
+   ⇒ 网关的响应**不受归还失败影响**(账号挂着,到期由回收器收回来)。
+   这是当前实现的语义;若将来改成「归还失败也报错」,这条用例要跟着改。
+4. **T2.17 多绑一层 `internal/httpclient/bogdanfinn`**(复审建议里的已知代价)——
+   换实现时这条用例要改;但换来的是「生效的代理逐字等于账号的 `ProxyURL`」这条**直接**断言。
+5. **上一轮/更早的顾虑仍然有效**:`NewImgapiClient` 这个导出符号(复审 §4 注 2 认为**该补进卡片 §八 的 Produces 清单**,
+   本实施者**没有**改卡片 —— 那是协调方的活);T2.16 用真 sqlite;P41-M6 / M7 的等价写法;
+   `errmap.Map` 的 `else` 分支不可达;`imgapi.Error.Message` 被当作「已脱敏」直接下发(L21 明确允许)。
+6. **本轮没有动 `server.go`** ⇒ 复审的 Important(`res == nil` 守卫)由**新增的用例**关闭,
+   实现侧一行没改 ⇒ 守卫本身仍是上一轮 fix 轮 1 加的那一行。
+
+## G9. 提交清单(本轮)
+
+| 文件 | 动作 |
+|---|---|
+| `internal/gateway/server_test.go` | 改(T2.14 判据、T2.17 直读断言、新增 T2.18 / T2.19 / T2.20) |
+| `docs/orchestration/reports/P4-1-task2-report.md` | 追加本段(fix 轮 2) |
+
+提交方式:`git add -- <两个显式路径>` + `git commit -F <msgfile> -- <两个显式路径>`;
+**没有** `git add -A` / `git add .`;**没有 push**;**没有改 git 历史**;
+**没有改** `docs/orchestration/` 下的任何其它文件(**报告除外**);
+**没有改**卡片的任何状态字段;**没有**提交 `internal/gateway/server.go`(本轮没改它)。
+
+
