@@ -547,3 +547,274 @@ exit=0
 报告提交 SHA：`REPORT_COMMIT_SHA_PLACEHOLDER`（**自指占位**：提交信息里写不进自己的 SHA；
 查法：`git log --oneline -1 -- docs/orchestration/reports/P4-3-task1-report.md`。
 实施者的回传消息里已给出该 SHA 的实值。）
+
+---
+
+# 修复轮 1（Task 1 的任务评审：Critical C-1 + Important I-1）
+
+- **触发**：Task 1 的任务评审（评审者 `subagent(ac9e1cea9fb9cd640)`）报出 **Critical C-1** 与 **Important I-1**；
+  协调方已**独立复现**（仓库外副本上用探针打真实代码）⇒ 属实。
+- **根因**：两个缺陷的根因**都在方案 §三·3.1 的参考实现里**（本卡是**照抄**的，不是走样）⇒
+  方案已先订正（brief 附录 A 即订正后全文），本轮**照抄订正后的版本**。
+- **修复提交**：`10d6396` —— `fix(gateway): 修 C-1(新桶被闲置扫描误删)与 I-1(Retry-After 只算一层)`
+- **状态**：`DONE`
+
+## R-1. 本轮改了什么
+
+**只改两个文件**（brief §5.2 的文件范围；`server.go` 本轮**未动**）：
+
+| 动作 | 文件 | 改动 |
+|---|---|---|
+| 改 | `internal/gateway/limiter.go`（+34 / -7） | **三处**（订正后的 §三·3.1）：① 建桶处 `l.evictIfNeeded(now, key)`（**protect = 正在服务的 key**）；② `evictIfNeeded(now time.Time, protect string)`：**闲置扫描**与**回收最老**两处都 `if k == protect { continue }`；③ `Allow()` 的拒绝分支：**两层都算等待时长，取长的那个** |
+| 改 | `internal/gateway/limiter_test.go`（+65） | **追加** T43.16（钉 C-1）与 T43.17（钉 I-1），逐字照抄订正后的 §5.4 |
+
+**没有动**：`internal/gateway/server.go` / `server_test.go` / `images_test.go` / `openai.go` / `openai_test.go` /
+`images.go` / `internal/pool/**` / `internal/imgapi/**` / `go.mod` / `go.sum` / 卡片 / `status.json` / `README.md`。
+
+### 与 brief 的一致性核对（程序化）
+
+```
+$ python …  # 抽出 brief 的 §3.1 代码块与工作区文件逐字比对
+identical: True          # 加 gofmt 要求的那一个空行之前
+```
+
+> ⚠️ **唯一的偏差**：brief 订正后的 §3.1 里，`evictIfNeeded` 的收尾 `}` 与下一段
+> `// SetConfig …` 的文档注释之间**少一个空行** ⇒ `gofmt -d` 会报
+> `+` 一个空行（Step R5 要求「索引版 gofmt 空 = 干净」）⇒ **本轮补上了那一个空行**。
+> 这是 **gofmt 自己要求的**，且与订正前的版本（第一轮提交 `3739e5b`）一致。
+> 除此之外与 brief **逐字一致**（`limiter_test.go` 与订正后的 §5.4 **逐字一致**，identical: True）。
+
+## R-2. 两条必修项的红 → 绿
+
+### 红（先把 T43.16 / T43.17 写进测试，跑在**有缺陷**的实现上）
+
+```
+$ env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN go test ./internal/gateway/ \
+      -run 'TestLimiterNewBucketSurvivesEviction|TestLimiterRetryAfterCoversBothLayers' -count=1 -v
+=== RUN   TestLimiterNewBucketSurvivesEviction
+    limiter_test.go:470: b 的桶被回收掉了 => 它的 per-key 限流会被绕过
+--- FAIL: TestLimiterNewBucketSurvivesEviction (0.00s)
+=== RUN   TestLimiterRetryAfterCoversBothLayers
+    limiter_test.go:507: Retry-After = 1s,想要 >= 10s(global 速率 0.1)
+--- FAIL: TestLimiterRetryAfterCoversBothLayers (0.00s)
+FAIL
+FAIL	gptrgtry/internal/gateway	0.208s
+EXIT=1
+```
+
+⇒ **C-1 与 I-1 都在本仓库里真实复现**：
+- C-1：新桶 `b` 的 `lastUsed` 是零值 ⇒ 闲置扫描把它当成「闲置了几十年」删掉 ⇒ 白盒断言 `l.buckets["b"]` 不存在。
+- I-1：两层同时不足时只按 per-key 层算 ⇒ `Retry-After` 报 **1s**，而 global 速率 0.1 需要 **10s**。
+
+### 绿（照抄订正后的实现之后）
+
+```
+$ env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN go test ./internal/gateway/ -count=1 -v
+--- PASS: TestLimiterRejectsWhenBucketEmpty (0.00s)
+--- PASS: TestLimiterRefillsTokensOverTime (0.00s)
+--- PASS: TestLimiterChargesCostPerImage (0.00s)
+--- PASS: TestLimiterGlobalBucketBlocksFreshKey (0.00s)
+--- PASS: TestLimiterDoesNotChargeOnRejection (0.00s)
+--- PASS: TestLimiterEvictsOldestBucketWhenOverCap (0.00s)
+--- PASS: TestLimiterEvictsIdleBucket (0.00s)
+--- PASS: TestLimiterRejectsBurstBelowMaxImages (0.00s)
+--- PASS: TestServerReturns429WhenRateLimited (0.00s)
+--- PASS: TestServerChargesPerImageNotPerRequest (0.00s)
+--- PASS: TestServerWithoutLimiterIsUnlimited (0.00s)
+--- PASS: TestServerRateLimitKeySeparatesCallers (0.00s)
+--- PASS: TestServerRateLimitedResponseHasRetryAfter (0.00s)
+--- PASS: TestLimiterSetConfigAppliesNewLimits (0.00s)
+--- PASS: TestServerRateLimitCheckHappensBeforeAcquire (0.00s)
+--- PASS: TestLimiterNewBucketSurvivesEviction (0.00s)      ← 新增，钉 C-1
+--- PASS: TestLimiterRetryAfterCoversBothLayers (0.00s)     ← 新增，钉 I-1
+（另有 P4-1 / P4-2 的既有用例，全部原样绿）
+PASS
+ok  	gptrgtry/internal/gateway	0.386s
+EXIT=0
+```
+
+顶层用例数：**66**（第一轮 64 + 本轮 2）。
+**T43.6 / T43.7（桶回收）仍然绿** —— 本轮改的是回收的**保护**，不是回收的**语义**（Step R3 的要求）。
+
+## R-3. 十二条变异自证（P43-M1~P43-M9 重跑 + P43-M10 / M11 / M12 新增）
+
+执行协议不变：锚点命中数 == 1 ⇒ 断言失败变红 ⇒ **仓库外** pristine 副本 `cp` 回去 + md5 比对 ⇒ 还原后全绿。
+**全程未用 `git checkout --`**；副本在 `D:/tmp/p43r1/`（**不在 `%TEMP%` 底下**），跑完已删、未提交。
+
+**本轮的 pristine 基线 md5**（= 修复后、提交前的文件内容）：
+`limiter.go` = `0fe17cd06bfd6d911df1b16c933f1404`，
+`limiter_test.go` = `23fbac0aff933659715b816d670ec232`，
+`server.go` = `1d827b8ec88430d0fc719d6f582314d7`。
+
+| 编号 | 变异 | 锚点命中数 | 红因（断言失败原文） | 主钉用例 | 连带红 | 还原后 md5 | 还原后 |
+|---|---|---|---|---|---|---|---|
+| **P43-M1** | `req.N` ⇒ `1` | **1** | `第 4 次状态码 = 200,想要 429(按请求数收的话它会过)` | T43.10 | — | 一致 ✅ | ✅ exit=0 |
+| **P43-M2** | 拒绝分支整段换成**只有 per-key** 的判断 | **1** | `global 桶空了还放行 ⇒ 全局层没生效` | T43.4 | T43.1 / T43.2 / T43.3 / T43.5 / T43.9 / T43.10 / T43.12 / T43.13 / T43.14 / T43.15 / T43.16 / T43.17 | 一致 ✅ | ✅ exit=0 |
+| **P43-M3** | 先看后扣 ⇒ 先扣后看 | **1** | `第一个调用应该放行`（`limiter_test.go:178`） | T43.5 | T43.1 / T43.2 / T43.3 / T43.4 / T43.9 / T43.10 / T43.12 / T43.16 / T43.17 | 一致 ✅ | ✅ exit=0 |
+| **P43-M4** | 删掉 `PerKeyBurst < MaxImages` 校验 | **1** | `每桶容量 < MaxImages 却造成功了` | T43.8 | T43.14 | 一致 ✅ | ✅ exit=0 |
+| **P43-M5** | `elapsed` 恒为 0 | **1** | `过了 1 秒还进不去 ⇒ 令牌没补` | T43.2 | T43.14 | 一致 ✅ | ✅ exit=0 |
+| **P43-M6** | `evictIfNeeded()` 开头加 `return`（锚点用新签名） | **1** | `桶的个数 = 3,想要 <= 2` | T43.6 / T43.7 | T43.16 | 一致 ✅ | ✅ exit=0 |
+| **P43-M7** | 429 ⇒ 503 | **1** | `超限的状态码 = 503,想要 429` | T43.9 / T43.13 | T43.10 / T43.12 / T43.15 | 一致 ✅ | ✅ exit=0 |
+| **P43-M8** | 拒绝分支整段换成**只有 global** 的判断 | **1** | `桶空了还放行` | T43.1 | T43.2 / T43.3 / T43.4 / T43.5 / T43.9 / T43.10 / T43.12 / T43.13 / T43.14 / T43.15 / T43.16 / T43.17 | 一致 ✅ | ✅ exit=0 |
+| **P43-M9** | 去掉 `Retry-After` 头（保留 `strconv` 使用） | **1** | `429 响应没有 Retry-After 头` | T43.13 | — | 一致 ✅ | ✅ exit=0 |
+| **P43-M10** | 删掉**闲置扫描**那处的 `if k == protect { continue }`（**带上下文锚点**） | **1** | `b 的桶被回收掉了 => 它的 per-key 限流会被绕过` | T43.16 | — | 一致 ✅ | ✅ exit=0 |
+| **P43-M11** | 拒绝分支只按 per-key 层算等待时长 | **1** | `Retry-After = 1s,想要 >= 10s(global 速率 0.1)` | T43.17 | — | 一致 ✅ | ✅ exit=0 |
+| **P43-M12** | 删掉**回收最老**那处的 `if k == protect { continue }`（**带上下文锚点**） | **1** | `b 的桶被回收掉了 => 它的 per-key 限流会被绕过` | T43.16 | — | 一致 ✅ | ✅ exit=0 |
+
+**12/12 全部满足硬约束 #13**：**无编译失败、无 panic**，全部是断言失败；锚点命中数全为 **1**；
+md5 还原一致；还原后全绿。
+
+> ⚠️ **P43-M10 / P43-M12 的锚点**：两处 `if k == protect { continue }` 的文本完全一样 ⇒
+> 只锚这三行命中数会是 2 ⇒ 按 §六 的要求**锚了那段上下文**：
+> - M10 锚 `for k, b := range l.buckets {` + `if k == protect {` + `continue` + `}` + `if now.Sub(b.lastUsed) >= l.cfg.IdleTTL {`
+> - M12 锚 `if k == protect {` + `continue` + `}` + `if !found || b.lastUsed.Before(oldest) {`
+>
+> 两次实跑的锚点命中数都是 **1**（脚本命中数 ≠ 1 直接 `sys.exit(2)` 中止）。
+
+### 逐条真实输出（节选最关键的字段）
+
+```
+==================== P43-M10 ====================
+[0] md5_before limiter.go=0fe17cd06bfd6d911df1b16c933f1404 server.go=1d827b8ec88430d0fc719d6f582314d7
+MUTATION M10 | file=limiter.go | anchor_hits=1
+MUTATION APPLIED
+md5_after_mutation=5a4980b3b4a35b9b254704c5313d7c43
+[2] go test ./internal/gateway/ -count=1
+    exit=1
+    --- FAIL: TestLimiterNewBucketSurvivesEviction (0.00s)
+    62:    limiter_test.go:470: b 的桶被回收掉了 => 它的 per-key 限流会被绕过
+[3] 还原后 md5 limiter.go=0fe17cd06bfd6d911df1b16c933f1404 server.go=1d827b8ec88430d0fc719d6f582314d7 limiter_test.go=23fbac0aff933659715b816d670ec232
+    md5 一致 ⇒ 还原成功
+[4] ok  	gptrgtry/internal/gateway	0.430s
+    exit=0
+==================== end P43-M10 ====================
+
+==================== P43-M11 ====================
+MUTATION M11 | file=limiter.go | anchor_hits=1
+MUTATION APPLIED
+md5_after_mutation=b763ed4ebc344eb9af703801ffc79b9f
+    exit=1
+    --- FAIL: TestLimiterRetryAfterCoversBothLayers (0.00s)
+    64:    limiter_test.go:507: Retry-After = 1s,想要 >= 10s(global 速率 0.1)
+[3] md5 一致 ⇒ 还原成功
+[4] ok  	gptrgtry/internal/gateway	0.430s
+    exit=0
+==================== end P43-M11 ====================
+
+==================== P43-M12 ====================
+MUTATION M12 | file=limiter.go | anchor_hits=1
+MUTATION APPLIED
+md5_after_mutation=b446221270de891b8795b4feec06af22
+    exit=1
+    --- FAIL: TestLimiterNewBucketSurvivesEviction (0.00s)
+    62:    limiter_test.go:470: b 的桶被回收掉了 => 它的 per-key 限流会被绕过
+[3] md5 一致 ⇒ 还原成功
+[4] ok  	gptrgtry/internal/gateway	0.446s
+    exit=0
+==================== end P43-M12 ====================
+```
+
+（旧九条 M1~M9 同样逐条实跑，输出格式同上；每条的锚点命中数都是 1、md5 还原一致、还原后 `ok … exit=0`。）
+
+## R-4. build / vet / test 的真实输出（提交后）
+
+```
+$ env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN go build ./...
+exit=0
+$ env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN go vet ./...
+exit=0
+$ env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN go test ./... -count=1
+ok  	gptrgtry/cmd/regtest	0.623s
+ok  	gptrgtry/internal/auth	0.274s
+ok  	gptrgtry/internal/browserfp	0.687s
+ok  	gptrgtry/internal/fingerprint	0.664s
+ok  	gptrgtry/internal/gateway	0.396s
+ok  	gptrgtry/internal/httpclient	0.870s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.456s
+ok  	gptrgtry/internal/mailbox	1.437s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.648s
+ok  	gptrgtry/internal/pool	4.825s
+ok  	gptrgtry/internal/pool/authrefresh	0.234s
+ok  	gptrgtry/internal/pool/errmap	0.561s
+ok  	gptrgtry/internal/pool/imgquota	0.236s
+ok  	gptrgtry/internal/pool/sqlite	3.014s
+ok  	gptrgtry/internal/prooftoken	0.707s
+ok  	gptrgtry/internal/proxy	0.236s
+ok  	gptrgtry/internal/register	0.324s
+ok  	gptrgtry/internal/sentinel	0.283s
+ok  	gptrgtry/internal/so	0.517s
+ok  	gptrgtry/internal/totp	0.487s
+ok  	gptrgtry/internal/turnstile	0.753s
+ok  	gptrgtry/internal/util	0.592s
+exit=0
+```
+
+## R-5. 索引版 gofmt 的真实输出
+
+```
+$ git show :internal/gateway/limiter.go | gofmt -d
+(空 = 干净)
+$ git show :internal/gateway/limiter_test.go | gofmt -d
+(空 = 干净)
+$ git show :internal/gateway/limiter.go | gofmt -l
+$ git show :internal/gateway/limiter_test.go | gofmt -l
+(以上无输出 = 干净)
+```
+
+⇒ **两个文件的索引版都 gofmt 干净**（全程没有对全仓库跑 `gofmt -w`，只用过 `gofmt -d` / `gofmt -l` 读索引）。
+
+## R-6. 约束自查
+
+| 约束 | 自查结果 |
+|---|---|
+| 本轮只改 `limiter.go` / `limiter_test.go` | ✅ `git show --stat HEAD` = 两个文件（+92 / -7） |
+| **`server.go` 本轮不许动** | ✅ `git diff --stat -- internal/gateway/server.go` 为空；本轮提交不含它 |
+| 其余文件（`server_test.go` / `images_test.go` / `openai.go` / `openai_test.go` / `images.go` / `internal/pool/**` / `internal/imgapi/**` / `go.mod`）一个字都不许动 | ✅ 一字未改 |
+| 评审的 6 条 Minor **不进修复循环**（已落账 M455 / M459 / M460 / M461 / M462） | ✅ **一条都没顺手改**（m-6 的 `REPORT_COMMIT_SHA_PLACEHOLDER` 由协调方补填，本轮也**没改**） |
+| 跑测试前剥掉 `OPENAI_*` | ✅ 每条测试命令显式 `env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN` |
+| 变异必须**断言失败**变红，不能编译失败 / panic | ✅ 12/12 |
+| 变异锚点命中数必须 == 1 | ✅ 12/12（M10 / M12 用 §六 指定的**上下文锚点**） |
+| 还原用**仓库外** pristine 副本 `cp` + md5 比对，全程不用 `git checkout --` | ✅ 副本在 `D:/tmp/p43r1/`（不在 `%TEMP%` 底下），跑完已删、未提交 |
+| 提交只含那两个文件，显式 pathspec，绝不 `git add -A` | ✅ `git add -- <两个路径>` + `git commit -F … -- <两个路径>` |
+| 提交信息末尾带 `Co-Authored-By` | ✅ |
+| 完工前 build / vet / test 全绿 | ✅ 见 R-4 |
+| 测试不许 `time.Sleep` | ✅ 仍用注入的假时钟，新增的 T43.16 / T43.17 无 `Sleep` |
+
+## R-7. 本轮顾虑清单
+
+1. **【信息】brief 订正后的 §三·3.1 少了一个空行**（`evictIfNeeded` 收尾 `}` 与 `// SetConfig …` 文档注释之间），
+   `gofmt -d` 会要求补上 ⇒ **本轮补了那一个空行**。除此之外与 brief **逐字一致**。
+   （顺带一提：这也说明订正后的附录 A 少了一行 gofmt 约束的校验，建议协调方在后续卡片里补上。）
+
+2. **【信息】§六 的 P43-M2 / P43-M8 变异定义在订正后**从「删掉某个判断段」改成
+   「**把拒绝分支整段换成只有 per-key / 只有 global 的判断**」⇒ 实跑这两条的**连带红范围大幅变宽**
+   （各 13 条用例红，含 T43.16 / T43.17）。**主钉用例（T43.4 / T43.1）仍在红** ⇒ 不影响判定。
+
+3. **【信息】P43-M3 的红因仍是「第一次调用应该放行」**（比方案原预测的白盒断言更早）——
+   订正后的 §六 已把这条写进表里（协调方已订正），本轮实跑与订正后的描述**一致**。
+
+4. **【低·沿用第一轮】per-key 桶在**拒绝时**也会刷新 `lastUsed`** ⇒ 持续超限的调用方的桶不会因闲置被回收
+   （`MaxBuckets` 仍兜底）。**本轮未改**（不在必修项范围内）。
+
+5. **【低·本轮新观察】`protect` 只保护「本次新建的那个桶」**；`evictIfNeeded` 也**只在新建桶时**被调用，
+   所以「桶数超上界」这件事只会在新建桶的瞬间被处理一次。实测：`MaxBuckets=1` 时新建 `b` ⇒
+   闲置扫描跳过 `b`（`b.lastUsed` 是零值）⇒ 回收最老那处跳过 `b` ⇒ 回收掉 `a` ⇒ 桶数回到 1 ⇒
+   T43.16 断言 `len(l.buckets) <= 1` 通过。
+   ⚠️ 由此带来的性质：**被回收的永远是「除 protect 外最老」的那个桶** —— 也就是说一个**持续在用**的旧 key
+   可能在某个新 key 到来时被回收（它重新来请求时会拿到一个新桶 ⇒ 相当于额度重置一次）。
+   这是 L9「回收最老的那个」的直接推论，**方案如此设计，本轮未改**；是否要改成「优先回收闲置桶、
+   实在没有才回收最老的」由协调方裁定。
+
+6. **【信息】C-1 修好之后，per-key 层不再能被「桶数到上界」绕过**，但**global 层仍是最后一道兜底**
+   —— 即评审描述的「global 层仍兜底 ⇒ 号池不被打空」这一条在修之前就成立，现在**两道门都在**。
+
+## R-8. 本轮提交
+
+| # | 内容 | SHA |
+|---|---|---|
+| 1（第一轮） | `feat(gateway): 按 key 分桶的令牌桶限流(per-key + global 两层 AND)` | `3739e5b` |
+| 2（第一轮） | `docs(P4-3): Task 1 实施报告` | `7a22fdc` |
+| 3（**修复轮 1**） | `fix(gateway): 修 C-1(新桶被闲置扫描误删)与 I-1(Retry-After 只算一层)`（只含 `limiter.go` + `limiter_test.go`） | `10d6396` |
+| 4（**修复轮 1**） | `docs(P4-3): 修复轮 1 报告`（本节，单独一个提交） | 见回传消息 |
