@@ -758,6 +758,11 @@ func deadCode(err error) (string, bool) {
 | T2.6 | `TestRefresherTreatsNetworkErrorAsTransient` | 服务器直接关掉（连不上）⇒ `err != nil`、`Dead == false` |
 | T2.7 | `TestRefresherErrorTextCarriesNoCredentials` | 错误文本里**没有** refresh token、没有邮箱、没有 token 字段的值 |
 | T2.8 | `TestRefresherHitsFakeServerOnly` | 假服务器**确实**收到了 `POST /api/accounts/oauth/token`（证明 `BaseURL` 覆盖生效 ⇒ 测试打不到真服务器）；请求体里的 `refresh_token` 是占位值 |
+| T2.9 | `TestRefresherTreatsMissingRefreshTokenAsSystemFailure` | 假服务器回 **200** 但 body 里**没有** `refresh_token`（**上游没给全**）⇒ **系统级失败**：`err != nil`、`outcome.Dead == false`、两个 token 字段为空、**错误文本里不含 access token / 不含邮箱** |
+| T2.10 | `TestRefresherDoesNotJudgeEmptyRefreshToken` | 账号的 `refresh_token` 是**空** ⇒ **桥包不许自己判死**（那是池侧 L11 的决策）⇒ `err != nil`、`outcome.Dead == false`、错误文本里不含邮箱、且错误来自 `internal/auth` 的「refresh token is empty」 |
+
+> ⚠️ **T2.9 / T2.10 是 2026-12-03 任务评审补的**（原 8 条用例**一条都没覆盖**这两条边界 ⇒
+> 评审实测跑 P313-M9 时，「空 rt 被判死」的回归**从现有用例里溜过去了**）。
 
 ---
 
@@ -778,6 +783,12 @@ func deadCode(err error) (string, bool) {
 | P313-M7 | `ListByStatus` 不带 `LIMIT`（改成查完在 Go 侧截） | T1.9 | 上限不在存储侧生效 ⇒ 全表进内存 |
 | P313-M8 | 桥包里把 5xx 也当成 dead | T2.5 | 系统故障被当成账号死亡 |
 | P313-M9 | 桥包里 `deadCode` 的 default 分支返回「死」 | T2.6、T2.5 | **分不出来的错一律当死** ⇒ 网络错也打死号 |
+| P313-M11 | 删掉桥包里那条「新 token 不全 ⇒ 系统级失败」的守卫 | T2.9 | 缺 `refresh_token` 被当成成功返回 ⇒ `err == nil`（而要的是 `err != nil`）⇒ 红 |
+
+> ⚠️ **P313-M11 是 2026-12-03 任务评审补的**。
+> ⚠️ **P313-M9 之所以要求「一条变异同时打红 T2.6 与 T2.5」** ⇒ 桥包的 `deadCode` 必须把
+> 「`errors.As` 失败（网络错）」与「码不命中」两条路径**汇到同一个兜底出口**
+> ⇒ 参考实现那种「两处 early return」的结构**做不到**这条变异。
 | P313-M10 | 删掉 `refreshOne` 里「新 token 为空 ⇒ 系统级失败」的**池侧**守卫 | T1.16、T1.17 | 空 token 落到存储层 ⇒ 被 `SetTokens` 的**第二道防线**挡住（错误文案变成「账号 id=N: 新 token 不能为空」）⇒ T1.16/T1.17 断言的池侧守卫文案对不上 ⇒ 红。⚠️ **红因不是「凭据被写成 NULL」** —— 那是**两道守卫都删**才会发生 ⇒ 见 P313-M10b |
 | P313-M10b | **两道守卫都删**（池侧 `refreshOne` 的 + 存储层 `SetTokens` 的） | T1.16、T1.17 | 空 token 真落库（`refresh_token` 落成 NULL）⇒ 状态却回了 `fresh` ⇒ 断言「状态仍是 need_refresh」「库里 token 一个字节都没变」红 |
 
