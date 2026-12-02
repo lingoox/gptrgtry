@@ -308,6 +308,18 @@ func ParseImageRequest(body []byte) (ImageRequest, error) {
 	if err := req.Validate(); err != nil {
 		return ImageRequest{}, err
 	}
+	// ⚠️ **把缺省值在这里落实成具体值** —— 字段注释里写着「空 ⇒ auto」「<= 0 ⇒ 1」,
+	// 若把空串/0 原样留给下游,「缺省到底等于什么」就变成每个调用点各自的解读 ⇒
+	// 解析一次、落定一次,下游只读确定的值。
+	if req.Model == "" {
+		req.Model = ModelAuto
+	}
+	if req.N <= 0 {
+		req.N = 1
+	}
+	if req.ResponseFormat == "" {
+		req.ResponseFormat = ResponseFormatB64
+	}
 	return req, nil
 }
 
@@ -385,6 +397,20 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(buf)
+}
+
+// writeError 写一个 OpenAI 形状的错误响应。
+//
+// ⚠️ **不回显原始错误文本**(L21):上游错误里可能带代理口令 ⇒
+// 调用方只拿到这里给的固定文案,原始错误只进日志。
+func writeError(w http.ResponseWriter, status int, errType, message string) {
+	writeJSON(w, status, ErrorResponse{
+		Error: ErrorDetail{
+			Message: message,
+			Type:    errType,
+			// ⚠️ param / code 在 OpenAI 的响应里就是 null ⇒ 用 any 的零值承载。
+		},
+	})
 }
 ```
 
@@ -555,15 +581,7 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, buildImageResponse(s.now().Unix(), res.Images))
 }
 
-// writeError 写一个 OpenAI 形状的错误体。
-func writeError(w http.ResponseWriter, status int, errType, message string) {
-	writeJSON(w, status, ErrorResponse{Error: ErrorDetail{
-		Message: message,
-		Type:    errType,
-		Param:   nil,
-		Code:    nil,
-	}})
-}
+// ⚠️ writeError 在**协议层**(openai.go)—— 本文件直接用它,不要再定义一份。
 
 // upstreamMessage 给调用方一句**安全**的说明。
 //
@@ -716,7 +734,8 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
 |---|---|---|---|
 | P41-M1 | 删掉 `Validate` 里「`n > 1` ⇒ 400」那一段 | T1.5 | `n=2` 被当成 1 放行 ⇒ 用例要的 `*BadRequest` 拿不到 |
 | P41-M2 | 删掉 `Validate` 里「`response_format` 只支持 `b64_json`」那一段 | T1.6 | `"url"` 被放行 ⇒ 用例要的 `*BadRequest` 拿不到 |
-| P41-M3 | 把 `Validate` 里 prompt 的空白检查去掉 | T1.3 | 纯空白的 prompt 被放行 |
+| P41-M3 | 把 `Validate` 里 prompt 的空白检查**改成永远不成立**（`strings.TrimSpace(r.Prompt) == "\x00"`）| T1.3 | 纯空白的 prompt 被放行 |
+> ⚠️ **P41-M3 的写法说明**：**不能整段删光** —— 那样 `strings` 导入没人用 ⇒ 红的是**编译失败**而不是「用例真的变红」（硬约束 #13 反对这种假红）⇒ 改成「比较一个 `TrimSpace` 永远不等于的哨兵值」，效果相同（空白 prompt 被放行）且 `strings` 仍被用着 ⇒ 用例**真的**变红。
 | P41-M4 | 把 `Validate` 里 model 的支持集检查去掉（任何非空都接受） | T1.4 | 乱写的 model 被放行 ⇒ 用例要的 `*BadRequest` 拿不到 |
 | P41-M5 | 把 `buildImageResponse` 里的 `base64.StdEncoding` 换成 `base64.URLEncoding` | T1.8 | **标准 base64 解不开** ⇒ 解出来的字节对不上 |
 | P41-M6 | 把 `handleImages` 里的 `defer Release(...)` 整段删掉 | T2.13 | `Release` 一次都没被调 ⇒ 账号**永远挂在 `in_use`** |
