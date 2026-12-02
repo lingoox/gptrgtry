@@ -1,7 +1,7 @@
 // Package imgquota 把账号池的账号接到 imgapi 的额度查询上。
 //
 // ⚠️ **本包是「桥」**:它同时依赖 internal/pool 与 internal/imgapi,
-// 是全仓唯一允许这么做的包。
+// 是全仓**两个**桥包之一(另一个是 internal/pool/errmap,把上游错误翻成池的分类)。
 //
 // 为什么需要它:规格 §12.3 规定「imgapi 不碰账号池」(imgapi 是账号池的消费者),
 // 所以 internal/pool 不能 import internal/imgapi;

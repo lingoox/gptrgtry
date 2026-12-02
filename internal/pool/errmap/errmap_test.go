@@ -1,0 +1,533 @@
+package errmap_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"testing"
+	"time"
+
+	"gptrgtry/internal/imgapi"
+	"gptrgtry/internal/pool"
+	"gptrgtry/internal/pool/errmap"
+	"gptrgtry/internal/pool/sqlite"
+
+	// ⚠️ 旁路只读连接要用同一个驱动 —— 驱动名由 modernc 注册为 "sqlite"。
+	_ "modernc.org/sqlite"
+)
+
+// baseTime 是测试里固定「现在」的基准时刻(整秒 —— status_until 按秒截断)。
+//
+// ⚠️ 所有测试都用它,**不用 time.Sleep** —— sleep 是 flaky 的根源。
+var baseTime = time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+
+// fixture 是一次测试用的「池子 + 调度器 + 只读旁路连接」。
+//
+// ⚠️ 为什么要有旁路连接:status_until 的「NULL vs 零时间」与 forbidden_count
+// 在 pool.Account 里读不全,外部测试包又拿不到 sqlite.Store 的未导出 db 字段
+// ⇒ 只能另开一条**只读**连接查同一个库文件。
+type fixture struct {
+	st   *sqlite.Store
+	side *sql.DB
+	now  time.Time
+	sch  *pool.Scheduler
+}
+
+// newFixture 开一个时钟固定在 baseTime 的库与调度器。
+//
+// ⚠️ **调度器的时钟与 sqlite 的时钟必须指向同一个时刻** ——
+// 领用/续租/回收三边对「现在」的理解不一致,测出来的都是假象。
+func newFixture(t *testing.T, opts pool.SchedulerOptions) *fixture {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "t.db")
+	// ⚠️ 参数要和 sqlite.DefaultDSN 一致(尤其 _txlock=immediate)——
+	// 否则测试里的事务行为和生产不一样,会漏掉锁相关的问题。
+	dsn := "file:" + path +
+		"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_txlock=immediate"
+	f := &fixture{now: baseTime}
+	st, err := sqlite.Open(dsn, sqlite.WithClock(func() time.Time { return f.now }))
+	if err != nil {
+		t.Fatalf("打开 sqlite 库: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	side, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("开只读旁路连接: %v", err)
+	}
+	side.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = side.Close() })
+	f.st = st
+	f.side = side
+	if opts.Now == nil {
+		opts.Now = func() time.Time { return f.now }
+	}
+	f.sch = pool.NewScheduler(st, opts)
+	return f
+}
+
+// insert 插一个账号,返回它的 id。
+func (f *fixture) insert(t *testing.T, email string) int64 {
+	t.Helper()
+	id, err := f.st.InsertAccount(context.Background(), pool.Account{
+		Email:         email,
+		AccessToken:   "test-access-token",
+		RefreshToken:  "test-refresh-token",
+		Status:        pool.StatusFresh,
+		FingerprintID: 1,
+		DeviceID:      "test-device-" + email,
+	})
+	if err != nil {
+		t.Fatalf("插入账号: %v", err)
+	}
+	return id
+}
+
+// get 读一个账号(领域模型)。
+func (f *fixture) get(t *testing.T, id int64) pool.Account {
+	t.Helper()
+	a, err := f.st.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatalf("读账号 id=%d: %v", id, err)
+	}
+	return a
+}
+
+// rawRow 是直接查库拿到的行。
+type rawRow struct {
+	status         string
+	statusUntil    sql.NullInt64
+	forbiddenCount int
+	lastError      sql.NullString
+}
+
+// raw 直接查库读一行。
+func (f *fixture) raw(t *testing.T, id int64) rawRow {
+	t.Helper()
+	var r rawRow
+	err := f.side.QueryRow(`SELECT status, status_until, forbidden_count, last_error
+		FROM accounts WHERE id = ?`, id).
+		Scan(&r.status, &r.statusUntil, &r.forbiddenCount, &r.lastError)
+	if err != nil {
+		t.Fatalf("旁路查库 id=%d: %v", id, err)
+	}
+	return r
+}
+
+// acquire 是取号的简写。
+func (f *fixture) acquire(t *testing.T) pool.Lease {
+	t.Helper()
+	l, err := f.sch.Acquire(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("取号: %v", err)
+	}
+	return l
+}
+
+// releaseByBridge 走**整条链**归还:上游错误 → errmap.Map → Scheduler.Release → 落库。
+//
+// ⚠️ 这就是本卡真正的验收面 —— 桥包、池侧规则、状态机、存储层四段一次串通。
+func (f *fixture) releaseByBridge(t *testing.T, l pool.Lease, upstream error) (pool.Trigger, pool.FailureKind) {
+	t.Helper()
+	fail, ok := errmap.From(upstream)
+	if !ok {
+		t.Fatalf("From(%v) 返回 ok=false", upstream)
+	}
+	tr, params, ok := errmap.Map(upstream)
+	if !ok {
+		t.Fatalf("Map(%v) 返回 ok=false", upstream)
+	}
+	// ⚠️ Params.Now 留零值 ⇒ Scheduler.Release 用**调度器的时钟**填 ——
+	// 这正是固定时钟能生效的地方。
+	if _, err := f.sch.Release(context.Background(), l, tr, params); err != nil {
+		t.Fatalf("归还: %v", err)
+	}
+	return tr, fail.Kind
+}
+
+// ---- 桥包单测(T2.1 ~ T2.8)----
+
+// T2.1 401 ⇒ FailureUnauthorized,状态码带过来。
+func TestFrom_Unauthorized(t *testing.T) {
+	f, ok := errmap.From(&imgapi.Error{Kind: imgapi.ErrUnauthorized, Status: 401})
+	if !ok {
+		t.Fatal("From 的 ok = false,想要 true")
+	}
+	if f.Kind != pool.FailureUnauthorized {
+		t.Fatalf("Kind = %v,想要 unauthorized", f.Kind)
+	}
+	if f.Status != 401 {
+		t.Fatalf("Status = %d,想要 401", f.Status)
+	}
+}
+
+// T2.2 429 ⇒ FailureRateLimited,**冷却时长原样带过来**。
+//
+// ⚠️ 冷却时长丢了 = 号 0 秒后又被拉起来再失败(卡片「坑」段点名的最坏误判)。
+func TestFrom_RateLimitedKeepsRetryAfter(t *testing.T) {
+	f, ok := errmap.From(&imgapi.Error{
+		Kind:       imgapi.ErrRateLimited,
+		Status:     429,
+		RetryAfter: 30 * time.Second,
+	})
+	if !ok {
+		t.Fatal("From 的 ok = false,想要 true")
+	}
+	if f.Kind != pool.FailureRateLimited {
+		t.Fatalf("Kind = %v,想要 rate_limited", f.Kind)
+	}
+	if f.RetryAfter != 30*time.Second {
+		t.Fatalf("RetryAfter = %v,想要 30s", f.RetryAfter)
+	}
+	if f.Status != 429 {
+		t.Fatalf("Status = %d,想要 429", f.Status)
+	}
+}
+
+// T2.3 403 ⇒ FailureForbidden。
+func TestFrom_Forbidden(t *testing.T) {
+	f, ok := errmap.From(&imgapi.Error{Kind: imgapi.ErrForbidden, Status: 403})
+	if !ok {
+		t.Fatal("From 的 ok = false,想要 true")
+	}
+	if f.Kind != pool.FailureForbidden {
+		t.Fatalf("Kind = %v,想要 forbidden", f.Kind)
+	}
+	if f.Status != 403 {
+		t.Fatalf("Status = %d,想要 403", f.Status)
+	}
+}
+
+// T2.4 额度用完 ⇒ FailureQuotaExhausted(**不是策略**),恢复时刻原样带过来。
+//
+// ⚠️ 「恢复时刻归零」= 状态机兜底 6 小时 ⇒ 号白躺 6 小时。
+func TestFrom_QuotaExhaustedKeepsResetAt(t *testing.T) {
+	resetAt := baseTime.Add(6 * time.Hour)
+	f, ok := errmap.From(&imgapi.Error{Kind: imgapi.ErrQuotaExhausted, ResetAt: resetAt})
+	if !ok {
+		t.Fatal("From 的 ok = false,想要 true")
+	}
+	if f.Kind != pool.FailureQuotaExhausted {
+		t.Fatalf("Kind = %v,想要 quota_exhausted", f.Kind)
+	}
+	if f.Kind == pool.FailureContentPolicy {
+		t.Fatal("额度用完被映射成了内容策略拒绝")
+	}
+	if !f.ResetAt.Equal(resetAt) {
+		t.Fatalf("ResetAt = %v,想要 %v", f.ResetAt, resetAt)
+	}
+}
+
+// T2.5 策略拒绝 ⇒ FailureContentPolicy。
+func TestFrom_ContentPolicy(t *testing.T) {
+	f, ok := errmap.From(&imgapi.Error{Kind: imgapi.ErrContentPolicy})
+	if !ok {
+		t.Fatal("From 的 ok = false,想要 true")
+	}
+	if f.Kind != pool.FailureContentPolicy {
+		t.Fatalf("Kind = %v,想要 content_policy", f.Kind)
+	}
+}
+
+// T2.6 5xx 的真实形态(**Kind == nil**)⇒ FailureTransient。
+//
+// ⚠️ 这一支最容易漏:imgapi 的 kindForStatus 只认 401/403/429,
+// 所以 5xx 的 Error.Kind 就是 nil —— 桥包必须**显式**处理它。
+func TestFrom_UnknownKindIsTransient(t *testing.T) {
+	upstream := &imgapi.Error{Status: 500}
+	// ⚠️ 先确认前提:5xx 的错误确实没有分类(否则本测试测的是别的形态)。
+	if upstream.Kind != nil {
+		t.Fatalf("上游错误的 Kind = %v,想要 nil(5xx 没有语义分类)", upstream.Kind)
+	}
+	f, ok := errmap.From(upstream)
+	if !ok {
+		t.Fatal("From 的 ok = false,想要 true")
+	}
+	if f.Kind != pool.FailureTransient {
+		t.Fatalf("Kind = %v,想要 transient", f.Kind)
+	}
+	if f.Status != 500 {
+		t.Fatalf("Status = %d,想要 500", f.Status)
+	}
+}
+
+// T2.7 不是 imgapi.Error 的错(网络错 / 别的包的错)⇒ FailureTransient。
+func TestFrom_NonImgapiErrorIsTransient(t *testing.T) {
+	f, ok := errmap.From(errors.New("网络断了"))
+	if !ok {
+		t.Fatal("From 的 ok = false,想要 true")
+	}
+	if f.Kind != pool.FailureTransient {
+		t.Fatalf("Kind = %v,想要 transient", f.Kind)
+	}
+}
+
+// T2.8 From(nil) ⇒ ok == false(「没有失败」不是一种失败)。
+func TestFrom_NilError(t *testing.T) {
+	f, ok := errmap.From(nil)
+	if ok {
+		t.Fatal("From(nil) 的 ok = true,想要 false")
+	}
+	if f.Kind != pool.FailureUnknown {
+		t.Fatalf("Kind = %v,想要零值(unknown)", f.Kind)
+	}
+}
+
+// ---- 端到端(T2.9 ~ T2.14):错误 → 桥 → 池侧 → 归还 → 真的落库 ----
+
+// T2.9 429 ⇒ 落库 cooldown,status_until = now + retry_after。
+func TestEndToEnd_RateLimitedGoesCooldown(t *testing.T) {
+	f := newFixture(t, pool.SchedulerOptions{})
+	id := f.insert(t, "acct-1@example.invalid")
+	l := f.acquire(t)
+
+	retryAfter := 30 * time.Second
+	tr, kind := f.releaseByBridge(t, l, &imgapi.Error{
+		Kind:       imgapi.ErrRateLimited,
+		Status:     429,
+		RetryAfter: retryAfter,
+	})
+	if tr != pool.TriggerRateLimited {
+		t.Fatalf("Trigger = %v,想要 rate_limited", tr)
+	}
+	if !pool.SwitchAccount(kind) {
+		t.Fatal("429 应当换号")
+	}
+	row := f.raw(t, id)
+	if row.status != string(pool.StatusCooldown) {
+		t.Fatalf("库里状态 = %q,想要 cooldown", row.status)
+	}
+	want := baseTime.Add(retryAfter).Unix()
+	if !row.statusUntil.Valid || row.statusUntil.Int64 != want {
+		t.Fatalf("status_until = %v,想要 %d(now + retry_after)", row.statusUntil, want)
+	}
+}
+
+// T2.10 401 ⇒ 落库 need_refresh。
+func TestEndToEnd_UnauthorizedGoesNeedRefresh(t *testing.T) {
+	f := newFixture(t, pool.SchedulerOptions{})
+	id := f.insert(t, "acct-1@example.invalid")
+	l := f.acquire(t)
+
+	tr, kind := f.releaseByBridge(t, l, &imgapi.Error{Kind: imgapi.ErrUnauthorized, Status: 401})
+	if tr != pool.TriggerUnauthorized {
+		t.Fatalf("Trigger = %v,想要 unauthorized", tr)
+	}
+	if !pool.SwitchAccount(kind) {
+		t.Fatal("401 应当换号")
+	}
+	row := f.raw(t, id)
+	if row.status != string(pool.StatusNeedRefresh) {
+		t.Fatalf("库里状态 = %q,想要 need_refresh", row.status)
+	}
+}
+
+// T2.11 403 ⇒ 落库 suspect,且 forbidden_count == 1。
+func TestEndToEnd_ForbiddenGoesSuspectAndCounts(t *testing.T) {
+	f := newFixture(t, pool.SchedulerOptions{})
+	id := f.insert(t, "acct-1@example.invalid")
+	l := f.acquire(t)
+
+	tr, kind := f.releaseByBridge(t, l, &imgapi.Error{Kind: imgapi.ErrForbidden, Status: 403})
+	if tr != pool.TriggerForbidden {
+		t.Fatalf("Trigger = %v,想要 forbidden", tr)
+	}
+	if !pool.SwitchAccount(kind) {
+		t.Fatal("403 应当换号")
+	}
+	row := f.raw(t, id)
+	if row.status != string(pool.StatusSuspect) {
+		t.Fatalf("库里状态 = %q,想要 suspect", row.status)
+	}
+	if row.forbiddenCount != 1 {
+		t.Fatalf("forbidden_count = %d,想要 1", row.forbiddenCount)
+	}
+}
+
+// T2.12 额度用完 ⇒ 落库 quota_exhausted,status_until == ResetAt。
+func TestEndToEnd_QuotaExhaustedGoesQuotaExhausted(t *testing.T) {
+	f := newFixture(t, pool.SchedulerOptions{})
+	id := f.insert(t, "acct-1@example.invalid")
+	l := f.acquire(t)
+
+	// ⚠️ **恢复时刻必须与兜底值(6 小时)不同** ——
+	// 否则「带过来了」与「解析不出来,状态机兜底 6 小时」这两种情况落库结果一样,
+	// 这条断言就白写了(一个号白躺 6 小时正是卡片点名的最坏误判)。
+	resetAt := baseTime.Add(3 * time.Hour)
+	tr, kind := f.releaseByBridge(t, l, &imgapi.Error{Kind: imgapi.ErrQuotaExhausted, ResetAt: resetAt})
+	if tr != pool.TriggerQuotaExhausted {
+		t.Fatalf("Trigger = %v,想要 quota_exhausted", tr)
+	}
+	if !pool.SwitchAccount(kind) {
+		t.Fatal("额度用完应当换号")
+	}
+	row := f.raw(t, id)
+	if row.status != string(pool.StatusQuotaExhausted) {
+		t.Fatalf("库里状态 = %q,想要 quota_exhausted", row.status)
+	}
+	if !row.statusUntil.Valid || row.statusUntil.Int64 != resetAt.Unix() {
+		t.Fatalf("status_until = %v,想要 %d(ResetAt)", row.statusUntil, resetAt.Unix())
+	}
+}
+
+// T2.13 策略拒绝 ⇒ 落库 fresh,且 **forbidden_count == 0**(账号无罪)。
+//
+// ⚠️ 这一条钉的是「一句违禁 prompt 把好账号烧掉」那个坑:
+// 策略拒绝**不许**进 403 计数,也不许把号踢下去。
+func TestEndToEnd_ContentPolicyKeepsAccountAndDoesNotCount(t *testing.T) {
+	f := newFixture(t, pool.SchedulerOptions{})
+	id := f.insert(t, "acct-1@example.invalid")
+	l := f.acquire(t)
+
+	tr, kind := f.releaseByBridge(t, l, &imgapi.Error{Kind: imgapi.ErrContentPolicy})
+	if tr != pool.TriggerContentPolicy {
+		t.Fatalf("Trigger = %v,想要 content_policy", tr)
+	}
+	if pool.SwitchAccount(kind) {
+		t.Fatal("策略拒绝不该换号")
+	}
+	row := f.raw(t, id)
+	if row.status != string(pool.StatusFresh) {
+		t.Fatalf("库里状态 = %q,想要 fresh", row.status)
+	}
+	if row.forbiddenCount != 0 {
+		t.Fatalf("forbidden_count = %d,想要 0(策略拒绝不进 403 计数)", row.forbiddenCount)
+	}
+}
+
+// T2.14 瞬时故障(5xx)⇒ 落库 fresh(账号无罪)。
+func TestEndToEnd_TransientKeepsAccount(t *testing.T) {
+	f := newFixture(t, pool.SchedulerOptions{})
+	id := f.insert(t, "acct-1@example.invalid")
+	l := f.acquire(t)
+
+	tr, kind := f.releaseByBridge(t, l, &imgapi.Error{Status: 503})
+	if tr != pool.TriggerTransient {
+		t.Fatalf("Trigger = %v,想要 transient", tr)
+	}
+	if !pool.SwitchAccount(kind) {
+		t.Fatal("瞬时故障应当换号")
+	}
+	row := f.raw(t, id)
+	if row.status != string(pool.StatusFresh) {
+		t.Fatalf("库里状态 = %q,想要 fresh", row.status)
+	}
+	if row.forbiddenCount != 0 {
+		t.Fatalf("forbidden_count = %d,想要 0(瞬时故障不进 403 计数)", row.forbiddenCount)
+	}
+}
+
+// ---- 组合入口与边界守卫(T2.15 ~ T2.17)----
+
+// T2.15 Map = From + Classify,两条路径给出同一个答案。
+func TestMap_CombinesFromAndClassify(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"401", &imgapi.Error{Kind: imgapi.ErrUnauthorized, Status: 401}},
+		{"429", &imgapi.Error{Kind: imgapi.ErrRateLimited, Status: 429, RetryAfter: 30 * time.Second}},
+		{"403", &imgapi.Error{Kind: imgapi.ErrForbidden, Status: 403}},
+		{"额度用完", &imgapi.Error{Kind: imgapi.ErrQuotaExhausted, ResetAt: baseTime.Add(6 * time.Hour)}},
+		{"策略拒绝", &imgapi.Error{Kind: imgapi.ErrContentPolicy}},
+		{"5xx", &imgapi.Error{Status: 500}},
+		{"网络错", errors.New("网络断了")},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fail, ok := errmap.From(c.err)
+			if !ok {
+				t.Fatal("From 的 ok = false,想要 true")
+			}
+			wantTr, wantParams := fail.Classify()
+			gotTr, gotParams, ok := errmap.Map(c.err)
+			if !ok {
+				t.Fatal("Map 的 ok = false,想要 true")
+			}
+			if gotTr != wantTr {
+				t.Fatalf("Map 的 Trigger = %v,想要 %v", gotTr, wantTr)
+			}
+			if gotParams != wantParams {
+				t.Fatalf("Map 的 Params = %+v,想要 %+v", gotParams, wantParams)
+			}
+		})
+	}
+	if _, _, ok := errmap.Map(nil); ok {
+		t.Fatal("Map(nil) 的 ok = true,想要 false")
+	}
+}
+
+// T2.16 **internal/pool 本体不许 import internal/imgapi**。
+//
+// ⚠️ 这是规格 §12.3 / P3-2 决定 D5 的那条边界 —— 最容易被破(顺手 import 一行就完了),
+// 而破了的后果是「协议客户端」与「账号池」耦在一起。
+//
+// ⚠️ 扫的是 **internal/pool 目录下的 .go 文件**(不含子目录):
+// 子目录里的桥包(imgquota / errmap)本来就要 import imgapi,不算破边界。
+func TestPoolPackageDoesNotImportImgapi(t *testing.T) {
+	const forbidden = "gptrgtry/internal/imgapi"
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("拿不到本测试文件路径")
+	}
+	// 本文件在 internal/pool/errmap/ ⇒ 上两级就是 internal/pool。
+	poolDir := filepath.Dir(filepath.Dir(thisFile))
+	files, err := filepath.Glob(filepath.Join(poolDir, "*.go"))
+	if err != nil {
+		t.Fatalf("列 internal/pool 的文件: %v", err)
+	}
+	if len(files) == 0 {
+		t.Fatal("没扫到 internal/pool 下的任何 .go 文件(路径算错了?)")
+	}
+	for _, file := range files {
+		fset := token.NewFileSet()
+		parsed, err := parser.ParseFile(fset, file, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("解析 %s: %v", filepath.Base(file), err)
+		}
+		for _, imp := range parsed.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			if path == forbidden {
+				t.Errorf("%s import 了 %s —— 池不许依赖协议客户端(规格 §12.3 / 决定 D5)",
+					filepath.Base(file), forbidden)
+			}
+		}
+	}
+}
+
+// T2.17 忽略 Map 的第三个返回值 ⇒ 零值 Trigger(= TriggerLeased)⇒ 状态机必须**报错**。
+//
+// ⚠️ pool.Trigger 的零值是 TriggerLeased(iota 从 0 起)——
+//
+//	所以「忽略 ok」会把「没有失败」变成一次「领用」信号。
+//	这条测试钉住:这种误用必须**响亮地失败**,不许静默迁移。
+func TestMap_NilErrorTriggerCannotSilentlyTransition(t *testing.T) {
+	// ⚠️ 先确认前提:零值 Trigger 确实是 TriggerLeased。
+	if pool.Trigger(0) != pool.TriggerLeased {
+		t.Fatalf("pool.Trigger 的零值 = %v,想要 TriggerLeased(前提变了,本测试要重写)", pool.Trigger(0))
+	}
+	tr, params, ok := errmap.Map(nil)
+	if ok {
+		t.Fatal("Map(nil) 的 ok = true,想要 false")
+	}
+
+	f := newFixture(t, pool.SchedulerOptions{})
+	id := f.insert(t, "acct-1@example.invalid")
+	f.acquire(t)
+	// 账号此刻是 in_use(已被领用)—— 归还没有发生。
+	acc := f.get(t, id)
+	if acc.Status != pool.StatusInUse {
+		t.Fatalf("账号状态 = %q,想要 in_use", acc.Status)
+	}
+	// 把零值 Trigger 喂给状态机 ⇒ 必须报错。
+	if _, err := acc.Step(tr, params); !errors.Is(err, pool.ErrIllegalTransition) {
+		t.Fatalf("Step 的错误 = %v,想要 ErrIllegalTransition(不许静默迁移)", err)
+	}
+}
