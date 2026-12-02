@@ -109,11 +109,17 @@ func TestEmailAllocator_DefaultIdentityIsHashed(t *testing.T) {
 // T1.11 端点写错时报错,错误文本**不许**带出口令。
 //
 // ⚠️ 代理 URL 里通常带口令 ⇒ 错误文本里出现口令 = 凭据泄漏。
+//
+// ⚠️⚠️ **endpoint 必须内嵌凭据**:口令**不在这条路径上**时,
+// 「文本不含口令」是**恒真**的断言(恒绿)⇒ 验不到任何东西,却给人
+// 「口令泄漏这条路验过了」的错觉(账本 M153)。
+// 这里让口令**真的进过**那条会报错的路:地址里带 user:口令@,
+// 再让端口非法 ⇒ url.Parse 失败 ⇒ 走的是「剥掉地址」的 parseReason。
 func TestEmailAllocator_ConfigErrorDoesNotLeakToken(t *testing.T) {
 	const token = "test-proxy-token-secret"
 	cfg := StickyConfig{
-		// 少了端口 ⇒ 规范化阶段就会报错。
-		Endpoint: "http://127.0.0.1",
+		// 内嵌凭据 + 非法端口 ⇒ url.Parse 会失败,错误里**本可以**带出整条地址。
+		Endpoint: "http://user:" + token + "@127.0.0.1:not-a-port",
 		Token:    token,
 	}
 	a := NewEmailAllocator(cfg)
@@ -124,6 +130,9 @@ func TestEmailAllocator_ConfigErrorDoesNotLeakToken(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), token) {
 		t.Errorf("错误文本里出现了口令: %v", err)
+	}
+	if strings.Contains(err.Error(), "user:") {
+		t.Errorf("错误文本里出现了内嵌凭据: %v", err)
 	}
 }
 

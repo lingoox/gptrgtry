@@ -348,6 +348,10 @@ func (s *Store) GetAccountByEmail(ctx context.Context, email string) (pool.Accou
 //	真要换邮箱应该走删除+插入,而不是原地改。
 //
 // ⚠️ **不改 created_at**:那是入库时间,不可变。
+//
+// ⚠️ **调用方必须带上非空 device_id**:空的(或全是空格的)device_id
+// 会被守卫挡下,报「设备 id 不能为空」——
+// 「只想改 token」的调用方也得把 device_id 原样带回来。
 func (s *Store) UpdateAccount(ctx context.Context, a pool.Account) error {
 	// ⚠️ device_id 挡空:与 InsertAccount 同一条规则 ——
 	// 能把某个号的 device_id 改成空串,它的 EffectiveSessionID() 就会返回空串,

@@ -10,10 +10,10 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | **DONE** |
+| 状态 | **DONE**(修复轮 1 已并入;见 §8) |
 | 改动文件 | `internal/pool/sqlite/sqlite.go`(M98 + M99)、`internal/pool/sqlite/sqlite_test.go`(T1.1~T1.7)、`internal/proxy/alloc.go`(新)、`internal/proxy/alloc_test.go`(新,T1.8~T1.13) |
 | 验收命令 | `go build ./... && go vet ./... && go test ./... -count=1` ⇒ 全绿 |
-| 变异自证 | M1、M2、M16、M17、M18 全部按预期变红并已还原;另补一条**替代变异**验 T1.9(见 §4.2) |
+| 变异自证 | M1、M2、M16(=方案现称 **M16b**)、M17、M18 全部按预期变红并已还原;另补一条**替代变异**验 T1.9(见 §4.3);**修复轮 1** 追加 **M19** 的变异证据(见 §8.5) |
 | import 边界 | `internal/pool` 依赖 = {browserfp, pool};`internal/proxy` 依赖 = {httpclient, httpclient/bogdanfinn, proxy} ⇒ **两边都没有新增 import 边** |
 
 ---
@@ -79,8 +79,13 @@ var (
 **为什么加这个**:brief L3 要求 `internal/proxy` **不 import `internal/pool`**,
 但 Task 2 会在 `internal/pool` 里定义同形状的 `ProxyAllocator`。
 Go 的接口是结构化的,两边靠**方法签名**对齐即可。
-在 proxy 侧写一份**镜像接口 + 编译期断言**,能把「两边的签名会不会漂」这件事
-从运行期挪到编译期 —— 少一个方法或改了参数类型,`go build` 立刻红。
+在 proxy 侧写一份**镜像接口 + 编译期断言**,能挡住 **proxy 侧**的签名漂移 ——
+少一个方法或改了参数类型,`go build` 立刻红。
+⚠️ **它只锁住 proxy 侧**:镜像接口**定义在 `internal/proxy` 包内**、断言的是 proxy 侧自己的类型
+⇒ **pool 侧改了签名,proxy 包不会编译失败**。真正的**跨包**护栏留给 Task 2:
+`internal/pool/import_test.go`(`package pool_test`)可以 import `internal/proxy`
+而不产生循环(`internal/proxy` 不 import `internal/pool`),
+在那里写 `var _ pool.ProxyAllocator = (*proxy.EmailAllocator)(nil)` 才是有效的跨包断言。
 **这没有新增 import 边**:镜像接口只用基本类型,不 import 任何 pool 包。
 
 `EmailAllocator` 每次 `Allocate` 都用 `cfg.Email = email; cfg.Account = ""` 重新构造一条
@@ -123,7 +128,7 @@ Go 的接口是结构化的,两边靠**方法签名**对齐即可。
 | T1.8 | `TestEmailAllocator_SameEmailSameIdentity` | 同一 email 调两次 ⇒ **身份相同**且 **URL 相同**(「每账号一个固定出口」的基础) |
 | T1.9 | `TestEmailAllocator_DifferentEmailDifferentIdentity` | 两个不同 email ⇒ 身份**不同**(否则两个号挤在同一个出口) |
 | T1.10 | `TestEmailAllocator_DefaultIdentityIsHashed` | 默认身份模板下:身份以 `acct-` 开头、**不含原始邮箱**;URL 里也不含原始邮箱(邮箱进了代理认证 = 网关日志里有邮箱) |
-| T1.11 | `TestEmailAllocator_ConfigErrorDoesNotLeakToken` | 端点写错(少端口)⇒ 返回错误,且错误文本**不含**配置里的口令 `test-proxy-token-secret`(代理 URL 通常带口令 ⇒ 错误文本带口令 = 凭据泄漏) |
+| T1.11 | `TestEmailAllocator_ConfigErrorDoesNotLeakToken` | endpoint 写成**内嵌凭据**且解析失败的形态(`http://user:<token>@127.0.0.1:not-a-port`)⇒ 返回错误,且错误文本**既不含**那个 token、**也不含** `user:` 这一段凭据(代理 URL 通常带口令 ⇒ 错误文本带口令 = 凭据泄漏)。⚠️ **endpoint 必须内嵌凭据**:口令不在这条路径上时「文本不含口令」是**恒真**的断言 ⇒ 验不到任何东西(账本 M153)。判别力由 **M19** 证明(§8.5) |
 | T1.12 | `TestPoolAllocator_ReturnsURLFromPool` | 用假 `Provider` ⇒ `Allocate` 返回池子里那条 URL(`http://127.0.0.1:8080`),且**身份是空串** |
 | T1.13 | `TestPoolAllocator_NilPoolErrors` | `NewPoolAllocator(nil)` ⇒ 返回错误、**不 panic**,且不返回任何绑定 |
 
@@ -209,7 +214,8 @@ FAIL	gptrgtry/internal/proxy	0.198s
 换句话说,**brief 给 M16 写的红因(「同一 email 两次调用身份不同」)只对 T1.8 成立**,
 T1.9 天然不归它管。这是方案里的一处红因写错,不是实现问题。
 
-**为 T1.9 补的替代变异(能真正验证该约束)**:把身份改成**与邮箱无关**(恒定身份):
+**为 T1.9 补的替代变异(能真正验证该约束)**:把身份改成**与邮箱无关**(恒定身份)。
+(方案已在 2026-12-02 收编这条变异,编号 **M16b**;brief §六 现在是 M16 / M16b 两条。)
 
 ```go
 	cfg.Email = "mutation-fixed@example.com"   // 身份不再由 email 派生
@@ -291,8 +297,11 @@ ok  	gptrgtry/internal/proxy	0.183s
 2. **实现层面**:brief §4.2 的 `alloc.go` 全文照抄,**额外加了一个镜像接口
    `proxyAllocator` + 编译期断言**(§2.2)。这是**新增**,不是替换 ——
    brief 里的两个分配器类型、方法签名、行为一字未改。
-   加它的理由:把「Task 2 定义的 `pool.ProxyAllocator` 与 proxy 侧的签名会不会漂」
-   从运行期问题变成编译期问题,同时**不新增 import 边**(L3 的硬护栏不受影响)。
+   加它的理由:挡住 **proxy 侧**的签名漂移(少一个方法或改了参数类型,`go build` 立刻红),
+   同时**不新增 import 边**(L3 的硬护栏不受影响)。
+   ⚠️ 它**只锁 proxy 侧**:pool 侧改了签名,proxy 包不会编译失败 ⇒
+   真正的跨包断言留给 Task 2 的 `internal/pool/import_test.go`(`package pool_test`,
+   在那里 `var _ pool.ProxyAllocator = (*proxy.EmailAllocator)(nil)` 才有效)。
    断言用 `go list -deps` 验过:`internal/pool` 的依赖里没有 `internal/proxy`,反之亦然。
 3. **T1.3 的断言方式**:brief 只说「原行没被动过」,实现里额外把
    「没报错」改成 `t.Errorf`(不是 `Fatal`),让「行被改坏」这个症状也能报出来(§4.1)。
@@ -310,15 +319,14 @@ ok  	gptrgtry/internal/proxy	0.183s
    批量导入几千个号时,每个号会多做几次 `url.Parse` + sha256,量级上应该可以忽略,未实测。
 3. **`PoolAllocator` 的「同一 email 恒得同一条代理」没有保证** ——
    `Pool.Next` 是**顺序发牌**(不探活时按 URL 去重),同一个 email 第二次调用
-   会拿到**池子里下一条**,不是同一条!
-   ⚠️ 这与 brief L4 的契约「同一 email 重复调用必须给出同一个绑定」**直接冲突**。
-   我按 brief §4.2 的参考实现照抄了(`PoolAllocator.Allocate` 每次都调 `pool.Next`),
-   **没有自行加映射表** —— 加了就是超出「照抄参考实现」的行为改动,且会给 `proxy` 包引入
-   「email → 代理」的持久状态(与 Task 2 的导入语义耦合)。
-   **报给协调方裁定**:要么 Task 2 侧保证「每个 email 只调一次分配器」(导入是批量一次性动作,
-   天然满足),要么给 `PoolAllocator` 加一个内存里的 email→绑定 映射(但那样就有了状态与生命周期问题)。
-   **本卡自己的测试 T1.12 只断言「取到池子里那条 URL + 身份为空串」,没有断言「同 email 两次同一条」**
-   —— 就是因为这条契约在参考实现下**不成立**,硬写会红。
+   会拿到**池子里下一条**,不是同一条。
+   ⚠️ **【已由协调方订正吸收,账本 M147 / M149】**:
+   订正后的 L4 明确「`PoolAllocator` **不**保证跨调用稳定」——
+   它是**一次性分配器**:导入时每个账号调**一次**,绑定随账号落库,
+   **之后由数据库保证稳定**;「一号一未用出口」靠 `Pool.Next` 在**分配那一刻**的出口去重。
+   ⇒ 我按 brief §4.2 参考实现照抄**是对的**,**不需要回改行为**,
+   本轮只把 `alloc.go` 里那条**订正前**的旧契约注释改掉(见「修复轮 1」§8.1)。
+   真正的**跨包**护栏留给 Task 2(见 §2.2 与 §8.1 的说明)。
 4. **`PoolAllocator` 的探活开销**:`Pool.Next` 开了探活时会真的走网络(账号池探活 ⇒ 15 秒超时),
    导入器必须把分配放在事务外(brief L11/M91)。本卡只提供分配器,**不控制调用时机** ——
    那是 Task 2 的义务,已在报告里提醒。
@@ -337,7 +345,7 @@ ok  	gptrgtry/internal/proxy	0.183s
 
 - [x] 没有真实凭据进代码 / 测试 / 文档 / 提交信息(测试里一律 `test-access-token` / `test-proxy-token` / `test@example.com` 这类占位值)。
 - [x] 测试全部离线,不访问真实域名(粘性网关端点 `http://127.0.0.1:2260` 只是拼 URL 用,测试**不连**它;代理池用假 `Provider`)。
-- [x] 错误文本里没有邮箱、token、代理 URL、原始行内容(T1.4 显式断言 session id 的值不进错误文本;T1.11 断言口令不进错误文本)。
+- [x] 错误文本里没有邮箱、token、代理 URL、原始行内容(T1.4 显式断言 session id 的值不进错误文本;T1.11 断言**内嵌凭据的**口令与 `user:` 段都不进错误文本)。
 - [x] `internal/pool` **没有** import `internal/proxy`(`go list -deps ./internal/pool` ⇒ 只有 browserfp / pool)。
 - [x] `internal/proxy` **没有** import `internal/pool`(`go list -deps ./internal/proxy` ⇒ 只有 httpclient / bogdanfinn / proxy)。
 - [x] 没有给 `accounts` 表加 `exit_ip` 列(T1.7 护栏;`schema.sql` 未改)。
@@ -347,3 +355,173 @@ ok  	gptrgtry/internal/proxy	0.183s
 - [x] 格式验索引:`git show :<file> | gofmt -d` 对四个文件**全为空**。
 - [x] 没有动卡片 `docs/orchestration/tasks/P3-5.md`;没有实现 Task 2(`internal/pool/import.go` 不存在)。
 - [x] 临时辅助文件(备份目录、追加用的临时块)用完即删,未提交。
+---
+
+## 8. 修复轮 1
+
+> 评审结论:需求符合度 ✅、任务质量「通过」;1 个 Important 必须修,3 个 Minor 经协调方授权并入本轮。
+> BASE = `7bf8402`(本卡的实现提交),本轮在其之上改。
+
+### 8.1 【Important】`internal/proxy/alloc.go` —— 共享契约注释里固化的是**订正前**的旧契约
+
+**问题**:镜像接口 `proxyAllocator` 的注释写着
+
+> ⚠️ **同一 email 重复调用必须给出同一个绑定** ——
+> 身份稳定 ⇒ 出口稳定(这是「每账号一个固定出口」的基础)。
+
+这条注释挂在**两个分配器共同满足**的接口上,但 `PoolAllocator.Allocate` 每次都调
+`a.pool.Next(ctx)`(顺序发牌)⇒ 同一 email 第二次调用拿到的是**池子里下一条**。
+**契约注释断言的不变量,被它自己的一个实现违反。**
+Task 2 / P4-1 读 `alloc.go` 时最先看到的就是这个契约镜像 ——
+照它假设「分配器天然同 email 稳定」,就会对 `PoolAllocator` 写出错误假设或多余的 email→代理映射表。
+
+**怎么改的**(只改注释,**不动行为**):
+
+1. 镜像接口的注释换成**订正后的 L4**(账本 M147 / M149):
+
+   > `ProxyAllocator` 是**一次性分配器**:导入时每个账号调**一次**,绑定随账号落库,
+   > **之后由数据库保证稳定**。`EmailAllocator` **额外**保证「同一 email 多次调用给出同一身份」
+   > (身份由邮箱哈希派生 —— 粘性网关的性质);`PoolAllocator` **不**保证跨调用稳定
+   > (它是顺序发牌:「一号一未用出口」靠 `Pool.Next` 在**分配那一刻**的出口去重)。
+
+   并补一句「『稳定』的载体是**数据库里那一行**,不是分配器的内存状态 —— 别照着旧措辞给
+   `PoolAllocator` 写 email→代理 的映射表」,直接堵住那个具体的误用。
+   接口方法上的旧注释(`同一 email 重复调用必须给出同一个绑定`)一并换成
+   「返回的 error **不得含代理 URL 与任何凭据**(代理 URL 里通常带口令)」
+   —— 这条对**两个**实现都成立,且是真约束(L4 的后半句)。
+
+2. `PoolAllocator.Allocate` 的注释补上订正后的说明
+   (与订正后 brief §4.2 的参考实现逐字一致):
+
+   > ⚠️ **不保证跨调用稳定**:它是顺序发牌,同一 email 第二次调会拿到下一条。
+   > 「一号一未用出口」靠的是 Pool.Next 在**分配那一刻**的出口去重;
+   > 分配完之后绑定随账号落库,之后由数据库保证稳定(L4)。
+
+3. `EmailAllocator.Allocate` 的注释**保持不变**(「同一 email 重复调用 ⇒ 同一个身份 ⇒ 同一个出口」
+   对它成立)。
+
+**顺带把「镜像接口的作用范围」在注释里说准**(评审第 4 条 Minor 的同一处):
+镜像接口**定义在 `internal/proxy` 包内**、断言的是 proxy 侧自己的类型
+⇒ 它**只锁住 proxy 侧**的签名漂移;**pool 侧改了签名,proxy 包不会编译失败**。
+真正的**跨包**护栏留给 Task 2:`internal/pool/import_test.go`(`package pool_test`)
+可以 import `internal/proxy` 而不产生循环(`internal/proxy` 不 import `internal/pool`),
+在那里写 `var _ pool.ProxyAllocator = (*proxy.EmailAllocator)(nil)` 才是有效的跨包断言。
+这段说明也写进了 `alloc.go` 的注释里(免得下次又有人当成跨包护栏)。
+
+**行为零变化**:`EmailAllocator` / `PoolAllocator` 的方法体一个字没改;
+`go test ./internal/proxy/ -count=1` 全绿。
+
+### 8.2 【Minor】T1.11 原本是**恒真断言**,没有判别力
+
+**问题**:原 T1.11 用的 endpoint 是 `http://127.0.0.1`(少端口)。
+`NewStickyProvider` 的错误路径顺序是 `Normalize(endpoint)` → `renderIdentity` → `ApplyCredentials`,
+而 `Token` 字段**只参与第三步** ⇒ 少端口在**第一步**就报错,
+那时 token 根本没进过任何数据结构 ⇒ `strings.Contains(err.Error(), token)` **恒为 false**
+⇒ 这条测试**对任何实现都不可能失败**,却给人「口令泄漏这条路验过了」的安全感(账本 M153)。
+
+**怎么改的**:endpoint 改成**内嵌凭据**且解析失败的形态 ——
+口令**真的进过**那条会报错的路径:
+
+```go
+	const token = "test-proxy-token-secret"
+	cfg := StickyConfig{
+		// 内嵌凭据 + 非法端口 ⇒ url.Parse 会失败,错误里**本可以**带出整条地址。
+		Endpoint: "http://user:" + token + "@127.0.0.1:not-a-port",
+		Token:    token,
+	}
+```
+
+断言加到**两条**:错误文本**既不含**那个 token、**也不含** `user:` 这一段凭据。
+
+**先确认它走的是哪条路**(临时辅助测试,已删):错误文本是
+
+```
+proxy: sticky endpoint: proxy: 地址格式不对: invalid port ":not-a-port" after host
+```
+
+⇒ 确实是 `url.Parse` 失败 → `parseReason` 剥掉地址那条路(而不是「少端口」那种压根没碰口令的路)。
+
+### 8.3 【Minor】`UpdateAccount` 的文档注释没写新增的前置条件
+
+那段注释详列了「不改 forbidden_count / used_count / email / created_at」,
+但没写「调用方必须带上**非空 `device_id`**」。
+新守卫让「只想改 token 的调用方」必须先把 device_id 也带回来 ——
+今天没有生产调用方(零风险),但注释成本最低。
+
+**怎么改的**:在 `UpdateAccount` 的文档注释里补一段:
+
+> ⚠️ **调用方必须带上非空 device_id**:空的(或全是空格的)device_id
+> 会被守卫挡下,报「设备 id 不能为空」——
+> 「只想改 token」的调用方也得把 device_id 原样带回来。
+
+**只改注释,没动守卫逻辑。**
+
+### 8.4 【Minor】报告措辞(本节即其记录)
+
+- §2.2 与 §5.2:镜像接口的说法从「把两边的签名漂移从运行期挪到编译期」改成
+  「**只锁住 proxy 侧**;跨包护栏留给 Task 2 的 `import_test.go`」。
+- §6.3(L4 冲突那条顾虑):标注为「**已由协调方订正吸收**(M147 / M149)」——
+  订正后的 L4 明确 `PoolAllocator` 不保证跨调用稳定 ⇒ 我照抄 §4.2 参考实现**是对的**,
+  不用回改行为,只需改注释(见 §8.1)。
+- §4.3:原替代变异在方案里已被收编为 **M16b**,本报告补上了这个编号。
+
+### 8.5 M19 的变异自证(本轮新增)
+
+**变异**:`internal/proxy/normalize.go` 的 `parseReason` 改成直接返回 `err.Error()`
+(不再剥掉地址):
+
+```go
+ func parseReason(err error) string {
+-	var ue *url.Error
+-	if errors.As(err, &ue) && ue.Err != nil {
+-		return ue.Err.Error()
+-	}
+-	// 不是 url.Error 的都是我们自己写的消息(不带原始地址)。
+ 	return err.Error()
+ }
+```
+
+**怎么改的**:只替换这一个函数体,其余不动。
+(`url.Error` 的 `Error()` 会把整条地址带出来:`parse "http://user:…:not-a-port": invalid port …`。)
+
+**红了**:
+
+```
+=== RUN   TestEmailAllocator_ConfigErrorDoesNotLeakToken
+    alloc_test.go:132: 错误文本里出现了口令: proxy: sticky endpoint: proxy: 地址格式不对: parse "http://user:test-proxy-token-secret@127.0.0.1:not-a-port": invalid port ":not-a-port" after host
+    alloc_test.go:135: 错误文本里出现了内嵌凭据: proxy: sticky endpoint: proxy: 地址格式不对: parse "http://user:test-proxy-token-secret@127.0.0.1:not-a-port": invalid port ":not-a-port" after host
+--- FAIL: TestEmailAllocator_ConfigErrorDoesNotLeakToken (0.00s)
+FAIL
+FAIL	gptrgtry/internal/proxy	0.209s
+```
+
+**红因对不对**:对 —— 两条断言**都**炸了:口令出现在错误文本里、`user:` 这一段凭据也出现了。
+这证明改写后的 T1.11 **有牙**:它守的正是「错误路径不许把地址(含口令)带出来」这条约束
+(`normalize.go` 里 `parseReason` 的存在意义)。
+
+**还原后怎么确认变绿**:
+
+```
+$ git checkout -- internal/proxy/normalize.go
+$ git status --short internal/proxy/
+ M internal/proxy/alloc.go
+ M internal/proxy/alloc_test.go        ← 只有本轮该改的两个文件,normalize.go 已回到 BASE
+$ go test ./internal/proxy/ -count=1
+ok  	gptrgtry/internal/proxy	0.211s
+```
+
+### 8.6 本轮的验收
+
+```
+$ go build ./... && go vet ./... && go test ./... -count=1
+(全绿,20 个包 0 失败)
+```
+
+- `git show :internal/proxy/alloc.go | gofmt -d` ⇒ 空
+- `git show :internal/proxy/alloc_test.go | gofmt -d` ⇒ 空
+- `git show :internal/pool/sqlite/sqlite.go | gofmt -d` ⇒ 空
+- 提交用显式 pathspec:`internal/proxy/alloc.go`、`internal/proxy/alloc_test.go`、
+  `internal/pool/sqlite/sqlite.go`、`docs/orchestration/reports/P3-5-task1-report.md`
+  (**没有** `git add -A`;工作区里别人的 `docs/orchestration/*` 改动一律没碰)。
+- 临时辅助文件(确认错误路径用的 `internal/proxy/zz_tmp_test.go`、备份目录)用完即删、未提交。
+- 卡片 `docs/orchestration/tasks/P3-5.md` **未改动**;`internal/pool/import.go` **仍不存在**(Task 2 未开工)。

@@ -15,11 +15,26 @@ import (
 //
 // ⚠️ 签名的三个返回值**只用基本类型**(string, string, error),
 // 正是为了让它能被结构化地满足。
+//
+// ⚠️⚠️ **契约(订正后的 L4,账本 M147)**:
+// ProxyAllocator 是**一次性分配器** —— 导入时每个账号调**一次**,
+// 绑定随账号落库,**之后由数据库保证稳定**。
+//   - EmailAllocator **额外**保证「同一 email 多次调用给出同一身份」
+//     (身份由邮箱哈希派生 —— 粘性网关的性质);
+//   - PoolAllocator **不**保证跨调用稳定(它是顺序发牌:
+//     「一号一未用出口」靠 Pool.Next 在**分配那一刻**的出口去重)。
+//
+// ⚠️ 「稳定」的载体是**数据库里那一行**,不是分配器的内存状态 ——
+// 别照着旧措辞给 PoolAllocator 写 email→代理 的映射表。
+//
+// ⚠️ 这条镜像接口**只锁住 proxy 侧**的签名漂移(断言的是 proxy 侧自己的类型)。
+// 真正的**跨包**断言留给 Task 2:internal/pool/import_test.go(package pool_test)
+// 可以 import internal/proxy 而不产生循环(internal/proxy 不 import internal/pool),
+// 在那里写 `var _ pool.ProxyAllocator = (*proxy.EmailAllocator)(nil)` 才是有效的跨包断言。
 type proxyAllocator interface {
 	// Allocate 为 email 分配一条代理绑定。
 	//
-	// ⚠️ **同一 email 重复调用必须给出同一个绑定** ——
-	// 身份稳定 ⇒ 出口稳定(这是「每账号一个固定出口」的基础)。
+	// ⚠️ 返回的 error **不得含代理 URL 与任何凭据**(代理 URL 里通常带口令)。
 	Allocate(ctx context.Context, email string) (proxyURL string, proxyIdentity string, err error)
 }
 
@@ -80,6 +95,10 @@ func NewPoolAllocator(p *Pool) *PoolAllocator {
 //
 // ⚠️ 粘性身份留空:文件/API 源没有「身份决定出口」这回事,
 // 绑定关系由**代理 URL 本身**承担。
+//
+// ⚠️ **不保证跨调用稳定**:它是顺序发牌,同一 email 第二次调会拿到下一条。
+// 「一号一未用出口」靠的是 Pool.Next 在**分配那一刻**的出口去重;
+// 分配完之后绑定随账号落库,之后由数据库保证稳定(L4)。
 func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, string, error) {
 	if a.pool == nil {
 		return "", "", errors.New("proxy: 代理池是空的")
