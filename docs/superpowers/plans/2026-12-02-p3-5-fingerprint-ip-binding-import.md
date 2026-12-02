@@ -535,7 +535,7 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 | T1.8 | `TestEmailAllocator_SameEmailSameIdentity` | 同一 email 调两次 ⇒ identity 与 url 都相同 |
 | T1.9 | `TestEmailAllocator_DifferentEmailDifferentIdentity` | 两个不同 email ⇒ identity 不同 |
 | T1.10 | `TestEmailAllocator_DefaultIdentityIsHashed` | 默认身份模板下 identity 以 `acct-` 开头，且**不含原始邮箱** |
-| T1.11 | `TestEmailAllocator_ConfigErrorDoesNotLeakToken` | 端点写错 ⇒ 返回错误，且错误文本**不含**配置里的 token |
+| T1.11 | `TestEmailAllocator_ConfigErrorDoesNotLeakToken` | endpoint 写成**内嵌凭据**且解析失败的形态（如 `http://user:<token>@127.0.0.1:not-a-port`）⇒ 返回错误，且错误文本**既不含**那个 token、**也不含** `user:` 这一段凭据。⚠️ **endpoint 必须内嵌凭据**：口令不在这条路径上时，「文本不含口令」是**恒真**的断言 ⇒ 验不到任何东西（账本 M153）。判别力由 **M19** 证明 |
 | T1.12 | `TestPoolAllocator_ReturnsURLFromPool` | 用一个假 provider（假 `Provider` 实现）⇒ `Allocate` 返回池子里的那条 URL，**身份为空串** |
 | T1.13 | `TestPoolAllocator_NilPoolErrors` | `NewPoolAllocator(nil)` ⇒ 报错，不 panic |
 
@@ -602,6 +602,13 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 | **M16b** | `EmailAllocator` 的身份**与邮箱无关**(改成恒定值) | T1.9 | 两个不同 email 拿到同一个身份 |
 | **M17** | `EmailAllocator` 直接用原始邮箱当身份（不哈希） | T1.10 | identity 里出现了原始邮箱 |
 | **M18** | `PoolAllocator` 把 `px.Source` 当成身份返回 | T1.12 | 身份不是空串 |
+| **M19** | `internal/proxy/normalize.go` 的 `parseReason` 改成直接返回 `err.Error()`（不再剥掉地址） | T1.11 | 错误文本里出现了代理口令（`url.Error` 会把整条地址带出来） |
+
+⚠️ **2026-12-02 追加（M19）**：任务评审发现 **T1.11 的断言对任何实现都不可能失败** ——
+它用的 endpoint「少端口」会在 `Normalize` 的**第一步**就报错，那一步**根本没碰 `Token`** ⇒
+「错误文本不含口令」这条断言是**空的**，给人「口令泄漏这条路验过了」的错觉。
+⇒ T1.11 改成「endpoint **内嵌凭据**且解析失败」的形态，让口令**真的进过**那条错误路径；
+M19 就是给这条断言装上牙的变异。账本 **M153**。
 
 ---
 

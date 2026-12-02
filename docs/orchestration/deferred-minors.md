@@ -2508,3 +2508,68 @@
   写变异表时要把「用例怎么走到那一行」一起想清楚（这是 M138 / M148 的同族教训）。
 - **状态**：**fixed**（方案 §五「T2.12 的取消时机」小节 + T2.11 / T2.12 / T2.13 三行 + §六 M11 行已改；
   卡片已重新内联）
+---
+
+## M152 · 镜像接口 `proxyAllocator` 的保护范围被**报告说过头了**（真正的跨包断言留给 Task 2）
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 任务评审的 Minor 2
+- **问题**：实施者报告 §2.2 / §5.2 说镜像接口「把『Task 2 定义的 `pool.ProxyAllocator` 与 proxy 侧的签名会不会漂』
+  从运行期问题变成编译期问题」。**说过头了** —— 镜像接口**定义在 `internal/proxy` 包内**、
+  断言的是 proxy 侧自己的类型 ⇒ 它只能挡住 **proxy 侧**的方法签名漂移；
+  **pool 侧改了签名，proxy 包不会编译失败**。
+- **裁定**：镜像接口**保留**（它锁住 proxy 侧，仍然有价值，且不新增 import 边）；
+  报告措辞改成「只锁住 proxy 侧」。**真正的跨包护栏**放在 Task 2 ——
+  `internal/pool/import_test.go`（`package pool_test`）可以 import `internal/proxy`
+  而**不产生循环**（`internal/proxy` 不 import `internal/pool`），在那里写
+  `var _ pool.ProxyAllocator = (*proxy.EmailAllocator)(nil)` 才是有效的跨包断言。
+- **状态**：**fixed**（报告措辞在修复轮 1 里改；跨包断言写进 Task 2 的 brief）
+
+---
+
+## M153 · T1.11 的断言**对任何实现都不可能失败**（装了个假的「验过口令不泄漏」的招牌）
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 任务评审的 Minor 3
+- **位置**：`internal/proxy/alloc_test.go` 的 `TestEmailAllocator_ConfigErrorDoesNotLeakToken`
+- **问题**：`NewStickyProvider` 的错误路径顺序是
+  `Normalize(endpoint)` → `renderIdentity` → `ApplyCredentials`，
+  而 `Token` 字段**只参与第三步**。T1.11 用「少端口的 endpoint」触发的是**第一步**的错误，
+  那时 token 根本没进过任何数据结构 ⇒ `strings.Contains(err.Error(), token)` **恒为 false**
+  ⇒ **这条断言对任何 `EmailAllocator` 实现都是绿的**，没有判别力。
+  它给人「口令泄漏这条路验过了」的安全感，实际没验到。
+- **裁定**：**授权进修复轮 1**（不按 Minor 留在清单里）——
+  理由：这条测试的**存在意义**就是「口令不进错误文本」，
+  一条恒真的断言比没有这条测试更坏（它把没验过的东西说成验过了）。
+  改法：endpoint 改成**内嵌凭据**且解析失败的形态
+  （如 `http://user:<token>@127.0.0.1:not-a-port`），断言错误文本**既不含** token
+  **也不含** `user:` 这一段凭据；并用新增的 **M19**（把 `parseReason` 改成直接返回 `err.Error()`）
+  证明它**有牙**：那条变异下 T1.11 必须变红。
+- **状态**：**fixed**（方案 §五 T1.11 行 + §六 M19 已改；修复轮 1 执行）
+
+---
+
+## M154 · `renderIdentity` 的错误文本**会把原始邮箱带出来**（配置写错时暴露）
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 任务评审的 Minor 4
+- **位置**：`internal/proxy/sticky.go` 的 `renderIdentity`
+  （`fmt.Errorf("proxy: 身份模板 %q 里有没被替换的占位符(渲染结果 %q)", tmpl, out)`）
+- **问题**：`out` 是**渲染结果**。若配置里的 `Identity` 模板写成 `{email}{acc` 这种
+  （占位符拼错），`out` 里就有**原始邮箱** ⇒ 邮箱进了错误文本。
+  而全局硬约束是「**邮箱一律不进错误文本**」。默认模板 `"{account}"` 不触发，
+  ⇒ 属**配置出错时才暴露**的边角，但违反的是硬约束。
+- **为什么不在本卡修**：`internal/proxy` 的既有行为不在 P3-5 的交付物里
+  （方案「明确不做的事」写了不改 `internal/proxy` 的既有行为）。
+- **归属**：新建卡 [P3-12](tasks/P3-12.md)「`renderIdentity` 的错误文本不带邮箱」。
+- **状态**：todo（P3-12 已建卡）
+
+---
+
+## M155 · `UpdateAccount` 的文档注释**没写新增的前置条件**
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 任务评审的 Minor 5
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `UpdateAccount` 上方注释
+- **问题**：那段注释详列了「不改 forbidden_count / used_count / email / created_at」，
+  但**没写**「调用方必须带上非空 `device_id`」。新的 M98 守卫让
+  「只想改 token 的调用方」必须先把 device_id 也带回来。
+  今天没有生产调用方（全仓非测试调用点为 0）⇒ **零风险**，但注释成本最低。
+- **裁定**：**授权进修复轮 1**（一行注释，与同批改动一起提，免得下次再想起来）。
+- **状态**：**fixed**（修复轮 1 执行）
