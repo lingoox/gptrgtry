@@ -497,9 +497,10 @@ func TestQuotaChecker_RunLoopsUntilContextDone(t *testing.T) {
 	}
 }
 
-// T2.14:巡检**不改账号状态**(L10 的边界护栏)。
+// T2.14:巡检**不改非 fresh 账号的状态**(L11 的边界护栏)。
 //
-// 额度为 0 ⇒ 标 quota_exhausted 是 P3-10 的活;本卡只落额度事实。
+// ⚠️ P3-10 之后额度为 0 **会**下架 —— 但**只对 fresh 的号**。
+// 本条护住的是「冷却中的号不许被额度时间线覆盖」。
 func TestQuotaChecker_RefreshDoesNotChangeStatus(t *testing.T) {
 	st := newQuotaStore(t)
 	until := quotaBaseTime.Add(time.Hour)
@@ -590,11 +591,16 @@ func TestQuotaChecker_SweepProbesQuotaExhausted(t *testing.T) {
 	}
 }
 
-// T2.23:`Sweep` **不改账号状态**(L10 在主路径上的护栏)。
+// T2.23:`Sweep` **只对 fresh 的账号下架**(L11 的护栏)。
 //
-// ⚠️ T2.14 只护住了 `Refresh` 这条路径;而 `Sweep` 才是生产上的主路径
-// (定时巡检走的是它)。本条把护栏补到 `Sweep` 上。
-func TestQuotaChecker_SweepDoesNotChangeStatus(t *testing.T) {
+// ⚠️ P3-6 时这条是「Sweep 不改账号状态」;P3-10 把额度事实变成状态之后,
+// 口径变成「**非 fresh 的号状态不变**」—— 冷却中/嫌疑中的号即便额度已用完
+// 也不动它(两条时间线不许被串成一条,方案 L11)。
+// fresh 的号被标 quota_exhausted 那条由 T1.1 / T1.2 盯,这里不重复断言。
+//
+// ⚠️ 这条用例存在的理由:如果没有它,把「额度用完 ⇒ 下架」的范围从 fresh
+// 扩大到所有状态是**全仓全绿**的改坏(冷却时间线会被额度时间线覆盖)。
+func TestQuotaChecker_SweepDoesNotChangeNonFreshStatus(t *testing.T) {
 	st := newQuotaStore(t)
 	until := quotaBaseTime.Add(time.Hour)
 	cool := insertAccount(t, st, pool.Account{
@@ -602,9 +608,10 @@ func TestQuotaChecker_SweepDoesNotChangeStatus(t *testing.T) {
 		Status:      pool.StatusCooldown,
 		StatusUntil: until,
 	})
-	fresh := insertAccount(t, st, pool.Account{
-		Email:  "sweepfresh@example.com",
-		Status: pool.StatusFresh,
+	suspect := insertAccount(t, st, pool.Account{
+		Email:       "sweepSuspect@example.com",
+		Status:      pool.StatusSuspect,
+		StatusUntil: until,
 	})
 
 	p := &fakeProber{probe: func(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
@@ -621,22 +628,22 @@ func TestQuotaChecker_SweepDoesNotChangeStatus(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		id    int64
-		want  pool.Status
-		until time.Time
+		id   int64
+		want pool.Status
 	}{
-		{id: cool, want: pool.StatusCooldown, until: until},
-		{id: fresh, want: pool.StatusFresh},
+		{id: cool, want: pool.StatusCooldown},
+		{id: suspect, want: pool.StatusSuspect},
 	} {
 		acc, err := st.GetAccount(context.Background(), tc.id)
 		if err != nil {
 			t.Fatalf("GetAccount: %v", err)
 		}
 		if acc.Status != tc.want {
-			t.Errorf("id=%d 的 status=%q,想要 %q(巡检不改状态)", tc.id, acc.Status, tc.want)
+			t.Errorf("id=%d 的 status=%q,想要 %q(非 fresh 的号不改状态)", tc.id, acc.Status, tc.want)
 		}
-		if !acc.StatusUntil.Equal(tc.until) {
-			t.Errorf("id=%d 的 status_until=%v,想要 %v", tc.id, acc.StatusUntil, tc.until)
+		if got := acc.StatusUntil.Unix(); got != until.Unix() {
+			t.Errorf("id=%d 的 status_until=%v(Unix=%d),想要 %v(Unix=%d)",
+				tc.id, acc.StatusUntil, got, until, until.Unix())
 		}
 	}
 }
@@ -678,5 +685,227 @@ func TestQuotaChecker_PerAccountDelayDefaultsToOneSecond(t *testing.T) {
 	}
 	if pool.DefaultQuotaDelay != time.Second {
 		t.Errorf("DefaultQuotaDelay=%v,想要 1s", pool.DefaultQuotaDelay)
+	}
+}
+
+// ---- T1.1 ~ T1.6:额度事实 ⇒ 下架(P3-10)----
+//
+// ⚠️ P3-6 落的是**额度事实**(image_remaining / image_reset_at),
+// P3-10 把「额度用完」这条事实**变成账号状态**:号被标成 quota_exhausted,
+// 于是不再被取号(否则照旧撞 429)。
+//
+// ⚠️ 断言 status_until 一律按**整数秒**比 —— sqlite 落库就是整数秒
+// (toDBTime 截断,方向是向过去),拿带小数的时刻去比必然对不上。
+
+// T1.1:巡检查到 remaining = 0 且账号 fresh ⇒ 落库 status = 'quota_exhausted'。
+//
+// ⚠️ 走 `Sweep`(生产上的主路径):定时巡检走的是它。
+func TestQuotaCheckerMarksQuotaExhaustedAccount(t *testing.T) {
+	st := newQuotaStore(t)
+	id := insertAccount(t, st, pool.Account{Email: "t11@example.com"})
+
+	resetAt := quotaBaseTime.Add(2 * time.Hour)
+	p := &fakeProber{probe: func(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
+		return pool.QuotaInfo{Remaining: ptrInt(0), ResetAt: resetAt}, nil
+	}}
+
+	rep, err := newChecker(st, p, pool.QuotaCheckerOptions{}).Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if rep.Checked != 1 {
+		t.Fatalf("Checked=%d,想要 1", rep.Checked)
+	}
+
+	acc, err := st.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Status != pool.StatusQuotaExhausted {
+		t.Errorf("status=%q,想要 %q(额度用完就该下架)", acc.Status, pool.StatusQuotaExhausted)
+	}
+	if acc.ImageRemaining == nil {
+		t.Fatal("image_remaining 是 NULL,想要 0(额度用完是事实,必须落库)")
+	}
+	if *acc.ImageRemaining != 0 {
+		t.Errorf("image_remaining=%d,想要 0", *acc.ImageRemaining)
+	}
+	if !acc.ImageResetAt.Equal(resetAt) {
+		t.Errorf("image_reset_at=%v,想要 %v", acc.ImageResetAt, resetAt)
+	}
+}
+
+// T1.2:恢复时刻来自**上游给的 reset_at**,不是兜底的 6 小时(方案 L11)。
+//
+// ⚠️ 走 `Refresh`:显式刷新单个号的那条路径也要下架。
+func TestQuotaCheckerQuotaExhaustedUsesUpstreamResetAt(t *testing.T) {
+	st := newQuotaStore(t)
+	id := insertAccount(t, st, pool.Account{Email: "t12@example.com"})
+
+	resetAt := quotaBaseTime.Add(90 * time.Minute)
+	p := &fakeProber{probe: func(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
+		return pool.QuotaInfo{Remaining: ptrInt(0), ResetAt: resetAt}, nil
+	}}
+
+	if _, err := newChecker(st, p, pool.QuotaCheckerOptions{}).Refresh(context.Background(), id); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+
+	acc, err := st.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Status != pool.StatusQuotaExhausted {
+		t.Fatalf("status=%q,想要 %q", acc.Status, pool.StatusQuotaExhausted)
+	}
+	// ⚠️ 按整数秒比:sqlite 落库就是整数秒。
+	if got, want := acc.StatusUntil.Unix(), resetAt.Unix(); got != want {
+		t.Errorf("status_until=%v(Unix=%d),想要上游给的 reset_at=%v(Unix=%d)", acc.StatusUntil, got, resetAt, want)
+	}
+	// ⚠️ 顺带钉住「不是兜底的 6 小时」—— 两者的差别正是本条用例的意义。
+	if got, fallback := acc.StatusUntil.Unix(), quotaBaseTime.Add(pool.DefaultQuotaCooldown).Unix(); got == fallback {
+		t.Errorf("status_until=%v 恰好是兜底的 6 小时,想要上游给的 reset_at=%v", acc.StatusUntil, resetAt)
+	}
+}
+
+// T1.3:非 fresh 的号(冷却中)**状态与 status_until 都不变** ——
+// 钉住「两条时间线不串」(方案 L11)。
+//
+// ⚠️ 额度事实照旧落库(image_remaining = 0):那是**事实**,不是状态。
+// 本卡只让「额度事实 ⇒ 下架」这件事只发生在 fresh 的号上。
+func TestQuotaCheckerDoesNotMarkNonFreshAccount(t *testing.T) {
+	st := newQuotaStore(t)
+	until := quotaBaseTime.Add(time.Hour)
+	id := insertAccount(t, st, pool.Account{
+		Email:       "t13@example.com",
+		Status:      pool.StatusCooldown,
+		StatusUntil: until,
+	})
+
+	p := &fakeProber{probe: func(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
+		return pool.QuotaInfo{Remaining: ptrInt(0), ResetAt: quotaBaseTime.Add(3 * time.Hour)}, nil
+	}}
+
+	rep, err := newChecker(st, p, pool.QuotaCheckerOptions{}).Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if rep.Checked != 1 {
+		t.Fatalf("Checked=%d,想要 1", rep.Checked)
+	}
+
+	acc, err := st.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Status != pool.StatusCooldown {
+		t.Errorf("status=%q,想要 %q(非 fresh 的号不改状态)", acc.Status, pool.StatusCooldown)
+	}
+	if got, want := acc.StatusUntil.Unix(), until.Unix(); got != want {
+		t.Errorf("status_until=%v(Unix=%d),想要 %v(Unix=%d)(冷却时间线不许被额度时间线覆盖)",
+			acc.StatusUntil, got, until, want)
+	}
+	if acc.ImageRemaining == nil || *acc.ImageRemaining != 0 {
+		t.Errorf("image_remaining=%v,想要 0(额度事实照旧落库)", acc.ImageRemaining)
+	}
+}
+
+// T1.4:上游**没给** reset_at ⇒ 兜底 6 小时(pool.DefaultQuotaCooldown)。
+func TestQuotaCheckerQuotaExhaustedWithoutResetAtUsesSixHours(t *testing.T) {
+	st := newQuotaStore(t)
+	id := insertAccount(t, st, pool.Account{Email: "t14@example.com"})
+
+	// ResetAt 留零值 = 上游没给恢复时刻。
+	p := &fakeProber{probe: func(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
+		return pool.QuotaInfo{Remaining: ptrInt(0)}, nil
+	}}
+
+	if _, err := newChecker(st, p, pool.QuotaCheckerOptions{}).Refresh(context.Background(), id); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+
+	acc, err := st.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Status != pool.StatusQuotaExhausted {
+		t.Fatalf("status=%q,想要 %q", acc.Status, pool.StatusQuotaExhausted)
+	}
+	if pool.DefaultQuotaCooldown != 6*time.Hour {
+		t.Errorf("DefaultQuotaCooldown=%v,想要 6h", pool.DefaultQuotaCooldown)
+	}
+	want := quotaBaseTime.Add(pool.DefaultQuotaCooldown).Unix()
+	if got := acc.StatusUntil.Unix(); got != want {
+		t.Errorf("status_until=%v(Unix=%d),想要 now+6h=%v(Unix=%d)", acc.StatusUntil, got, quotaBaseTime.Add(pool.DefaultQuotaCooldown), want)
+	}
+}
+
+// T1.5:remaining = nil(额度未知)⇒ **不下架** —— 钉住「nil ≠ 0」。
+//
+// ⚠️ 把「额度未知」当成「额度用完」会把好号白下架。
+func TestQuotaCheckerDoesNotMarkWhenRemainingUnknown(t *testing.T) {
+	st := newQuotaStore(t)
+	id := insertAccount(t, st, pool.Account{Email: "t15@example.com"})
+
+	p := &fakeProber{probe: func(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
+		return pool.QuotaInfo{Remaining: nil}, nil
+	}}
+
+	rep, err := newChecker(st, p, pool.QuotaCheckerOptions{}).Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if rep.Checked != 1 {
+		t.Fatalf("Checked=%d,想要 1", rep.Checked)
+	}
+
+	acc, err := st.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Status != pool.StatusFresh {
+		t.Errorf("status=%q,想要 %q(额度未知不许下架)", acc.Status, pool.StatusFresh)
+	}
+	if !acc.StatusUntil.IsZero() {
+		t.Errorf("status_until=%v,想要零值", acc.StatusUntil)
+	}
+	if acc.ImageRemaining != nil {
+		t.Errorf("image_remaining=%d,想要 NULL(未知不是 0)", *acc.ImageRemaining)
+	}
+}
+
+// T1.6:被标成 quota_exhausted 的号**取不到** ——
+// ListCandidates 不含它,Scheduler.Acquire 也拿不到它。
+func TestQuotaCheckerMarkedAccountIsNotLeased(t *testing.T) {
+	st := newQuotaStore(t)
+	id := insertAccount(t, st, pool.Account{Email: "t16@example.com"})
+
+	p := &fakeProber{probe: func(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
+		return pool.QuotaInfo{Remaining: ptrInt(0), ResetAt: quotaBaseTime.Add(time.Hour)}, nil
+	}}
+
+	if _, err := newChecker(st, p, pool.QuotaCheckerOptions{}).Refresh(context.Background(), id); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+
+	// ListCandidates 只返回 fresh 的账号。
+	cands, err := st.ListCandidates(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("ListCandidates: %v", err)
+	}
+	if len(cands) != 0 {
+		t.Fatalf("ListCandidates 返回了 %d 个候选,想要 0(额度用完的号不该再被取)", len(cands))
+	}
+
+	// Scheduler.Acquire 也拿不到它(池里只有这一个号)。
+	sched := pool.NewScheduler(st, pool.SchedulerOptions{
+		Now: func() time.Time { return quotaBaseTime },
+	})
+	lease, err := sched.Acquire(context.Background(), nil)
+	if err == nil {
+		t.Fatalf("Acquire 拿到了账号 id=%d,想要拿不到(额度用完的号不该被领走)", lease.Account.ID)
+	}
+	if !errors.Is(err, pool.ErrNoAvailableAccount) {
+		t.Errorf("错误类型不对,想要 ErrNoAvailableAccount:%v", err)
 	}
 }

@@ -135,6 +135,9 @@ func NewQuotaChecker(store Store, prober QuotaProber, opts QuotaCheckerOptions) 
 //	Refresh 是**调用方点名要查某个号** ——
 //	调用方既然点名了,巡检器就没有替他决定「不该查」的资格。
 //	(人工排除的号要不要查,归调用方与 P3-10;巡检器不越权。)
+//
+// ⚠️ 查到**额度用完**(remaining = 0)⇒ 账号**当轮被下架**
+// (标 quota_exhausted,恢复时刻取上游给的 reset_at)—— 见 applyQuota。
 func (c *QuotaChecker) Refresh(ctx context.Context, id int64) (QuotaInfo, error) {
 	if c.store == nil {
 		return QuotaInfo{}, errors.New("巡检器没有存储层")
@@ -150,10 +153,54 @@ func (c *QuotaChecker) Refresh(ctx context.Context, id int64) (QuotaInfo, error)
 	if err != nil {
 		return QuotaInfo{}, err
 	}
-	if err := c.store.SetQuota(ctx, id, q.Remaining, q.ResetAt); err != nil {
+	if err := c.applyQuota(ctx, acc, q); err != nil {
 		return QuotaInfo{}, err
 	}
 	return q, nil
+}
+
+// applyQuota 落一次额度查询结果,并在「额度用完」时把账号下架。
+//
+// ⚠️ **额度写入与下架在同一个事务里** —— 只写额度不写状态,中间崩了 ⇒
+// 库里「额度 0」但账号还是 fresh ⇒ 会被取号 ⇒ 撞 429。
+//
+// ⚠️ **事务里必须重读账号**:事务外读到的状态可能已经过时
+// (比如刚被别人领走)⇒ 只有「现在还是 fresh」才下架。
+//
+// ⚠️ **只对 fresh 的账号下架**(理由见方案 L11):
+//   - 状态机的 TriggerQuotaExhausted 是**请求结果类**信号,受 R2 约束
+//     (只有 fresh / in_use 能吃)—— 对 cooldown 的号调它会报非法迁移;
+//   - 已经在池外的号本来就不会被取号 ⇒ 早标晚标不影响「不被取」;
+//   - 改 status_until 会把「冷却时间线」与「额度时间线」串成一条(规格 §4.1)。
+func (c *QuotaChecker) applyQuota(ctx context.Context, acc Account, q QuotaInfo) error {
+	return c.store.WithTx(ctx, func(tx Store) error {
+		cur, err := tx.GetAccount(ctx, acc.ID)
+		if err != nil {
+			return err
+		}
+		if err := tx.SetQuota(ctx, acc.ID, q.Remaining, q.ResetAt); err != nil {
+			return err
+		}
+		// ⚠️ **nil = 额度未知**,不是「用完了」⇒ 不许下架。
+		if q.Remaining == nil {
+			return nil
+		}
+		// ⚠️ **只对 fresh 的账号下架**(理由见上面的注释)。
+		if cur.Status != StatusFresh {
+			return nil
+		}
+		// ⚠️ **额度用完(remaining == 0)才下架** —— 额度还有(n > 0)就不动它。
+		if *q.Remaining == 0 {
+			// ⚠️ **ResetAt 零值 ⇒ 状态机用 now + DefaultQuotaCooldown(6 小时)兜底**;
+			//    非零值 ⇒ 直接用上游给的恢复时刻(方案 L11 的时间来源)。
+			tr, err := cur.Step(TriggerQuotaExhausted, Params{Now: c.now(), ResetAt: q.ResetAt})
+			if err != nil {
+				return err
+			}
+			return tx.SetStatus(ctx, acc.ID, tr.Next, tr.Until, tr.Reason)
+		}
+		return nil
+	})
 }
 
 // Sweep 巡检所有「该查」的账号。
@@ -194,7 +241,7 @@ func (c *QuotaChecker) Sweep(ctx context.Context) (QuotaSweepReport, error) {
 			rep.failed(acc, err)
 			continue
 		}
-		if err := c.store.SetQuota(ctx, acc.ID, q.Remaining, q.ResetAt); err != nil {
+		if err := c.applyQuota(ctx, acc, q); err != nil {
 			rep.failed(acc, err)
 			continue
 		}
