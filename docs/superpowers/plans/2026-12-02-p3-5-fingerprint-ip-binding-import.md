@@ -552,7 +552,7 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 | # | 测试名 | 断言 |
 |---|---|---|
 | T2.1 | `TestImport_InitialStateIsFresh` | 导入 1 条 ⇒ 库里那条：`Status == fresh`、`StatusUntil.IsZero()`、`UsedCount == 0`、`ForbiddenCount == 0`、`ImageRemaining == nil` |
-| T2.2 | `TestImport_SessionIDDiffersFromDeviceID` | 注入一个返回**固定两个不同值**的 UUID 生成器 ⇒ 落库的 `session_id != device_id`，且 `session_id` 是第二个值 |
+| T2.2 | `TestImport_SessionIDDiffersFromDeviceID` | 注入一个 UUID 生成器，**依次**返回 `["same-value", "same-value", "second-value"]`（**前两次同值、第三次另一个值**）⇒ 设备 id = 第 1 次的值、会话 id = 第 3 次的值（**两个不同的值**）且 `session_id != device_id`。⚠️ **生成器的形状不能写成「交替返回两个不同的值」** —— 那样会话 id 仍不等于设备 id，**M3 就测不出来**（账本 M138 / M171） |
 | T2.3 | `TestImport_SessionIDAlwaysEqual_FailsAndWritesNothing` | 注入一个**永远返回同一个值**的生成器 ⇒ 导入报错（文案含 `会话 id`），且 `ListAccounts` **为空** |
 | T2.4 | `TestImport_DeviceIDUniquePerAccount` | 默认生成器（真实 `util.NewUUID`）⇒ 两条记录的 `device_id` 不同 |
 | T2.5 | `TestImport_SessionIDUniquePerAccount` | 两条记录的 `session_id` 不同 |
@@ -574,6 +574,9 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 | T2.21 | `TestImport_ResultReportsIDs` | `Imported == n`，`IDs` 长度 n 且互不相同；每个 id 能 `GetAccount` 取到 |
 | T2.22 | `TestImport_StoredIdentityResolvesTemplate` | 导入后取账号调 `Identity()` ⇒ 拿到的模板 id 与落库的 `fingerprint_id` 一致（画像真的固定住了） |
 | T2.23 | `TestImport_DefaultAllocatorNil_IsRejected` | 分配器为 nil 且记录没给 `proxy_url` ⇒ 报错含 `没有代理绑定` |
+| T2.24 | `TestImport_ProxyAllocationHappensOutsideTransaction` | **L11 的守卫**（实施者自加）：分配器被调用时**事务还没开** ⇒ 断言分配器替身看到的「事务深度」为 0。⚠️ 事务里放网络调用 = 一次长时间写锁（账本 M91）—— 这条硬约束此前只有注释里的承诺 |
+| T2.25 | `TestImport_UsesExactlyOneTransaction` | **L10 的守卫**（实施者自加）：导入 N 条 ⇒ `WithTx` **只被调一次**（不是一个记录一个事务） |
+
 
 ---
 
@@ -598,12 +601,12 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 | **M7** | 忽略记录里的 `device_id`（总是新生成） | T2.9 | 落库的不是 `fixed-device-1` |
 | **M8** | 即使记录里带了 `proxy_url` 也去调分配器 | T2.11 | 分配器调用次数变成 1 |
 | **M9** | 吞掉分配器的错误（用空 url 继续往下走） | T2.12 | 不再报错，且有账号被写进去了 |
-| **M10** | 去掉批内重复预检 `checkBatchDuplicates` | T2.14 / T2.15 | 错误文本从「第 N 条与第 M 条…」变成数据库的 `设备 id 已被占用` / `会话 id 已被占用`（**行号消失**） |
+| **M10** | 去掉批内重复预检 `checkBatchDuplicates` | T2.14 / T2.15 | 错误文本从「第 N 条与第 M 条…」变成数据库的 `设备 id 已被占用` / `会话 id 已被占用`。⚠️ **实测的准确红因**（账本 M172）：**与失败行相撞的那一条**的行号消失，但**失败行自己的行号仍在**（导入器的包裹文案「第 N 条记录写入失败」带着它）⇒ 所以 T2.14 / T2.15 断的是**另一条**行号 |
 | **M11** | `WithTx` 的回调里忽略 `InsertAccount` 的错误并继续 | T2.13 | 另一条记录被写进去了（半批状态） |
 | **M12** | 导入时把 `status` 写成 `in_use` | T2.1 | `status` 不是 `fresh` |
 | **M13** | 导入时把 `used_count` 写成 1 | T2.1 | `used_count != 0` |
 | **M14** | 解析失败时把原始行内容拼进错误文本 | T2.16 / T2.18 | 错误文本里出现了那一行的原文（含 token） |
-| **M15** | 去掉空行过滤（空行当成一条记录） | T2.20 | `Imported` 多了 1，或报「缺少邮箱」 |
+| **M15** | 去掉空行过滤（空行当成一条记录） | T2.20 | ⚠️ **实测的准确红因**（账本 M172）：空行在 **JSON 解析那一步**就炸了 ⇒ 报「第 N 行不是合法的 JSON」，**不是**「`Imported` 多了 1」也不是「报缺少邮箱」。仍是红，只是拦在更早的一步 |
 | **M16** | `EmailAllocator` 每次生成随机身份而不是由邮箱派生 | T1.8 | 同一 email 两次调用身份不同 |
 | **M16b** | `EmailAllocator` 的身份**与邮箱无关**(改成恒定值) | T1.9 | 两个不同 email 拿到同一个身份 |
 | **M17** | `EmailAllocator` 直接用原始邮箱当身份（不哈希） | T1.10 | identity 里出现了原始邮箱 |
@@ -733,7 +736,11 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 - [ ] **Step 2: 跑测试确认失败**：`go test ./internal/pool/ -count=1` ⇒ 期望 FAIL（`Import` 还不存在）
 - [ ] **Step 3: 实施 `internal/pool/import.go`**（照抄 §4.1）
 - [ ] **Step 4: 跑测试确认通过**：`go test ./internal/pool/ -count=1` ⇒ 期望 PASS
-- [ ] **Step 5: 跑变异 M3~M15** ⇒ 每条都要**红**，且红因与 §六 表里写的一致；跑完 `git checkout -- internal/pool/import.go` 还原
+- [x] **Step 5: 跑变异 M3~M15** ⇒ 每条都要**红**，且红因与 §六 表里写的一致；还原见下面的注
+- ⚠️ **还原命令的坑**（账本 **M173**）：`git checkout -- internal/pool/import.go` 在**提交之前**是**空操作** ——
+  那时文件还没被跟踪，`git checkout` 拿它没辙 ⇒ 要么先 `git add` 再还原，
+  要么留一份 pristine 副本（`cp` 一份，改完 `cp` 回去）并用 `md5sum` 校验。
+  **本卡实施者用的是 pristine 副本**。
 - [ ] **Step 6: 全仓自检**：`go build ./... && go vet ./... && go test ./... -count=1` ⇒ 全绿；`git show :internal/pool/import.go | gofmt -d` 为空
 - [ ] **Step 7: 提交**（显式路径）：
   ```bash
