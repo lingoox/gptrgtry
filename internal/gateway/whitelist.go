@@ -79,8 +79,14 @@ type Whitelist struct {
 	key WhitelistKeyFunc
 	// logger 是告警日志;nil ⇒ 丢弃。
 	logger *log.Logger
-	// emptyWarn 保证「名单为空」的告警只打一次。
-	emptyWarn sync.Once
+	// emptyWarned 记录「当前这份名单是空的」这件事**告警过没有**。
+	//
+	// ⚠️ **按状态翻转告警,不是「一辈子只告警一次」** ——
+	// 「空 → 有 → 空」这**第二次变空必须再告警一次**,
+	// 否则白名单**静默 fail-open**(放行一切)而日志里一条新告警都没有。
+	//
+	// ⚠️ **受 mu 保护** —— 它是会被写的状态,不能当只读字段。
+	emptyWarned bool
 }
 
 // NewWhitelist 造白名单。
@@ -113,6 +119,11 @@ func (w *Whitelist) SetWhitelist(items []string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.entries = entries
+	// ⚠️ **名单非空 ⇒ 把「已经告警过空」这个状态清掉** ——
+	// 下一次再变空时必须**再**告警一次(L6)。
+	if len(entries) > 0 {
+		w.emptyWarned = false
+	}
 	return nil
 }
 
@@ -129,8 +140,8 @@ func (w *Whitelist) Allowed(r *http.Request) bool {
 	w.mu.RUnlock()
 	// ⚠️ **条目一旦建好就不再改** ⇒ 拿着这份切片出锁是安全的(L10)。
 	if len(entries) == 0 {
-		// ⚠️ **名单为空 ⇒ 白名单静默失效** ⇒ 必须告警一次,让运维看得见(L6)。
-		w.warnEmptyOnce()
+		// ⚠️ **名单为空 ⇒ 白名单静默失效** ⇒ 必须告警,让运维看得见(L6)。
+		w.warnEmpty()
 		return true
 	}
 	addr, id, err := w.identity(r)
@@ -154,14 +165,19 @@ func (w *Whitelist) identity(r *http.Request) (netip.Addr, string, error) {
 	return key(r)
 }
 
-// warnEmptyOnce 打一次「名单为空」的告警。
-func (w *Whitelist) warnEmptyOnce() {
-	w.emptyWarn.Do(func() {
-		if w.logger == nil {
-			return
-		}
-		w.logger.Printf("⚠️ 白名单为空 ⇒ 白名单不生效(放行一切);请确认名单是否已下发")
-	})
+// warnEmpty 告警「名单为空」。
+//
+// ⚠️ **按状态翻转告警** —— 同一个「空」状态只告警一次,
+// 但「空 → 有 → 空」的**第二次变空**要**再**告警一次(L6)。
+func (w *Whitelist) warnEmpty() {
+	w.mu.Lock()
+	already := w.emptyWarned
+	w.emptyWarned = true
+	w.mu.Unlock()
+	if already || w.logger == nil {
+		return
+	}
+	w.logger.Printf("⚠️ 白名单为空 ⇒ 白名单不生效(放行一切);请确认名单是否已下发")
 }
 
 // parseWhitelistEntries 把名单条目解析成内部条目。
@@ -190,6 +206,10 @@ func parseWhitelistEntries(items []string) ([]whitelistEntry, error) {
 			if addr.Is4In6() {
 				return nil, fmt.Errorf("白名单第 %d 条用了 v4-mapped 写法,请改写成 v4", i+1)
 			}
+			// ⚠️ **剥掉 zone** —— 客户端侧的 zone 已被 clientAddr 剥掉,
+			// 名单侧不剥 ⇒ **两边口径不对称** ⇒ `fe80::1%eth0` 这种条目
+			// **永远匹配不上**客户端(客户端那边是 `fe80::1`)。
+			addr = addr.WithZone("")
 			out = append(out, whitelistEntry{addr: addr})
 			continue
 		}

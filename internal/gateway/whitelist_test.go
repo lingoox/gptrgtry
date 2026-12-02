@@ -269,6 +269,50 @@ func TestWhitelistAndLimiterShareClientAddr(t *testing.T) {
 	}
 }
 
+// T44.21 —— 精确 IP 条目**剥掉 IPv6 zone**。
+//
+// ⚠️ **客户端侧的 zone 已被 clientAddr 剥掉** ⇒ 名单侧也要剥 ⇒ 两边口径一致。
+func TestWhitelistStripsZoneFromExactEntry(t *testing.T) {
+	s := wlServer(t, []string{"fe80::1%eth0"}, WhitelistOptions{})
+	if rec := postFrom(t, s, "[fe80::1%eth0]:1234", `{"prompt":"一只猫"}`); rec.Code != http.StatusOK {
+		t.Fatalf("带 zone 的精确条目没匹配上,状态码 = %d", rec.Code)
+	}
+}
+
+// T44.22 —— 名单「空 → 有 → 空」⇒ **第二次变空要再告警一次**。
+//
+// ⚠️ **白名单静默 fail-open 必须看得见** —— 只告警「一辈子一次」的话,
+// 「空 → 有 → 空」的第二次变空就是**静默失效**,日志里一条新告警都没有。
+func TestWhitelistWarnsAgainWhenListBecomesEmpty(t *testing.T) {
+	var buf bytes.Buffer
+	logger := log.New(&buf, "", 0)
+	s := wlServer(t, nil, WhitelistOptions{Logger: logger})
+	// 第一次为空 ⇒ 告警一次。
+	if rec := postFrom(t, s, "198.51.100.9:1234", `{"prompt":"一只猫"}`); rec.Code != http.StatusOK {
+		t.Fatalf("空名单时请求被拒了,状态码 = %d", rec.Code)
+	}
+	if n := strings.Count(buf.String(), "白名单为空"); n != 1 {
+		t.Fatalf("第一次为空时告警打了 %d 次,想要 1 次", n)
+	}
+	// 推一份有效名单 ⇒ 名单生效。
+	if err := s.whitelist.SetWhitelist([]string{"192.0.2.1"}); err != nil {
+		t.Fatalf("热更新: %v", err)
+	}
+	if rec := postFrom(t, s, "198.51.100.9:1234", `{"prompt":"一只猫"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("名单生效后不该放行,状态码 = %d", rec.Code)
+	}
+	// 再清空 ⇒ 必须**再**告警一次。
+	if err := s.whitelist.SetWhitelist(nil); err != nil {
+		t.Fatalf("热更新: %v", err)
+	}
+	if rec := postFrom(t, s, "198.51.100.9:1234", `{"prompt":"一只猫"}`); rec.Code != http.StatusOK {
+		t.Fatalf("名单又空了却没放行,状态码 = %d", rec.Code)
+	}
+	if n := strings.Count(buf.String(), "白名单为空"); n != 2 {
+		t.Fatalf("第二次变空后告警一共打了 %d 次,想要 2 次", n)
+	}
+}
+
 // T44.20 —— 精确身份条目生效(P4-5 的接入口)。
 func TestWhitelistMatchesExactIdentity(t *testing.T) {
 	key := func(r *http.Request) (netip.Addr, string, error) {
