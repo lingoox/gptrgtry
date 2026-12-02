@@ -466,7 +466,7 @@ func (s *ExpiryScanner) Run(ctx context.Context, report func(ExpirySweepReport, 
 |---|---|---|
 | T2.1 | `TestListExpiredOnlyReturnsExpiringStatuses` | `cooldown` / `quota_exhausted` / `suspect` 且到期 ⇒ 返回；`fresh` / `in_use` / `banned` / `need_refresh` / `dead` / `disabled` ⇒ **不返回**。⚠️ **`in_use` 必须单独钉**：它的 `status_until` 是**租约到期时间**（非空！）⇒ 这一条专门挡「把租约到期当成状态到期」 |
 | T2.2 | `TestListExpiredRespectsCutoff` | `cutoff` 之前的到期账号 ⇒ 返回；`cutoff` 之后的 ⇒ **不返回** |
-| T2.3 | `TestListExpiredRespectsLimit` | `limit = 2` ⇒ 只返回 2 条；`limit <= 0` ⇒ 不限 |
+| T2.3 | `TestListExpiredRespectsLimit` | `limit = 2` ⇒ 只返回 2 条；`limit <= 0` ⇒ 不限。⚠️ **上限必须在 SQL 侧生效** —— 用一个**记录 SQL 文本**的 querier 包装器（`sqlite.Store.q` 是包内字段，而 `sqlite_test.go` 是 `package sqlite` ⇒ 可以换掉它）断言查询串里带 `LIMIT ?` 且参数里有 limit ⇒ 钉住「不许把全部候选读进内存再截」 |
 | T2.4 | `TestListExpiredOrdersByStatusUntil` | 多个到期账号 ⇒ 按 `status_until` 升序（**先到期先回池**） |
 | T2.5 | `TestListExpiredUsesStatusUntilIndex` | `EXPLAIN QUERY PLAN` 里出现 `idx_accounts_status_until`，且**不含**全表 `SCAN accounts` |
 | T2.6 | `TestUpdateAccountDoesNotOverwriteQuota` | ⚠️ **钉住 L13**：先 `SetQuota(remaining = 0, reset_at = T)`，再拿一份**过期快照**去 `UpdateAccount` ⇒ 库里 `image_remaining` 仍是 0、`image_reset_at` 仍是 `T`（**额度没被盖回旧值**） |
@@ -502,7 +502,7 @@ func (s *ExpiryScanner) Run(ctx context.Context, report func(ExpirySweepReport, 
 | **M4** | `applyQuota` 里 `SetStatus` 的 `until` 传成零值（不传 `tr.Until`） | T1.2、T1.4 | `status_until` 落成 NULL ⇒ 恢复时刻丢了（T1.4 期望 6 小时、T1.2 期望上游时刻，都红） |
 | **M5** | `ListExpired` 的 SQL 去掉 `status IN (...)` 过滤 | T2.1 | **`in_use` 的号被当成到期号**（它的 `status_until` 是租约到期时间）⇒ 正在干活的号会被误恢复（L4） |
 | **M6** | `ListExpired` 的 SQL 把 `status_until <= ?` 改成 `status_until >= ?` | T2.2 | 返回的是**还没到期**的号（方向反了） |
-| **M7** | `ListExpired` 的 SQL 去掉 `LIMIT`（改成在 Go 侧截） | T2.3 | ⚠️ 上限必须在**存储侧**生效 —— 否则 Go 侧仍会把全部候选读进内存再截（T2.3 断言的是「返回条数」，Go 侧截也能过 ⇒ **本条变异要配合「读取量」断言**：断言 SQL 文本里带 `LIMIT`，或断言返回条数与 limit 一致时 SQL 只取了 limit 行） |
+| **M7** | `ListExpired` 忽略 `limit`（当成不限，SQL 里不加 `LIMIT`） | T2.3 | 返回的条数超过 limit ⇒ 上限没生效。⚠️ **反过来**若把 limit 挪到 Go 侧截（SQL 不带 LIMIT、Go 侧只留 limit 行）⇒ **条数照样对** ⇒ 行为断言抓不到 ⇒ **必须**有 T2.3 里那条「SQL 文本带 `LIMIT ?`」的白箱断言来钉它 |
 | **M8** | `UpdateAccount` 里把 `image_remaining` / `image_reset_at` / `quota_checked_at` **加回** UPDATE | T2.6 | 「读-改-写」把额度盖回旧值 ⇒ 额度事实丢失（L13） |
 | **M9** | `schema_index.sql` 里不建 `idx_accounts_status_until`（或建在别的列上） | T2.5 | 候选查询退化成全表扫 ⇒ DB 侧 O(账号数) |
 | **M10** | 扫描器的 `cutoff` 从 `now.Add(-ExpiryGrace)` 改成 `now` | T3.5 | ⚠️ 落库截断造成的**早放 1 秒**没了 ⇒ 在真实重置时刻之前就把号放回池子 ⇒ 那个窗口会撞 429（L5） |
