@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -130,7 +131,9 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "no_account_available", "当前没有可用的账号")
 			return
 		}
-		s.logf("取号失败: %v", err)
+		// ⚠️ **L21:日志里也不回显原始错误** ⇒ 只记错误**类型**
+		// (池/sqlite 的错误文本是否带凭据**本卡判不了**,无法证伪就不放行)。
+		s.logf("取号失败: 类型=%T", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "网关内部错误")
 		return
 	}
@@ -143,15 +146,19 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 		// 客户端断连不该让号一直挂在 in_use(要等租约到期才回收)。
 		if _, err := s.pool.Release(context.WithoutCancel(ctx), lease, trigger, params); err != nil {
 			// 归还失败 ⇒ 号会挂在 in_use,到期由回收器收回来。
-			s.logf("归还账号失败: id=%d err=%v", lease.Account.ID, err)
+			// ⚠️ **L21:日志里也不回显原始错误** ⇒ 只记错误**类型** + 账号 id。
+			s.logf("归还账号失败: id=%d 类型=%T", lease.Account.ID, err)
 		}
 	}()
 
 	client, err := s.client(lease.Account)
 	if err != nil {
 		trigger = pool.TriggerTransient
+		// ⚠️ **L12:「网关内部错误(建客户端失败等)」⇒ 500**,不是 502 ——
+		// 上游**根本没被访问**,502(「上游坏了」)是误导。
 		// ⚠️ 错误文本**不回显原始错误**(可能带代理口令)⇒ 只给固定文案。
-		writeError(w, http.StatusBadGateway, "upstream_error", "生图客户端构造失败")
+		s.logf("生图客户端构造失败: id=%d 类型=%T", lease.Account.ID, err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "生图客户端构造失败")
 		return
 	}
 
@@ -168,8 +175,8 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "upstream_error", upstreamMessage(err))
 		return
 	}
-	if len(res.Images) == 0 {
-		// ⚠️ 上游说成功了却没给图 ⇒ 算系统级失败(换号),不是调用方的锅。
+	if res == nil || len(res.Images) == 0 {
+		// ⚠️ 上游说成功了却没给图(或给了个 nil)⇒ 算系统级失败(换号),不是调用方的锅。
 		trigger = pool.TriggerTransient
 		writeError(w, http.StatusBadGateway, "upstream_error", "上游没有返回图片")
 		return
@@ -201,19 +208,24 @@ func failureSummary(err error) string {
 	if !errors.As(err, &e) {
 		return "unknown"
 	}
+	category := "unknown"
 	switch {
 	case errors.Is(err, imgapi.ErrUnauthorized):
-		return "unauthorized"
+		category = "unauthorized"
 	case errors.Is(err, imgapi.ErrRateLimited):
-		return "rate_limited"
+		category = "rate_limited"
 	case errors.Is(err, imgapi.ErrForbidden):
-		return "forbidden"
+		category = "forbidden"
 	case errors.Is(err, imgapi.ErrQuotaExhausted):
-		return "quota_exhausted"
+		category = "quota_exhausted"
 	case errors.Is(err, imgapi.ErrContentPolicy):
-		return "content_policy"
+		category = "content_policy"
 	}
-	return "unknown"
+	// ⚠️ **L21:日志里要记「分类 + 状态码 + 账号 id」** ⇒ 摘要带上状态码。
+	if e.Status <= 0 {
+		return category
+	}
+	return fmt.Sprintf("%s/%d", category, e.Status)
 }
 
 // logf 记一行日志(没有 logger 时丢弃)。

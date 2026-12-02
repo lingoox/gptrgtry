@@ -401,7 +401,9 @@ func TestServerReleasesAccountOnEveryPath(t *testing.T) {
 			factory: func(pool.Account) (ImageClient, error) {
 				return nil, errors.New("imgapi: set proxy: 构造失败")
 			},
-			wantStatus: http.StatusBadGateway,
+			// ⚠️ **L12:建客户端失败是「网关内部错误」⇒ 500**,不是 502 ——
+			// 上游**根本没被访问**,502(「上游坏了」)是误导。
+			wantStatus: http.StatusInternalServerError,
 			wantTrig:   pool.TriggerTransient,
 		},
 		{
@@ -471,10 +473,49 @@ func TestServerNeverEchoesCredentials(t *testing.T) {
 		}, log.New(&buf, "", 0))
 
 		rec := postJSON(t, s, `{"prompt":"一只猫"}`)
+		// ⚠️ **L12:建客户端失败 ⇒ 500**(上游根本没被访问)。
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("状态码 = %d,想要 500", rec.Code)
+		}
+		assertNoSecrets(t, "响应体", rec.Body.String(), secrets)
+		assertNoSecrets(t, "日志", buf.String(), secrets)
+	})
+
+	t.Run("上游 imgapi.Error", func(t *testing.T) {
+		// ⚠️ **internal/imgapi 对上游的**所有**失败产出的都是 *imgapi.Error**
+		// (401/403/429/5xx、正文拒绝文案)⇒ 生产里这是**主路径**。
+		// 这里模拟它的真实形态:上游正文里带凭据 ⇒ imgapi 侧 redactSecrets
+		// 已经把它抹成 "***"(所以网关拿到的 Message 里**没有**真值)。
+		const safeMessage = "上游说 token=*** 无效"
+		upstreamErr := &imgapi.Error{
+			Kind:    imgapi.ErrUnauthorized,
+			Status:  401,
+			Message: safeMessage,
+		}
+		client := &fakeImageClient{err: upstreamErr}
+		p := &fakePool{account: pool.Account{ID: 7, Email: secretMail}}
+		var buf bytes.Buffer
+		s := newTestServerWithLogger(t, p, okFactory(client), log.New(&buf, "", 0))
+
+		rec := postJSON(t, s, `{"prompt":"一只猫"}`)
 		if rec.Code != http.StatusBadGateway {
 			t.Fatalf("状态码 = %d,想要 502", rec.Code)
 		}
-		assertNoSecrets(t, "响应体", rec.Body.String(), secrets)
+		body := rec.Body.String()
+		// ⚠️ 这条断言证明 **imgapi.Error 那条分支被执行了**
+		// (若网关永远给固定文案,这里就不会出现这条 Message)。
+		if !strings.Contains(body, safeMessage) {
+			t.Fatalf("响应体应出现已脱敏的 Message %q;实际: %s", safeMessage, body)
+		}
+		// ⚠️ 且**只能是 Message 本身** —— 不是 err.Error()
+		// (那会把「imgapi: token 无效 (HTTP 401): …」也带出来 ⇒ 原始错误文本外泄)。
+		if strings.Contains(body, "imgapi: ") {
+			t.Fatalf("响应体不该带原始错误文本;实际: %s", body)
+		}
+		if strings.Contains(body, "HTTP 401") {
+			t.Fatalf("响应体不该带原始错误的状态码修饰;实际: %s", body)
+		}
+		assertNoSecrets(t, "响应体", body, secrets)
 		assertNoSecrets(t, "日志", buf.String(), secrets)
 	})
 }
@@ -710,6 +751,47 @@ func TestNewImgapiClientReusesPoolMapping(t *testing.T) {
 		FingerprintID: 999999,
 	}); err == nil {
 		t.Fatal("模板不存在时应该报错")
+	}
+}
+
+// ─── T2.17 —— 账号的代理真的到了客户端 ─────────────────────────────
+
+// TestNewImgapiClientCarriesAccountProxy 钉住「账号自己的代理」没被丢掉。
+//
+// ⚠️ 将来谁把这段「适配」改成「自己拼一份映射」,代理会**静默丢掉**、
+// 每个号从同一个 IP 出去 —— 而没有一条用例会红。
+//
+// ⚠️ 手法:给账号一个**非法**的代理 ⇒ 建客户端必然失败;
+// 若错误里出现的是**代理**相关的字样 ⇒ 代理**确实被带进去了**;
+// 再把 ProxyURL 清空 ⇒ 同一个账号建客户端**不再报错** ⇒ 反证代理是被丢掉才正常。
+func TestNewImgapiClientCarriesAccountProxy(t *testing.T) {
+	// ⚠️ "%zz" 是非法的百分号转义 ⇒ url.Parse 失败 ⇒ redactProxy 只能返回 "***"
+	// (口令压根不会被拼进错误文本)。
+	const badProxy = "http://user:placeholder-pw@%zz"
+
+	acc := pool.Account{
+		ID:            7,
+		AccessToken:   "test-access-token",
+		DeviceID:      "test-device-id",
+		FingerprintID: 1,
+		ProxyURL:      badProxy,
+	}
+	_, err := NewImgapiClient(acc)
+	if err == nil {
+		t.Fatal("非法代理应该让建客户端失败")
+	}
+	// ⚠️ 错误必须与**代理**有关 —— 否则说明代理根本没被带进去。
+	if !strings.Contains(err.Error(), "proxy") {
+		t.Fatalf("错误应与代理有关,实际: %v", err)
+	}
+	// ⚠️ 口令不许出现在错误文本里(redactProxy 抹成 "***")。
+	if strings.Contains(err.Error(), "placeholder-pw") {
+		t.Fatalf("错误文本里不该有代理口令,实际: %v", err)
+	}
+	// ⚠️ 反证:代理清空后**同一个账号**建客户端不再报错 ⇒ 上面的报错确实是代理带来的。
+	acc.ProxyURL = ""
+	if _, err := NewImgapiClient(acc); err != nil {
+		t.Fatalf("清空代理后不该报错,实际: %v", err)
 	}
 }
 
