@@ -16,7 +16,7 @@
 - **临时辅助工具用完即删、不提交。**
 - **`core.autocrlf=true`**：工作区是 CRLF、索引是 LF，`gofmt -l` 会把所有 CRLF 文件都列出来。**只有当 `gofmt -d` 显示真实差异时才 `gofmt -w`**，不要对全仓库跑 `gofmt -w`（会把几十个无关文件的行尾改掉，污染 diff）。**验格式要看索引**：`git show :<file> | gofmt -d`（空 = 干净）。
 - **注释与文档用中文**，代码标识符用英文；注释说「为什么」，不只说「是什么」。
-- **错误信息里不回显凭据。** 上游返回的 token / cookie / 邮箱一律不进错误文本。**本卡额外要求**：代理 URL 里通常带口令 ⇒ **代理 URL 也不许进错误文本**。
+- **错误信息里不回显凭据。** 上游返回的 token / cookie / 邮箱一律不进错误文本。**本卡额外要求**：代理 URL 里通常带口令 ⇒ **带口令的代理 URL 不许进错误文本**（**已脱敏**的 URL 是允许的 —— `Redact()` 把口令抹成 `xxxxx`，那样的文本不含凭据；账本 M158/M159）。
 - **完工前必须 `go build ./... && go vet ./... && go test ./... -count=1` 全绿再提交。**
 - **提交信息末尾带 `Co-Authored-By: Claude Code <noreply@anthropic.com>`。**
 - **协调方提交必须用显式路径**（`git add <file>...`），**绝不 `git add -A`**。
@@ -57,7 +57,7 @@ P3-5 就是那条路径：**导入**。它要在**写入的那一刻**把身份�
 | **L1** | 导入格式 = **JSONL**（一行一个 JSON 对象）。字段名固定：`email`、`access_token`、`refresh_token`、`device_id`、`fingerprint_id`、`proxy_url`、`proxy_identity`。 | 批量导入是流式的；一行坏掉能精确定位到**行号**；比一个大 JSON 数组好定位。 |
 | **L2** | 导入器放在 **`internal/pool/import.go`（package `pool`）**，不新建包。 | 卡片交付物写死了；`pool` 已经是「账号池的契约 + 行为」的包。 |
 | **L3** | **`internal/pool` 不 import `internal/proxy`。** 代理绑定通过 `ProxyAllocator` 接口注入，接口方法**只用基本类型**（`string, string, error`）。 | ① `internal/proxy` 拖着 `internal/httpclient` + `tls-client`，让账号池核心拖着整套 TLS 客户端不合理；② 因为接口只用基本类型，`internal/proxy` 侧的实现在**不 import pool** 的前提下就能满足它（Go 的结构化接口）⇒ **两边都不新增 import 边**。 |
-| **L4** | `ProxyAllocator` 是**一次性分配器**：导入时每个账号调**一次**，绑定随账号落库，**之后由数据库保证稳定**。`EmailAllocator` **额外**保证「同一 email 多次调用给出同一身份」（身份由邮箱哈希派生 —— 粘性网关的性质）；`PoolAllocator` **不**保证跨调用稳定（它是顺序发牌：「一号一未用出口」靠 `Pool.Next` 在**分配那一刻**的出口去重）。返回的 error **不得含代理 URL 与任何凭据**。 | 代理 URL 带口令；「稳定」的载体是**数据库里那一行**，不是分配器的内存状态。（⚠️ 本条在 2026-12-02 实施后订正过一次 —— 原措辞要求「同一 email 重复调用必须给出同一个绑定」，与 §4.2 的 `PoolAllocator` 直接冲突，见账本 M147。） |
+| **L4** | `ProxyAllocator` 是**一次性分配器**：导入时每个账号调**一次**，绑定随账号落库，**之后由数据库保证稳定**。`EmailAllocator` **额外**保证「同一 email 多次调用给出同一身份」（身份由邮箱哈希派生 —— 粘性网关的性质）；`PoolAllocator` **不**保证跨调用稳定（它是顺序发牌：「一号一未用出口」靠 `Pool.Next` 在**分配那一刻**的出口去重）。返回的 error **不得含任何凭据**（口令 / token / 邮箱）；**代理 URL 也不许以带口令的形态出现**，但**已脱敏**的 URL（`Redact()` 把口令抹成 `xxxxx`）是允许的。 | 代理 URL 带口令；「稳定」的载体是**数据库里那一行**，不是分配器的内存状态。（⚠️ 本条在 2026-12-02 实施后订正过两次 —— ① 原措辞要求「同一 email 重复调用必须给出同一个绑定」，与 §4.2 的 `PoolAllocator` 直接冲突，账本 M147；② 原措辞要求 error「不得含代理 URL」，但 `internal/proxy` 的探活错误会回显一个**已脱敏**的 URL（口令被 `Redact` 抹成 `xxxxx`），字面强度高于实现的实际行为，账本 M158。） |
 | **L5** | **模板分配**：记录里给了 `fingerprint_id` 就用它（**并校验模板存在**）；没给就按**批次内序号轮询** `browserfp.Templates()[i % len]`。 | 记录里给了就尊重它（注册时用过的画像要能对上）；轮询比随机均衡，且可复现、可测。 |
 | **L6** | **设备 id**：记录里给了 `device_id` 就用它；没给就 `util.NewUUID()` 新生成一个。 | 注册时用过的那个设备 id 必须保留 —— 换了就等于「注册一套、生图另一套」。 |
 | **L7** | **会话 id**：**永远新生成**，且**必须与该号的 `device_id` 不同**。生成后比较，相同就**再生成**（最多 5 次），仍相同 ⇒ 报错。 | P3-2/D3。 |
@@ -65,7 +65,7 @@ P3-5 就是那条路径：**导入**。它要在**写入的那一刻**把身份�
 | **L9** | **落库初值**：`status = fresh`、`status_until` = 零值（存 NULL）、`forbidden_count = 0`、`used_count = 0`、`image_remaining` = nil（未知）、`image_reset_at` / `quota_checked_at` = 零值、`last_error` = 空。 | P3-4 方案 §七 给 P3-5 的义务。 |
 | **L10** | **整批一个事务**（`store.WithTx`）：任一条失败 ⇒ **全批回滚**，不留半批状态。 | 导入是「准备后提交」；半批状态意味着池子状态不明；修好后重跑干净。 |
 | **L11** | **代理分配全部在事务之外、写入之前做完**。 | 分配可能探活（要走网络）⇒ **事务里绝不能有网络调用**（账本 M91：`_txlock=immediate` 时每个事务都持写锁）。 |
-| **L12** | **错误文本规范**：只允许出现**行号**与**列名/模板 id**。邮箱、token、代理 URL、原始行内容**一律不许出现**。 | 全局约束「错误信息里不回显凭据」。 |
+| **L12** | **错误文本规范**：只允许出现**行号**与**列名/模板 id**。邮箱、token、原始行内容**一律不许出现**；**代理 URL 不许以带口令的形态出现**，但**已脱敏**的 URL（`Redact()` 把口令抹成 `xxxxx`）允许 —— 导入器用 `%w` 透传分配器的错误，那条错误里的 URL 是否已脱敏由 **L4 的契约**保证。 | 全局约束「错误信息里不回显凭据」；⚠️ 与 L4 对齐（账本 M159）：原措辞「代理 URL 一律不许出现」比 L4 更严，会和分配器透传已脱敏 URL 的实际行为打架。 |
 | **L13** | **M99 修法**：`mapWriteError` 增一条 `accounts.session_id` 分支 ⇒ 报错文案 `会话 id 已被占用`。判据用**列名**（`strings.Contains(msg, "accounts.session_id")`），不用值。 | 撞车时要能一眼看出是哪一列。 |
 | **L14** | **M98 修法**：`UpdateAccount` 开头加空 `device_id` 守卫，报错文案与 `InsertAccount` 同一条：`设备 id 不能为空`。 | 守卫必须**在 UPDATE 之前**，否则会先把行改坏再报错。 |
 | **L15** | **不给账号表加 `exit_ip` 列**。导入不写出口 IP。 | P3-2/D4：出口 IP 是代理层按 `proxy_identity` 解析出来的**结果**，不是账号的属性；存一份会过期的值只会漂。 |
@@ -182,8 +182,12 @@ type ImportRecord struct {
 
 // ProxyAllocator 为一个账号分配代理绑定。
 //
-// ⚠️ **实现方必须保证返回的 error 里不含代理 URL 与任何凭据** ——
-// 代理 URL 里通常带口令(见 pool.Account.ProxyURL 的注释)。
+// ⚠️ **实现方必须保证返回的 error 里不含任何凭据** ——
+// 口令、token、邮箱一律不许出现。
+// ⚠️ **代理 URL 也不许以「带口令的形态」出现** —— 但**已脱敏**的 URL 是允许的：
+// `internal/proxy` 的 `Redact()` 会把口令抹成 `xxxxx`（保留 host 与端口），
+// 那样的文本不含凭据 ⇒ 不违反本契约。
+// ⚠️ **拿不准就什么都别放**：错误文本里只留一句「为什么失败」就够了。
 type ProxyAllocator interface {
 	// Allocate 为 email 分配一条代理绑定。
 	//
@@ -366,7 +370,8 @@ func (im *Importer) prepare(ctx context.Context, idx int, p parsedRecord) (prepa
 		}
 		u, id, err := im.allocator.Allocate(ctx, email)
 		if err != nil {
-			// ⚠️ 分配器的 error 里不得含代理 URL(含口令)——契约里写死了。
+			// ⚠️ 分配器的 error 里不得含任何凭据,代理 URL 也不许带口令
+			//   ——契约 L4 里写死了(已脱敏的 URL 是允许的)。
 			return preparedAccount{}, fmt.Errorf("第 %d 条记录分配代理失败: %w", line, err)
 		}
 		proxyURL, proxyIdentity = u, id
@@ -535,7 +540,7 @@ func (a *PoolAllocator) Allocate(ctx context.Context, email string) (string, str
 | T1.8 | `TestEmailAllocator_SameEmailSameIdentity` | 同一 email 调两次 ⇒ identity 与 url 都相同 |
 | T1.9 | `TestEmailAllocator_DifferentEmailDifferentIdentity` | 两个不同 email ⇒ identity 不同 |
 | T1.10 | `TestEmailAllocator_DefaultIdentityIsHashed` | 默认身份模板下 identity 以 `acct-` 开头，且**不含原始邮箱** |
-| T1.11 | `TestEmailAllocator_ConfigErrorDoesNotLeakToken` | endpoint 写成**内嵌凭据**且解析失败的形态（如 `http://user:<token>@127.0.0.1:not-a-port`）⇒ 返回错误，且错误文本**既不含**那个 token、**也不含** `user:` 这一段凭据。⚠️ **endpoint 必须内嵌凭据**：口令不在这条路径上时，「文本不含口令」是**恒真**的断言 ⇒ 验不到任何东西（账本 M153）。判别力由 **M19** 证明 |
+| T1.11 | `TestEmailAllocator_ConfigErrorDoesNotLeakToken` | endpoint 写成**内嵌凭据**且解析失败的形态（如 `http://user:<token>@127.0.0.1:not-a-port`）⇒ 返回错误，且错误文本**既不含**那个 token、**也不含** `user:<token>` 这一整段内嵌凭据。⚠️ **endpoint 必须内嵌凭据**：口令不在这条路径上时，「文本不含口令」是**恒真**的断言 ⇒ 验不到任何东西（账本 M153）。⚠️ 断言里**不许用 `"user:"` 这种通用子串**（会误伤未来的英文错误文本），且契约（L4）允许**已脱敏**的 URL ⇒ 这条只守「带口令的那一段不许出现」，**不**守「用户名不许出现」（账本 M162）。判别力由 **M19** 证明 |
 | T1.12 | `TestPoolAllocator_ReturnsURLFromPool` | 用一个假 provider（假 `Provider` 实现）⇒ `Allocate` 返回池子里的那条 URL，**身份为空串** |
 | T1.13 | `TestPoolAllocator_NilPoolErrors` | `NewPoolAllocator(nil)` ⇒ 报错，不 panic |
 
@@ -629,7 +634,7 @@ M19 就是给这条断言装上牙的变异。账本 **M153**。
 
 - [ ] 没有真实凭据进代码 / 测试 / 文档 / 提交信息。
 - [ ] 测试全部离线，不访问真实域名。
-- [ ] 错误文本里没有邮箱、token、代理 URL、原始行内容。
+- [ ] 错误文本里没有邮箱、token、原始行内容，也没有**带口令的**代理 URL。
 - [ ] `internal/pool` **没有** import `internal/proxy`（`go list -deps` 或直接看 import 块）。
 - [ ] `internal/proxy` **没有** import `internal/pool`。
 - [ ] 没有给 `accounts` 表加 `exit_ip` 列。
@@ -691,7 +696,7 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 **任务结果（完成的定义）**：
 - 一条记录 ⇒ 账号表里一行，身份四件套齐且**当场钉死**；
 - 任一条失败 ⇒ **全批回滚**，不留半批状态；
-- 错误文本里没有邮箱、token、代理 URL；
+- 错误文本里没有邮箱、token，代理 URL 不带口令；
 - 本任务自己的 23 条测试全绿。
 
 **Files:**

@@ -2601,3 +2601,93 @@
   要把两个来源**分开**测，需要另写一条用例，超出本轮授权范围）。
   ⚠️ 将来若给 `ApplyCredentials` 的口令路径补测试，别忘了 `cfg.Token` 这一路。
 - **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+---
+
+## M158 · 契约措辞「error 不得含代理 URL」比实现的实际行为**更严**（scoped re-review 的遗留 Minor 1）
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 scoped re-review 的遗留项 1
+- **位置**：方案 §一 **L4** 行、§4.1 的 `ProxyAllocator` 文档注释、
+  以及 `internal/proxy/alloc.go` 里 `proxyAllocator` 镜像接口的同名注释
+- **问题**：契约原文写「返回的 error **不得含代理 URL 与任何凭据**」。
+  但 `internal/proxy/probe.go:82` 的探活错误是
+  `fmt.Errorf("proxy: probe %s failed: %w", Redact(proxyURL), lastErr)`
+  —— `Redact()` 只把**口令**抹成 `xxxxx`，**host 与端口原样保留**
+  ⇒ 真实的错误文本里**会**出现一个 URL。
+  契约的字面强度**高于**实现的实际行为 ⇒ 方案与代码之间留了一条字面不一致
+  （而这正是本卡修复轮 1 刚修掉的那一类毛病：契约固化旧措辞）。
+- **裁定**：**协调方在方案层面软化措辞**（这是评审者自己给的建议：
+  「更合适的修法是协调方在 L4/方案层面把措辞软化，而不是改代码」）。
+  新措辞：**「不得含任何凭据」（口令 / token / 邮箱）；带口令的代理 URL 不许出现，
+  但已脱敏的 URL（`Redact()` 把口令抹成 `xxxxx`）是允许的」**。
+  ⚠️ **代码行为一个字都不改** —— `Redact` 的行为是对的（口令已经没了）。
+  但 `internal/proxy/alloc.go` 的镜像注释**授权进修复轮 2**，
+  让代码里写的契约与方案一致（否则代码仍然是旧措辞）。
+- **影响面**：L12（导入错误文本规范）原先写「代理 URL 一律不许出现」，
+  比 L4 更严 ⇒ **同批订正**（见 M159）。全局约束里那条「代理 URL 也不许进错误文本」
+  也一并改成「**带口令的**代理 URL 不许进错误文本」。
+- **状态**：**fixed**（方案 L4 / L12 / 全局约束 / §4.1 注释已订正；
+  代码侧 `alloc.go` 的镜像注释在修复轮 2 改）
+
+---
+
+## M159 · `PoolAllocator` 的错误透传路径**没有测试守卫**（scoped re-review 的遗留 Minor 2）
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 scoped re-review 的遗留项 2
+- **位置**：`internal/proxy/alloc.go` 的 `PoolAllocator.Allocate`
+- **问题**：`PoolAllocator.Allocate` 把 `pool.Next` 的错误**原样透传**
+  （`return "", "", err`）。真实的 `Prober.Probe` 走 `Redact()`（口令已抹成 `xxxxx`）
+  ⇒ 真实路径不漏。但 `PoolConfig.Prober` **明确支持**换成自定义 `ExitProber`，
+  而自定义探活器返回的错误文本**不受我们管** ⇒ 它会原样进错误链，
+  再被 Task 2 的导入器 `%w` 透传进导入报告。
+  T1.11 只覆盖 `EmailAllocator` 的 endpoint 解析失败路径，
+  `PoolAllocator` 这条路**既无断言、也无「error 不含凭据」的护栏**。
+- **裁定**：**在 `ExitProber` 的接口契约上补一条**（修复轮 2 改 `internal/proxy/probe.go`
+  的接口注释）：它返回的 error **不得含凭据**；要带代理地址**必须**先 `Redact()`。
+  ⇒ 把洞堵在**接口层**，而不是在调用方。
+  ⚠️ **不在 `PoolAllocator` 侧补测试** —— 理由：那只能用一个「假探活器」，
+  而假探活器的错误文本是**它自己的**，断言只能验到假探活器，**验不到 `PoolAllocator`**；
+  走真探活器则要联网，违反「测试全部离线」的硬约束。
+  ⇒ 这类「有牙的守卫」在当前接口形状下**写不出来**，只能靠契约 + 评审纪律。
+- **状态**：**部分修复**（接口契约注释在修复轮 2）；
+  残余风险（自定义探活器违约）登记在案，**最终整枝评审 triage**
+
+---
+
+## M160 · `Redact()` 只抹**口令**，不抹**用户名**（M159 的延伸观察）
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 scoped re-review 之后协调方自查
+- **位置**：`internal/proxy/normalize.go` 的 `Redact`
+- **问题**：`Redact(proxyURL)` = `u.Redacted()` ⇒ **只**把 password 换成 `xxxxx`；
+  **username 与 host:port 原样保留**。
+  粘性网关的用户名是 `acct-<sha256(email)>`（邮箱哈希派生，**不含邮箱**）⇒ 无害。
+  但**文件代理池源**若用户名是真实账号名，它会进错误文本。
+- **裁定**：**不修**（本卡范围外；真实代理源里用户名长什么样是**运营侧**的事，
+  不是代码能替他们决定的）。登记，**最终整枝评审 triage**；
+  运营须知里可以补一句「代理用户名本身也是凭据，别用真实账号名」。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M161 · 报告 §8.6 **缺贴验收输出**（scoped re-review 的遗留 Minor 4）
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 scoped re-review 的遗留项 4
+- **问题**：报告 §8.6「验收」一节没有贴出实际命令输出，评审者无法从报告本身核对结论。
+- **裁定**：**不修**（报告是**给人看**的过程记录，验收命令由实施者当场跑过、
+  评审者也自己重跑过；缺一段贴图不影响代码正确性）。
+  改进方向：以后写报告时，验收一节**贴关键输出**。
+- **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M162 · T1.11 用**通用子串** `"user:"` 做断言（scoped re-review 的遗留 Minor 3 + 协调方二次发现）
+
+- **来源卡**：[P3-5](tasks/P3-5.md) Task 1 scoped re-review 的遗留项 3
+- **位置**：`internal/proxy/alloc_test.go` 的 `TestEmailAllocator_ConfigErrorDoesNotLeakToken`
+- **问题**：`strings.Contains(err.Error(), "user:")` 断言的是**通用子串**
+  —— 将来任何英文错误文本里出现 "user:" 都会误炸（比如 "unknown user: ..."）。
+  另一头：它比契约**更严**（契约 L4 允许**已脱敏**的 URL，
+  而「user:xxxxx」这种形态按契约是允许的）⇒ 测试在守一条契约之外的规则。
+- **裁定**：**授权进修复轮 2** —— 断言改成守**带口令的那一整段**
+  （`user:<token>`），这样：① 不再是通用子串；② 与契约一致
+  （守「凭据不许出现」，不守「用户名不许出现」）。
+- **状态**：**fixed**（方案 §五 T1.11 行已改；修复轮 2 执行）
