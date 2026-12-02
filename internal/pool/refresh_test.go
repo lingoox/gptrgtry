@@ -906,7 +906,7 @@ func TestRefreshWorkerEndToEndAfterUnauthorized(t *testing.T) {
 
 // ---- fix 轮 1:评审的 I-1(空 token 守卫)与 I-2(RefreshOne 的返回值语义)----
 
-// T1.16:续期结果里**没有新的 refresh_token** ⇒ 当作系统级失败,状态与凭据都不动。
+// T1.17:续期结果里**没有新的 refresh_token** ⇒ 当作系统级失败,状态与凭据都不动。
 //
 // ⚠️ 这条链真能走通:`internal/auth` 只校验 access_token 非空,不校验 refresh_token
 // ⇒ 上游 200 但 body 里没有 refresh_token 时不会报错 ⇒ 池侧若不挡,就会把库里那份
@@ -978,7 +978,7 @@ func TestRefreshWorkerRejectsEmptyRefreshToken(t *testing.T) {
 	}
 }
 
-// T1.17:续期结果里**没有新的 access_token** ⇒ 同 T1.16。
+// T1.16:续期结果里**没有新的 access_token** ⇒ 同 T1.17。
 func TestRefreshWorkerRejectsEmptyAccessToken(t *testing.T) {
 	st := newQuotaStore(t)
 	id := insertAccount(t, st, pool.Account{

@@ -218,6 +218,9 @@ func (w *RefreshWorker) RefreshOne(ctx context.Context, id int64) (bool, error) 
 	}
 	// ⚠️ **重读一次状态** —— 续期的结果(成功 / 判死 / 跳过)都会改状态,
 	// 而「跳过」的那两种情形只有重读才分得开。
+	//
+	// ⚠️ 返回的是**重读那一刻**的状态 —— 提交与重读之间状态若被别的进程
+	// 改掉(例如被领走成 in_use),返回值会随之变化。
 	cur, err := w.store.GetAccount(ctx, id)
 	if err != nil {
 		return false, err
@@ -256,6 +259,11 @@ func (w *RefreshWorker) refreshOne(ctx context.Context, acc Account) (refreshOut
 	//
 	// 上游回了 200 却没给新 token 是**上游的毛病**,不是号的毛病
 	// ⇒ 状态一律不动,下一轮再来。
+	//
+	// ⚠️ **下面这句文案被 T1.16 / T1.17 逐字断言着** ——
+	// 它是「池侧这道守卫在不在」的**唯一可观测抓手**
+	// (存储层那道挡不住时,红因只差在错误文案上)
+	// ⇒ **改文案要同步改那两条用例**,别为了让测试变绿去改断言。
 	if outcome.AccessToken == "" || outcome.RefreshToken == "" {
 		return refreshOutcome{}, errors.New("续期结果里没有新 token")
 	}

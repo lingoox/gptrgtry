@@ -570,8 +570,8 @@ $ git show :internal/pool/sqlite/sqlite.go | gofmt -d
 
 | 编号 | 测试名 | 位置 | 断言的是什么 |
 |---|---|---|---|
-| **T1.16** | `TestRefreshWorkerRejectsEmptyRefreshToken` | `refresh_test.go:920` | 续期返回 `outcome{AccessToken:"new-access-token", RefreshToken:""}` ⇒ 报告 **`Failed=1`**、`Refreshed=0`、`Dead=0`、`Failures[0].ID` 是那个 id、**失败原因是池侧守卫那句固定文案**;**状态仍是 `need_refresh`**;**库里两个 token 一个字节都没变**(`old-access-token` / `old-refresh-token`);**续期器被调了 1 次**(不是 0 次 —— 续期**试过了**,只是结果不完整) |
-| **T1.17** | `TestRefreshWorkerRejectsEmptyAccessToken` | `refresh_test.go:982` | 同上,只是空的是 **access_token**(`outcome{AccessToken:"", RefreshToken:"new-refresh-token"}`) |
+| **T1.17** | `TestRefreshWorkerRejectsEmptyRefreshToken` | `refresh_test.go:920` | 续期返回 `outcome{AccessToken:"new-access-token", RefreshToken:""}` ⇒ 报告 **`Failed=1`**、`Refreshed=0`、`Dead=0`、`Failures[0].ID` 是那个 id、**失败原因是池侧守卫那句固定文案**;**状态仍是 `need_refresh`**;**库里两个 token 一个字节都没变**(`old-access-token` / `old-refresh-token`);**续期器被调了 1 次**(不是 0 次 —— 续期**试过了**,只是结果不完整) |
+| **T1.16** | `TestRefreshWorkerRejectsEmptyAccessToken` | `refresh_test.go:982` | 同上,只是空的是 **access_token**(`outcome{AccessToken:"", RefreshToken:"new-refresh-token"}`) |
 | **T1.18** | `TestSetTokensRejectsEmptyTokens` | `refresh_test.go:1036` | `SetTokens` 传空 token(**空 access / 空 refresh / 两个都空**三种)⇒ **报错**;错误里**有账号 id**、**没有任何 token 值**;**库里的行一个字段都没变**(access_token / refresh_token / status / last_error / updated_at 前后全等) |
 | **T1.19** | `TestRefreshWorkerRefreshOneReportsCurrentFreshness` | `refresh_test.go:1101` | I-2 新语义的断言:点名一个 **`fresh`** 的号 ⇒ 返回 **`true`**、**续期器一次都没被调**、token 没被动;点名一个 **`dead`** 的号 ⇒ 返回 **`false`**、续期器 0 次;点名一个 `need_refresh` 的号而续期说它死了 ⇒ 返回 **`false`**、号被打成 `dead` |
 
