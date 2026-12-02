@@ -150,9 +150,12 @@ P4-3 的 `defaultRateLimitKey` 改为调用它 ⇒ **白名单与限流看的是
 **L10 —— 一次判定只取一次快照。**
 判定在**同一个读锁内**完成 ⇒ 热更新不会让一次判定看到「半新半旧」的名单。
 
-**L11 —— 客户端地址解析不出来 ⇒ 拒绝（fail-closed）。**
+**L11 —— 客户端地址解析不出来 ⇒ 白名单拒绝（fail-closed）。**
 「认不出客户端是谁」不该放行 ⇒ 解析失败 ⇒ **403**。
-（限流那边仍按旧口径 fail-open：解析不出来就用原始串当 key ⇒ **限流的既有行为不变**。）
+（限流那边仍按旧口径 fail-open ⇒ **用「不带端口的 host」当 key**。）
+⚠️ **必须是「不带端口的 host」** —— 带着端口的话，同一个客户端换个源端口就换一个桶
+⇒ **per-key 限流会被绕开**；丢掉端口 ⇒ 退化成一个**共享**的桶（宁可过严，不可放过）。
+⇒ 这**正是 P4-3 落地前 `defaultRateLimitKey` 的口径**（`net.SplitHostPort` 取 host ⇒ 端口被丢掉）。
 
 **L12 —— 白名单与限流是两道独立的门。**
 白名单拒 **403**、限流拒 **429**；白名单拒的请求**不消耗令牌**（L4）⇒ 两道门各司其职。
@@ -202,9 +205,27 @@ func clientAddr(r *http.Request) (netip.Addr, error) {
 	if err != nil {
 		return netip.Addr{}, errNoClientAddr
 	}
+	// ⚠️ **去掉 zone** —— zone 是本地网卡的名字,不是客户端身份的一部分;
+	// 留着它 ⇒ netip.Prefix.Contains 对带 zone 的地址**恒为 false**
+	// ⇒ 白名单会把走 link-local 的 v6 客户端**误判成 403**。
+	addr = addr.WithZone("")
 	// ⚠️ **Unmap** —— ::ffff:1.2.3.4 与 1.2.3.4 是同一个客户端,
 	// 不归一化就会被当成两个不同的 key。
 	return addr.Unmap(), nil
+}
+
+// clientHost 在**认不出 IP** 时给出「不带端口的原始 host」。
+//
+// ⚠️ **口径必须与 P4-3 落地前的 defaultRateLimitKey 逐字一致** ——
+// 那时是 `net.SplitHostPort` 取 host ⇒ **端口被丢掉**。
+// ⚠️ **必须丢掉端口** —— 带着端口的话,同一个客户端换个源端口就换一个桶
+// ⇒ **per-key 限流会被绕开**;丢掉端口 ⇒ 退化成一个**共享**的桶(宁可过严,不可放过)。
+func clientHost(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 ```
 
@@ -450,9 +471,9 @@ func writeIPNotAllowed(w http.ResponseWriter) {
 func defaultRateLimitKey(r *http.Request) string {
 	addr, err := clientAddr(r)
 	if err != nil {
-		// ⚠️ **认不出地址就用原始串当 key** —— 限流是 fail-open 的,
-		// 行为与 P4-3 落地前一致(退化成「一坨共享一个桶」)。
-		return r.RemoteAddr
+		// ⚠️ **认不出地址就用「不带端口的 host」当 key** —— 与 P4-3 落地前逐字同口径:
+		// 退化成一个**共享**的桶(而不是「每个源端口一个桶」—— 那会被绕开)。
+		return clientHost(r)
 	}
 	return addr.String()
 }
@@ -561,11 +582,11 @@ handleImages:
 
 | 编号 | 用例 | 前置 | 动作 | 期望 |
 |---|---|---|---|---|
-| T44.1 | `TestClientAddrParsesRemoteAddr` | — | `clientAddr(RemoteAddr="192.0.2.7:5555")` | 得到 `192.0.2.7`,无错 |
-| T44.2 | `TestClientAddrRejectsUnparseableAddr` | — | `clientAddr` 传 `"not-an-address"` / `"example.com:80"` / `""` / `"192.0.2.1"` | **每次都报错** |
+| T44.1 | `TestClientAddrParsesRemoteAddr` | — | `clientAddr` 传 `"192.0.2.7:5555"` / `"[2001:db8::1]:443"` / `"[fe80::1%eth0]:443"` | `192.0.2.7` / `2001:db8::1` / **`fe80::1`(zone 必须被去掉)** |
+| T44.2 | `TestClientAddrRejectsUnparseableAddr` | — | `clientAddr` 传 `"not-an-address"` / `"example.com:80"` / `""` / `"192.0.2.1"` | **每次都报错**,且 **`errors.Is(err, errNoClientAddr)` 为真** |
 | T44.3 | `TestClientAddrUnmapsV4Mapped` | — | `clientAddr(RemoteAddr="[::ffff:192.0.2.7]:5555")` | 得到 `192.0.2.7`(归一化) |
 | T44.4 | `TestClientAddrIgnoresForwardedFor` | 请求带 `X-Forwarded-For` / `X-Real-IP` | `clientAddr` | 仍得到 `192.0.2.7`(**不认可伪造的头**) |
-| T44.5 | `TestDefaultRateLimitKeyUsesClientAddr` | — | `defaultRateLimitKey` 三种地址 | `"192.0.2.7"` / `"192.0.2.7"`(v4-mapped)/ `"garbage"`(解析失败退回原始串) |
+| T44.5 | `TestDefaultRateLimitKeyUsesClientAddr` | — | `defaultRateLimitKey` 五种输入 | `"192.0.2.7"` / `"192.0.2.7"`(v4-mapped) / `"garbage"`(切不开 ⇒ 原始串) / **`"example.com"`(主机名 ⇒ 不带端口,两次都相同)** |
 | T44.6 | `TestWhitelistRejectsUnknownIP` | 名单 `["192.0.2.1"]` | 从 `198.51.100.9` 发一次 | **403**;`type=ip_not_allowed`;`code=ip_not_allowed`;**响应体不含 `198.51.100.9`** |
 | T44.7 | `TestWhitelistAllowsListedIP` | 名单 `["192.0.2.1"]` | 从 `192.0.2.1` 发一次 | **200** |
 | T44.8 | `TestWhitelistMatchesIPv4CIDR` | 名单 `["192.0.2.0/24"]` | 分别从 `192.0.2.55` / `198.51.100.9` 发 | 前者 **200**,后者 **403** |
@@ -608,6 +629,7 @@ P4-1 / P4-2 / P4-3 的**全部**用例（本卡没改它们的语义 ⇒ 必须�
 package gateway
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -632,13 +654,35 @@ func TestClientAddrParsesRemoteAddr(t *testing.T) {
 	if addr.String() != "192.0.2.7" {
 		t.Fatalf("地址 = %q,想要 %q", addr.String(), "192.0.2.7")
 	}
+	// ⚠️ **纯 IPv6** —— 不是 v4-mapped 的那条正常 v6 路径。
+	v6, err := clientAddr(newAddrReq("[2001:db8::1]:443"))
+	if err != nil {
+		t.Fatalf("解析 IPv6 地址: %v", err)
+	}
+	if v6.String() != "2001:db8::1" {
+		t.Fatalf("IPv6 地址 = %q,想要 %q", v6.String(), "2001:db8::1")
+	}
+	// ⚠️ **zone 必须被去掉** —— zone 是本地网卡名,不是客户端身份;
+	// 留着它 ⇒ netip.Prefix.Contains 恒为 false ⇒ 白名单会误判 403。
+	zoned, err := clientAddr(newAddrReq("[fe80::1%eth0]:443"))
+	if err != nil {
+		t.Fatalf("解析带 zone 的 IPv6 地址: %v", err)
+	}
+	if zoned.String() != "fe80::1" {
+		t.Fatalf("带 zone 的地址 = %q,想要 %q(zone 必须被去掉)", zoned.String(), "fe80::1")
+	}
 }
 
 // T44.2 —— clientAddr 解析不出来 ⇒ 报错。
 func TestClientAddrRejectsUnparseableAddr(t *testing.T) {
 	for _, addr := range []string{"not-an-address", "example.com:80", "", "192.0.2.1"} {
-		if _, err := clientAddr(newAddrReq(addr)); err == nil {
+		_, err := clientAddr(newAddrReq(addr))
+		if err == nil {
 			t.Fatalf("远端地址 %q 解析失败却没报错", addr)
+		}
+		// ⚠️ **必须是哨兵错误** —— Task 2 的 fail-closed 分支靠它区分「认不出地址」。
+		if !errors.Is(err, errNoClientAddr) {
+			t.Fatalf("远端地址 %q 的错误 = %v,想要 %v", addr, err, errNoClientAddr)
 		}
 	}
 }
@@ -678,6 +722,14 @@ func TestDefaultRateLimitKeyUsesClientAddr(t *testing.T) {
 	}
 	if got := defaultRateLimitKey(newAddrReq("garbage")); got != "garbage" {
 		t.Fatalf("解析失败时限流的键 = %q,想要原始串 %q", got, "garbage")
+	}
+	// ⚠️ **认不出 IP 时必须去掉端口** —— 带着端口的话,同一个客户端换个源端口
+	// 就换一个桶 ⇒ **per-key 限流会被绕开**。
+	if got := defaultRateLimitKey(newAddrReq("example.com:1234")); got != "example.com" {
+		t.Fatalf("主机名地址的限流键 = %q,想要不带端口的 %q", got, "example.com")
+	}
+	if got := defaultRateLimitKey(newAddrReq("example.com:5678")); got != "example.com" {
+		t.Fatalf("主机名地址的限流键 = %q,想要不带端口的 %q", got, "example.com")
 	}
 }
 ```
@@ -992,11 +1044,13 @@ func TestWhitelistMatchesExactIdentity(t *testing.T) {
 | P44-M3 | **空名单改成拒一切** | `internal/gateway/whitelist.go`:锚点 `w.warnEmptyOnce()\n\t\treturn true` ⇒ 改成 `return false` | T44.10 | 空名单时请求变 403 ⇒ 状态码断言失败 |
 | P44-M4 | **非法条目被跳过**(整份不生效的保证没了) | `internal/gateway/whitelist.go`:锚点 `entries, err := parseWhitelistEntries(items)\n\tif err != nil {\n\t\treturn err\n\t}` ⇒ 去掉这个错误分支 | T44.13 | `SetWhitelist` 不再报错 ⇒ `err == nil` 断言失败 |
 | P44-M5 | **非 IP 条目被忽略**(P4-5 的口子没了) | `internal/gateway/whitelist.go`:锚点 `out = append(out, whitelistEntry{id: item})` ⇒ 改成 `continue` | T44.20 | 身份名单变空 ⇒ 空名单放行一切 ⇒ 本该 403 的那个变成了 200 |
-| P44-M6 | **clientAddr 认 X-Forwarded-For** | `internal/gateway/clientaddr.go`:锚点 `host, _, err := net.SplitHostPort(r.RemoteAddr)` ⇒ 改成先读 `r.Header.Get("X-Forwarded-For")` | T44.4 / T44.16 | 地址变成了 XFF 里的那个 ⇒ 地址断言失败 / 请求被放行 |
+| P44-M6 | **clientAddr 认 X-Forwarded-For** | `internal/gateway/clientaddr.go`:锚点 **整块四行**<br>`host, _, err := net.SplitHostPort(r.RemoteAddr)`<br>`if err != nil {`<br>`	return netip.Addr{}, errNoClientAddr`<br>`}`<br>⇒ **整块**换成<br>`host := r.Header.Get("X-Forwarded-For")`<br>`if host == "" {`<br>`	h, _, err := net.SplitHostPort(r.RemoteAddr)`<br>`	if err != nil {`<br>`		return netip.Addr{}, errNoClientAddr`<br>`	}`<br>`	host = h`<br>`}`<br>⚠️ **必须整块换** —— 只换第一行会留下 `err` 未定义 ⇒ **编译失败 = 假红** | T44.4 / T44.16 | 地址变成了 XFF 里的那个 ⇒ 地址断言失败 / 请求被放行 |
 | P44-M7 | **网段条目恒真** | `internal/gateway/whitelist.go`:锚点 `return addr.IsValid() && e.prefix.Contains(addr)` ⇒ 改成 `return true` | T44.8 / T44.9 | 网段外的地址被放行 ⇒ 403 断言失败 |
 | P44-M8 | **403 与限流的 429 混用** | `internal/gateway/whitelist.go`:锚点 `writeJSON(w, http.StatusForbidden, ErrorResponse{` ⇒ 改成 `http.StatusTooManyRequests` 并把 `kindIPNotAllowed` / `codeIPNotAllowed` 换成 `kindRateLimited` / `codeRateLimited` | T44.6（**连带其余期望 403 的用例**：实测 11 条一起红） | 状态码变成 429、`type` 变成 `rate_limit_error` ⇒ 断言失败 |
 | P44-M9 | **认不出身份改成放行** | `internal/gateway/whitelist.go`:锚点 `addr, id, err := w.identity(r)\n\tif err != nil {\n\t\treturn false\n\t}` ⇒ 改成 `return true` | T44.17 | 认不出地址的请求被放行 ⇒ 403 断言失败 |
 | P44-M10 | **去掉 v4-mapped 归一化** | `internal/gateway/clientaddr.go`:锚点 `return addr.Unmap(), nil` ⇒ 改成 `return addr, nil` | T44.3 / T44.18（**连带 T44.5**：限流的键也不归一化了） | 地址变成 `::ffff:192.0.2.7` ⇒ 地址断言失败 / 网段匹配不上 ⇒ 403 断言失败 |
+| P44-M13 | **退化分支把源端口带上** | `internal/gateway/limiter.go`:锚点 `return clientHost(r)` ⇒ 改成 `return r.RemoteAddr` | T44.5 | 同一个主机的不同源端口拿到**不同的桶** ⇒ 键断言失败 |
+| P44-M14 | **不退掉 IPv6 zone** | `internal/gateway/clientaddr.go`:锚点 `addr = addr.WithZone("")` ⇒ 改成 `addr = addr.WithZone(addr.Zone())`（= 原样保留 zone） | T44.1 | 带 zone 的地址原样返回 ⇒ `fe80::1` 断言失败 |
 
 ⇒ **10 条,一条都不能少。** 每条都要在报告里留下：**锚点命中次数 / 变异后的真实失败输出 / 还原后的 md5**。
 
@@ -1084,6 +1138,55 @@ Task 2（白名单本体 + 接线）依赖它 —— 但两者**都能单独过�
   （含：改了什么 / T44.1~T44.5 逐条 / **红→绿的真实输出** / **P44-M6、P44-M10 的真实输出**（含锚点命中次数与还原后的 md5）/
   build·vet·test 的真实输出 / 索引版 gofmt 的真实输出 / 约束自查 / **顾虑清单**），
   然后**只回传**：状态（DONE / DONE_WITH_CONCERNS / NEEDS_CONTEXT / BLOCKED）、commit SHA、**一行**测试摘要、顾虑要点。
+
+---
+
+### 修复轮 1（Task 1 的任务评审 + 协调方独立验收：**Important 2 + Minor 3**）
+
+**背景**：Task 1 的实施者交回 **DONE**；协调方独立验收（不信报告，信命令）全绿，
+但**协调方自曝一条 Important**（探针实测），任务评审另报 **Critical 0 / Important 0 / Minor 4**。
+**两个必修项的根因都在本方案 §三 的参考实现里**（实施者是照抄的，不是走样）
+⇒ **先订正方案，再修代码**。
+
+- [ ] **Step R1: 照抄订正后的 §三·3.1** —— `clientaddr.go` 两处：
+  ① `clientAddr` 返回前加 `addr = addr.WithZone("")`（**去掉 IPv6 zone**）；
+  ② 新增 `clientHost(r)`（**认不出 IP 时给「不带端口的 host」**）。
+
+- [ ] **Step R2: 照抄订正后的 §三·3.3** —— `limiter.go` 的 `defaultRateLimitKey`：
+  退化分支从 `return r.RemoteAddr` 改成 `return clientHost(r)`。
+
+- [ ] **Step R3: 照抄订正后的 §5.4** —— `clientaddr_test.go` 三处加严：
+  ① **T44.1** 加纯 IPv6 与**带 zone**两条；② **T44.2** 加 `errors.Is(err, errNoClientAddr)` 断言；
+  ③ **T44.5** 加**主机名 RemoteAddr ⇒ 键不带端口**两条断言。
+
+- [ ] **Step R4: 跑测试确认绿** —— `go test ./internal/gateway/ -count=1` ⇒ T44.1~T44.5 全绿，
+  **且 P4-1 / P4-2 / P4-3 的既有用例原样绿**。
+
+- [ ] **Step R5: 变异自证（本轮新增两条）** —— 按 §六 跑 **P44-M13 / P44-M14**：
+  锚点命中次数必须 = 1；红的原因必须是**断言失败**（不是编译失败、不是 panic）；
+  **pristine 副本 `cp` 回去 + md5 比对**；还原后仍全绿。
+  ⚠️ **P44-M6 的锚点已订正成「整块四行」** —— 只换第一行会留下 `err` 未定义 ⇒ **编译失败 = 假红**
+  ⇒ 一并按订正后的锚点跑。
+
+- [ ] **Step R6: 全量** —— `go build ./... && go vet ./... && go test ./... -count=1` ⇒ 全绿。
+
+- [ ] **Step R7: 索引版 gofmt** ——
+  ```bash
+  git show :internal/gateway/clientaddr.go      | gofmt -d   # 空 = 干净
+  git show :internal/gateway/clientaddr_test.go | gofmt -d
+  git show :internal/gateway/limiter.go          | gofmt -d
+  ```
+
+- [ ] **Step R8: 提交** —— 用**显式路径**：
+  ```bash
+  git commit -F <msgfile> -- internal/gateway/clientaddr.go internal/gateway/clientaddr_test.go internal/gateway/limiter.go
+  ```
+  ⚠️ **绝不 `git add -A`**；提交信息末尾带 `Co-Authored-By: Claude Code <noreply@anthropic.com>`。
+
+- [ ] **Step R9: 写报告** —— 把修复轮 1 的过程**追加**进 `docs/orchestration/reports/P4-4-task1-report.md`
+  （改了什么 / 三条加严的用例 / **P44-M13、P44-M14 的真实输出**（含锚点命中次数与还原后的 md5）/
+  build·vet·test 的真实输出 / 索引版 gofmt 的真实输出 / 顾虑），
+  然后**只回传**：状态、commit SHA、**一行**测试摘要、顾虑要点。
 
 ---
 
@@ -1217,4 +1320,69 @@ Task 2（白名单本体 + 接线）依赖它 —— 但两者**都能单独过�
 
 **副本与临时脚本已全部删除**（`D:\tmp\p44check`、pristine 副本、抽取脚本、变异脚本、日志），
 **未向仓库提交任何临时文件**。
+
+### 第二轮（2026-12-03 06:5x）：Task 1 实施者交回 ⇒ 协调方独立验收 + 任务评审 ⇒ **修复轮 1**
+
+**实施者交回**：**DONE**，代码 `0eb1bce`（`clientaddr.go` + `clientaddr_test.go` + `limiter.go`）／报告 `2f87a23`。
+
+**协调方独立验收（不信报告，信命令）**：
+`go build ./...` / `go vet ./...` / `go test ./... -count=1` **全部 exit=0**（22 个包全绿）；
+索引版 gofmt 三处**干净**；
+`clientaddr.go` 与 §3.1 **逐字一致**、`clientaddr_test.go` 与 §5.4 **逐字一致**、`limiter.go` 含 §3.3 且已删 `"net"` 导入；
+`server.go` / `openai.go` / 三个既有测试文件 / `go.mod` / `go.sum` **均未被改动**；
+提交范围 = 3 个允许文件 + 1 个报告文件。
+
+**协调方独立探针（仓库外副本，跑完即删）—— 自曝一条 Important**：
+
+| 输入 | 落地前的键（P4-3 口径） | 落地后的键 | 结论 |
+|---|---|---|---|
+| `example.com:1234` | `example.com` | `example.com:1234` | **变了** ⇒ 同主机不同源端口 ⇒ **不同的桶** ⇒ per-key 限流退化成 per-(host,port) |
+| `example.com:5678` | `example.com` | `example.com:5678` | **键相同? false** |
+| `192.0.2.7:1234` | `192.0.2.7` | `192.0.2.7` | 不变 |
+| `[::ffff:192.0.2.7]:1234` | `::ffff:192.0.2.7` | `192.0.2.7` | 变了（**有意的归一化**） |
+
+⇒ **根因在 §三·3.3 的参考实现里**（退化分支返回了带端口的整串）
+⇒ 顺带查出 **§二 L11 写的「限流的既有行为不变」对这一路输入是假的**
+⇒ 也查出 §六 **P44-M6 的锚点写成了「一行」**：只换那一行会留下 `err` 未定义 ⇒ **编译失败 = 假红**（硬约束 #13）
+⇒ **三处都先订正方案，再让实施者对齐**（订正 A / E / F）。
+
+**任务评审**（评审者 `subagent(a2f090d372b3e0e12)`）：**规格符合性 ✅**，
+质量 **Critical 0 / Important 0 / Minor 4**，任务质量**通过**。
+⚠️ **评审的 Minor 4 （「退化分支带端口」是「非本次引入」）与实测不符** ——
+那只对「`net.SplitHostPort` **失败**」那一路成立；对「**切得开但 host 不是 IP**」这一路（如 `example.com:1234`），
+落地前返回的是**不带端口的 host**，落地后返回**带端口的整串** ⇒ **是本次引入的**
+⇒ 该条**按协调方的实测裁定为 Important**，进修复轮 1。
+
+**评审的另外三条 Minor 的处置**：
+① **IPv6 zone 没被去掉**（`netip.Prefix.Contains` 对带 zone 的地址**恒为 false**）
+⇒ **升级为 Important**：它会让 Task 2 的白名单把走 link-local 的 v6 客户端**误判成 403**，
+而修法必须落在 **Task 1 的 `clientaddr.go`** 里（Task 2 的 brief 明写不许改那个文件）⇒ 只能在修复轮 1 里做。
+② **`errNoClientAddr` 没有第二个使用者、没有测试钉住身份** ⇒ 在修复轮 1 里给 **T44.2** 加 `errors.Is` 断言。
+③ **缺纯 IPv6 用例** ⇒ 与 ① 一起在 **T44.1** 里补。
+
+**评审的三个 ⚠️ 项的处置**：
+① 「全量 `go test ./...` 全绿」⇒ **协调方已亲自跑过**（22 包全绿）⇒ 已解决；
+② 「变异 P44-M6 / P44-M10 确实跑过」⇒ **协调方在已提交的真实实现上独立复跑**：
+P44-M10 锚点命中 1、**断言失败**、还原后 md5 一致、全绿；
+P44-M6 用**订正后的整块锚点**复跑 ⇒ 锚点命中 1、**断言失败**（`TestClientAddrIgnoresForwardedFor`）、
+还原后 md5 = `acd6063e15ea8c5e464e64df58f323a3`、全绿 ⇒ 已解决；
+③ 「Task 2 是否真的复用 `clientAddr`」⇒ **Task 2 的 T44.19**（白名单 key ≡ 限流 key）就是这条的钉子。
+
+**修复轮 1 的范围**：§三·3.1（zone + `clientHost`）、§三·3.3（退化分支）、
+§5.4（T44.1 / T44.2 / T44.5 三处加严）、§六（P44-M6 锚点订正 + 新增 P44-M13 / P44-M14）。
+
+**协调方在「订正后的参考实现」上实跑验证**（仓库外副本 `D:\tmp\p44check`，
+代码**从订正后的方案里原样抽取** —— 验的是方案，不是手抄）：
+`gofmt -l` **无输出**、`go build ./...` 与 `go vet` 均通过、
+`go test ./internal/gateway/ -count=1` **全绿**（T44.1~T44.5 逐条 PASS）；
+**四条变异 4/4 全部真红**（锚点命中数**全 1**、**无编译失败、无 panic**、md5 还原一致、还原后全绿）：
+
+| 变异 | 锚点命中 | 实测红了的用例 |
+|---|---|---|
+| P44-M6（**整块锚点**） | 1 | T44.4 / T44.16 |
+| P44-M10 | 1 | T44.3 / T44.5 / T44.18 |
+| P44-M13 | 1 | T44.5 |
+| P44-M14 | 1 | T44.1 |
+
+⇒ **订正后的方案自洽**，实施者照抄即可交出同样的证据。
 
