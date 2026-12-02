@@ -5291,3 +5291,68 @@
   ⇒ 超出本卡范围。
   ⚠️ **但方案 §七 第 4 条只点了 `cooldown` / `suspect`，没点 `in_use`** ⇒ **补上这一条**，别让它悄悄溜过去。
 - **状态**：**accepted**（记录提醒；§七 第 4 条已补 `in_use`）
+
+---
+
+## M352 · ⚠️ P3-11 卡片「坑」里的说法**过时**：注册链路用的是 `auth.Chrome146UserAgent`，不是 `browserfp.UserAgents`
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（编排方补技术方案时**读代码核对**发现的）
+- **原卡文字**：「注册链路目前没有绑 `internal/browserfp` 的模板（它用的是 `browserfp.UserAgents` 那个池）」
+- **代码事实**：`cmd/regtest` 建 `register.Config` 时（`main.go:562-570`）**没有传 UserAgent**
+  ⇒ `internal/register` 的 `newClient` 传的也是空串 ⇒ `internal/auth` 用的是
+  **默认的 `auth.Chrome146UserAgent`**（`internal/auth/auth.go`），
+  **不是** `internal/browserfp` 的 `UserAgents` 池（那是 `internal/fingerprint` 随机取 UA 时才用的）。
+- **为什么重要**：卡片「坑」是**硬约束**（loop-prompt 硬性约束 #8）——
+  执行者若照字面理解「注册链路用 `browserfp.UserAgents` 那个池」，
+  可能会去改 UA 相关的东西（**本卡完全不碰 UA**）⇒ 越界。
+- **裁定**：**fixed**（卡片文字已订正，并注明「本卡不碰 UA，只碰设备 id」）。
+  ⚠️ 顺带记一笔：**UA 这条线要不要固定下来，至今没人管** —— 那属于 P2-9 的邻接问题，
+  **不在本卡范围**，留到整枝评审 triage。
+- **状态**：**fixed**
+
+---
+
+## M353 · ⚠️ **两段式注册全程用了两个设备 id**（注册一段一个、设密码那段又自己生成一个）
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（编排方补技术方案时**读代码核对**发现的）
+- **代码事实**：`internal/register/register.go` 的 `startPasswordSetPhase`：
+  ```go
+  cfg := s.cfg
+  cfg.Password = s.password
+  next, err := StartPasswordSet(cfg)   // ← 另起一个客户端 ⇒ 另一个设备 id
+  ```
+  而 `internal/auth.NewClient` 在 `cfg.DeviceID == ""` 时 `util.NewUUID()` 自动生成一个
+  ⇒ **第二段会话用的是另一个设备 id**。
+  （对照：`ContinuePasswordless` **复用** `st.client` ⇒ 那一段没问题。）
+- **影响**：同一个账号在注册流程里出现了**两个**设备 id —— 运营手上拿到哪个都不对；
+  而「注册那一次真正用的设备 id」这件事本来就不唯一 ⇒ P3-5 的 L6 更落不了地。
+- **裁定**：**本卡修**（P3-11 的 Task 1：`startPasswordSetPhase` 把
+  `cfg.DeviceID = s.DeviceID()` 带走 ⇒ 全程同一个）。测试 T1.3 钉住。
+- **状态**：**accepted（本卡修）**
+
+---
+
+## M354 · ⚠️ `-device-id` 在注册/登录链路里是**死的**，而它的默认值来自环境变量
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（编排方补技术方案时**读代码核对**发现的）
+- **代码事实**：`cmd/regtest/main.go` 的 `-device-id` 旗标
+  **只被 `-image` 动作使用**（`main.go:250` → `image.go:31-41`）⇒ 注册/登录**完全忽略它**；
+  而它的默认值是 `os.Getenv("OPENAI_DEVICE_ID")` ⇒ **批量注册时若直接读它，
+  所有账号会共用同一个设备 id**，正好违反「每号一个」。
+- **裁定**：**本卡修**（P3-11 的 Task 2：用 `fs.Visit` 判断「命令行**显式**给了」，
+  只有显式给了才进注册链路；`OPENAI_DEVICE_ID` 仍然只服务 `-image`）。
+  测试 T2.6 / T2.9 钉住。
+- **状态**：**accepted（本卡修）**
+
+---
+
+## M355 · ⚠️ 落盘清单的**文件路径**可能含邮箱 ⇒ 错误文本不许带路径
+
+- **来源卡**：[P3-11](tasks/P3-11.md)（编排方补技术方案时**推导出来的**）
+- **问题**：运营爱用账号名命名清单文件（`alice@example.com.jsonl`）⇒
+  路径**本身就是凭据**。Go 的 `os` 包错误是 `*fs.PathError`，**自带路径**
+  ⇒ 直接 `%w` 包装就会把邮箱带进错误文本 ⇒ 违反「错误信息里不回显凭据」。
+- **裁定**：**本卡修**（`manifestError` 把 `*fs.PathError` 拆开，只取里头的裸 errno）。
+  测试 T2.5 钉住（清单路径里放一个邮箱，断言错误文本里没有它）。
+- **状态**：**accepted（本卡修）**
+
