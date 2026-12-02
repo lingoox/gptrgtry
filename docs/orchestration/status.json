@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-03 06:24:33",
+  "generated_at": "2026-12-03 06:44:36",
   "counts": {
     "done": 27,
-    "doing": 0,
-    "todo": 17,
+    "doing": 1,
+    "todo": 16,
     "blocked": 0,
     "human": 4
   },
   "next": "P4-4",
-  "next_todo": "P4-4",
-  "in_flight": [],
+  "next_todo": "P4-5",
+  "in_flight": [
+    "P4-4"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -550,17 +552,17 @@
       "title": "IP 白名单",
       "phase": "P4",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P4-1"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "对接口做 IP 白名单防护，防刷接口与爆破。",
       "result": "非白名单 IP 的请求被拒；白名单可热更新。",
       "human_only": false,
-      "agent": "",
-      "updated": "2026-12-03",
+      "agent": "subagent(ac397fb677daf79b4)",
+      "updated": "2026-12-03 06:44",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-4.md"
     },
