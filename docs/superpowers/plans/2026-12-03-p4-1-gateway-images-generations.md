@@ -28,7 +28,7 @@
 
 | 事实 | 位置 |
 |---|---|
-| ✅ **`internal/gateway` 包的协议层已落地**（Task 1，commit `cb9ea5c`+`8dece31`）—— `openai.go` 提供 `ParseImageRequest` / `ImageRequest` / `ImageResponse` / `ErrorResponse` / `BadRequest` 与包内的 `buildImageResponse` / `writeJSON` / `writeError`；**Task 2 要写的是 `server.go` + `scheduler.go`** | `internal/gateway/openai.go`（237 行，与 §三·3.1 **逐字一致**） |
+| ✅ **`internal/gateway` 包的协议层已落地**（Task 1，commit `cb9ea5c`+`8dece31`）—— `openai.go` 提供 `ParseImageRequest` / `ImageRequest` / `ImageResponse` / `ErrorResponse` / `BadRequest` 与包内的 `buildImageResponse` / `writeJSON` / `writeError`；**Task 2 的编排层也已落地**（commit `c985d35`）—— `server.go` + `scheduler.go` + `server_test.go` | `internal/gateway/openai.go`（237 行，与 §三·3.1 **逐字一致**）/ `internal/gateway/server.go` |
 | 生图客户端的入口已经就位：`Generate(ctx, GenerateOptions) (*Result, error)` | `internal/imgapi/conversation.go:50` |
 | `GenerateOptions` 只有两个字段：**`Prompt`** 与 **`Model`**（空 ⇒ `auto`） | `internal/imgapi/conversation.go:18-26` |
 | `Result{ConversationID, Images []Image, Text}`；`Image{FileID, Filename, MIME, Data []byte}` | `internal/imgapi/conversation.go:28-48` |
@@ -428,6 +428,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -436,6 +437,7 @@ import (
 	"gptrgtry/internal/imgapi"
 	"gptrgtry/internal/pool"
 	"gptrgtry/internal/pool/errmap"
+	"gptrgtry/internal/pool/imgquota"
 )
 
 // maxRequestBody 是请求体上限。
@@ -466,6 +468,18 @@ type ImageClient interface {
 // ⚠️ 生产环境用 internal/pool/imgquota.NewClient(唯一映射);
 // Go 的函数类型必须逐字相同 ⇒ 用一个适配闭包接上,不要复制第二份映射。
 type ClientFactory func(acc pool.Account) (ImageClient, error)
+
+// NewImgapiClient 是「账号 → 生图客户端」的**生产接线**。
+//
+// ⚠️ 「账号 → 客户端」的映射全仓只有一份(internal/pool/imgquota.NewClient)
+// ⇒ 这里只做**类型适配**,绝不复制第二份映射。
+func NewImgapiClient(acc pool.Account) (ImageClient, error) {
+	c, err := imgquota.NewClient(acc)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
 
 // Server 是网关。
 type Server struct {
@@ -539,7 +553,9 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "no_account_available", "当前没有可用的账号")
 			return
 		}
-		s.logf("取号失败: %v", err)
+		// ⚠️ **L21:日志里也不回显原始错误** ⇒ 只记错误**类型**
+		// (池/sqlite 的错误文本是否带凭据**本卡判不了**,无法证伪就不放行)。
+		s.logf("取号失败: 类型=%T", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "网关内部错误")
 		return
 	}
@@ -552,15 +568,18 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 		// 客户端断连不该让号一直挂在 in_use(要等租约到期才回收)。
 		if _, err := s.pool.Release(context.WithoutCancel(ctx), lease, trigger, params); err != nil {
 			// 归还失败 ⇒ 号会挂在 in_use,到期由回收器收回来。
-			s.logf("归还账号失败: id=%d err=%v", lease.Account.ID, err)
+			s.logf("归还账号失败: id=%d 类型=%T", lease.Account.ID, err)
 		}
 	}()
 
 	client, err := s.client(lease.Account)
 	if err != nil {
 		trigger = pool.TriggerTransient
+		// ⚠️ **L12:「网关内部错误(建客户端失败等)」⇒ 500**,不是 502 ——
+		// 上游**根本没被访问**,502(「上游坏了」)是误导。
 		// ⚠️ 错误文本**不回显原始错误**(可能带代理口令)⇒ 只给固定文案。
-		writeError(w, http.StatusBadGateway, "upstream_error", "生图客户端构造失败")
+		s.logf("生图客户端构造失败: id=%d 类型=%T", lease.Account.ID, err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "生图客户端构造失败")
 		return
 	}
 
@@ -577,8 +596,8 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "upstream_error", upstreamMessage(err))
 		return
 	}
-	if len(res.Images) == 0 {
-		// ⚠️ 上游说成功了却没给图 ⇒ 算系统级失败(换号),不是调用方的锅。
+	if res == nil || len(res.Images) == 0 {
+		// ⚠️ 上游说成功了却没给图(或给了个 nil)⇒ 算系统级失败(换号),不是调用方的锅。
 		trigger = pool.TriggerTransient
 		writeError(w, http.StatusBadGateway, "upstream_error", "上游没有返回图片")
 		return
@@ -610,19 +629,24 @@ func failureSummary(err error) string {
 	if !errors.As(err, &e) {
 		return "unknown"
 	}
+	category := "unknown"
 	switch {
 	case errors.Is(err, imgapi.ErrUnauthorized):
-		return "unauthorized"
+		category = "unauthorized"
 	case errors.Is(err, imgapi.ErrRateLimited):
-		return "rate_limited"
+		category = "rate_limited"
 	case errors.Is(err, imgapi.ErrForbidden):
-		return "forbidden"
+		category = "forbidden"
 	case errors.Is(err, imgapi.ErrQuotaExhausted):
-		return "quota_exhausted"
+		category = "quota_exhausted"
 	case errors.Is(err, imgapi.ErrContentPolicy):
-		return "content_policy"
+		category = "content_policy"
 	}
-	return "unknown"
+	// ⚠️ **L21:日志里要记「分类 + 状态码 + 账号 id」** ⇒ 摘要带上状态码。
+	if e.Status <= 0 {
+		return category
+	}
+	return fmt.Sprintf("%s/%d", category, e.Status)
 }
 
 // logf 记一行日志(没有 logger 时丢弃)。
@@ -723,10 +747,11 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
 | T2.10 | `TestServerMapsUpstreamQuotaExhausted` | 上游额度用尽 ⇒ trigger 是 `TriggerQuotaExhausted` |
 | T2.11 | `TestServerMapsUpstreamContentPolicy` | 上游策略拒绝 ⇒ trigger 是 **`TriggerContentPolicy`**（**账号无罪** ⇒ 状态回 `fresh`） |
 | T2.12 | `TestServerMapsUpstreamServerError` | 上游 5xx ⇒ trigger 是 `TriggerTransient` |
-| T2.13 | `TestServerReleasesAccountOnEveryPath` | **成功 / 上游失败 / 客户端构造失败 / 上游没给图** 四条路径 ⇒ `Release` **都被调且只调一次** |
-| T2.14 | `TestServerNeverEchoesCredentials` | 上游错误文本里塞了 token / 邮箱 / 代理口令 ⇒ **响应体与日志里都没有** |
+| T2.13 | `TestServerReleasesAccountOnEveryPath` | **成功 / 上游失败 / 客户端构造失败 / 上游没给图** 四条路径 ⇒ `Release` **都被调且只调一次**；⚠️ **客户端构造失败 ⇒ 500**（L12「网关内部错误」），**不是 502**（上游根本没被访问） |
+| T2.14 | `TestServerNeverEchoesCredentials` | **三个子用例**：① 上游错误文本里塞了 token / 邮箱 / 代理口令 ⇒ **响应体与日志里都没有**；② 客户端构造失败的错误文本 ⇒ 同样不回显；③ **上游 `*imgapi.Error`**（`Kind` + `Status` + `Message`）⇒ 响应体**出现**那条已脱敏的 `Message`（证明这条分支被执行）且**不含**秘密占位值 |
 | T2.15 | `TestServerEndToEndWithRealPool` | **集成**：真 sqlite + 真 `pool.Scheduler` ⇒ 生图成功后账号**回到 `fresh`**；上游 401 后账号落 `need_refresh`（待续期） |
 | T2.16 | `TestNewSchedulerBoundsMaxCandidates` | `MaxCandidates <= 0` ⇒ 被改成 `DefaultMaxCandidates`（**有界**）；`ForbiddenPolicy` 的阈值被 `Apply` 进去（**网关里没有第二个 3**） |
+| T2.17 | `TestNewImgapiClientCarriesAccountProxy` | 账号的**代理**真的到了客户端：给账号一个非法代理（`http://user:placeholder-pw@%zz`）⇒ `NewImgapiClient` 返回**代理相关**的错误（口令已被 `redactProxy` 抹成 `***`）；把账号的 `ProxyURL` 清空后该错误**消失** ⇒ 证明代理没被丢掉 |
 
 ---
 
@@ -745,14 +770,15 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
 | P41-M5 | 把 `buildImageResponse` 里的 `base64.StdEncoding` 换成 `base64.URLEncoding` | T1.8 | **标准 base64 解不开** ⇒ 解出来的字节对不上 |
 | P41-M11 | 删掉 `ParseImageRequest` 里的 `if req.Model == "" { req.Model = ModelAuto }` 这一段 | T1.4 | 空 model 解析后 `req.Model` 是空串而不是 `auto` ⇒ 用例要的 `auto` 拿不到 |
 | P41-M12 | 把 `UpstreamModel()` 改成**透传**（`return r.Model` 而不是 `return ModelAuto`） | T1.10 | 输入是 `gpt-image-2` 时下发的不再是 `auto` ⇒ 用例要的 `auto` 拿不到 |
-
-| P41-M6 | 把 `handleImages` 里的 `defer Release(...)` 整段删掉 | T2.13 | `Release` 一次都没被调 ⇒ 账号**永远挂在 `in_use`** |
-| P41-M7 | 把错误路径的 trigger 写死成 `pool.TriggerTransient` | T2.7、T2.8、T2.9、T2.10、T2.11 | 归还的 trigger 对不上（401 不再是 `TriggerUnauthorized`、策略拒绝不再是 `TriggerContentPolicy`）⇒ **好号被当成有病的号** |
+| P41-M6 | 把 `handleImages` 里 `defer` 的那段**归还**去掉（⚠️ **保持 `trigger` / `params` 变量与 `context` 导入仍被使用** —— 整段删光会让红变成**编译失败**，那是假红，违反硬约束 #13）| T2.13 | `Release` 一次都没被调 ⇒ 账号**永远挂在 `in_use`** |
+| P41-M7 | 把错误路径的 trigger 写死成 `pool.TriggerTransient`（⚠️ **保留 `errmap.Map` 的调用、只把取到的 trigger 丢掉** —— 否则 `errmap` 导入没人用 ⇒ 红的是编译失败）| T2.7、T2.8、T2.9、T2.10、T2.11 | 归还的 trigger 对不上（401 不再是 `TriggerUnauthorized`、策略拒绝不再是 `TriggerContentPolicy`）⇒ **好号被当成有病的号** |
 | P41-M8 | 把「`ErrNoAvailableAccount` ⇒ 503」改成 500 | T2.6 | 状态码从 503 变成 500 ⇒ 客户端**不会退避重试** |
 | P41-M9 | 把 `upstreamMessage` 改成直接返回 `err.Error()` | T2.14 | **原始错误文本（含 token / 代理口令）进了响应体** |
 | P41-M10 | 把 `NewScheduler` 里「`MaxCandidates <= 0` ⇒ 填默认值」那段删掉 | T2.16 | `MaxCandidates` 变成**无界**（0 ⇒ 不限）⇒ 断言「有界」红 |
+| P41-M13 | 把 `upstreamMessage` 里 `*imgapi.Error` 那条分支的 `return e.Message` 改成 `return err.Error()` | T2.14 | 响应体里出现**上游原文** ⇒ L21「或已脱敏的 `imgapi.Error.Message`」那半句失守 |
+| P41-M14 | 把「客户端构造失败 ⇒ 500」改成 502 | T2.13 | 状态码从 500 变成 502 ⇒ 上游**根本没被访问**却报「上游坏了」 |
 
-> ⚠️ **哪些变异属于哪个 Task**：**Task 1 做 P41-M1~M5、P41-M11、P41-M12**；**Task 2 做 P41-M6~P41-M10**（它们红的是 T2.x 的用例）。
+> ⚠️ **哪些变异属于哪个 Task**：**Task 1 做 P41-M1~M5、P41-M11、P41-M12**；**Task 2 做 P41-M6~M10、P41-M13、P41-M14**（它们红的是 T2.x 的用例）。
 
 > ⚠️ **P41-M3 的写法说明**：**不能整段删光** —— 那样 `strings` 导入没人用 ⇒ 红的是**编译失败**而不是「用例真的变红」（硬约束 #13 反对这种假红）⇒ 改成「比较一个 `TrimSpace` 永远不等于的哨兵值」，效果相同（空白 prompt 被放行）且 `strings` 仍被用着 ⇒ 用例**真的**变红。
 
@@ -781,6 +807,7 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
    ⇒ **另开一张卡**给 `internal/imgapi` / `internal/auth` 补代理口令脱敏。本卡的做法是**网关自己不回显原始错误**（L21），
    但那只是**兜底**，根因还在上游那两个包里。
 8. **`internal/gateway` 还没有 `cmd/` 入口** —— 谁起进程、配置从哪读、账号池的 DB 文件在哪 ⇒ 另开一张卡（P4-x 或 P4-8）。
+9. **网关的日志现在只能记「错误类型」**（L21：日志里也不回显原始错误；而池/sqlite 的错误文本是否带凭据**本卡判不了** ⇒ 无法证伪就不放行）⇒ 运营侧看不到原始原因。**P4-7 落地统一日志时要给一条「可脱敏的错误日志」通道**（脱敏函数放 `internal/util` 或 `internal/imgapi` 那边，**不要复制第二份**）。
 
 ---
 
@@ -868,3 +895,38 @@ func NewScheduler(store pool.Store, opts pool.SchedulerOptions, policy pool.Forb
 > （分不出来的错也归 `TriggerTransient`，见 `internal/pool/errmap/errmap.go:60-73`）
 > ⇒ §三·3.2 里那个 `else { trigger = pool.TriggerTransient }` 分支**实际不可达**。
 > 留着它是防御性的（防 `errmap.Map` 以后改语义），但**别把它当成一条有意义的分支**。
+
+---
+
+### fix 轮 1（2026-12-03 03:2x）的协调方裁决 —— **本节是本轮修复的权威依据**
+
+> ⚠️ **Task 2 的任务评审**：规格符合性 ❌ / 代码质量 ❌，**0 Critical / 2 Important / 10 Minor**。
+> 下面五条是**协调方裁决 + 补充**，实施者**只做这些**（其余 Minor 记进账本，不进修复循环）。
+
+1. **I-1（Important）—— `upstreamMessage` 的 `*imgapi.Error` 分支**（`server.go:187-193`）**双向零覆盖**：
+   改成 `return err.Error()` ⇒ 整包全绿；**反过来把整条分支删掉**（永远返回固定文案）⇒ 同样全绿。
+   ⚠️ `internal/imgapi` 对上游的**所有**失败（401/403/429/5xx、正文拒绝文案）产出的都是 `*imgapi.Error`
+   ⇒ **生产里这是主路径**，而 L21「客户端拿到的是固定文案**（或已脱敏的 `imgapi.Error.Message`**）」的
+   **后半句没有测试保护**。
+   ⇒ **修法**：T2.14 加第三个子用例（上游 `*imgapi.Error` ⇒ 响应体**出现**那条已脱敏的 `Message`
+   且**不含**秘密占位值）+ 新变异 **P41-M13**。
+2. **I-2（Important）—— `NewImgapiClient` 把账号的 `ProxyURL` 丢掉 ⇒ 整包全绿**：
+   将来谁把这段「适配」改成「自己拼一份映射」，代理会**静默丢掉**、每个号从同一个 IP 出去，
+   **没有一条用例会红**。§四·4 明写「建生图客户端 ⇒ **账号自己的代理** + 设备 id + 指纹模板」。
+   ⇒ **修法**：新增 **T2.17**（见 §五 的表）。
+3. **L12 vs 参考实现 —— 协调方裁决：L12 优先**（**决策优先于参考实现**）：
+   L12 的状态码表明写「**网关内部错误（建客户端失败等）⇒ 500**」，而 §三·3.2 的参考实现写成了
+   **502 / upstream_error** ⇒ **brief 自相矛盾**。**客户端构造失败时上游根本没被访问**，
+   502（「上游坏了」）是误导 ⇒ **改成 500 / `internal_error`**，并把 §三·3.2 的参考实现同步改成 500
+   （本文件已改好），测试期望同步改，加变异 **P41-M14** 钉住。
+4. **L21 是安全底线 —— 协调方把评审标的 Minor 升格**：
+   L21 明写「网关**不回显原始错误**，**日志里也不回显**」且「日志里只记**分类 + 状态码 + 账号 id**」。
+   - ⇒ 「取号失败」「归还账号失败」两条日志**不许回显原始错误文本** ⇒ 改成只记**错误类型**（`%T`）+ 账号 id。
+     ⚠️ **理由**：池/sqlite 的错误文本是否带凭据**本卡判不了**（评审的「⚠️ 无法判定」项 1）
+     ⇒ **无法证伪就不放行**。可观测性的损失记进 §七·9（交给 P4-7）。
+   - ⇒ `failureSummary` 必须带上**状态码**（`分类/状态码`，如 `unauthorized/401`）
+     ⇒ 5xx（`imgapi.Error.Kind == nil`）也能与「不是 imgapi.Error」区分开。
+5. **协调方补的两条**（评审没提，但一并改）：
+   - `res == nil` 的守卫（`ImageClient` 若返回 `(nil, nil)` ⇒ 原实现会 panic）；
+   - 「客户端构造失败」这条路径**一条日志都不记** ⇒ 运营侧完全失聪 ⇒ 补一条安全日志
+     （**账号 id + 错误类型**，**不回显原始文本**）。
