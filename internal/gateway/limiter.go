@@ -297,9 +297,9 @@ func (l *Limiter) SetConfig(cfg LimiterConfig) error {
 func defaultRateLimitKey(r *http.Request) string {
 	addr, err := clientAddr(r)
 	if err != nil {
-		// ⚠️ **认不出地址就用原始串当 key** —— 限流是 fail-open 的,
-		// 行为与 P4-3 落地前一致(退化成「一坨共享一个桶」)。
-		return r.RemoteAddr
+		// ⚠️ **认不出地址就用「不带端口的 host」当 key** —— 与 P4-3 落地前逐字同口径:
+		// 退化成一个**共享**的桶(而不是「每个源端口一个桶」—— 那会被绕开)。
+		return clientHost(r)
 	}
 	return addr.String()
 }
