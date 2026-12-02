@@ -138,6 +138,8 @@ func TestEmailAllocator_ConfigErrorDoesNotLeakToken(t *testing.T) {
 		t.Errorf("错误文本里出现了口令: %v", err)
 	}
 	// 守的是「带口令的那一整段内嵌凭据」,不是「用户名」本身。
+	// ⚠️ 这条**被上一条蕴含**(含 token ⇒ 必然含 "user:"+token),
+	// 是把契约那句话钉住的**冗余断言**,**不是**第二条独立防线(M167)。
 	if strings.Contains(err.Error(), "user:"+token) {
 		t.Errorf("错误文本里出现了带口令的内嵌凭据: %v", err)
 	}

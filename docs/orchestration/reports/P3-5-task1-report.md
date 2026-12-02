@@ -10,10 +10,10 @@
 
 | 项 | 值 |
 |---|---|
-| 状态 | **DONE**(修复轮 1、修复轮 2 均已并入;见 §8、§9) |
-| 改动文件 | `internal/pool/sqlite/sqlite.go`(M98 + M99)、`internal/pool/sqlite/sqlite_test.go`(T1.1~T1.7)、`internal/proxy/alloc.go`(新)、`internal/proxy/alloc_test.go`(新,T1.8~T1.13);修复轮 2 另改 `internal/proxy/probe.go` / `internal/proxy/pool.go`(纯注释) |
+| 状态 | **DONE**(修复轮 1、2、3 均已并入;见 §8、§9、§10) |
+| 改动文件 | `internal/pool/sqlite/sqlite.go`(M98 + M99)、`internal/pool/sqlite/sqlite_test.go`(T1.1~T1.7)、`internal/proxy/alloc.go`(新)、`internal/proxy/alloc_test.go`(新,T1.8~T1.13);修复轮 2 另改 `internal/proxy/probe.go` / `internal/proxy/pool.go`(纯注释);修复轮 3 新增 `internal/proxy/probe_test.go`(T1.14) |
 | 验收命令 | `go build ./... && go vet ./... && go test ./... -count=1` ⇒ 全绿 |
-| 变异自证 | M1、M2、M16(=方案现称 **M16b**)、M17、M18 全部按预期变红并已还原;另补一条**替代变异**验 T1.9(见 §4.3);**修复轮 1** 追加 **M19** 的变异证据(见 §8.5),**修复轮 2** 复跑 M19 确认收紧后的 T1.11 仍有牙(见 §9.5) |
+| 变异自证 | M1、M2、M16(=方案现称 **M16b**)、M17、M18 全部按预期变红并已还原;另补一条**替代变异**验 T1.9(见 §4.3);**修复轮 1** 追加 **M19** 的变异证据(见 §8.5),**修复轮 2** 复跑 M19 确认收紧后的 T1.11 仍有牙(见 §9.5),**修复轮 3** 新增 **M20** 的变异证据(见 §10.1) |
 | import 边界 | `internal/pool` 依赖 = {browserfp, pool};`internal/proxy` 依赖 = {httpclient, httpclient/bogdanfinn, proxy} ⇒ **两边都没有新增 import 边** |
 
 ---
@@ -131,6 +131,12 @@ Go 的接口是结构化的,两边靠**方法签名**对齐即可。
 | T1.11 | `TestEmailAllocator_ConfigErrorDoesNotLeakToken` | endpoint 写成**内嵌凭据**且解析失败的形态(`http://user:<token>@127.0.0.1:not-a-port`)⇒ 返回错误,且错误文本**既不含**那个 token、**也不含** `user:<token>` 这一整段内嵌凭据(代理 URL 通常带口令 ⇒ 错误文本带口令 = 凭据泄漏)。⚠️ **endpoint 必须内嵌凭据**:口令不在这条路径上时「文本不含口令」是**恒真**的断言 ⇒ 验不到任何东西(账本 M153)。⚠️ 断言里**不许用 `"user:"` 这种通用子串**(会误伤未来的英文错误文本),且契约(L4)允许**已脱敏**的 URL ⇒ 这条只守「带口令的那一段不许出现」,**不**守「用户名不许出现」(账本 M162)。判别力由 **M19** 证明(§8.5,修复轮 2 复跑见 §9.5) |
 | T1.12 | `TestPoolAllocator_ReturnsURLFromPool` | 用假 `Provider` ⇒ `Allocate` 返回池子里那条 URL(`http://127.0.0.1:8080`),且**身份是空串** |
 | T1.13 | `TestPoolAllocator_NilPoolErrors` | `NewPoolAllocator(nil)` ⇒ 返回错误、**不 panic**,且不返回任何绑定 |
+
+### 3.3 `internal/proxy/probe_test.go`(package `proxy`,修复轮 3 新增)
+
+| # | 测试名 | 断言的是什么 |
+|---|---|---|
+| T1.14 | `TestProber_ProbeErrorDoesNotLeakPassword` | 默认探活器 `Prober` 探不通(死端口 `127.0.0.1:9`)⇒ 错误文本**含** `xxxxx`(口令已被 `Redact` 抹掉)且**不含**占位口令 `test-proxy-password` ⇒ 「默认探活器会用 `Redact`」这条契约有自动化守卫(账本 M163,判别力由 **M20** 证明,见 §10.1) |
 
 > **假 `Provider` 的选择**:没有复用 `pool_test.go` 里已有的 `fakeProvider`(它的 `Source` 是空的),
 > 而是另写了一个 `allocFakeProvider`(**`Source` 非空**)。
@@ -566,7 +572,12 @@ $ go build ./... && go vet ./... && go test ./... -count=1
 		// ⚠️ 返回的 error **不得含代理 URL 与任何凭据**(代理 URL 里通常带口令)。
 ```
 
-**改后**(与订正后方案 §4.1 的 `ProxyAllocator` 注释**一字不差**):
+**改后**(与订正后方案 §4.1 的 `ProxyAllocator` 注释**逐行比对一致**;
+re-review 逐行核过:**第 2~5 行字节级一致**,**只有第 1 行不同** ——
+方案写「**实现方必须保证**返回的 error 里不含任何凭据」,这里写「返回的 error **不得含任何凭据**」,
+**语义等价**;另外**放置位置**也不同:方案里「一次性分配器」那段在**方法级**、
+「错误契约」那段在**类型级**,而镜像侧是**类型级 = 一次性契约**、**方法级 = 错误契约**。
+两组语句**都在**、**不矛盾**,但确实不是「一字不差」):
 
 ```go
 		// ⚠️ 返回的 error **不得含任何凭据** ——
@@ -736,10 +747,14 @@ $ go build ./... && go vet ./... && go test ./... -count=1
    系统**不会**在测试里报出来,只会在真实导入报告里泄漏口令。
    **最弱的一环**是「有人替换 `PoolConfig.Prober`」这个入口 ——
    目前全仓只有测试在用它(`PoolConfig{Prober: …}`),生产路径用默认 `Prober`(已 `Redact`)。
-2. **本轮改的注释里「`Redact()` 把口令抹成 `xxxxx`(保留 host 与端口)」这句本身没有测试** ——
-   它依赖标准库 `url.URL.Redacted()` 的行为(实测:口令替换成 `xxxxx`,host/端口保留)。
-   若哪天标准库改了 `Redacted()` 的写法,这句话会过期。风险低(标准库不会乱改),
-   但它是**注释里唯一一处依赖外部行为**的断言。
+2. **本轮改的注释里「`Redact()` 把口令抹成 `xxxxx`(保留 host 与端口)」这句**已有**自动化守卫** ——
+   `internal/proxy/proxy_test.go` 的 `TestRedact_HidesPassword`(第 70~78 行)
+   断言的正是 `http://user:xxxxx@1.2.3.4:8080`(口令抹掉、host 与端口保留)⇒
+   这句**不是**无测试的口头承诺。
+   ⚠️ **但它仍依赖标准库 `url.URL.Redacted()` 的行为**:若哪天标准库改了 `Redacted()` 的写法,
+   那个测试会红(它是护栏),但**注释里的这句话会先过期**。风险低(标准库不会乱改)。
+   ⚠️ 另注:`Redact()` 本身的**单元**行为有守卫,但「`Prober.Probe` 有没有真的调用它」
+   在修复轮 2 之前**没有**守卫 —— 那一半由修复轮 3 的 **T1.14** 补上(§10)。
 3. **T1.11 的两条断言现在有重叠**:`strings.Contains(err, token)` 蕴含
    `strings.Contains(err, "user:"+token)` ⇒ 第二条严格弱于第一条。
    保留两条是刻意的(各守契约的一句话:「不得含任何凭据」/「不得含带口令的那一段」),
@@ -748,3 +763,214 @@ $ go build ./... && go vet ./... && go test ./... -count=1
 4. **`internal/proxy` 之外没有任何地方引用 `ExitProber`** ——
    `PoolConfig.Prober` 是唯一的注入口(全仓搜索确认)。
    所以这条契约目前只影响「将来写自定义探活器的人」,不影响现有代码路径。
+---
+
+## 10. 修复轮 3(收尾轮)
+
+> BASE = `7ec47dc`(协调方补 T1.14 / M20,账本补 M163~M167)。
+> scoped re-review 判定修复轮 2 的 4 个遗留项**全部 ADDRESSED**、**无新的 Critical/Important**;
+> 本轮处理 5 条 Minor/nit —— **1 条新增测试 + 3 处注释 + 报告 2 处措辞改准**,**无行为变更**。
+> 本轮改动的文件:`internal/proxy/probe_test.go`(新)、`internal/proxy/alloc.go`、
+> `internal/proxy/alloc_test.go`、本报告。
+
+### 10.1 【条目 1 / M163】新增 T1.14 —— 默认探活器的「已脱敏」承诺要有自动化守卫
+
+**问题**:修复轮 2 给 `ExitProber` 契约加了一句
+
+> ✅ 默认的 `Prober` 已经这么做(见 `Prober.Probe`:它用 `Redact(proxyURL)`)。
+
+那是那条契约里**唯一带具体行为承诺**的一句,却**没有任何自动化守卫**:
+将来有人把 `Redact(proxyURL)` 改成 `proxyURL`,测试不会报,
+口令会直接进错误文本、再被下游用 `%w` 透传进导入报告。
+
+**新增的文件**:`internal/proxy/probe_test.go`(该包此前**没有** probe 的测试文件)。
+
+**T1.14 `TestProber_ProbeErrorDoesNotLeakPassword` 断言的是什么**:
+
+| 断言 | 内容 |
+|---|---|
+| 前置 | 代理 = `http://user:test-proxy-password@127.0.0.1:9`(占位口令 + **死端口**);回显地址用 `httptest` 起在 **127.0.0.1**(**不用** `DefaultProbeURLs` —— 那是真实域名) |
+| 前置 | `Prober{URLs: [srv.URL], Timeout: 2s}.Probe(ctx, proxyURL)` **必须报错**(死端口连不上 ⇒ 走错误分支) |
+| 断言 ① | 错误文本**含** `xxxxx` ⇒ 口令确实被 `Redact` 抹成了 `xxxxx` |
+| 断言 ② | 错误文本**不含**那个占位口令 `test-proxy-password` |
+
+**为什么这样设计**:
+
+- **完全离线**:回显服务是 `httptest` 起的本地服务器,代理指向 `127.0.0.1:9`
+  (discard 端口,没人监听)⇒ 请求**必然失败** ⇒ 一定走 `Prober.Probe` 的错误分支。
+  ⚠️ 本地服务器其实**不会**被真正访问到(请求先经过那个死端口代理就断了),
+  起它只是为了让 `URLs` 有一个**合法、不触达外网**的回显地址。
+- **占位口令**:`test-proxy-password` —— 明显的假值,不是任何真实凭据。
+
+**M20 变异的红因与还原证据**:
+
+*怎么改的*:把 `internal/proxy/probe.go` 的 `Prober.Probe` 结尾那句
+
+```go
+	return Exit{}, fmt.Errorf("proxy: probe %s failed: %w", Redact(proxyURL), lastErr)
+```
+
+里的 `Redact(proxyURL)` 改成 `proxyURL`(只改这一处,其余不动):
+
+```go
+	return Exit{}, fmt.Errorf("proxy: probe %s failed: %w", proxyURL, lastErr)
+```
+
+*红了*:
+
+```
+=== RUN   TestProber_ProbeErrorDoesNotLeakPassword
+    probe_test.go:43: 错误文本里没有 xxxxx(脱敏痕迹): proxy: probe http://user:test-proxy-password@127.0.0.1:9 failed: Get "http://127.0.0.1:62784": dial tcp 127.0.0.1:9: connectex: No connection could be made because the target machine actively refused it.
+    probe_test.go:47: 错误文本里出现了口令: proxy: probe http://user:test-proxy-password@127.0.0.1:9 failed: Get "http://127.0.0.1:62784": dial tcp 127.0.0.1:9: connectex: No connection could be made because the target machine actively refused it.
+--- FAIL: TestProber_ProbeErrorDoesNotLeakPassword (0.00s)
+FAIL
+FAIL	gptrgtry/internal/proxy	0.221s
+```
+
+*红因对不对*:对 —— **两条断言同时炸了**:
+①「没有 xxxxx」说明脱敏痕迹消失了;②「出现了口令」说明占位口令**原样**进了错误文本。
+这正是 M20 描述的失效模式(`Redact(proxyURL)` 被换成 `proxyURL` ⇒ 口令进错误文本 ⇒
+再被下游 `%w` 透传进导入报告)⇒ T1.14 确实**有牙**。
+
+*还原*:
+
+```
+$ git checkout -- internal/proxy/probe.go
+$ git status --short
+ M docs/orchestration/reports/P3-5-task1-report.md
+ M internal/proxy/alloc.go
+ M internal/proxy/alloc_test.go
+?? internal/proxy/probe_test.go
+$ git status --short | grep probe.go || echo "(没有 probe.go —— 还原干净)"
+(没有 probe.go —— 还原干净)
+```
+
+`probe.go` **不在** `git status --short` 里 ⇒ 还原干净(评审者会看工作区状态,这是硬要求)。
+
+*还原后确认变绿*:
+
+```
+$ go test ./internal/proxy/ -run 'TestProber_ProbeErrorDoesNotLeakPassword' -count=1 -v
+=== RUN   TestProber_ProbeErrorDoesNotLeakPassword
+--- PASS: TestProber_ProbeErrorDoesNotLeakPassword (0.00s)
+PASS
+ok  	gptrgtry/internal/proxy	0.240s
+```
+
+### 10.2 【条目 2 / M164】报告 §9.7 第 2 条改准 —— `Redact()` 的行为**已有**自动化守卫
+
+**改前**(不准确):
+
+> 2. **本轮改的注释里「`Redact()` 把口令抹成 `xxxxx`(保留 host 与端口)」这句本身没有测试** ——
+>    它依赖标准库 `url.URL.Redacted()` 的行为(实测:口令替换成 `xxxxx`,host/端口保留)。
+>    若哪天标准库改了 `Redacted()` 的写法,这句话会过期。风险低(标准库不会乱改),
+>    但它是**注释里唯一一处依赖外部行为**的断言。
+
+**改后**(准确):
+
+> 2. **本轮改的注释里「`Redact()` 把口令抹成 `xxxxx`(保留 host 与端口)」这句**已有**自动化守卫** ——
+>    `internal/proxy/proxy_test.go` 的 `TestRedact_HidesPassword`(第 70~78 行)
+>    断言的正是 `http://user:xxxxx@1.2.3.4:8080`(口令抹掉、host 与端口保留)⇒
+>    这句**不是**无测试的口头承诺。
+>    ⚠️ **但它仍依赖标准库 `url.URL.Redacted()` 的行为**:若哪天标准库改了 `Redacted()` 的写法,
+>    那个测试会红(它是护栏),但**注释里的这句话会先过期**。风险低(标准库不会乱改)。
+>    ⚠️ 另注:`Redact()` 本身的**单元**行为有守卫,但「`Prober.Probe` 有没有真的调用它」
+>    在修复轮 2 之前**没有**守卫 —— 那一半由修复轮 3 的 **T1.14** 补上(§10)。
+
+**为什么**:`TestRedact_HidesPassword`(`internal/proxy/proxy_test.go:70`)断言的正是
+`http://user:xxxxx@1.2.3.4:8080` —— 口令抹掉、host 与端口保留 ⇒
+「`Redact()` 把口令抹成 `xxxxx`(保留 host 与端口)」这句**本来就有**自动化守卫,
+写成「没有测试」是**不准确**的。
+补上的那句「另一半」也是本轮 T1.14 存在的意义:守卫要分两层 ——
+**`Redact()` 自己的行为**(早就有)与**`Prober.Probe` 有没有真的调用它**(本轮才补上)。
+
+### 10.3 【条目 3 / M165】报告 §9.1 的「一字不差」改准
+
+**改前**:
+
+> **改后**(与订正后方案 §4.1 的 `ProxyAllocator` 注释**一字不差**):
+
+**改后**:
+
+> **改后**(与订正后方案 §4.1 的 `ProxyAllocator` 注释**逐行比对一致**;
+> re-review 逐行核过:**第 2~5 行字节级一致**,**只有第 1 行不同** ——
+> 方案写「**实现方必须保证**返回的 error 里不含任何凭据」,这里写「返回的 error **不得含任何凭据**」,
+> **语义等价**;另外**放置位置**也不同:方案里「一次性分配器」那段在**方法级**、
+> 「错误契约」那段在**类型级**,而镜像侧是**类型级 = 一次性契约**、**方法级 = 错误契约**。
+> 两组语句**都在**、**不矛盾**,但确实不是「一字不差」):
+
+**代码一个字都没动** —— 只是把报告里那句过头的话改准。
+
+### 10.4 【条目 4 / M166】`internal/proxy/alloc.go` 的账本引用更新
+
+**改前**:
+
+```go
+// ⚠️⚠️ **契约(订正后的 L4,账本 M147)**:
+```
+
+**改后**:
+
+```go
+// ⚠️⚠️ **契约(订正后的 L4,账本 M147/M158)**:
+```
+
+**为什么**:L4 的措辞在修复轮 2 已被 **M158** 二次订正(错误契约那条)⇒
+只引 M147 会让人以为「订正后的 L4」就是第一次那个版本。
+**一行注释,零行为变更。**
+
+### 10.5 【条目 5 / M167】T1.11 第二条断言的「冗余」说明
+
+**问题**:`strings.Contains(err, token)` **蕴含** `strings.Contains(err, "user:"+token)`
+⇒ 第二条**永远不会**在第一条绿的时候单独变红 ⇒ 它**不是**「第二条独立防线」。
+re-review 判定这是**表述冗余、不构成缺陷,测试本身不用改** ——
+但只读测试的人可能误会。
+
+**改后**(`internal/proxy/alloc_test.go`,第二条断言上方):
+
+```go
+	// 守的是「带口令的那一整段内嵌凭据」,不是「用户名」本身。
+	// ⚠️ 这条**被上一条蕴含**(含 token ⇒ 必然含 "user:"+token),
+	// 是把契约那句话钉住的**冗余断言**,**不是**第二条独立防线(M167)。
+	if strings.Contains(err.Error(), "user:"+token) {
+```
+
+**只加注释,断言逻辑一个字没改。**
+
+### 10.6 本轮的验收
+
+```
+$ go build ./... && go vet ./... && go test ./... -count=1
+(全绿,20 个包 0 失败)
+```
+
+- `git show :internal/proxy/probe_test.go | gofmt -d` ⇒ 空(新建文件也验了)
+- `git show :internal/proxy/alloc.go | gofmt -d` ⇒ 空
+- `git show :internal/proxy/alloc_test.go | gofmt -d` ⇒ 空
+- 提交用显式 pathspec(**没有** `git add -A`)。
+- `internal/proxy/probe.go` 只作为 M20 的变异对象,已 `git checkout --` 还原,
+  `git status --short` 里**没有**它。
+- 临时辅助文件用完即删、未提交。
+- 卡片 `docs/orchestration/tasks/P3-5.md` **未改动**;
+  `internal/pool` 的任何文件**未碰**(`internal/pool/import.go` 仍不存在)。
+
+### 10.7 本轮**没有**验证、但认为有风险的地方
+
+1. **T1.14 依赖「死端口一定连不上」这个环境假设** ——
+   `127.0.0.1:9`(discard)在绝大多数机器上没人监听 ⇒ 连接被拒。
+   ⚠️ **极端情况下**(机器上真的有个服务在 9 端口、且它是 HTTP 代理)这条测试会失败。
+   概率极低,但**不是零** —— 与「测试全部离线」无关(仍在 127.0.0.1),只是脆弱性。
+   更稳的写法是用 `net.Listen("tcp", "127.0.0.1:0")` 起一个**当场关掉**的监听器拿端口,
+   但那也只是把概率推得更低;我按协调方指定的形态写了。
+2. **T1.14 只验了 `Prober.Probe` 这一个错误出口** ——
+   `probeOnce` 里还有一条 `fmt.Errorf("proxy not applied (want %s, got %q)", Redact(proxyURL), Redact(got))`
+   (它已经 `Redact` 了),但**没有**对应的自动化守卫。
+   要触发它需要「代理设上了但 `GetProxy()` 回读不一致」⇒ 需要真的挂一个 HTTP 代理,
+   ⇒ 又是「要么联网、要么造假探活器」的老问题。本轮**没有**加,列在这里备查。
+3. **`Redact()` 对「无凭据的 URL」不做任何改动** ——
+   `Redact("http://1.2.3.4:8080")` 原样返回。也就是说,错误文本里出现一个**不带口令**的
+   代理地址是允许的(契约如此)。这与「host 与端口是敏感信息吗」的判断有关 ——
+   本卡按方案的口径(已脱敏的 URL 允许)执行,**没有**额外收紧。
+4. **本轮没有引入任何新的 import** ——
+   `probe_test.go` 只 import 标准库(`context` / `net/http` / `net/http/httptest` / `strings` / `testing` / `time`),
+   `internal/proxy` 的依赖边界**没变**。
