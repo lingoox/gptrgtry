@@ -3209,3 +3209,40 @@
   **行为无风险**，只是边界值没被测试钉住。
 - **裁定**：**不修**。⇒ 登记，**最终整枝评审 triage**（可选补测）。
 - **状态**：todo（最终整枝评审 triage；**Minor，不进修复轮**）
+
+---
+
+## M199 · P3-6 的**变异还原命令**是空操作 / 会把改动一起退掉（M173 的复现）
+
+- **来源卡**：[P3-6](tasks/P3-6.md)（协调方派发前扫描方案时发现）
+- **位置**：方案 §六 开头、Task 1 Step 4、Task 2 Step 7 的还原命令
+- **问题**：方案原文统一写「跑完 `git checkout -- <文件>` 还原」，但：
+  - Task 2 的 `internal/pool/quota.go` / `internal/pool/imgquota/imgquota.go`
+    在**提交之前未被跟踪** ⇒ `git checkout --` 是**空操作** ⇒ 变异**还原不掉**
+    ⇒ 后面跑的测试跑的是**故意改坏的实现**；
+  - Task 1 的 `internal/pool/sqlite/sqlite.go` / `sqlite_test.go`
+    **本次改过**（签名 + 新写的 T1.1~T1.5）⇒ `git checkout --` 把**本次改动一起退掉**
+    ⇒ `SetQuota` 的签名与测试对不上 ⇒ **包编译不过**。
+  这正是账本 **M173**（P3-5 Task 2 的同类教训）在 P3-6 的复现。
+- **裁定**：**订正方案**（不是逼实施者交一份交不出来的证据 ——
+  依据硬约束 13「变异自证的要求必须与实现路径自洽」）：
+  §六 开头加一段「还原命令的坑」，两处 Step 改成
+  「留 pristine 副本 + `cp` 回去 + `md5sum` 校验」，并点名 `git checkout --` 在这两处的具体危害。
+- **状态**：**fixed**（方案 §六 / Task 1 Step 4 / Task 2 Step 7 已订正；卡片已重新内联）
+
+---
+
+## M200 · `imgquota` 的**测试夹具**有两个坑（不钉死就拿不到该有的红）
+
+- **来源卡**：[P3-6](tasks/P3-6.md)（协调方派发前核对 `internal/imgapi` 的实际实现时发现）
+- **位置**：`internal/pool/imgquota/imgquota_test.go` 的账号夹具
+- **问题**：
+  - **`session_id` 必须与 `device_id` 不同** —— `imgapi.New` 在 `SessionID` 为空时
+    **回落成 `DeviceID`**（`imgapi.go:108-111`），而 `imgquota.NewClient` 走的是
+    `id.EffectiveSessionID()`（同一条回落规则）⇒ 若夹具里两者相同，
+    变异 **M15**（`imgquota` 不带 `SessionID`）**变不红**；
+  - **`proxy_url` 必须留空** —— `imgapi.New` 会把非空 `Proxy` 设成**真代理**
+    ⇒ 请求发不到 `httptest` 假服务器 ⇒ 测试以「连不上」失败，而不是断言失败。
+- **裁定**：**订正方案**（§五 imgquota 小节加一段「测试夹具的两个坑」，T2.20 行再点一次）。
+  这属于**方案缺陷**，实施者照抄无过。
+- **状态**：**fixed**（方案 §五 已补；卡片已重新内联）

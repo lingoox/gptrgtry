@@ -551,20 +551,34 @@ for _, acc := range accs {
 
 `internal/pool/imgquota/imgquota_test.go`（**包名 `imgquota`** 或 `imgquota_test` 皆可）：
 
+⚠️ **imgquota 的测试夹具有两个坑**（不钉死就拿不到该有的红）：
+- **账号的 `session_id` 必须与 `device_id` 不同** —— `imgapi` 在 `SessionID` 为空时**回落成 `DeviceID`**（`imgapi.go:108-111`）。
+  若夹具里两者相同 ⇒ M15（`imgquota` 不带 `SessionID`）**变不红**。
+- **账号的 `proxy_url` 必须留空** —— `imgapi.New` 会把非空 `Proxy` 设成真代理
+  ⇒ 请求发不到 `httptest` 假服务器 ⇒ 测试会以「连不上」失败，而不是断言失败。
+
 | # | 测试名 | 断言 |
 |---|---|---|
 | T2.16 | `TestProber_ReadsImageGenLimit` | httptest 返回 `limits_progress` 里含 `image_gen` ⇒ `Remaining != nil && *Remaining == 5`；`ResetAt` 与 fixture 里的时刻**完全相等**（带小数，不截断） |
 | T2.17 | `TestProber_NoImageGenLimitYieldsUnknown` | 没有 `image_gen` 项 ⇒ `Remaining == nil`（**不是 0**） |
 | T2.18 | `TestProber_ZeroRemainingIsZeroNotNil` | `image_gen` 的 `remaining` 是 0 ⇒ `Remaining != nil && *Remaining == 0` |
 | T2.19 | `TestProber_HTTPErrorReturnsError` | 401 ⇒ 报错，且错误文本**不含** access token |
-| T2.20 | `TestNewClient_UsesAccountIdentity` | 账号的 `device_id` / `session_id` / 指纹 UA ⇒ httptest 收到的请求头里能对上（`oai-device-id`、`oai-session-id`、`User-Agent`） |
+| T2.20 | `TestNewClient_UsesAccountIdentity` | 账号的 `device_id` / `session_id` / 指纹 UA ⇒ httptest 收到的请求头里能对上（`oai-device-id`、`oai-session-id`、`User-Agent`）。⚠️ 夹具的 `session_id` **必须与 `device_id` 不同**（否则 M15 变不红） |
 | T2.21 | `TestProber_UnknownTemplateErrors` | 账号的 `fingerprint_id` 不存在 ⇒ 报错（`Account.Identity()` 的那条） |
 
 ---
 
 ## 六、变异自证（**十六条都要自己跑，交不出证据等于没做**）
 
-做法：按下面的描述**故意改坏实现**，跑对应测试，确认**它真的变红**，且**红因与被测的那条约束对得上**；然后 `git checkout -- <文件>` 还原，再跑一遍确认变绿。
+做法：按下面的描述**故意改坏实现**，跑对应测试，确认**它真的变红**，且**红因与被测的那条约束对得上**；**还原**后再跑一遍确认变绿。
+
+⚠️ **还原命令的坑**（账本 **M173**，P3-6 的复现）：`git checkout -- <文件>` **只对「已跟踪且本次没改过语义」的文件才安全**：
+  - **未跟踪的新文件**（Task 2 的 `internal/pool/quota.go`、`internal/pool/imgquota/imgquota.go`）
+    ⇒ `git checkout` 是**空操作** ⇒ 变异**还原不掉** ⇒ 后面跑的测试跑的是**改坏的实现**。
+  - **已跟踪但本次改过的文件**（Task 1 的 `internal/pool/sqlite/sqlite.go`、`sqlite_test.go`）
+    ⇒ `git checkout` 会把**本次的改动一起退掉**（连签名改动与新写的测试一起）⇒ **包编译不过**。
+  ⇒ **正确做法**：动手改之前先 `cp <文件> <临时目录>/<名字>.pristine` 留一份 pristine 副本，
+    改完 `cp` 回去，并用 `md5sum` 校验还原到位；**不要**依赖 `git checkout --`。
 
 ⚠️ **写变异前先自己算一遍这个变异会不会改变可观察行为**（账本 M138 的教训：协调方自己指定过一条**恒等变换**的变异，实施者只能诚实报出 GREEN）。下面每一条都设计成**一定会红**。
 
@@ -621,7 +635,8 @@ for _, acc := range accs {
 - [ ] **Step 1: 改签名与实现**（照抄 §二 的两段）
 - [ ] **Step 2: 改现有 `TestSetQuota` 的调用点**（`42` ⇒ `&fortyTwo`，并在测试里 `fortyTwo := 42`），并补 T1.1~T1.5
 - [ ] **Step 3: 跑测试**：`go test ./internal/pool/... -count=1` ⇒ 全绿
-- [ ] **Step 4: 跑变异 M1、M2** ⇒ 都要**红**，且红因与 §六 一致；跑完 `git checkout -- internal/pool/sqlite/sqlite.go internal/pool/sqlite/sqlite_test.go` 还原
+- [ ] **Step 4: 跑变异 M1、M2** ⇒ 都要**红**，且红因与 §六 一致；跑完按 §六 的「还原命令的坑」**还原**（留 pristine 副本 + `cp` 回去 + `md5sum` 校验；
+  ⚠️ **不要用 `git checkout --`**：这两个文件本次改过 ⇒ 它会把签名改动与新写的 T1.1~T1.5 一起退掉 ⇒ 包编译不过）
 - [ ] **Step 5: 全仓自检**：`go build ./... && go vet ./... && go test ./... -count=1` ⇒ 全绿；`git show :<file> | gofmt -d` 对每个改动的 .go 文件为空
 - [ ] **Step 6: 提交**（显式路径）：
   ```bash
@@ -667,7 +682,8 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>"
 - [ ] **Step 4: 跑测试确认通过**：`go test ./internal/pool/ -count=1` ⇒ 期望 PASS
 - [ ] **Step 5: 实施 `internal/pool/imgquota/imgquota.go`**（照抄 §4.2）
 - [ ] **Step 6: 跑测试确认通过**：`go test ./internal/pool/... -count=1` ⇒ 期望 PASS
-- [ ] **Step 7: 跑变异 M3~M16** ⇒ 每条都要**红**，且红因与 §六 表里写的一致；跑完 `git checkout -- internal/pool/quota.go internal/pool/imgquota/imgquota.go` 还原
+- [ ] **Step 7: 跑变异 M3~M16** ⇒ 每条都要**红**，且红因与 §六 表里写的一致；跑完按 §六 的「还原命令的坑」**还原**（留 pristine 副本 + `cp` 回去 + `md5sum` 校验；
+  ⚠️ **不要用 `git checkout --`**：这两个文件此时**还没被跟踪** ⇒ 那是**空操作** ⇒ 变异还原不掉）
 - [ ] **Step 8: 全仓自检**：`go build ./... && go vet ./... && go test ./... -count=1` ⇒ 全绿；`git show :<file> | gofmt -d` 对每个新增 .go 文件为空
 - [ ] **Step 9: 提交**（显式路径）：
   ```bash
