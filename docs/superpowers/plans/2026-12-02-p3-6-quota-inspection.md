@@ -62,7 +62,7 @@
 | **L8** | **一个账号失败不中断整轮** —— 记进报告，继续查下一个。 | 一个坏号不该毁掉整轮巡检。 |
 | **L9** | **失败明细里只有账号 id + 脱敏后的原因**，**绝不出现邮箱**。 | 邮箱是凭据。`QuotaProber` 的契约里写死：返回的 error 不得含 token / cookie / 邮箱。 |
 | **L10** | **巡检**不改账号状态**。只落额度三个字段。 | 「标记状态」是 P3-10 的活（P3-10 的依赖就是 P3-6）。中间态（P3-10 上线前，额度为 0 的号仍会被取到）是已知的、可以接受的。 |
-| **L11** | **串行巡检**，账号之间 sleep `PerAccountDelay`（默认 **1 秒**，可注入，测试置 0）。 | 一次一个账号 ⇒ 不撞上游限流、行为可预期。并发留给 P4/P5。 |
+| **L11** | **串行巡检**，账号之间 sleep `PerAccountDelay`（默认 **1 秒**，可注入）。⚠️ **测试要断言时长 ⇒ 必须设一个非零值**（如 `5*time.Millisecond`）：`NewQuotaChecker` 把 `<= 0` 一律换成 1 秒，**「置 0」不是「不延迟」**。 | 一次一个账号 ⇒ 不撞上游限流、行为可预期。并发留给 P4/P5。 |
 | **L12** | **`Run(ctx, report)` 自己不起 goroutine** —— 谁需要谁 `go checker.Run(ctx)`。 | 进程生命周期归 P4（P3-4 的 L15 已定：不做后台定时回收器）。 |
 | **L13** | `QuotaCheckerOptions` 带 `Now func() time.Time` 与 `Sleep func(ctx, d) error` 两个注入点。 | 测试不能 `time.Sleep`（flaky 的根源）。`Now` 还要与 store 的时钟**对齐**（见 §三 3.2）。 |
 | **L14** | **桥接包同时提供 `NewClient(acc)`**（账号 → `*imgapi.Client` 的映射），P4-1 建客户端时**必须复用它**，不要自己再写一遍。 | 「账号 → 客户端」的映射规则（用哪个 device_id、session_id 怎么回落、指纹从哪来）复制两份迟早漂 —— `internal/pool/model.go` 开头就是这么告诫的。 |
@@ -229,7 +229,11 @@ type QuotaCheckerOptions struct {
 	// 靠 quota_checked_at(上次查成功的时刻)判断,不是靠调用方自觉。
 	Interval time.Duration
 	// PerAccountDelay 是一轮里两个**探测**之间的间隔;
-	// 默认 DefaultQuotaDelay(1 秒)。测试置 0。
+	// 默认 DefaultQuotaDelay(1 秒)。
+	//
+	// ⚠️ **置 0 不等于「不延迟」**:NewQuotaChecker 把 <= 0 一律换成 1 秒。
+	// 想在测试里断言「sleep 了多久」,就设一个**非零**的值(如 5ms);
+	// 想真的不延迟,靠**注入的假 Sleep** —— 假实现不真等,时长只是个记录值。
 	PerAccountDelay time.Duration
 	// Now 是时钟;nil = time.Now。
 	Now func() time.Time
@@ -514,11 +518,36 @@ func (p *Prober) ProbeQuota(ctx context.Context, acc pool.Account) (pool.QuotaIn
 | T2.8 | `TestQuotaChecker_SweepContinuesAfterFailure` | 中间那个号探测失败 ⇒ `Failed == 1`、`Checked == 2`（其余照查） |
 | T2.9 | `TestQuotaChecker_SweepFailureLeavesQuotaUnwritten` | 失败的号 `quota_checked_at` 保持零值（下一轮还会查它） |
 | T2.10 | `TestQuotaChecker_SweepFailureHasNoEmail` | 账号邮箱是 `user@example.com` ⇒ `Failures` 里只有 id，**文本不含邮箱** |
-| T2.11 | `TestQuotaChecker_SweepSleepsBetweenProbes` | 注入一个计数的假 `Sleep` ⇒ 2 个探测 ⇒ `Sleep` 被调用 **1 次**，且时长等于 `PerAccountDelay` |
-| T2.12 | `TestQuotaChecker_SweepRespectsContextCancel` | ctx 取消 ⇒ `Sweep` 返回 `ctx.Err()` |
-| T2.13 | `TestQuotaChecker_RunLoopsUntilContextDone` | 短的 `Interval` + 假 `Sleep` ⇒ `Run` 至少跑了两轮（用 report 回调计数）后返回 `ctx.Err()` |
+| T2.11 | `TestQuotaChecker_SweepSleepsBetweenProbes` | 注入一个计数的假 `Sleep` ⇒ 2 个探测 ⇒ `Sleep` 被调用 **1 次**，且时长等于 `PerAccountDelay`。⚠️ `PerAccountDelay` **必须设非零值**（如 `5*time.Millisecond`）—— 置 0 会被 `NewQuotaChecker` 换成 1 秒，断言就对不上了；真不等待靠**假 `Sleep` 本身不真等** |
+| T2.12 | `TestQuotaChecker_SweepRespectsContextCancel` | ctx 取消 ⇒ `Sweep` 返回 `ctx.Err()`。⚠️ **取消的时机有讲究**（见下方「T2.12 的取消时机」）：必须在**第一次探测时**取消、且账号数 ≥ 2，否则 M11 那条变异**变不红** |
+| T2.13 | `TestQuotaChecker_RunLoopsUntilContextDone` | 短的 `Interval`（如 `time.Millisecond`）⇒ `Run` 至少跑了两轮（用 report 回调计数）后返回 `ctx.Err()`。⚠️ `Run` 的循环由 **ticker（`c.interval`）**驱动、**不是**由 `Sleep` 驱动 ⇒ 用**短的真实 `Interval`**，由 report 回调在第 2 次被调用时 cancel 掉 ctx |
 | T2.14 | `TestQuotaChecker_RefreshDoesNotChangeStatus` | 巡检前后账号的 `status` / `status_until` **不变**（L10 的边界护栏） |
 | T2.15 | `TestQuotaChecker_ProberContractErrorTextIsUsedAsIs` | 假 prober 返回一个**干净的**错误 ⇒ `Failures[0].Reason` 含它，且**不含账号邮箱** |
+
+#### T2.12 的取消时机（**写错了 M11 那条变异就变不红**）
+
+`Sweep` 里 ctx 检查的位置是**循环体内**：
+
+```
+for _, acc := range accs {
+    if err := ctx.Err(); err != nil { return rep, err }   ← M11 要拿掉的就是这一行
+    ...
+}
+```
+
+要让它**真的被命中**，ctx 必须在**循环跑到第二次迭代时**已经是取消态：
+
+- ✅ **正确写法**：账号数 ≥ 2；假 prober 在**第一次**被调用时把 ctx 取消。
+  真实实现 ⇒ 第二次迭代开头的 `ctx.Err()` 命中 ⇒ `Sweep` 返回 `ctx.Err()`（T2.12 绿）；
+  M11 变异（拿掉那行）⇒ 第二次迭代照跑 ⇒ 循环走完返回 `nil` ⇒ **T2.12 变红** ✓
+- ❌ **错误写法一**：**调用 `Sweep` 之前**就取消 ctx ⇒ `ListAccounts(ctx)` 先失败
+  ⇒ 根本走不到循环里的检查 ⇒ M11 变异前后**返回值一样** ⇒ **变异永远不红**。
+- ❌ **错误写法二**：假 `Sleep` 在 ctx 取消时**返回 `ctx.Err()`** ⇒ M11 变异下
+  `Sweep` 仍然返回 `ctx.Err()` ⇒ **变异不红**。
+  ⇒ **假 `Sleep` 必须忽略 ctx、固定返回 `nil`**（它只是个计数器）。
+
+⚠️ 这正是硬约束 13（「变异自证的要求必须与实现路径自洽」）要求的：M11 要的证据是
+「拿掉 `ctx.Err()` 检查 ⇒ 用例变红」，那用例**必须真的走到那行检查**。
 
 `internal/pool/imgquota/imgquota_test.go`（**包名 `imgquota`** 或 `imgquota_test` 皆可）：
 
@@ -551,7 +580,7 @@ func (p *Prober) ProbeQuota(ctx context.Context, acc pool.Account) (pool.QuotaIn
 | **M8** | `skip` 去掉 `banned`/`dead`/`disabled` 那一半 | T2.7 | 人工排除的号被查了 |
 | **M9** | `failed` 把账号邮箱写进 `Reason` | T2.10 / T2.15 | 报告里出现了邮箱 |
 | **M10** | `Sweep` 不 sleep（去掉 `c.sleep` 调用） | T2.11 | 假 `Sleep` 一次都没被调用 |
-| **M11** | `Sweep` 去掉 `ctx.Err()` 检查 | T2.12 | ctx 取消后仍然跑完（没返回 `ctx.Err()`） |
+| **M11** | `Sweep` 去掉 `ctx.Err()` 检查 | T2.12 | ctx 取消后仍然跑完（没返回 `ctx.Err()`）。⚠️ **T2.12 必须按「T2.12 的取消时机」那节写**（第一次探测时取消 ctx + 账号数 ≥ 2 + 假 `Sleep` 忽略 ctx）—— 否则这条变异**变不红**（`ListAccounts` 先失败、或错误从 `Sleep` 冒出来） |
 | **M12** | `Run` 只跑一轮就返回 | T2.13 | report 回调只被调用一次 |
 | **M13** | `Refresh` 顺手调 `SetStatus` 改状态 | T2.14 | 账号状态被改了 |
 | **M14** | `imgquota` 把 `HasLimit == false` 当成 `remaining = 0` | T2.17 | `Remaining` 不是 nil |
