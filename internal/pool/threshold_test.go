@@ -128,14 +128,21 @@ func TestForbiddenPolicy_Apply(t *testing.T) {
 // 断言的是「明确的『不封号』不能被悄悄换成『默认封号』」:
 // 一旦 Apply 把它换成 3,用户设的「永不封号」就变成了「第 3 次 403 封号」,
 // 而且没有任何报错 —— 静默地替用户做了决定。
+//
+// ⚠️ **opts 必须预填成非零阈值**:从零值起步的话,断言「Apply 之后是 0」在
+// 「原样写 0」与「压根不写」两种实现下**都成立** ⇒ 没有鉴别力。
+// 预填 3 之后,只有「原样写 0」才能把 3 清掉;「不写」的实现会把 3 留下,
+// 于是被这条断言抓住(变异 M1b)。
 func TestForbiddenPolicy_ApplyKeepsZeroThreshold(t *testing.T) {
-	opts := pool.SchedulerOptions{}
+	// 预填默认阈值 3,模拟「调用方手里已经有了一个阈值」(网关接线时很常见:
+	// 先用默认值建好 opts,再拿配置里的策略去 Apply)。
+	opts := pool.SchedulerOptions{ForbiddenThreshold: pool.DefaultForbiddenThreshold}
 	p := pool.ForbiddenPolicy{Threshold: 0, Window: 10 * time.Minute}
 	if err := p.Apply(&opts); err != nil {
 		t.Fatalf("阈值 0 的策略必须合法；实际报错 %v", err)
 	}
 	if opts.ForbiddenThreshold != 0 {
-		t.Fatalf("阈值 0 必须原样传下去（0）；实际得到 %d（默认阈值是 %d）",
-			opts.ForbiddenThreshold, pool.DefaultForbiddenThreshold)
+		t.Fatalf("阈值 0 必须原样写下去,把调用方已有的 %d 清成 0；实际得到 %d",
+			pool.DefaultForbiddenThreshold, opts.ForbiddenThreshold)
 	}
 }
