@@ -767,7 +767,7 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 | T47.14 | 未知类别兜底成 500 | `outwardFor(catUnknown)` ⇒ `500` / `internal_error`（**不许 panic**） |
 | T47.15 | `upstreamRetryAfter` | 已知重置时刻 ⇒ 差值；超 1 小时 ⇒ 截到 1 小时；未知 ⇒ 0；已过 ⇒ 0 |
 | T47.29 | `writeOutward` 的**响应体形状** | 空 `code` ⇒ JSON 里是 **`null`**（不是空串）；非空 `code` ⇒ 原样写出；`status` / `type` / `message` 照写 |
-| T47.30 | `retryAfterSeconds` | 0 / 负数 / 不足 1 秒 ⇒ **至少 1 秒**；90 秒 ⇒ 90 |
+| T47.30 | `retryAfterSeconds` | 0 / 负数 / 不足 1 秒 ⇒ **至少 1 秒**；90 秒 ⇒ 90；**1.9 秒 ⇒ 1（截断，不是向上取整）** —— 与 P4-3 的既有行为逐字一致(L18) |
 
 ⚠️ T47.2~T47.10 的断言**写字面量**（`"invalid_request_error"` 而不是 `kindInvalidRequest`）——
 断言要钉住**线上真实值**，不能跟着常量一起漂。
@@ -822,6 +822,7 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 | P47-M10 | **未知类别不兜底** | `errors.go`: `func outwardFor` 里的 `return outwardTable[catInternal]` ⇒ `return outwardCode{}` | T47.14 |
 | P47-M11 | **空 code 写成空串** | `errors.go`: `writeOutward` 里的 `var code any` + `if oc.code != "" { code = oc.code }` ⇒ `code := any(oc.code)` | T47.29 |
 | P47-M12 | **Retry-After 秒数不保底** | `errors.go`: `retryAfterSeconds` 里的 `if secs < 1 { secs = 1 }` **整块删掉** | T47.30 |
+| P47-M13 | **秒数改成四舍五入** | `errors.go`: `retryAfterSeconds` 里的 `int(d.Seconds())` ⇒ `int(d.Seconds() + 0.5)` | T47.30 |
 
 ### 6.2 **故意不设**的变异（写清楚理由，别硬凑）
 
@@ -889,6 +890,12 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 
 - **用例**：T47.29（`writeOutward` 的响应体形状：空 `code` ⇒ JSON `null`）、T47.30（`retryAfterSeconds` 至少 1 秒）。
 - **变异**：P47-M11、P47-M12（上面两条）⇒ 变异数从 5 条变 **7 条**。
+
+**修复轮 2（2026-12-03 13:8x）追加**：
+
+- **用例**：T47.30 再钉一条 **1.9 秒 ⇒ 1**（**截断**，不是向上取整）。
+- **变异**：P47-M13（秒数改成四舍五入）⇒ 变异数从 7 条变 **8 条**。
+- **理由**：实现者自报「取整方向没钉死」—— `int()` 改成 `math.Ceil` 或四舍五入，现有用例**不会红**，而 `Retry-After` 的秒数是**线上真实值**（L18：秒数换算只有一份实现、算法与 P4-3 逐字相同 ⇒ **截断**）。
 - **理由**：评审 I-1 —— `writeOutward` 与 `retryAfterSeconds` 当时是**有实现、无直测**的
   「死代码」，L16 的 `code` 空 ⇒ `null` 这个**线上响应体形状**没有任何测试钉住。
 
@@ -1005,3 +1012,12 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
   M-4（`upstreamRetryAfter` 不看上游的 `RetryAfter`）、M-5（`catUpstreamFailure` 的
   默认文案是空串 ⇒ Task 2 接线必须显式覆盖）、M-6（变异锚点要带上下文行）
   ⇒ 记进 `docs/orchestration/deferred-minors.md`，由整分支评审统一处置。
+
+### 第四轮（2026-12-03 13:8x）：**修复轮 2** —— 把秒数的**取整方向**也钉死
+
+- **来源**：修复轮 1 实现者自报的顾虑（`retryAfterSeconds` 的取整方向没钉死）。
+- **订正方案**：§五·5.1 的 **T47.30** 再加一条「**1.9 秒 ⇒ 1（截断，不是向上取整）**」——
+  与 P4-3 既有行为逐字一致（L18）；§六·6.1 加 **P47-M13**
+  （`int(d.Seconds())` ⇒ `int(d.Seconds() + 0.5)`，即「改成四舍五入」）。
+- **为什么不是假红**：`int(d.Seconds() + 0.5)` **不需要新导入**（不碰 `math`）⇒ 编译得过、
+  不是 panic ⇒ 1.9 秒会算成 2 ⇒ **真红**在 T47.30。
