@@ -1321,6 +1321,8 @@ func loadSecrets(path string) (map[string]string, error) {
 # 节点密钥表文件。一行一个 `节点名=密钥`。
 # ⚠️ **这是凭据文件** —— 不许入库,权限自己收紧(chmod 600)。
 # ⚠️ 这个路径写进配置文件是安全的(路径不是凭据),**密钥本身不要写在这里**。
+# ⚠️ **密钥表里的「节点名」必须与节点自己的 -node-id 一致** ——
+# 不一致的话主控会回 403(node_id 与密钥不匹配),节点永远注册不上。
 #-secrets-file=config/control.secrets
 
 # 要求节点心跳的间隔 / 超过多久没心跳算过期 / 过期后宽限多久判死。
@@ -1337,6 +1339,7 @@ func loadSecrets(path string) (map[string]string, error) {
 #-master=http://10.0.0.1:9000
 
 # 本节点的稳定名。留空 = 取主机名。
+# ⚠️ **必须与主控密钥表里的同名条目一致** —— 不一致主控回 403。
 #-node-id=node-a
 
 # ⚠️ **注册密钥走 ${NAME} 展开** —— 别把明文写在这里。
