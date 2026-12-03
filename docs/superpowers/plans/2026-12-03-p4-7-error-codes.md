@@ -496,6 +496,11 @@ type gatewayError struct {
 	//
 	// ⚠️ **只有额度耗尽有** —— 上游说了「额度几小时后重置」才知道。
 	retryAfter time.Duration
+	// cat 是**内部的失败类别** —— 与对外的 kind **分开**。
+	//
+	// ⚠️ **内部判定不许拿对外的 kind 字符串比** —— kind 是线上协议的一部分,
+	// 拿它做内部控制会跟表里那一行**隐式耦合**:表改了、这里没改,就静默失效。
+	cat failureCategory
 	// cause 是原始错误 —— **只进日志**。
 	cause error
 }
@@ -512,6 +517,7 @@ type gatewayError struct {
 				kind:    oc.kind,
 				code:    oc.code,
 				message: oc.message,
+				cat:     catNoAccount,
 				cause:   err,
 			}
 		}
@@ -624,8 +630,17 @@ type gatewayError struct {
 	}
 ```
 
-⚠️ **不许改** `generateWithRetry` 里那句 `if last != nil && ge.kind == kindNoAccount` ——
-`kindNoAccount` 的**值没变**（仍是 `no_account_available`）⇒ 这行不用动。
+⚠️ **改** `generateWithRetry` 里那句判定 —— 从「拿对外的 `kind` 字符串比」改成「拿内部类别比」：
+
+```go
+		if last != nil && ge.cat == catNoAccount {
+			return imgapi.Image{}, last
+		}
+```
+
+⚠️ **行为完全不变**（池空那处已经把 `cat: catNoAccount` 标上了）——
+但**不再与表里那一行的 kind 值隐式耦合**：将来表里 `catNoAccount` 的 kind 改了，这句也不会静默失效。
+（评审 I-2：原写法 `ge.kind == kindNoAccount` 是拿**线上协议字符串**做**内部控制**。）
 
 ### 3.3 改 `internal/gateway/server.go`（两处 + 一个 import）
 
@@ -791,14 +806,14 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 | 编号 | 用例 | 动作 | 断言 |
 |---|---|---|---|
 | T47.24 | **策略拒绝不换号**，且对外 400 | **改既有** `TestServerDoesNotRetryContentPolicyRejection` | 502 → **400**；`client.calls == 1`（不变）；trigger 仍 `TriggerContentPolicy` |
-| T47.25 | **额度耗尽换号重试** | 新增 | 3 次尝试都额度耗尽 ⇒ 对外 **429**；`client.calls == DefaultMaxAttempts` |
+| T47.25 | **额度耗尽换号重试** | 新增 | 3 次尝试都额度耗尽 ⇒ 对外 **429**；`client.calls == DefaultMaxAttempts`；**归还路径的 trigger 条数 == DefaultMaxAttempts**（不许 vacuous 通过：归还路径整个不发生，循环也���过） |
 | T47.26 | 重试期间池空 ⇒ 保留上一次的上游失败 | **改既有**（`images_test.go` 的「502(不是 503)」那条） | 仍 502（不变） |
 
 ### 5.4 `internal/gateway/usage_test.go`（Task 2 改）
 
 | 编号 | 用例 | 动作 | 断言 |
 |---|---|---|---|
-| T47.27 | **额度耗尽的 `ErrorKind`** | **改既有** `TestUsageRecordsFailure` | 状态码 502 → **429**；`ErrorKind` 从 `kindUpstreamError` → **`rate_limit_error`**（L6） |
+| T47.27 | **额度耗尽的 `ErrorKind`** | **改既有** `TestUsageRecordsFailure` | 状态码 502 → **429**；`ErrorKind` 从 `kindUpstreamError` → **`rate_limit_error`**（L6）；**fixture 换成 `*imgapi.Error{Kind: imgapi.ErrQuotaExhausted}`**（生产形态；裸 sentinel 会让池的 trigger 落成 `Transient` ⇒ 验不到池那一半） |
 
 ⚠️ **既有的 401 / 400 / 429 不记用量的用例（T46.14）不动** —— L14 的新口径与它一致。
 
@@ -825,6 +840,7 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 | P47-M13 | **秒数改成四舍五入** | `errors.go`: `retryAfterSeconds` 里的 `int(d.Seconds())` ⇒ `int(d.Seconds() + 0.5)` | T47.30 |
 | P47-M14 | **状态码写死** | `errors.go`: `writeOutward` 里的 `writeJSON(w, oc.status, …)` ⇒ `writeJSON(w, http.StatusBadRequest, …)` | T47.29 |
 | P47-M15 | **type 写死** | `errors.go`: `writeOutward` 里的 `Type:    oc.kind,` ⇒ `Type:    kindInvalidRequest,` | T47.29 |
+| P47-M16 | **池空判定改成别的类别** | `images.go`: `generateWithRetry` 里的 `ge.cat == catNoAccount` ⇒ `ge.cat == catUpstreamFailure` | T47.26 |
 
 ### 6.2 **故意不设**的变异（写清楚理由，别硬凑）
 
@@ -912,6 +928,12 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 - Modify: `internal/gateway/usage_test.go`（T47.27）
 
 **变异**：P47-M5 ~ P47-M9（五条）。
+
+**修复轮 1（2026-12-03 15:3x）追加**：
+
+- **实现改动**：`gatewayError` 加 `cat failureCategory` 字段；池空那处标 `cat: catNoAccount`；`generateWithRetry` 的判定改成 `ge.cat == catNoAccount`（**行为不变**）。
+- **用例**：T47.25 补「归还路径的 trigger 条数 == DefaultMaxAttempts」；T47.27 的 fixture 换成 `*imgapi.Error`（生产形态）。
+- **变异**：P47-M16（池空判定改成别的类别）⇒ 变异数从 5 条变 **6 条**。
 
 ### Task 3：既有写出点收口（字面量 → 常量、秒数算法共用）
 
@@ -1043,3 +1065,30 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
     在 `errors.go` 里都有）⇒ **真红**，不是编译失败、不是 panic。
 - **复核结论**：修复轮 1 的 **I-1 已关闭**（复审独立复现 P47-M11 / P47-M12 两条变异，
   确认真红、非编译失败、非 panic）。
+
+### 第五轮（2026-12-03 15:3x）：Task 2 评审后 —— **先订正方案**，再派修复轮 1
+
+- **评审结论**：Approved（实现与 brief 逐字对齐；`images.go` 里**零个 `http.` 引用** ⇒
+  结构上不可能另写状态码；13 条用例、5 条变异全部到位，锚点命中数实测为 1）。
+- **I-1（`retryable` 判据从「池的 trigger」换成「对外类别」）⇒ 驳回，不改代码**：
+  评审建议的 `cat != catPolicyRejected && trigger != pool.TriggerContentPolicy` 与现行的
+  `cat != catPolicyRejected` **恒等** —— 证明：`trigger == pool.TriggerContentPolicy`
+  ⟹ errmap 判成 `FailureContentPolicy` ⟹ `errors.Is(err, imgapi.ErrContentPolicy)`
+  ⟹ `classifyUpstream` 必然返回 `catPolicyRejected` ⟹ 第一项已经是 `false`
+  ⇒ 加不加第二项**结果完全一样**。
+  评审担心的「池按 transient 冷却」是 `internal/pool/errmap` 只认 `*imgapi.Error` 的性质
+  （**§3.7 明令本卡不许改 `internal/pool/**`**），且生产里 `internal/imgapi` 永远给
+  `*imgapi.Error` ⇒ **线上不可达**。⇒ 归入遗留 Minor M533。
+- **I-2（拿对外的 `kind` 字符串做内部控制）⇒ 采纳，改方案**：
+  §三·3.2 ① 给 `gatewayError` 加 `cat failureCategory` 字段；② 池空那处标 `cat: catNoAccount`；
+  ⑥ 后面那句判定改成 `ge.cat == catNoAccount`。
+  **行为完全不变**（已仓库外复验：build / vet / test 全绿），但**不再与表里那一行的 kind
+  值隐式耦合**。配套加变异 **P47-M16**（池空判定改成别的类别）——
+  已实测**真红**（红在 `TestServerKeepsUpstreamFailureWhenPoolRunsDryDuringRetry`，
+  连带红在端到端那条；**非编译失败、非 panic**）。
+- **Minors**：M-1（trigger 断言没断言条数 ⇒ 空循环也过）**并入本轮修**（T47.25）；
+  M-2（`TestUsageRecordsFailure` 用裸 sentinel ⇒ 池那一半没被验）**并入本轮修**（T47.27）；
+  M-3（用「表里 message 为空」当「允许回显上游正文」的信号）**不改** ——
+  那是方案的通用规则（表给默认文案、调用点可覆盖），今天只有 `catUpstreamFailure` 一行适用；
+  M-4（`ErrorKind` 占用了 `invalid_request_error` / `rate_limit_error` 两个语义）**记 P4-8 前瞻**；
+  M-5（报告里 M8/M9 的锚点写成单行，与 brief 的「带上下文行」字面要求不符）**记遗留**。
