@@ -17,6 +17,9 @@ import (
 // testSecret 是**占位值** —— 测试里不许出现真实密钥。
 const testSecret = "test-control-secret"
 
+// testSecretB 是**另一个占位密钥** —— 给「另一个节点」用,用来测冒充。
+const testSecretB = "test-control-secret-2"
+
 // newTestServer 起一个假主控(httptest,全程离线)。
 func newTestServer(t *testing.T, clk *testClock, secrets map[string]string) (*httptest.Server, *Registry) {
 	t.Helper()
@@ -86,7 +89,7 @@ func getJSON(t *testing.T, url string, secret string) (int, string) {
 // T51.8 · 鉴权 —— 错密钥 ⇒ 401;正确密钥 + 别的 node_id ⇒ 403;没带 Authorization ⇒ 401。
 func TestServerAuth(t *testing.T) {
 	clk := newTestClock()
-	srv, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+	srv, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret, "node-b": testSecretB})
 
 	t.Run("错密钥 ⇒ 401", func(t *testing.T) {
 		code, body := postJSON(t, srv.URL+control.PathRegister, "wrong-secret",
@@ -107,6 +110,26 @@ func TestServerAuth(t *testing.T) {
 	t.Run("正确密钥 + 别的 node_id ⇒ 403", func(t *testing.T) {
 		code, body := postJSON(t, srv.URL+control.PathRegister, testSecret,
 			control.RegisterRequest{NodeID: "node-b", SessionID: "sess-1"})
+		if code != http.StatusForbidden {
+			t.Fatalf("状态码 = %d, 期望 403(响应体=%s)", code, body)
+		}
+	})
+
+	// ⚠️ **心跳路径的同一道护栏** —— 这条以前**零覆盖**(评审 I-1)。
+	//
+	// 为什么重要:`session_id` 会随节点列表泄露给任意已鉴权节点 ⇒ 它当不了第二因子;
+	// 「拿着 A 的密钥不能冒充 B」的最后一道防线就是这条 `node_id != caller ⇒ 403`。
+	//
+	// ⚠️ 测法要**有牙**:先让 node-b 用**自己的**密钥注册好(它此刻是活着的),
+	// 再用 **node-a 的密钥**去冒充 node-b 发心跳 ——
+	// 若护栏没了,这个心跳会**真的成功**(200,node-b 的状态被刷新),不是「碰巧失败」。
+	t.Run("正确密钥 + 别的 node_id(心跳) ⇒ 403", func(t *testing.T) {
+		if code, body := postJSON(t, srv.URL+control.PathRegister, testSecretB,
+			control.RegisterRequest{NodeID: "node-b", SessionID: "sess-b"}); code != http.StatusOK {
+			t.Fatalf("用 node-b 自己的密钥注册应当成功,却得到 %d(体=%s)", code, body)
+		}
+		code, body := postJSON(t, srv.URL+control.PathHeartbeat, testSecret,
+			control.HeartbeatRequest{NodeID: "node-b", SessionID: "sess-b"})
 		if code != http.StatusForbidden {
 			t.Fatalf("状态码 = %d, 期望 403(响应体=%s)", code, body)
 		}
@@ -356,6 +379,69 @@ func TestServerBadJSON(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("状态码 = %d, 期望 400", resp.StatusCode)
 	}
+}
+
+// postRaw 发一个**原样**的请求体(不经过 json.Marshal)。
+func postRaw(t *testing.T, url string, secret string, body string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("NewRequest 失败: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求 %s 失败: %v", url, err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读响应体失败: %v", err)
+	}
+	return resp.StatusCode, string(out)
+}
+
+// TestServerBodyTooLarge —— 请求体超过 maxBodyBytes ⇒ **400**。
+//
+// ⚠️ **为什么必须有这条**:只靠「持有合法密钥」这一层是不够的 ——
+// 一个节点就能 POST 超大 body(或超大 metrics map)把主控内存打爆;
+// 主控一挂,全部节点的心跳都拿到 404 ⇒ 重新注册风暴 ⇒ **单点故障放大成全网故障**。
+//
+// ⚠️ 超大 body 用的是**合法 JSON** —— 否则「去掉上限」之后它会因「JSON 非法」照样 400,
+// 这条测试就**测不出上限有没有生效**(假绿)。
+func TestServerBodyTooLarge(t *testing.T) {
+	clk := newTestClock()
+	srv, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+
+	// 合法 JSON,但总长 > maxBodyBytes。
+	big := `{"node_id":"node-a","session_id":"sess-1","addr":"` +
+		strings.Repeat("a", maxBodyBytes) + `"}`
+	if len(big) <= maxBodyBytes {
+		t.Fatalf("构造的超大 body 长度 = %d, 必须大于 %d", len(big), maxBodyBytes)
+	}
+
+	t.Run("注册:超大 body ⇒ 400", func(t *testing.T) {
+		code, body := postRaw(t, srv.URL+control.PathRegister, testSecret, big)
+		if code != http.StatusBadRequest {
+			t.Fatalf("状态码 = %d, 期望 400(响应体=%s)", code, body)
+		}
+	})
+
+	t.Run("心跳:超大 body ⇒ 400", func(t *testing.T) {
+		code, body := postRaw(t, srv.URL+control.PathHeartbeat, testSecret, big)
+		if code != http.StatusBadRequest {
+			t.Fatalf("状态码 = %d, 期望 400(响应体=%s)", code, body)
+		}
+	})
+
+	t.Run("正常大小的 body 仍然 200(别把上限卡死)", func(t *testing.T) {
+		ok := `{"node_id":"node-a","session_id":"sess-1","addr":"10.0.0.1:8080"}`
+		code, body := postRaw(t, srv.URL+control.PathRegister, testSecret, ok)
+		if code != http.StatusOK {
+			t.Fatalf("状态码 = %d, 期望 200(响应体=%s)", code, body)
+		}
+	})
 }
 
 // TestProtocolJSONContract —— 协议字段名是**线上契约**。

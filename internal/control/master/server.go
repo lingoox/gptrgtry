@@ -10,6 +10,13 @@ import (
 	"gptrgtry/internal/control"
 )
 
+// maxBodyBytes 是请求体的上限(1 MiB)。
+//
+// ⚠️ **必须有上限** —— 只靠「持有合法密钥」这一层是不够的:
+// 一个节点就能 POST 超大 body(或超大的 metrics map)把主控内存打爆;
+// 主控一挂,全部节点的心跳都拿到 404 ⇒ 重新注册风暴 ⇒ **单点故障放大成全网故障**。
+const maxBodyBytes = 1 << 20
+
 // Server 是主控的 HTTP 面。
 type Server struct {
 	reg     *Registry
@@ -71,9 +78,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未授权"})
 		return
 	}
+	// ⚠️ **先卡住请求体大小** —— 解码前限流,超大 body 直接 400,不许进内存。
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var req control.RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法的 JSON"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法的 JSON 或超过大小上限"})
 		return
 	}
 	// ⚠️ **节点名必须与密钥对应的那一个一致** —— 否则拿着 A 的密钥能注册成 B。
@@ -99,9 +108,11 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未授权"})
 		return
 	}
+	// ⚠️ **先卡住请求体大小** —— 同注册路径。
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var req control.HeartbeatRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法的 JSON"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法的 JSON 或超过大小上限"})
 		return
 	}
 	if req.NodeID != caller {
