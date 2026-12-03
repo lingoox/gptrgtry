@@ -11,11 +11,12 @@
 | 提交 | SHA | 内容 |
 |---|---|---|
 | 提交 1(实现 + 测试) | `aad6c37` | `internal/pool/postgres/postgres.go` + `internal/pool/postgres/postgres_test.go` |
-| 提交 2(本报告) | (本文件的提交号见下) | `docs/orchestration/reports/P5-3-task3-fix1-report.md` —— 只含本文件 |
+| 提交 2(本报告) | `dbe36a4` | `docs/orchestration/reports/P5-3-task3-fix1-report.md` —— 只含本文件 |
+| 提交 3(补填) | (本文件最后那次提交的号见下) | 只改本文件的**一行**(把 `dbe36a4` 填进上表)—— 提交号**自引用**,写报告时还不存在 |
 
 ⚠️ **提交号是自引用的**:本文件自己的提交号在写这份报告时还不存在
-⇒ 用 `git log --oneline -1 -- docs/orchestration/reports/P5-3-task3-fix1-report.md` 查
-(本轮就**只有这一个**含本文件的提交)。
+⇒ 用 `git log --oneline -1 -- docs/orchestration/reports/P5-3-task3-fix1-report.md` 查最后一个。
+⚠️ **提交 3 只为把提交 2 的号补进报告**,内容只有一行,不改任何结论。
 ⚠️ 两个提交**都用显式 pathspec**(`git commit --only -F - -- <paths>`),
 **没有** `git add -A` / `git commit -a` / `git commit --amend`
 ⇒ 索引里其它执行者的文件**一个都没被带进来**(见 §0.1 的 `git diff --name-only`)。
