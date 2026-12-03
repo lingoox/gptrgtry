@@ -7494,7 +7494,7 @@
   错的只是**注释的相对表述**。
 - **为什么本轮不改**：本轮 brief **只许改三处**（§三 ④-a/④-b/④-c）⇒ 改它会**越权**。
 - **建议**：**P4-6 或下一轮**把它改成**相对顺序**的表述（例如「白名单在鉴权之后」）。
-- **状态**：todo（Minor / 注释口径；**P4-6 处理**）
+- **状态**：**fixed**（P4-6 Task 2 闭合 —— `internal/gateway/server.go` 的白名单注释已改成「**白名单在鉴权之后**」，commit `b3eb8a2`）
 
 ---
 
@@ -7603,3 +7603,94 @@
 - **为什么现在不是缺陷**：常量本身是对的（与 `internal/token` 同款）。
 - **建议**：加一条用 `t.TempDir()` + 绝对路径 DSN 的用例（**避免在仓库里留 `usage.db`**）。
 - **状态**：todo（Minor / 覆盖缺口）
+
+---
+
+## M515 · 用量主体的 IP 口径**写死** `defaultRateLimitKey(r)`，没用网关实际生效的限流桶键
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 2 的任务评审（Minor 1，**plan-mandated**）
+- **位置**：`internal/gateway/usage.go` 的 `usageSubject`（`usage.SubjectPrefixIP + defaultRateLimitKey(r)`）
+  vs `internal/gateway/server.go` 的限流取键（`s.rateLimitKey(r)`）
+- **事实**：`NewServer` 允许覆盖 `RateLimitKey` ⇒ 限流用的是**自定义键**，而用量主体**写死**了默认键。
+- **为什么现在不是缺陷**：仓库里现役的自定义键只有 `TokenRateLimitKey`，
+  它**无令牌时也回落**到 `defaultRateLimitKey` ⇒ **今天不会漂**。
+  而且方案 L15 就是**明确要求**复用 `defaultRateLimitKey`（不是 `s.rateLimitKey`）⇒ **plan-mandated**。
+- **风险窗口**：将来有人装一个**既非 IP 也非令牌 id** 的自定义限流键
+  ⇒ 用量主体与限流桶就对不上，正是 L15 想避免的「规则复制两份迟早漂」。
+- **建议**：要么在 `usageSubject` 的注释里写明「本卡按**默认** IP 口径归集，
+  与限流键**可能**不同（自定义键时）」；要么改用 `s.rateLimitKey(r)`（**要保住 `ip:` 前缀语义** ——
+  自定义键可能返回令牌 id，那就不是 IP 主体了）。
+- **状态**：todo（Minor / 口径；**plan-mandated**，由最终整枝评审 triage）
+
+---
+
+## M516 · `UsageSink` / `usage.Store` 的 **typed nil** 挡不住（会 panic）
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 2 的任务评审（Minor 2）
+- **位置**：`internal/gateway/usage.go` 的 `if s.usageSink == nil` 与 `NewUsageQuerier` 的两个 nil 检查
+- **事实**：接口的 nil 检查只挡**未 typed 的 nil** ⇒ `(*usage.SQLiteStore)(nil)` 塞进 `UsageSink`
+  ⇒ 调 `Record` 会**解引用空指针而 panic**。
+- **为什么现在不是缺陷**：当前没有这样的调用方（网关的 `UsageSink` 为 nil 时压根不记）。
+- **风险窗口**：P4-8 接线时若把一个**可能为 nil 的指针**塞进 `UsageSink` ⇒ **panic 会打穿整个请求**。
+- **建议**：下游接线时**不要**把 nil 指针塞进这两个参数；或在构造期做一次**类型化的 nil 检查**。
+- **状态**：todo（Minor / 健壮性；**P4-8 接线时必须盯**）
+
+---
+
+## M517 · `UsageQuerier.SummaryBySubject` **没有直接用例**，`NewUsageQuerier` 的 nil 参数错误也没覆盖
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 2 的任务评审（Minor 3）
+- **位置**：`internal/gateway/usage.go` 的 `SummaryBySubject` / `NewUsageQuerier`
+- **事实**：新测试文件里**没有任何用例直接调用** `SummaryBySubject`；`NewUsageQuerier` 的两个 nil 参数错误**无用例**。
+- **为什么不是缺陷**：brief 的用例表没要求；`SummaryBySecret` 那条链路已覆盖。
+- **建议**：补两条用例（按主体查 + nil 参数报错）。
+- **状态**：todo（Minor / 覆盖缺口）
+
+---
+
+## M518 · **403（白名单拒绝）** 与「读请求体失败」的 400 **没有「不记」的用例**
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 2 的任务评审（Minor 4）
+- **位置**：`internal/gateway/usage_test.go` 的 T46.14（只覆盖 401 / 400 / 429）
+  vs `internal/gateway/server.go` 的白名单分支与读请求体分支
+- **事实**：L10 明写「401 / 403 / 429 / 400 一行都不记」，但 **403 这条路径**只是**读代码确认**不记，
+  **没有测试**；同理「读请求体失败」的 400 也没测。
+- **为什么不是缺陷**：实现**是对的**；是**覆盖缺口**。
+- **建议**：补两条用例（白名单拒绝 ⇒ 一次都不记；请求体读失败 ⇒ 一次都不记）。
+- **状态**：todo（Minor / 覆盖缺口）
+
+---
+
+## M519 · `writeJSON` 序列化失败时**自己写 500**，但记账仍记 `OK=true`
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 2 的任务评审（Minor 5）
+- **位置**：`internal/gateway/server.go` 的成功路径 vs `internal/gateway/openai.go` 的 `writeJSON`
+- **事实**：`writeJSON` 序列化失败时会**自己写 500**，但错误**不回传给调用方**
+  ⇒ `handleImages` 仍会记 `OK=true, Images=len(images)` ⇒ 客户端拿到 500 却被记成「成功交付 N 张」。
+- **为什么现在不是缺陷**：**实际不可达** —— `buildImageResponse` 只有字符串和整数，Marshal 不会失败。
+  这是**隐患**，不是现行缺陷。
+- **建议**：若要严，可让 `writeJSON` 返回错误，失败时记 `OK=false`（会改动 P4-1 的既有函数签名 ⇒ 需协调方拍板）。
+- **状态**：todo（Minor / 隐患）
+
+---
+
+## M520 · `newTokenStoreService` 与 `newTokenService` 是**同一段构造逻辑的两份**
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 2 的任务评审（Minor 6）
+- **位置**：`internal/gateway/usage_test.go` 的 `newTokenStoreService`
+  vs `internal/gateway/token_test.go` 的 `newTokenService`
+- **事实**：后者把 store 丢掉了，前者要 store 句柄 ⇒ 两份近似构造代码。
+- **为什么不是缺陷**：**测试辅助函数**，不算「逐字重复的逻辑块」；量也不大。
+- **建议**：让 `newTokenService` 一并返回 store，消掉这一份近似复制。
+- **状态**：todo（Minor / 重复）
+
+---
+
+## M521 · Task 2 报告 §二 的行数统计写错（`+19 / -1` 实为 `+18 / -1`）
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 2 的任务评审（Minor 7）
+- **位置**：`docs/orchestration/reports/P4-6-task2-report.md` §二
+- **事实**：19 是 `git diff --stat` 的**变更行总数**（含那 1 行删除），净增是 18。
+- **为什么不是缺陷**：不影响任何结论。
+- **建议**：改成「+18 / -1」或注明「变更行总数 19」。
+- **状态**：todo（Minor / 报告措辞）
