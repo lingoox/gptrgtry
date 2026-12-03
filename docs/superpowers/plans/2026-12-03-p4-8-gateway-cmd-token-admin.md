@@ -1345,7 +1345,7 @@ stderr: 空
 | P48-M7 | **令牌创建绕过 `token.Service`** | `cmd/gateway/token.go`：`tokenCreate` 里 `svc.Create(ctx, o.tokenName)` ⇒ 改成手搓 `store.Create(...)` + 自己造 secret ⚠️ 改完**不要把 `svc` 留成未使用**（`declared and not used` ⇒ 编译失败 ⇒ 假红）—— 要么继续用 `svc` 取别的信息，要么把那个形参删掉 ⚠️ **「绕过得对」是黑盒不可区分的**（自己算同样的哈希、用同样的库 ⇒ 行为与 `Service.Create` **完全一样** ⇒ 用例不会红 ⇒ 假红）⇒ **要取「绕过得有缺陷」那一种**：让**明文直接进 `SecretHash`** ⇒ 存储层的 `isSecretHash` 守卫会挡下来 ⇒ T48.18 真红 | T48.18 |
 | P48-M8 | **整体打印 `token.Token`** | `cmd/gateway/token.go`：`tokenList` 循环体里**那三行** —— `state := "有效"` / `if t.Revoked() {` / `state = "已吊销 " + t.RevokedAt.UTC().Format(time.RFC3339)` / `}` / `fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n",` / `t.ID, t.Name, t.CreatedAt.UTC().Format(time.RFC3339), state)` —— **整块**换成 `fmt.Fprintf(stdout, "%+v\n", t)` ⚠️ **只换 `Fprintf` 那两行会编译失败**（下一行的参数留在那儿 ⇒ `too many arguments`）；**只换成两行、不删 `state := "有效"` 那几行也会编译失败**（`state` 变成 `declared and not used`）⇒ **两个坑都会踩到** ⇒ 必须是**整块替换** | T48.20 |
 | P48-M9 | **明文也打到 stderr** | `cmd/gateway/token.go`：`tokenCreate` 里 `fmt.Fprintf(stdout, "secret: %s\n", secret)` ⇒ 改成 `fmt.Fprintf(stderr, "secret: %s\n", secret)`（**只把 `stdout` 换成 `stderr`**，格式串与参数一个字都不许动） ⚠️ **参考实现里 `tokenCreate` 没有 `stderr` 形参** ⇒ 光换 `stdout` **编译不过** ⇒ 变异时要**额外**给 `tokenCreate` 加上 `stderr io.Writer` 形参，并从 `runToken` 里把 `stderr` 传下来（**锚点那一行本身**格式串与参数一个字都不许动） | T48.18 |
-| P48-M10 | **导入不是一个事务** | `cmd/gateway/import.go`：`runImport` 里 `imp := pool.NewImporter(store, alloc, pool.ImportOptions{})` ⇒ 改成**逐条自己写**（绕开 `Importer.Import`，**整批不再是一个事务**） ⚠️ 改完**不要把 `imp` 留成未使用**（`declared and not used` ⇒ 编译失败 ⇒ 假红）—— 那行 `imp := …` 要**一起删掉** | T48.28 |
+| P48-M10 | **导入不是一个事务** | `cmd/gateway/import.go`：`runImport` 里 `imp := pool.NewImporter(store, alloc, pool.ImportOptions{})` ⇒ **推荐做法（协调方第十一轮实测通过）**：把 store 包一层**空壳 `WithTx`** —— 新增 `type noTxStore struct{ pool.Store }` 与 `func (s noTxStore) WithTx(ctx context.Context, fn func(pool.Store) error) error { return fn(s.Store) }`，再把 `openPoolStore` 的返回值套进去（`var store pool.Store = noTxStore{st}`）⇒ 导入器照旧跑，但**整批不再是事务**（每条各自自动提交 ⇒ 第 2 条失败时第 1 条留在库里） ⚠️ **另一条路（逐条自己写）有两个坑**：① 删掉 `imp := …` 之后 **`alloc` 也变成 `declared and not used`**（它只被那一行用到）⇒ 编译失败 ⇒ **假红** ⇒ `alloc` 要么在逐条路径里**用上**（`alloc.Allocate(ctx, email)`），要么把分配器块一起删掉 —— 但删掉会让 `-proxy-sticky` 的行为消失 ⇒ **T48.26 连带红** ⇒ **不许选那条**；② 逐条路径**必须自己复刻**导入器的报错文案（行号 + 「没有代理绑定」）⇒ 否则 **T48.24 / T48.27 连带红** | T48.28 |
 | P48-M11 | **用量 sink 没装** | `cmd/gateway/main.go`：`buildServer` 里 `UsageSink: usageStore` ⇒ `UsageSink: nil` | T48.15 |
 | P48-M12 | **`-whitelist-by=token` 不检查前提** | `cmd/gateway/main.go`：`buildServer` 里 `if !o.requireToken {`（**紧跟的三行**是 `closeAll()` / `return nil, nil, errors.New("-whitelist-by=token 需要 -require-token=true")` / `}`）⇒ **整块删掉** | T48.10 |
 | P48-M13 | **参数顺序反了（命令行不再覆盖文件）** | `cmd/gateway/main.go` 的 `parseCommand` 里 `parseArgs = append(fileArgs, rest...)` ⇒ 改成 `parseArgs = append(rest, fileArgs...)` ⚠️ **这是第六轮补的 T48.29 的配套变异** —— 在 T48.29 落地之前，本卡**没有任何用例钉住**这条硬约束（§6.1 原先的十二条里**没有一条**动的是这个顺序）⇒ 顺序写反了也没人红 | T48.29 |
@@ -1753,5 +1753,28 @@ Task 2 的实现者交回了 `cmd/gateway` 的 `serve` 装配。协调方独立�
      ⇒ **订正**：T48.20 补一句「**不要断言行的顺序**」。
 - **另订正 §八 Task 4**：Task 3 之后，`main.go` 里 `run()` **上方那段注释**（写着「Task 2 只装 `serve` 分支」）
   **字面上已过时** ⇒ **允许 Task 4 把它改成描述最终形态**（只许动那段注释，代码只许加 `case cmdImport:` 两行）。
+
+⚠️ **本轮只改方案文字，不改任何实现** ⇒ **不要求变异自证**。
+
+### 第十一轮（2026-12-03 17:1x）：Task 4 交回 ⇒ **P48-M10 那行的写法会编译失败** ⇒ 订正
+
+- Task 4 交回：代码 `8c9abc5c`（**恰好 3 个文件**：`cmd/gateway/import.go` 新建 / `import_test.go` 新建 /
+  `main.go` **只加两行** `case cmdImport:` **加上**把 `run()` 上方那段过时注释改成最终形态）+ 报告 `b48d427`。
+  **协调方独立验收**：`import.go` 与 §3.5 **逐字一致**；索引版 gofmt 三个文件**全空**；
+  `go build + go vet + go test ./... -count=1` **全绿**（26 个包）；`cmd/gateway` **28 个 PASS、0 FAIL**。
+- ⚠️ **协调方独立复现 P48-M10 时先踩了坑** —— 按 §6.1 那一行的字面写法
+  （「把 `imp := …` 那行**一起删掉**」）**改出来的代码编译不过**：
+  `cmd/gateway/import.go:33:6: declared and not used: alloc`
+  ⇒ **`alloc` 只被 `imp := pool.NewImporter(store, alloc, …)` 那一行用到** ⇒ 删了它就变成未使用
+  ⇒ **编译失败 ⇒ 假红**（违反硬约束 #13）。
+  ⇒ **这一行只说了「删 `imp`」，漏说了「`alloc` 也要处理」** ⇒ **是方案的错，不是实现的错**
+  （实现者自己把整段导入路径重写了 ⇒ 顺带把 `alloc` 用上了 ⇒ 才没踩到）。
+- ⇒ **第十一轮订正 §6.1 的 P48-M10 行**：把**协调方实测通过**的做法写进去 ——
+  **包一层空壳 `WithTx`**（`noTxStore` ⇒ `WithTx` 直接 `fn(s.Store)` ⇒ 导入器照旧跑，但整批不再是事务），
+  并把「逐条自己写」那条路上的两个坑（`alloc` 未使用 / 报错文案必须复刻）**写全**。
+- **协调方实测结果**（仓库外副本 `D:/tmp/p48t4v`，用完即删，**没用 `git checkout --`**）：
+  锚点命中 **1 / 1**；变异后 `go build ./... && go vet ./...` **rc=0**；`go test ./cmd/gateway/ -count=1` **rc=1**；
+  **只红 `TestImportRollsBackWholeBatchOnDuplicateEmail`（T48.28）一条**；**全仓只红 `cmd/gateway`**；
+  **无编译失败、无 panic** ⇒ **真红**。
 
 ⚠️ **本轮只改方案文字，不改任何实现** ⇒ **不要求变异自证**。
