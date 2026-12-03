@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -62,6 +63,27 @@ func useFakeClient(t *testing.T) *fakeImageClient {
 	clientFactory = func(pool.Account) (gateway.ImageClient, error) { return client, nil }
 	t.Cleanup(func() { clientFactory = old })
 	return client
+}
+
+// useFakeWorkerDeps 把 workerDepsFactory 换成**永不联网**的假依赖,测试结束自动还原。
+//
+// ⚠️ **为什么要有它**:runServe 无条件用真的 workerDepsFactory
+// ⇒ 网关一起来,三个 worker 就立刻开跑,扫的是**真账号库**
+// ⇒ 测试一旦往那条用例的库里插一个号,就会真的打到 auth.openai.com / chatgpt.com
+// ⇒ 续期是**轮换操作** ⇒ 运营的号会被轮换掉(不可逆)。
+//
+// ⚠️ **假实现复用 worker_test.go 里已有的那两个** —— 同一个 package main。
+func useFakeWorkerDeps(t *testing.T) {
+	t.Helper()
+	old := workerDepsFactory
+	workerDepsFactory = func(store pool.Store) workerDeps {
+		return workerDeps{
+			store:     store,
+			refresher: &fakeRefresher{err: errors.New("占位续期失败:测试不许联网")},
+			prober:    &fakeProber{err: errors.New("占位额度失败:测试不许联网")},
+		}
+	}
+	t.Cleanup(func() { workerDepsFactory = old })
 }
 
 // syncBuffer 是**并发安全**的缓冲区 —— runServe 会一边写日志一边被测试读。
@@ -690,6 +712,9 @@ func TestNoAccountReturns503WithoutLeakingSecrets(t *testing.T) {
 // ctx 取消 ⇒ 优雅退出、监听端口释放、三个库都关掉。
 func TestRunServeShutsDownGracefully(t *testing.T) {
 	useFakeClient(t)
+	// ⚠️ **后台 worker 也得换假的** —— 否则 worker 一起来就扫真账号库
+	// ⇒ 一旦那条用例的库里插了号,测试就会真的打到上游(续期是轮换操作,不可逆)。
+	useFakeWorkerDeps(t)
 	ts := newTestStores(t)
 
 	o := testOptions(ts)
