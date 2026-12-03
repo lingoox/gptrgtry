@@ -9342,3 +9342,60 @@
   再在 `internal/pool` 自己那边补一条「nil ⇒ 不下架 / 0 ⇒ 下架」的断言。
 - **状态**：todo（两层的断言都已各自钉住 —— X-5 的两条变异（去掉桥包判定 / 不再置 `RemainingKnown`）都**红在指定用例上**；
   **为什么可以留**：接缝的缺口属测试覆盖打磨项，不影响正确性 ⇒ 合入后由整枝评审一并处置）
+
+## M672 · `context.WithoutCancel` 连 deadline 一起去掉 ⇒ 归还这条写库没有超时上限
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · 修复轮 2/5 的 scoped 复评 Minor 1
+- **位置**：`internal/pool/refresh.go` 的 `RefreshWorker.releaseClaim` · `internal/pool/expiry.go` 的 `ExpiryScanner.releaseClaim`
+- **事实**：两处都改成 `s.store.ReleaseMaintenance(context.WithoutCancel(ctx), claim.Token)`
+  ⇒ `WithoutCancel` **只去掉取消、不保留 deadline** ⇒ 这一条写库没有超时上限；
+  而 SQLite 侧 `db.SetMaxOpenConns(1)` ⇒ 若连接被别的事务占住，`ExecContext` 会一直等。
+- **为什么重要**：这一条**必须**在停机/取消时完成（否则租约挂到 TTL ⇒ 号 20 分钟续不了期、回不了池）
+  ⇒ **没有超时是故意的取舍**；但「一直等」会把停机拖住。
+- **处置建议**：改成 `context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)`
+  ⇒ 既不被取消、又有上限；⚠️ 本仓已有现成写法：`cmd/control/main.go:230`。
+- **状态**：todo（**不是正确性缺陷** —— 归还失败**已经可见**（计入 `Failed` + 明细带 id），且 TTL 兜底；
+  **为什么可以留**：属健壮性打磨项 ⇒ 与 Task 5 的接线改动一起处置，避免同一处二次改动）
+
+## M673 · 到期扫描器的同款取消用例没断言 `rep.Failed` / `len(rep.Failures)`
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · 修复轮 2/5 的 scoped 复评 Minor 2
+- **位置**：`internal/pool/maintenance_test.go` 的 `TestExpiryScannerReleasesClaimWhenContextCancelledMidFlight`
+- **事实**：该用例断言了「立刻能再认领」「status 未变」「失败明细里没有凭据」，
+  但**没有**断言 `rep.Failed` 递增或 `len(rep.Failures)`（续期那条 T53.30 断言了）。
+- **为什么重要**：「失败可见」（I-3 的收口）在到期侧是**间接**钉住的 ⇒ 将来有人把到期侧的失败汇总改坏，用例抓不住。
+- **处置建议**：补两条断言（`rep.Failed >= 1` 与明细里带账号 id）。
+- **状态**：todo（覆盖打磨项，不影响正确性；**为什么可以留**：到期侧与续期侧走**同一个** `releaseClaim`
+  ⇒ 等价路径已被 T53.30 钉住 ⇒ 合入后由整枝评审一并处置）
+
+## M674 · T53.30 用「失败明细里不许出现『归还维护租约失败』」做反向断言 ⇒ 绑死了文案
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · 修复轮 2/5 的 scoped 复评 Minor 3
+- **位置**：`internal/pool/maintenance_test.go` 的 `TestRefreshWorkerReleasesClaimWhenContextCancelledMidFlight`
+- **事实**：该断言靠**匹配固定文案**「归还维护租约失败」来判定「归还确实被 ctx 取消打掉了」。
+- **为什么重要**：将来改这句文案（哪怕只是措辞调整）⇒ 用例会**假红**（但行为是对的）⇒ 容易让人去改实现而不是改断言。
+- **处置建议**：改成断言**行为**（例如「该号的租约没被归还」＝ 立刻认领不到）而不是文案；文案断言可留作辅助。
+- **状态**：todo（测试可维护性打磨项；**为什么可以留**：文案短期内不会改 ⇒ 合入后由整枝评审一并处置）
+
+## M675 · 维护租约的 TTL 只覆盖「一次调用」⇒ 批量巡检里靠后的号可能漏保护
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · 方案 §十 第八轮的 Minor 1（修复轮 1/5 只补了注释、没改行为）
+- **位置**：`internal/pool/refresh.go` / `internal/pool/expiry.go` 的认领 TTL（续期 1200 秒 · 到期扫描 120 秒）
+- **事实**：注释已补（「这个 TTL 只覆盖一次调用」），**行为未改** ⇒ 一批 20 个号 × 每个最长 600 秒 ≫ TTL
+  ⇒ 靠后的号在处理时，租约可能**已经过期**。
+- **为什么重要**：过期不等于被接管（`ReclaimExpiredLeases` 只动 `in_use`）⇒ 实际风险有限；
+  但「租约已过期仍可归还」这条（T53.13）本来就允许归还 ⇒ 不构成数据损坏。
+- **处置建议**：把 TTL 调大到「批大小 × 单号耗时」，或在批内**续租**。
+- **状态**：todo（**行为变更、影响认领/归还的时序** ⇒ 不适合夹在修复轮里做；
+  **为什么可以留**：不影响正确性（过期租约仍可归还、号不会丢）⇒ 归 **Task 5** 一起处置）
+
+## M676 · `cmd/gateway` 打印的「候选 %d」与实际口径不符
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · 方案 §十 第八轮的 Minor 2（修复轮 2/5 的复评再次点名）
+- **位置**：`cmd/gateway/worker.go:279` 与 `:308` 的日志文案
+- **事实**：报告字段 `Candidates` 的语义在 Task 2 里**从「候选数」变成了「真正认领到的条数」**
+  ⇒ 日志仍写「候选 %d」⇒ 运维会读成「候选数」，实际是「认领数」。
+- **为什么重要**：**看板/告警口径**会被误读（执行者在 Task 2 报告的顾虑 3 里也提过这条）。
+- **处置建议**：改文案为「认领 %d」（或把字段名与文案一起对齐）。
+- **状态**：todo（显示口径问题，不影响生产路径；**为什么可以留**：P5-3 各轮的卡片都**明令不许改 `cmd/**`**
+  ⇒ 归 **Task 5** 处置）
