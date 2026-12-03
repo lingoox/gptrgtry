@@ -902,10 +902,13 @@ func writeInvalidAPIKey(w http.ResponseWriter) {
 		authenticator: opts.Authenticator,
 ```
 
-**④ `handleImages` 最前面加鉴权**（`ctx := r.Context()` 之后、白名单检查之前）：
+**④ `handleImages` 里把 `ctx` 的捕获挪到鉴权之后** —— **三处编辑，缺一不可**：
+
+- **④-a** **删掉**函数第一行的 `ctx := r.Context()`
+  （⚠️ **它捕获的是「还没有令牌」的 context** —— 修复轮 1 的新增，理由见下面）；
+- **④-b** 在**函数最前面**（白名单检查之前）插入鉴权块：
 
 ```go
-
 	// ⚠️ **鉴权在最前面** —— 令牌不对的请求连白名单都不该进(L12:两道门独立,
 	// 但**先后是有讲究的**:先认「你是谁」,再判「你能不能来」)。
 	// ⚠️ **令牌一旦装上就是强制的** —— 少了它就没有身份,后面两道门都无从谈起。
@@ -919,6 +922,20 @@ func writeInvalidAPIKey(w http.ResponseWriter) {
 		r = WithToken(r, tok)
 	}
 ```
+
+- **④-c** 在鉴权块**之后**插入：
+
+```go
+	// ⚠️ **ctx 在鉴权之后捕获** —— 令牌在 `r.Context()` 里
+	// (L10/L17:P4-6 的取数口子就是 `gateway.TokenFromContext(ctx)`)
+	// ⇒ 早 capture 会拿不到令牌,用量会静默归不到 token id。
+	ctx := r.Context()
+```
+
+⚠️ **④-a 与 ④-c 是修复轮 1 新增的**（任务评审 I-1）：
+原来 `ctx := r.Context()` 在**鉴权之前** ⇒ `generateAll(ctx, req)` 拿到的是**没有令牌**的 context
+⇒ P4-6 拿 `TokenFromContext(ctx)` 会**恒为空** ⇒ 用量**静默归不到 token id**。
+⇒ 现在 `ctx` 在**鉴权之后**捕获 ⇒ 传下去的 context **带令牌**。
 
 ### 3.6 **不许改**的文件
 
@@ -978,6 +995,7 @@ func writeInvalidAPIKey(w http.ResponseWriter) {
 | T45.21 | 401 的请求**不消耗限流令牌**（一个桶都不建） | `internal/gateway/token_test.go`:`TestAuthFailureDoesNotConsumeLimiter` | L8 | 建了桶 ⇒ 失败 |
 | T45.22 | `BearerSecret` 的边界（空头、`Basic`、`BearerXabc`、多余空白） | `internal/gateway/token_test.go`:`TestBearerSecret` | L6 | 取值/布尔断言失败 |
 | T45.23 | 令牌能进 context 也能取回来 | `internal/gateway/token_test.go`:`TestTokenFromContext` | L10/L17 | 取不到 / id 对不上 |
+| T45.32 | 鉴权后的令牌**一路传到下游**拿到的 context 里（`generateAll` 收到的那个 `ctx` 必须**带令牌**） | `internal/gateway/token_test.go`:`TestTokenReachesDownstreamContext` | L10/L17 | `ctx` 早 capture ⇒ 下游拿不到令牌 ⇒ 断言失败 |
 | T45.24 | 存储层**撞 id** ⇒ `ErrDuplicate` | `internal/token/token_test.go`:`TestStoreSuite` | L21 | 错误类型断言失败 |
 | T45.25 | 存储层**撞 secret 哈希** ⇒ `ErrDuplicate` | `internal/token/token_test.go`:`TestStoreSuite` | L21 | 错误类型断言失败 |
 | T45.26 | 存储层收到**非哈希**的 `SecretHash` ⇒ `ErrInvalidSecretHash`，且**没落库** | `internal/token/token_test.go`:`TestStoreSuite` | L22 | 错误类型断言失败 / 明文落库 ⇒ 失败 |
@@ -1443,6 +1461,7 @@ func TestServiceNeedsStore(t *testing.T) {
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -1731,6 +1750,57 @@ func TestBearerSecret(t *testing.T) {
 	}
 }
 
+// ctxClient 是会**记住 context** 的假生图客户端 —— 用来验「下游拿到的 ctx 里有没有令牌」。
+type ctxClient struct {
+	gotCtx context.Context
+}
+
+// Generate 实现 ImageClient。
+func (c *ctxClient) Generate(ctx context.Context, opts imgapi.GenerateOptions) (*imgapi.Result, error) {
+	c.gotCtx = ctx
+	return &imgapi.Result{Images: []imgapi.Image{{Data: []byte{1, 2, 3}}}}, nil
+}
+
+// TestTokenReachesDownstreamContext —— T45.32:鉴权后的令牌必须**一路传到下游**拿到的 context 里。
+//
+// ⚠️ **为什么钉这条** —— 方案 §七 把 `gateway.TokenFromContext(ctx)` 定成 P4-6（用量落库）的
+// **取数口子** ⇒ 那个 ctx 就是 `generateAll(ctx, req)` 收到的那个
+// ⇒ 如果 `ctx := r.Context()` 在**鉴权之前**捕获,那个 ctx 里**没有令牌**
+// ⇒ 用量会**静默归不到 token id**。
+func TestTokenReachesDownstreamContext(t *testing.T) {
+	svc := newTokenService(t)
+	tok, secret := makeToken(t, svc, "传到下游")
+
+	client := &ctxClient{}
+	p := &fakePool{account: pool.Account{ID: 7}}
+	auth, err := NewTokenAuthenticator(svc)
+	if err != nil {
+		t.Fatalf("造鉴权器: %v", err)
+	}
+	s, err := NewServer(p, okFactory(client), ServerOptions{
+		Now:           func() time.Time { return fixedNow },
+		Authenticator: auth,
+	})
+	if err != nil {
+		t.Fatalf("造网关: %v", err)
+	}
+
+	rec := postAuth(t, s, "Bearer "+secret, `{"prompt":"一只猫"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d,想要 200;正文: %s", rec.Code, rec.Body.String())
+	}
+	if client.gotCtx == nil {
+		t.Fatalf("下游一次都没被调用")
+	}
+	got, ok := TokenFromContext(client.gotCtx)
+	if !ok {
+		t.Fatalf("下游拿到的 context 里没有令牌")
+	}
+	if got.ID != tok.ID {
+		t.Fatalf("下游拿到的令牌 id = %q,想要 %q", got.ID, tok.ID)
+	}
+}
+
 // TestTokenFromContext —— T45.23:令牌能进 context 也能取回来。
 func TestTokenFromContext(t *testing.T) {
 	svc := newTokenService(t)
@@ -1775,6 +1845,7 @@ func TestTokenFromContext(t *testing.T) {
 | P45-M11 | **id 固定不变** | `internal/token/token.go`:锚点 `NewID` **整个函数** ⇒ 换成固定返回 `IDPrefix + "0000000000000000"` | T45.11 | id 重复 ⇒ 唯一性断言失败 |
 | P45-M12 | **name 里藏明文** | `internal/token/token.go`:锚点 `Name:       name,` ⇒ 换成 `Name:       name + secret,` | T45.5 | 存储字段含明文 secret |
 | P45-M13 | **鉴权挪到限流之后** | `internal/gateway/server.go`:把**鉴权块**从原位移到**限流块之后**（限流块与 `generateAll` 之间） | T45.21 | 401 之前限流已经建了桶 |
+| P45-M22 | **`ctx` 早 capture**（在鉴权之前捕获 ⇒ 传下去的 context 没有令牌） | `internal/gateway/server.go`:锚点 ① `// ⚠️ **ctx 在鉴权之后捕获** ……` / `ctx := r.Context()` **整块**删掉;锚点 ② `func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {` 之后插入 `ctx := r.Context()` | T45.32 | 下游拿到的 context 里没有令牌 ⇒ 断言失败 |
 | P45-M14 | **解析失败就放过** | `internal/gateway/token.go`:锚点 `if err != nil {` / `return token.Token{}, errInvalidToken` / `}` ⇒ **只把中间那一行**换成 `return token.Token{}, nil`（**保留 `if err != nil {` 与 `}`**） | T45.15 | 令牌不对也放行 ⇒ 不是 401 |
 | P45-M15 | **存储层不校验哈希格式** | `internal/token/memory.go`:锚点 `if !isSecretHash(t.SecretHash) {` / `return ErrInvalidSecretHash` / `}` **整块**删掉 | T45.26 | 明文被收下 ⇒ 错误类型断言失败 |
 | P45-M16 | **时间不归一到 UTC 整秒** | `internal/token/token.go`:锚点 `return t.UTC().Truncate(time.Second)` ⇒ 换成 `return t` | T45.28 | 读回的时刻带纳秒/非 UTC ⇒ 口径断言失败 |
@@ -1786,6 +1857,7 @@ func TestTokenFromContext(t *testing.T) {
 
 ⚠️ **P45-M13 的位置有讲究**：限流块里用了 `req.N`，所以鉴权块只能挪到**限流块之后**；
 挪到限流块**之前**会让 `req` 还没定义 ⇒ **编译失败 = 假红**（硬约束 #13）。
+⚠️ **P45-M22 的两个锚点要一起做**（删一处 + 插一处）—— 只删不插 ⇒ `ctx` 未定义 ⇒ **编译失败 = 假红**。
 ⚠️ **P45-M14 只能换「中间那一行」**（修复轮 1 的实测更正）：
 把 `if err != nil {` / `return token.Token{}, errInvalidToken` / `}` **整块**换成
 `return token.Token{}, nil` ⇒ `err` 变成**未使用的局部变量** ⇒ **编译失败 = 假红**（硬约束 #13）；
@@ -1829,6 +1901,9 @@ func TestTokenFromContext(t *testing.T) {
 
 - **P4-6（usage 落库 · 按 apikey 查用量）** —— 令牌 id 要能一路传到用量记录 ⇒ **取数口子就是 `gateway.TokenFromContext(ctx)`**（L17）。
   ⇒ 用量记账按 **token id** 归集；没装鉴权器时没有 token id ⇒ 那时按 IP 还是按「匿名」归集，**P4-6 要拍板**。
+  ⚠️ **修复轮 1 新增**：那个 `ctx` 是 **`generateAll(ctx, req)` 收到的那个** ⇒
+  **网关必须把 `ctx` 捕获在鉴权之后**（否则 P4-6 拿到的是**空 context** ⇒ 用量**静默归不到 token id**），
+  这条已由 **T45.32** 钉住 ⇒ P4-6 落地时**直接用 `TokenFromContext(ctx)` 即可**，不必再改网关。
 - **P4-7（对外错误码定稿）** —— 本卡新增了 **401 / `type=invalid_request_error` / `code=invalid_api_key`** 这一组
   ⇒ 与 **403 / `ip_not_allowed`**、**429 / `rate_limit_error`** **三组不许混**（L18）。
 - **P5-1（共享存储）** —— 令牌要跨节点共享 ⇒ `internal/token` 的 `Store` 接口就是为它留的位置（接口里没有实现专有类型，L13）。
@@ -2061,6 +2136,28 @@ Task 2（网关接线）依赖它 —— 但两者**都能单独过一遍评审*
 
 ---
 
+### 修复轮 1（Task 2）：把 `ctx` 的捕获挪到鉴权之后
+
+**背景**：Task 2 的任务评审给出 **规格 ✅ / 质量 ✅、Critical 0 / Important 1 / Minor 3**。
+那 **1 条 Important** 落在**本方案自己的参考实现里** ⇒ 按 P4-3 / P4-4 / P4-5 的先例，**先订正方案**，再改代码。
+
+- **I-1**：`handleImages` 的 `ctx := r.Context()` 在**鉴权之前**捕获 ⇒ 鉴权后令牌在 `r.Context()` 里，
+  但 `generateAll(ctx, req)` 收到的 `ctx` **还是没有令牌的那个** ⇒
+  方案 §七 指定给 P4-6 的取数口子 `TokenFromContext(ctx)` 在**记账点上恒为空**
+  ⇒ 用量会**静默归不到 token id**（评审用副本探针实测：`ctx 里没有令牌` / `r.Context() 里有令牌`）。
+
+**拍板**：**改实现**（一行挪位）—— 不是改契约，因为 L10/L17 已经写明「令牌要能一路传到下游」，
+是**实现没兑现**。
+
+| 编号 | 评审的 Important | 拍板 | 落到方案的哪一条 |
+|---|---|---|---|
+| I-1 | `ctx` 在鉴权**之前**捕获 ⇒ 令牌传不到下游 ⇒ P4-6 的取数口子恒为空 | **改实现**：`ctx` 的捕获挪到鉴权之后 | §三·3.5 ④-a/④-c + T45.32 + P45-M22 + §七 |
+
+⚠️ **本轮只动两个文件**：`internal/gateway/server.go`（**只改 §三·3.5 ④ 的三处**）与
+`internal/gateway/token_test.go`（加 T45.32）。**不许改** `internal/gateway/token.go`（它是对的）。
+
+---
+
 ## 明确**不做**的事（本卡范围外）
 
 1. **创建 / 吊销令牌的运维入口**（HTTP 管理端点、CLI）—— 见 L20 与 §七。
@@ -2076,7 +2173,7 @@ Task 2（网关接线）依赖它 —— 但两者**都能单独过一遍评审*
 
 ## 协调方订正与验证记录
 
-### 第一轮（2026-12-03 08:4x）：P4-5 补技术方案 ⇒ **本轮不派发**
+### 第一轮（2026-12-03 08:40）：P4-5 补技术方案 ⇒ **本轮不派发**
 
 - **为什么本轮不派发**：P4-5 是**设计级卡片**（P3 及之后）⇒ 卡片正文只有目标与结果，
   没有可直接执行的细则 ⇒ 按 loop 的规矩，**先补方案、把方案展开成 brief 内联回卡片**，下一轮才派发。
@@ -2091,7 +2188,7 @@ Task 2（网关接线）依赖它 —— 但两者**都能单独过一遍评审*
   - **P45-M13** 原写法把鉴权块挪到限流块**之前** ⇒ 限流块里的 `req.N` 那时还没定义
     ⇒ **编译失败 = 假红**(硬约束 #13) ⇒ 改成挪到限流块**之后**。
 
-### 第二轮（2026-12-03 09:2x）：修复轮 1 —— **先订正方案，再改代码**
+### 第二轮（2026-12-03 09:08）：修复轮 1 —— **先订正方案，再改代码**
 
 - **背景**：Task 1 实施交回后，任务评审给出 **规格 ✅ / 质量 ✅、Critical 0 / Important 3 / Minor 10**。
   三条 Important 都住在**本方案自己的参考实现**里 ⇒ 按 P4-3 / P4-4 的先例，**先订正方案**。
@@ -2105,7 +2202,7 @@ Task 2（网关接线）依赖它 —— 但两者**都能单独过一遍评审*
   锚点命中数全 1、**全是断言失败**、**无编译失败、无 panic**、md5 还原一致、还原后全绿。
   （副本放在 `D:/tmp/p45fix/`，**跑完即删**，从未入库。）
 
-### 第三轮（2026-12-03 10:0x）：修复轮 1 交回 ⇒ 协调方独立验收
+### 第三轮（2026-12-03 09:23）：修复轮 1 交回 ⇒ 协调方独立验收
 
 - **实施交回**：`f0ae6c5`（代码，4 个 `internal/token/` 文件）/ `8f73172`（报告追加）。
   F-1~F-8 全部落地；`go build ./... && go vet ./... && go test ./... -count=1` **全绿**（25 包）。
@@ -2121,7 +2218,7 @@ Task 2（网关接线）依赖它 —— 但两者**都能单独过一遍评审*
   C4（`isSecretHash` 是包内私有，P5-1 的 Postgres 实现若要复用可能需要导出 ⇒ 记进 `deferred-minors.md`）、
   C7（`OpenSQLite` 去掉可变参数属导出 API 变更，**仓库内**只有 `internal/token/token_test.go` 调用，已同步）。
 
-### 第四轮（2026-12-03 10:4x）：修复轮 2 —— **只补测试，把两条缺口钉住**
+### 第四轮（2026-12-03 09:39）：修复轮 2 —— **只补测试，把两条缺口钉住**
 
 - **背景**：修复轮 1 的**范围化复评**给出 **✅ 通过（附条件）**，F-1~F-8 八条全部修好且正确，
   但留了 **2 条 Important** —— **两条全是「测试缺口」**（实现是对的，没被用例钉住）。
@@ -2135,7 +2232,7 @@ Task 2（网关接线）依赖它 —— 但两者**都能单独过一遍评审*
 - ⚠️ **M19 / M20 是「会让实现退化的变异」**：它们分别对应 I-1 与 I-2 ——
   打了这两个变异，整套用例**照样全绿**（这就是复评说的缺口）；补完 T45.29 / T45.30 之后**都红**。
 
-### 第五轮（2026-12-03 11:2x）：修复轮 2 交回 ⇒ 协调方独立验收 + 修复轮 3
+### 第五轮（2026-12-03 09:58）：修复轮 2 交回 ⇒ 协调方独立验收 + 修复轮 3
 
 - **实施交回**：`6200db3`（代码，只含 `internal/token/token_test.go`，+81 行）/ `7b4baf9`（报告，+440 行）。
   状态 **DONE_WITH_CONCERNS**。
@@ -2160,7 +2257,7 @@ Task 2（网关接线）依赖它 —— 但两者**都能单独过一遍评审*
   锚点命中数全 1、**全是断言失败**、**无编译失败、无 panic**、md5 还原一致、还原后全绿。
   （副本放在 `D:/tmp/p45fix3/`，**跑完即删**，从未入库。）
 
-### 第六轮（2026-12-03 12:5x）：Task 2 交回 ⇒ 协调方独立验收
+### 第六轮（2026-12-03 10:37）：Task 2 交回 ⇒ 协调方独立验收
 
 - **实施交回**：`2e02023`（代码：`internal/gateway/token.go` + `token_test.go` + `server.go`）/
   `d3d88bf`（报告）。状态 **DONE**。
@@ -2184,3 +2281,20 @@ Task 2（网关接线）依赖它 —— 但两者**都能单独过一遍评审*
   而**重排** `&Server{…}` 复合字面量的对齐列（连带 8 行空白）⇒ 协调方裁定：
   **保 gofmt 干净**（索引版 `gofmt -d` 必须为空是仓库硬规则）⇒
   **空白连带改动不算「第五处功能改动」**。
+
+### 第七轮（2026-12-03 10:52）：Task 2 任务评审交回 ⇒ **先订正方案**，再进修复轮 1
+
+- **评审交回**：`docs/orchestration/reports/P4-5-task2-review.md`。
+  **规格 ✅ / 质量 ✅、Critical 0 / Important 1 / Minor 3**；T45.13~T45.23 十一条**逐条**核对通过；
+  八条变异独立复跑 **8/8 真红**；401 正文实测**不含** secret / 哈希 / id。
+- **那 1 条 Important**：**`ctx` 在鉴权之前捕获** ⇒ 令牌**传不到下游** ⇒
+  P4-6 的取数口子 `TokenFromContext(ctx)` 在记账点上**恒为空** ⇒ 用量**静默归不到 token id**。
+  ⚠️ 评审指出：方案 §三·3.5 ④ **逐字如此** ⇒ **实施没有偏差**，是**方案自己的参考实现有缺陷**
+  ⇒ 按先例**先订正方案**（§三·3.5 ④-a/④-c + T45.32 + P45-M22 + §七），再派修复轮 1。
+- **协调方在「仓库外副本」上复验了订正后的参考实现**：
+  `gofmt -l` **干净**；`go build ./...` / `go vet ./...` / `go test ./internal/gateway/ -count=1` **rc=0**；
+  **九条变异 9/9 全部真红**（M4 / M5 / M6 / M7 / M8 / M9 / M13 / M14 / **M22**）：
+  锚点命中数全 1、**全是断言失败**、**无编译失败、无 panic**、md5 还原一致、还原后全绿。
+  （副本放在 `D:/tmp/p45t2f1/`，**跑完即删**，从未入库。）
+- ⚠️ **P45-M22 的两个锚点要一起做**（删掉新的 `ctx` + 在函数开头插回旧的）：
+  只删不插 ⇒ `ctx` 未定义 ⇒ **编译失败 = 假红**。
