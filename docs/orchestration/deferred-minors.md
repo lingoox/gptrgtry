@@ -8146,3 +8146,51 @@
   ⚠️ 实现者已在报告里自陈这条。
 - **建议**：补一条布尔开关的用例（`parseCommand` 走 `flag.BoolVar` ⇒ 文件里的 `false` 被命令行的 `true` 覆盖）。
 - **状态**：todo（Minor / 用例覆盖，整分支评审处置）
+
+---
+
+## M556 · Task 3 的测试失败消息把**明文 secret** 原样打进测试输出
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 3 的评审（Minor 1）
+- **位置**：`cmd/gateway/token_test.go`（T48.18 / T48.19 / T48.20 那几条的 `t.Fatalf`）
+- **事实**：失败消息形如 `t.Fatalf("stderr 不该有内容: %q", stderr)` ⇒ 会把 `secret: <明文>` 打进 CI 日志。
+  ⚠️ 那是个**每次运行随机生成**的测试令牌、落在临时库里 ⇒ **不是真实凭据、没有现实暴露面**；
+  但与仓库全局约束「**错误信息里不回显凭据**」的**字面**读法相悖 ⇒ 记一笔。
+- **建议**：失败消息里把 secret 换成长度/前缀占位（如 `secret[:4]…(len=43)`）。
+- **状态**：todo（Minor / 测试输出卫生，整分支评审处置）
+
+---
+
+## M557 · Task 3 的测试把开库逻辑抄了一遍，没走生产的 `openTokenStore`
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 3 的评审（Minor 2）
+- **位置**：`cmd/gateway/token_test.go` 的 `openTokenSvc`（把 `dsnWithPath` + `token.OpenSQLite` 又抄了一遍）
+- **事实**：同一个 package `main` 里已经有 `main.go` 的 `openTokenStore` ⇒ 测试**绕开了生产真正用的开库路径**
+  ⇒ 将来生产那处改了，测试**测不到**。
+- **建议**：直接调 `openTokenStore(path)`。
+- **状态**：todo（Minor / 测试重复，整分支评审处置）
+
+---
+
+## M558 · Task 3 的测试用 `io.Discard` 接 flag 的输出 ⇒ 解析失败时看不到 flag 的报错细节
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 3 的评审（Minor 3）
+- **位置**：`cmd/gateway/token_test.go` 里的 `parseCommand(full, io.Discard)`
+- **事实**：`parseCommand` 的第二个参数就是 flag 包的输出目标 ⇒ 传 `io.Discard` ⇒
+  解析失败时 `t.Fatalf` 只剩一个 `err`，**看不到 flag 打印的用法/报错细节**。
+- **建议**：接一个 `bytes.Buffer`，失败时一并打印。
+- **状态**：todo（Minor / 诊断信息，整分支评审处置）
+
+---
+
+## M559 · 黑盒用例抓不到「令牌创建绕过了 `token.Service`」这件事本身
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 3 的评审（Minor 4；**评审者已实测确认**）
+- **事实**：把 P48-M7 换成**「绕得对」**的版本（自己算 `token.HashSecret(secret)` 再落库）⇒
+  `go test ./cmd/gateway/` **全绿** ⇒ **黑盒用例抓不到「绕过了 Service」本身**。
+  ⇒ 唯一的防线是存储层的 `isSecretHash` 守卫（能挡住「明文直接进 `SecretHash`」那种）
+  **加上代码评审**（`cmd/gateway/token.go` 顶部的注释写明了这条规则）。
+  ⚠️ 将来有人「顺手优化」绕开 Service ⇒ **测试不会红**。
+- **建议**：将来给 `token.Service` 加一个**注入缝**（把「怎么造 secret / 怎么算哈希」抽出来可替换），
+  或加一条**结构性检查**（例如断言 `token.go` 里没有直接调 `store.Create`）。
+- **状态**：todo（Minor / 结构性覆盖缺口，整分支评审处置；**不在本卡改** —— 要改 `internal/token` 的接口）
