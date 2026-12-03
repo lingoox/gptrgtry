@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-04 03:07:13",
+  "generated_at": "2026-12-04 03:31:43",
   "counts": {
     "done": 37,
-    "doing": 0,
-    "todo": 13,
+    "doing": 1,
+    "todo": 12,
     "blocked": 0,
     "human": 4
   },
   "next": "P5-3",
-  "next_todo": "P5-3",
-  "in_flight": [],
+  "next_todo": "X-4",
+  "in_flight": [
+    "P5-3"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -742,17 +744,17 @@
       "title": "跨节点账号分配",
       "phase": "P5",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P3-4",
         "P5-1"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "账号池跨节点共享，保证同一账号不被两个节点同时使用。",
       "result": "跨节点场景下账号不被重复借出。",
       "human_only": false,
-      "agent": "",
+      "agent": "impl1=subagent(aae3dd623cd9d30b9)",
       "updated": "2026-12-04",
       "commit": "",
       "file": "docs/orchestration/tasks/P5-3.md"
