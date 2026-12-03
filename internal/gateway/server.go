@@ -150,8 +150,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // handleImages 处理一次生图请求。
 func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
 	// ⚠️ **鉴权在最前面** —— 令牌不对的请求连白名单都不该进(L12:两道门独立,
 	// 但**先后是有讲究的**:先认「你是谁」,再判「你能不能来」)。
 	// ⚠️ **令牌一旦装上就是强制的** —— 少了它就没有身份,后面两道门都无从谈起。
@@ -164,6 +162,11 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 		// ⚠️ **把令牌放进 context** —— 白名单与限流都从 context 里取它(L8)。
 		r = WithToken(r, tok)
 	}
+
+	// ⚠️ **ctx 在鉴权之后捕获** —— 令牌在 `r.Context()` 里
+	// (L10/L17:P4-6 的取数口子就是 `gateway.TokenFromContext(ctx)`)
+	// ⇒ 早 capture 会拿不到令牌,用量会静默归不到 token id。
+	ctx := r.Context()
 
 	// ⚠️ **白名单在最前面** —— 不在名单里的请求连请求体都不读(L4):
 	// 不消耗限流令牌、不领号、不解析参数。

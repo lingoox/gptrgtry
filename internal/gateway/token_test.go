@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -286,6 +287,57 @@ func TestBearerSecret(t *testing.T) {
 		if ok != c.ok || got != c.want {
 			t.Fatalf("BearerSecret(%q) = (%q, %v),想要 (%q, %v)", c.header, got, ok, c.want, c.ok)
 		}
+	}
+}
+
+// ctxClient 是会**记住 context** 的假生图客户端 —— 用来验「下游拿到的 ctx 里有没有令牌」。
+type ctxClient struct {
+	gotCtx context.Context
+}
+
+// Generate 实现 ImageClient。
+func (c *ctxClient) Generate(ctx context.Context, opts imgapi.GenerateOptions) (*imgapi.Result, error) {
+	c.gotCtx = ctx
+	return &imgapi.Result{Images: []imgapi.Image{{Data: []byte{1, 2, 3}}}}, nil
+}
+
+// TestTokenReachesDownstreamContext —— T45.32:鉴权后的令牌必须**一路传到下游**拿到的 context 里。
+//
+// ⚠️ **为什么钉这条** —— 方案 §七 把 `gateway.TokenFromContext(ctx)` 定成 P4-6（用量落库）的
+// **取数口子** ⇒ 那个 ctx 就是 `generateAll(ctx, req)` 收到的那个
+// ⇒ 如果 `ctx := r.Context()` 在**鉴权之前**捕获,那个 ctx 里**没有令牌**
+// ⇒ 用量会**静默归不到 token id**。
+func TestTokenReachesDownstreamContext(t *testing.T) {
+	svc := newTokenService(t)
+	tok, secret := makeToken(t, svc, "传到下游")
+
+	client := &ctxClient{}
+	p := &fakePool{account: pool.Account{ID: 7}}
+	auth, err := NewTokenAuthenticator(svc)
+	if err != nil {
+		t.Fatalf("造鉴权器: %v", err)
+	}
+	s, err := NewServer(p, okFactory(client), ServerOptions{
+		Now:           func() time.Time { return fixedNow },
+		Authenticator: auth,
+	})
+	if err != nil {
+		t.Fatalf("造网关: %v", err)
+	}
+
+	rec := postAuth(t, s, "Bearer "+secret, `{"prompt":"一只猫"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d,想要 200;正文: %s", rec.Code, rec.Body.String())
+	}
+	if client.gotCtx == nil {
+		t.Fatalf("下游一次都没被调用")
+	}
+	got, ok := TokenFromContext(client.gotCtx)
+	if !ok {
+		t.Fatalf("下游拿到的 context 里没有令牌")
+	}
+	if got.ID != tok.ID {
+		t.Fatalf("下游拿到的令牌 id = %q,想要 %q", got.ID, tok.ID)
 	}
 }
 
