@@ -7209,3 +7209,75 @@
 - **建议**：P5-1 拍板时二选一 —— ① 导出 `token.IsSecretHash(s string) bool`；
   ② 或在 `Store` 接口的文档里写明「实现必须自己校验哈希格式」，由各实现自理。
 - **状态**：todo
+
+---
+
+## M489 · T45.27 里的 `if live.Revoked()` 是**恒真断言**
+
+- **来源卡**：[P4-5](tasks/P4-5.md) · Task 1 · **修复轮 1 的范围化复评 B-3**
+- **文件:行号**：`internal/token/token_test.go:250-252`
+- **事实**：`live` 是 `svc.Create` 返回的**本地副本**（值传递），存储层**不会**改它 ⇒
+  无论存储层把零值时刻写成了什么，`live.Revoked()` **恒为 false** ⇒ 这条断言永远通过。
+- **注意**：「不许假成功」那条**有**钉住力（实测删掉零值守卫后红在 `errors.Is(err, ErrInvalidTime)`）；
+  「令牌没被失效」那半句（`svc.Resolve` 返回 `ErrRevoked`）**也是真断言** ⇒ 恒真的只是**多出来的那一句**。
+- **建议**：把 `live.Revoked()` 换成「**从存储里读回来**再判」——
+  `back, _ := store.GetByHash(ctx, live.SecretHash); if back.Revoked() { ... }`。
+- **状态**：todo（Minor，不进修复轮）
+
+---
+
+## M490 · `isSecretHash` 的**字符集 / 小写**判定没有任何用例钉住
+
+- **来源卡**：[P4-5](tasks/P4-5.md) · Task 1 · **修复轮 1 的范围化复评 B-4**
+- **文件:行号**：`internal/token/token.go:146-158`（`isSecretHash`）、`internal/token/token_test.go:222-235`（T45.26）
+- **事实（反向变异，实测）**：把字符集循环改成空转（**只剩长度判定**）⇒ **绿**；
+  把字符集从 `"0123456789abcdef"` 放宽成 `"0123456789abcdefABCDEF"`（**允许大写**）⇒ **绿**。
+- **原因**：T45.26 的样本 `"THIS-IS-PLAINTEXT-NOT-A-HASH"` 只有 28 个字符 ⇒ 被**长度**挡住，
+  **字符集那一半从未被触发过**。而契约（L22）写的是「64 位**小写** hex」⇒ 两个限定词都没有用例。
+- **当前行为是对的**（确实拒收大写与非 hex 字符）⇒ 属**测试缺口**。
+- **建议**：T45.26 里补两条样本 —— ① 64 位**大写** hex；② 64 位**含非 hex 字符**（如 64 个 `g`）
+  ⇒ 两者都必须是 `ErrInvalidSecretHash` 且**没落库**。
+- **状态**：todo（Minor，不进修复轮）
+
+---
+
+## M491 · `normalizeTime` 的**零值守卫不可观测**，注释把因果说得比实际重
+
+- **来源卡**：[P4-5](tasks/P4-5.md) · Task 1 · **修复轮 1 的范围化复评 B-5**
+- **文件:行号**：`internal/token/token.go:160-175`（`normalizeTime`）
+- **事实**：零值 `time.Time{}` 截断到秒后**仍然是**零值 ⇒ `if t.IsZero() { return t }` 对结果**无影响**
+  ⇒ 反向变异（删掉它）⇒ **测试全绿**。
+- **问题在注释**：注释写「归一后若变成别的值，吊销的零值守卫就失效了」—— 这个因果**不成立**：
+  真正保证零值被拒的是 `Revoke` 里的 `at.IsZero()` 守卫，与 `normalizeTime` 无关。
+- **影响**：无行为影响；但会误导后来者以为「零值守卫依赖这个分支」，进而在重构时不敢动它 / 误以为可以简化它。
+- **建议**：把注释改成实话（「保留原样，免得零值被写成别的时刻；这是防御性写法」）。
+- **状态**：todo（Minor，不进修复轮）
+
+---
+
+## M492 · `ErrDuplicate` 的**错误身份**在两个实现之间不一致（`==` 与文本）
+
+- **来源卡**：[P4-5](tasks/P4-5.md) · Task 1 · **修复轮 1 的范围化复评 B-6**
+- **文件:行号**：`internal/token/memory.go:45`、`:48`（**裸** sentinel）vs `internal/token/sqlite.go:95`
+  （`fmt.Errorf("%w: %w", ErrDuplicate, err)`）
+- **事实**：`errors.Is` 两边**都**成立 ✓（契约也明写「调用方只用 `errors.Is` 判」），
+  但 **`==` 比较**和**按文本匹配**在换实现时**静默失效**。
+- **协调方裁定（本轮）**：**保留现状**（SQLite 侧带驱动原文有价值：能看出撞的是 id 还是 secret_hash），
+  但要在 `Store.Create` 的**契约注释**里补一句「**必须用 `errors.Is` 判，别用 `==`、也别比错误文本**」。
+  ⚠️ 该注释要动 `internal/token/token.go` ⇒ 与「修复轮 2 只动测试」冲突 ⇒ **不在本轮做**，
+  留给 **P5-1 拍板 `Store` 契约**时一起改。
+- **状态**：todo（Minor，不进修复轮；**P5-1 必须先拍**）
+
+---
+
+## M493 · SQLite 的 `created_at` 列在 `CreatedAt` 为零值时会写入 `-62135596800`
+
+- **来源卡**：[P4-5](tasks/P4-5.md) · Task 1 · **修复轮 1 的范围化复评 B-7**
+- **文件:行号**：`internal/token/sqlite.go:90`（`t.CreatedAt.Unix()`）
+- **事实**：`time.Time{}.Unix()` = `-62135596800`（公元 1 年）⇒ 该列里躺着一个「负的 UNIX 时间戳」；
+  内存实现直接存零值 `time.Time`。
+- **实测不构成实现差异**：两边**读回完全一致**，`IsZero()` 都为 true，`Revoked()` 不受影响 ⇒ **无功能影响**。
+- **根因**：`Store` 的契约**只**对 `Revoke` 的 `at` 提了零值要求，`Create` 的 `CreatedAt` **没提** ⇒ 属**契约留白**。
+- **建议**：二选一 —— ① `Store.Create` 也拒收零值 `CreatedAt`（`ErrInvalidTime`，与 `Revoke` 同口径）；
+  ② 或在 `nullableTime` 旁加一句注释点明「零值 `CreatedAt` 会写成 -62135596800」。
+- **状态**：todo（Minor / 观察，不进修复轮）
