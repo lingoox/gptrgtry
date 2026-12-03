@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 12:27:17",
+  "generated_at": "2026-12-03 12:51:37",
   "counts": {
     "done": 30,
     "doing": 0,
@@ -619,7 +619,7 @@
       "result": "策略拒绝 400、额度耗尽 429、上游故障 502、白名单拒绝 403，均有测试。",
       "human_only": false,
       "agent": "",
-      "updated": "2026-12-01",
+      "updated": "2026-12-03",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-7.md"
     },
