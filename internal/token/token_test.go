@@ -282,6 +282,87 @@ func runStoreSuite(t *testing.T, open func(t *testing.T) Store) {
 	if readBack.CreatedAt.Nanosecond() != 0 || readBack.CreatedAt.Location() != time.UTC {
 		t.Fatalf("读回的时刻口径不对 = %v", readBack.CreatedAt)
 	}
+
+	// T45.30:存储层**自己**也要在写入前归一时间。
+	// ⚠️ **必须绕过 Service 直连 Store** —— 走 Service 的话归一在服务层就做完了,
+	//   存储层那半截永远不会被观测到。
+	raw := Token{
+		ID:         "tok_4444444444444444",
+		Name:       "直接写存储",
+		SecretHash: HashSecret("直接写存储"),
+		CreatedAt:  time.Unix(1700000000, 123456789).In(time.FixedZone("东八区", 8*3600)),
+	}
+	if err := store.Create(ctx, raw); err != nil {
+		t.Fatalf("直接写存储: %v", err)
+	}
+	readRaw, err := store.GetByHash(ctx, raw.SecretHash)
+	if err != nil {
+		t.Fatalf("读回刚写的令牌: %v", err)
+	}
+	if readRaw.CreatedAt.Nanosecond() != 0 {
+		t.Fatalf("存储层没把纳秒截掉 = %v", readRaw.CreatedAt)
+	}
+	if readRaw.CreatedAt.Location() != time.UTC {
+		t.Fatalf("存储层没归一时区 = %v", readRaw.CreatedAt.Location())
+	}
+	if !readRaw.CreatedAt.Equal(time.Unix(1700000000, 0).UTC()) {
+		t.Fatalf("存储层归一后的时刻 = %v,想要 %v", readRaw.CreatedAt, time.Unix(1700000000, 0).UTC())
+	}
+}
+
+// TestSQLiteUniqueViolationIsPrecise —— T45.29:唯一性冲突的判定必须**精确到扩展码**。
+//
+// ⚠️ **为什么钉这条** —— 主码 SQLITE_CONSTRAINT(19) 是**所有约束共用**的。
+// NOT NULL=1299、CHECK=275、UNIQUE=2067、PRIMARYKEY=1555,低 8 位全都是 19。
+// 只比主码的话,NOT NULL 冲突会被误报成「令牌已存在」。
+func TestSQLiteUniqueViolationIsPrecise(t *testing.T) {
+	s, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("开 sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	// ① **NOT NULL 冲突** —— name 列是 NOT NULL,这里直接绕过 Go 侧塞一个 NULL。
+	_, err = s.db.Exec(
+		`INSERT INTO access_token (id, name, secret_hash, created_at, revoked_at) VALUES (?, NULL, ?, ?, ?)`,
+		"tok_3333333333333333", HashSecret("塞 NULL 的"), 1700000000, nil)
+	if err == nil {
+		t.Fatalf("没触发 NOT NULL 约束冲突")
+	}
+	if isUniqueViolation(err) {
+		t.Fatalf("NOT NULL 冲突被误判成唯一性冲突: %v", err)
+	}
+
+	// ② **PRIMARYKEY 冲突** —— 撞 id。
+	first := Token{
+		ID:         "tok_4444444444444444",
+		Name:       "先来的",
+		SecretHash: HashSecret("先来的"),
+		CreatedAt:  time.Unix(1700000000, 0).UTC(),
+	}
+	if err := s.Create(context.Background(), first); err != nil {
+		t.Fatalf("落第一条: %v", err)
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO access_token (id, name, secret_hash, created_at, revoked_at) VALUES (?, ?, ?, ?, ?)`,
+		first.ID, "后来的", HashSecret("后来的"), 1700000000, nil)
+	if err == nil {
+		t.Fatalf("没触发主键冲突")
+	}
+	if !isUniqueViolation(err) {
+		t.Fatalf("主键冲突没被认出来: %v", err)
+	}
+
+	// ③ **UNIQUE 冲突** —— 撞 secret_hash。
+	_, err = s.db.Exec(
+		`INSERT INTO access_token (id, name, secret_hash, created_at, revoked_at) VALUES (?, ?, ?, ?, ?)`,
+		"tok_5555555555555555", "撞哈希的", first.SecretHash, 1700000000, nil)
+	if err == nil {
+		t.Fatalf("没触发唯一性冲突")
+	}
+	if !isUniqueViolation(err) {
+		t.Fatalf("唯一性冲突没被认出来: %v", err)
+	}
 }
 
 // TestServiceCreateIsUnique —— T45.11:多次创建的 id 与 secret 都互不相同。
