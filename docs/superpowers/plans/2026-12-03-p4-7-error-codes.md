@@ -766,7 +766,7 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 | T47.13 | `classifyUpstream` 其余一律上游故障 | 401 / 403 / 429 / 5xx / 网络错 / nil ⇒ `catUpstreamFailure` |
 | T47.14 | 未知类别兜底成 500 | `outwardFor(catUnknown)` ⇒ `500` / `internal_error`（**不许 panic**） |
 | T47.15 | `upstreamRetryAfter` | 已知重置时刻 ⇒ 差值；超 1 小时 ⇒ 截到 1 小时；未知 ⇒ 0；已过 ⇒ 0 |
-| T47.29 | `writeOutward` 的**响应体形状** | 空 `code` ⇒ JSON 里是 **`null`**（不是空串）；非空 `code` ⇒ 原样写出；`status` / `type` / `message` 照写 |
+| T47.29 | `writeOutward` 的**响应体形状** | 空 `code` ⇒ JSON 里是 **`null`**（不是空串）；非空 `code` ⇒ 原样写出；`status` / `type` / `message` 照写；**再挑一行 `status` / `type` 都与前两行不同的类别**（`catQuotaExhausted` ⇒ 429 / `rate_limit_error` / `upstream_quota_exhausted`）—— 用来钉死「`status` / `type` 是**照抄 `oc`**、不是写死的常量」 |
 | T47.30 | `retryAfterSeconds` | 0 / 负数 / 不足 1 秒 ⇒ **至少 1 秒**；90 秒 ⇒ 90；**1.9 秒 ⇒ 1（截断，不是向上取整）** —— 与 P4-3 的既有行为逐字一致(L18) |
 
 ⚠️ T47.2~T47.10 的断言**写字面量**（`"invalid_request_error"` 而不是 `kindInvalidRequest`）——
@@ -823,6 +823,8 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 | P47-M11 | **空 code 写成空串** | `errors.go`: `writeOutward` 里的 `var code any` + `if oc.code != "" { code = oc.code }` ⇒ `code := any(oc.code)` | T47.29 |
 | P47-M12 | **Retry-After 秒数不保底** | `errors.go`: `retryAfterSeconds` 里的 `if secs < 1 { secs = 1 }` **整块删掉** | T47.30 |
 | P47-M13 | **秒数改成四舍五入** | `errors.go`: `retryAfterSeconds` 里的 `int(d.Seconds())` ⇒ `int(d.Seconds() + 0.5)` | T47.30 |
+| P47-M14 | **状态码写死** | `errors.go`: `writeOutward` 里的 `writeJSON(w, oc.status, …)` ⇒ `writeJSON(w, http.StatusBadRequest, …)` | T47.29 |
+| P47-M15 | **type 写死** | `errors.go`: `writeOutward` 里的 `Type:    oc.kind,` ⇒ `Type:    kindInvalidRequest,` | T47.29 |
 
 ### 6.2 **故意不设**的变异（写清楚理由，别硬凑）
 
@@ -893,8 +895,8 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 
 **修复轮 2（2026-12-03 13:8x）追加**：
 
-- **用例**：T47.30 再钉一条 **1.9 秒 ⇒ 1**（**截断**，不是向上取整）。
-- **变异**：P47-M13（秒数改成四舍五入）⇒ 变异数从 7 条变 **8 条**。
+- **用例**：① T47.30 再钉一条 **1.9 秒 ⇒ 1**（**截断**，不是向上取整）；② T47.29 再加**第三个子用例**（`catQuotaExhausted` ⇒ 429 / `rate_limit_error` / `upstream_quota_exhausted`）—— 前两个子用例挑的类别 **status 与 type 都相同** ⇒ 把 `status` / `type` 写死成常量现有用例**照样绿** ⇒ 这一条专门钉「照抄 `oc`」。
+- **变异**：P47-M13（秒数改成四舍五入）、P47-M14（状态码写死）、P47-M15（type 写死）⇒ 变异数从 7 条变 **10 条**。
 - **理由**：实现者自报「取整方向没钉死」—— `int()` 改成 `math.Ceil` 或四舍五入，现有用例**不会红**，而 `Retry-After` 的秒数是**线上真实值**（L18：秒数换算只有一份实现、算法与 P4-3 逐字相同 ⇒ **截断**）。
 - **理由**：评审 I-1 —— `writeOutward` 与 `retryAfterSeconds` 当时是**有实现、无直测**的
   「死代码」，L16 的 `code` 空 ⇒ `null` 这个**线上响应体形状**没有任何测试钉住。
@@ -1021,3 +1023,23 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
   （`int(d.Seconds())` ⇒ `int(d.Seconds() + 0.5)`，即「改成四舍五入」）。
 - **为什么不是假红**：`int(d.Seconds() + 0.5)` **不需要新导入**（不碰 `math`）⇒ 编译得过、
   不是 panic ⇒ 1.9 秒会算成 2 ⇒ **真红**在 T47.30。
+
+### 第四轮（2026-12-03 13:8x）：**修复轮 2** —— 取整方向 + T47.29 的**装饰性断言**
+
+- **来源**：① 修复轮 1 实现者自报的顾虑（`retryAfterSeconds` 的取整方向没钉死）；
+  ② 修复轮 1 的 scoped re-review 提的 **1 条 Important**。
+- **Important：T47.29 的 `status` / `type` 断言是「装饰性」的** ——
+  两个子用例挑的 `catBadRequest` 与 `catPolicyRejected`，**status 都是 400、type 都是
+  `invalid_request_error`** ⇒ 把 `writeOutward` 里的状态码/type 写死成常量，
+  **现有用例照样全绿**（复审已实测）⇒ 整包没有一条测试能发现「状态码/type 被写死」。
+- **订正方案**：
+  - §五·5.1 的 **T47.29** 加**第三个子用例**（`catQuotaExhausted` ⇒ 429 /
+    `rate_limit_error` / `upstream_quota_exhausted`，断言**写字面量**）——
+    专门钉「`status` / `type` 是照抄 `oc`」。
+  - §五·5.1 的 **T47.30** 加「**1.9 秒 ⇒ 1（截断，不是向上取整）**」——
+    与 P4-3 既有行为逐字一致（L18），截断是**线上现状**，值得钉住。
+  - §六·6.1 加 **P47-M13**（秒数改成四舍五入）、**P47-M14**（状态码写死）、
+    **P47-M15**（type 写死）⇒ 三条**都不需要新导入**（`net/http` 与 `kindInvalidRequest`
+    在 `errors.go` 里都有）⇒ **真红**，不是编译失败、不是 panic。
+- **复核结论**：修复轮 1 的 **I-1 已关闭**（复审独立复现 P47-M11 / P47-M12 两条变异，
+  确认真红、非编译失败、非 panic）。
