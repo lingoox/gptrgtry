@@ -18,7 +18,11 @@ import (
 // ⚠️ **P4-7（对外错误码定稿）要把这一组收进它的表** ⇒ 见方案的「交给下游的义务」。
 const (
 	// kindInvalidAPIKey 是「令牌缺失或不对」。
-	kindInvalidAPIKey = "invalid_request_error"
+	//
+	// ⚠️ **与 kindInvalidRequest 同值** —— OpenAI 把「参数不合法」(400)与
+	// 「令牌无效」(401)都归到 invalid_request_error;
+	// 但**状态码不同** ⇒ 不许合并成一个常量(P4-7 的 L5)。
+	kindInvalidAPIKey = kindInvalidRequest
 	// codeInvalidAPIKey 是令牌鉴权失败的机器可读码。
 	codeInvalidAPIKey = "invalid_api_key"
 )

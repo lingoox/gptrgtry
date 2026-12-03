@@ -304,20 +304,18 @@ func defaultRateLimitKey(r *http.Request) string {
 	return addr.String()
 }
 
-// writeRateLimited 写一个 429 响应。
+// writeRateLimited 写限流拒绝。
 //
-// ⚠️ **Retry-After 必须在写状态码之前设好** —— 头一旦写出就改不了了。
+// ⚠️ **状态码 / type / code / 文案都从表里取** —— 表是唯一真源,
+// 这里不许再写一份字面量(否则表改了、这里没改,两处就分叉了)。
 func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
-	secs := int(retryAfter.Seconds())
-	if secs < 1 {
-		secs = 1
-	}
-	w.Header().Set("Retry-After", strconv.Itoa(secs))
-	writeJSON(w, http.StatusTooManyRequests, ErrorResponse{
+	oc := outwardFor(catRateLimited)
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retryAfter)))
+	writeJSON(w, oc.status, ErrorResponse{
 		Error: ErrorDetail{
-			Message: "请求过于频繁,请稍后再试",
-			Type:    kindRateLimited,
-			Code:    codeRateLimited,
+			Message: oc.message,
+			Type:    oc.kind,
+			Code:    oc.code,
 		},
 	})
 }

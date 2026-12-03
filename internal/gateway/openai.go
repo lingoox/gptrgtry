@@ -121,7 +121,7 @@ func (e *BadRequest) Error() string { return e.Message }
 func badRequest(format string, args ...any) *BadRequest {
 	return &BadRequest{
 		Message: fmt.Sprintf(format, args...),
-		Type:    "invalid_request_error",
+		Type:    kindInvalidRequest,
 	}
 }
 
@@ -167,7 +167,7 @@ func (r ImageRequest) Validate() error {
 		// ⚠️ **不许静默只返几张** —— 客户端要 11 张却只拿到 1 张,比直接报错难查得多。
 		return &BadRequest{
 			Message: fmt.Sprintf("n=%d 超出上限(最多 %d 张)", r.N, MaxImages),
-			Type:    "invalid_request_error",
+			Type:    kindInvalidRequest,
 			Code:    "unsupported_n",
 		}
 	}
@@ -176,7 +176,7 @@ func (r ImageRequest) Validate() error {
 	default:
 		return &BadRequest{
 			Message: fmt.Sprintf("不支持的 response_format: %q(只支持 %s)", r.ResponseFormat, ResponseFormatB64),
-			Type:    "invalid_request_error",
+			Type:    kindInvalidRequest,
 			Code:    "unsupported_response_format",
 		}
 	}
