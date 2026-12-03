@@ -7943,3 +7943,30 @@
 - **建议**：若要统一，可把所有 kind/code 常量都搬到一个文件（那是**独立的重构**，
   本卡不许做）—— 留给整分支评审判断值不值。
 - **状态**：todo（Minor / 常量归属不一致）
+
+---
+
+## M541 · 同一条「为什么」被**逐字复制两份**（`token.go` 与 `errors.go`）
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 3 的评审（Minor 3）
+- **位置**：`internal/gateway/token.go` 的 `kindInvalidAPIKey` 注释
+  vs `internal/gateway/errors.go` 的 `kindInvalidRequest` 注释
+- **事实**：两处都在解释「与 `kindInvalidRequest` 同值、但状态码不同 ⇒ 不许合并成一个常量」；
+  两份副本会各自漂移。
+- **为什么不是缺陷**：**brief 参考实现强制逐字照抄**（plan-mandated），不是实现走样。
+- **建议**：把**权威解释**留在 `errors.go`（值的定义处），`token.go` 留一行「见 errors.go 的
+  `kindInvalidRequest`」即可 —— 留给整分支评审。
+- **状态**：todo（Minor / 注释重复）
+
+---
+
+## M542 · `server.go` 里还有**三处 `"invalid_request_error"` 字面量** ⇒「唯一真源」在服务端错误路径上**尚未闭环**
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 3 的评审（Minor 5）
+- **位置**：`internal/gateway/server.go`（约 153 / 191 / 201 行，`writeError` 直传字符串）
+- **事实**：P4-7 收口了 `limiter.go` / `openai.go` / `token.go` 的字面量，但 `server.go` 的
+  三处（405 / 405 / 400）**仍是硬编码** ⇒ 将来改 `kindInvalidRequest` 的值时，`server.go` 会**静默分叉**。
+- **为什么不是缺陷**：**方案 §3.7 明令本卡不许动 `server.go` 的鉴权 / 白名单 / 限流 / 参数校验
+  四道门** ⇒ 不是本卡的缺陷，是本卡的**范围边界**。
+- **建议**：整分支评审时统一收口（或明确写进下一张卡）。
+- **状态**：todo（Minor / 收口未闭环，整分支评审处置）
