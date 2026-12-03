@@ -8035,3 +8035,18 @@
 - **建议**：改成精确判据 ——
   `r == "-config" || r == "--config" || strings.HasPrefix(r, "-config=") || strings.HasPrefix(r, "--config=")`。
 - **状态**：todo（Minor / 断言判据偏宽，整分支评审处置）
+
+---
+
+## M547 · `config/regtest.example.conf` 的格式说明仍写着「和命令行完全一样」
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 1 修复轮 1 的 scoped re-review（out-of-scope 观察）
+- **位置**：`config/regtest.example.conf:5` —— 「格式:一行一个开关,**和命令行完全一样**(写成 -开关=值)」
+- **事实**：本解析器**只认 `-开关=值`**；flag 包还支持 `-开关 值`（空格分隔），
+  而配置文件里不支持 ⇒ 写错时的报错（「flag provided but not defined」）**完全不指向真正原因**。
+  ⇒ 「完全一样」是**误导性文案**。
+- **为什么本卡不改**：该文件在 P4-8 方案 §3.7 的 **不许改清单**里 ⇒ 本卡无权动它。
+  （同一措辞在 `internal/cliconf` 的包文档与 `config/gateway.example.conf` 里**已在本卡订正**。）
+- **建议**：整分支评审时把 `config/regtest.example.conf` 的措辞与
+  `internal/cliconf` 的包文档**对齐**（写成「与命令行用同一个开关名」+ 补「只认 `-开关=值`」）。
+- **状态**：todo（Minor / 文案误导，跨卡范围，整分支评审处置）
