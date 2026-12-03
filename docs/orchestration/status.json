@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 11:08:52",
+  "generated_at": "2026-12-03 11:29:02",
   "counts": {
     "done": 29,
     "doing": 0,
@@ -599,7 +599,7 @@
       "result": "能按 apikey 查出历史生图次数、成功数、消耗额。",
       "human_only": false,
       "agent": "",
-      "updated": "2026-12-01",
+      "updated": "2026-12-03",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-6.md"
     },
