@@ -8556,3 +8556,54 @@
 - **来源卡**：[P4-10](P4-10.md) · Task 1 的评审（Minor 5）
 - **位置**：① `cmd/gateway/usage_test.go:208` —— `exitCode(...)` 内部的 stdout 是 `os.Stdout`（`main.go:179`），**不被测试捕获**（当前这条路径必然先报错、不打 stdout ⇒ 无碍；但将来若有人在报错前多打一行统计，会**漏到终端**而测试看不见）；② `cmd/gateway/usage_test.go:262` —— T50.7 只断言「err != nil 且错误不含 secret」，**没有**断言错误确实指向用量库；③ 全卡**没有**用例断言「输出里不含令牌 id / 名字」（L4 写死「连令牌 id / 名字都不打」）⇒ 属于**将来**的回归缺口。
 - **状态**：todo（Minor / 整分支评审处置）
+
+## M599 · 手册把「worker 三行巡检日志在『网关已启动』之前」写成了**确定顺序**（实际是竞态）
+
+- **来源卡**：[P4-11](P4-11.md) · Task 1 的评审（Minor 1）
+- **位置**：`docs/gateway-ops.md:350-352`
+- **事实**：三个 worker 是 **goroutine**，与 `net.Listen` / 打印并发。实测顺序是
+  `续期巡检` → `网关已启动: 127.0.0.1:18099` → `到期扫描` → `额度巡检` —— **顺序不保证**。
+- **影响**：运维若以为「看到『网关已启动』就说明三行巡检都打过了」，会误判。
+  （同段的下一句「端口被占时那三行巡检日志照样会出现」**实测成立**，因为 goroutine 已在跑。）
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M600 · 两条 `-whitelist-by` 校验其实**只在 `-whitelist` 非空时**才跑
+
+- **来源卡**：[P4-11](P4-11.md) · Task 1 的评审（Minor 2）
+- **位置**：`docs/gateway-ops.md:422-428`、`:693-694`
+- **事实**：`cmd/gateway/main.go:547-551` —— `resolveWhitelistBy` 与 `-require-token` 的检查
+  **都在 `if items := splitList(o.whitelist); len(items) > 0` 之内**
+  ⇒ **`-whitelist` 留空时这两条校验根本不执行** ⇒ `-whitelist-by=xx` 拼错但没给 `-whitelist`
+  时，网关**照常启动**、不报任何错。
+- **影响**：运维以为「拼错会被拦下」，实际是把白名单门整个漏掉。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M601 · §10.2「对外错误体」表**漏了 4 条**
+
+- **来源卡**：[P4-11](P4-11.md) · Task 1 的评审（Minor 3）
+- **位置**：`docs/gateway-ops.md:712-727`
+- **事实**：还有 404 `not_found` / `找不到该路径`（`internal/gateway/server.go:149`）、
+  405 `invalid_request_error` / `该端点只支持 POST`（`server.go:153`）、
+  400 `读请求体失败`（`server.go:191`）、
+  400 `不支持的 response_format: "url"(只支持 b64_json)`（`internal/gateway/openai.go:178`，`code` 同样是 `null`）
+  **四条没进表**。
+- **影响**：调用方按表做错误分类时，这四条落到「未知」分支。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M602 · §10.1「命令行自己的报错」表**漏了 `未知动作`**
+
+- **来源卡**：[P4-11](P4-11.md) · Task 1 的评审（Minor 4）
+- **位置**：`docs/gateway-ops.md:681-710`
+- **事实**：漏了 `error: 未知动作 "xxx"(可用:create / list / revoke)`（`cmd/gateway/token.go:38-39`）。
+- **影响**：`token` 动作名拼错时的文案与「未知子命令」不是同一族，表里没有 ⇒ 排查要多绕一圈。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M603 · 导入错误表漏了 `第 N 条记录分配代理失败`
+
+- **来源卡**：[P4-11](P4-11.md) · Task 1 的评审（Minor 5）
+- **位置**：`docs/gateway-ops.md:301-311`、`:681-710`
+- **事实**：`internal/pool/import.go:266` 的 `第 N 条记录分配代理失败: ...` 没进表。
+  `-proxy-sticky` 指向的粘性网关不可达 / 探活失败时，导入会以这条报错结束（**整批回滚**）。
+- **影响**：这是配了 `-proxy-sticky` 的运维最可能撞上的一条导入失败；
+  表里没有 ⇒ 会误以为是「代理绑定写错了」，而不是「粘性网关探活失败」。
+- **状态**：todo（Minor / 整分支评审处置）
