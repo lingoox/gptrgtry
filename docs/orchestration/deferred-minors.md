@@ -7694,3 +7694,76 @@
 - **为什么不是缺陷**：不影响任何结论。
 - **建议**：改成「+18 / -1」或注明「变更行总数 19」。
 - **状态**：todo（Minor / 报告措辞）
+
+---
+
+## M522 · `kindInvalidRequest` 与 `kindInvalidAPIKey` 是**两个同值、互不引用的常量**
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 1 的任务评审（Minor 1）
+- **位置**：`internal/gateway/errors.go` 的 `kindInvalidRequest` vs `internal/gateway/token.go` 的
+  `kindInvalidAPIKey`（值都是 `"invalid_request_error"`）
+- **事实**：Task 1 的 brief 明确「改引用是 Task 3 的事」，Task 1 期间二者并存。
+- **为什么不是缺陷**：**方案钦定的分工**，不是实现走样；只读 `token.go` 的人可能误以为
+  401 的 type 是独立定义的。
+- **建议**：**Task 3** 把 `token.go` 改成 `kindInvalidAPIKey = kindInvalidRequest`。
+- **状态**：todo（Task 3 收口）
+
+---
+
+## M523 · `outwardTable` 是**包级可变 `map`**
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 1 的任务评审（Minor 2）
+- **位置**：`internal/gateway/errors.go` 的 `outwardTable`
+- **事实**：包级 `map` 任何同包代码都能写；当前**无写入点**，`outwardFor` 只读 ⇒ 实际安全。
+- **为什么不是缺陷**：**方案钦定的形态**（逐字照抄参考实现）；但「唯一真源」用可变容器承载略弱。
+- **建议**：若要收紧，可改成函数内联 `switch`，或用只读封装。
+- **状态**：todo（Minor / 形态）
+
+---
+
+## M524 · 测试里的 `errNow` 与 `fixedNow` 是**同一个时刻的两份副本**
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 1 的任务评审（Minor 3）
+- **位置**：`internal/gateway/errors_test.go` 的 `errNow` vs `internal/gateway/server_test.go` 的 `fixedNow`
+- **事实**：两处都是 `2026-12-03 10:00:00Z`，各写一份。
+- **为什么不是缺陷**：实现者刻意不跨测试文件引用常量（避免 Task 2 改 `server_test.go` 时
+  连带崩本文件）—— 理由成立，风险很低。
+- **建议**：不动。
+- **状态**：accepted（Minor / 测试常量副本）
+
+---
+
+## M525 · `upstreamRetryAfter` 只看 `ResetAt`，不看上游给的 `RetryAfter`
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 1 的任务评审（Minor 4）
+- **位置**：`internal/gateway/errors.go` 的 `upstreamRetryAfter`
+- **事实**：上游只给 `retry_after`、没给 `reset_at` 时 ⇒ 网关**不写** `Retry-After` 头。
+- **为什么不是缺陷**：**方案钦定**（「重置时刻不知道 ⇒ 0」—— 给猜出来的数字比不给更坏）；
+  属于**语义边界**而不是 bug。
+- **建议**：若将来上游稳定给 `retry_after`，再讨论要不要加来源。
+- **状态**：accepted（Minor / 语义边界）
+
+---
+
+## M526 · `catUpstreamFailure` 的默认 `message` 是**空串**
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 1 的任务评审（Minor 5）
+- **位置**：`internal/gateway/errors.go` 的 `outwardTable[catUpstreamFailure]`
+- **事实**：文案由调用点逐次给（方案钦定）；**若调用点忘了填**，对外就是 `"message": ""`。
+- **为什么不是缺陷**：方案钦定的「默认文案 + 调用点可覆盖」（L17）。
+- **建议**：**Task 2 接线时必须显式覆盖这一行的 message**（上游故障 ⇒ 上游脱敏正文；
+  「上游没给图」⇒ 固定文案）—— 已在 Task 2 的 brief 里写死。
+- **状态**：todo（Task 2 接线时覆盖）
+
+---
+
+## M527 · 变异证据的呈现有两处小瑕疵
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 1 的任务评审（Minor 6）
+- **位置**：`docs/orchestration/reports/P4-7-task1-report.md` §二
+- **事实**：① 表格称 M3/M4 是「3 个子用例同时红」，但贴出的失败原文里每条只贴了 2 条
+  `--- FAIL`（像是截断）；② M1 的锚点描述若只写 `status:  http.StatusBadRequest,`
+  会**命中两处**（`catBadRequest` 与 `catPolicyRejected` 各一处）⇒ 必须带上下文行才算命中数 = 1。
+- **为什么不是缺陷**：报告呈��问题，不影响实现；实现者实际锚点带上下文（命中数 = 1 属实）。
+- **建议**：后续 brief 的变异锚点**一律写成多行带上下文**；变异证据要贴**全部**失败用例。
+- **状态**：todo（Minor / 报告措辞）
