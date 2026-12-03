@@ -1,8 +1,11 @@
 package gateway
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -230,6 +233,99 @@ func TestUpstreamRetryAfter(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			if got := upstreamRetryAfter(c.err, errNow); got != c.want {
 				t.Fatalf("upstreamRetryAfter = %s,想要 %s", got, c.want)
+			}
+		})
+	}
+}
+
+// T47.29 writeOutward 的**响应体形状**。
+//
+// ⚠️ **空 code ⇒ JSON 里是 null,不是空串**(L16)—— 这是**线上真实响应体**的形状。
+// 若实现写成 `code: ""`,调用方拿到的是空串而不是 null,
+// 而 OpenAI 的形状是 null ⇒ 这里把它钉死。
+func TestWriteOutwardBodyShape(t *testing.T) {
+	t.Run("空 code ⇒ null", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		writeOutward(w, outwardFor(catBadRequest))
+
+		if w.Code != 400 {
+			t.Fatalf("status = %d,想要 400", w.Code)
+		}
+		var body struct {
+			Error struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+				Code    any    `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("响应体不是合法 JSON: %v (%s)", err, w.Body.String())
+		}
+		if body.Error.Code != nil {
+			t.Fatalf("code = %#v,想要 null(不是空串)", body.Error.Code)
+		}
+		if body.Error.Type != "invalid_request_error" {
+			t.Fatalf("type = %q,想要 %q", body.Error.Type, "invalid_request_error")
+		}
+		if body.Error.Message != "请求不合法" {
+			t.Fatalf("message = %q,想要 %q", body.Error.Message, "请求不合法")
+		}
+		// ⚠️ 原始 JSON 里也必须是 null —— 空串会写成 "code":""。
+		if !strings.Contains(w.Body.String(), `"code":null`) {
+			t.Fatalf("响应体 = %s,想要含 %q", w.Body.String(), `"code":null`)
+		}
+	})
+
+	t.Run("非空 code ⇒ 原样写出", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		writeOutward(w, outwardFor(catPolicyRejected))
+
+		if w.Code != 400 {
+			t.Fatalf("status = %d,想要 400", w.Code)
+		}
+		var body struct {
+			Error struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+				Code    any    `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("响应体不是合法 JSON: %v (%s)", err, w.Body.String())
+		}
+		if body.Error.Code != "content_policy_rejected" {
+			t.Fatalf("code = %#v,想要 %q", body.Error.Code, "content_policy_rejected")
+		}
+		if body.Error.Type != "invalid_request_error" {
+			t.Fatalf("type = %q,想要 %q", body.Error.Type, "invalid_request_error")
+		}
+		if body.Error.Message != "请求被内容策略拒绝" {
+			t.Fatalf("message = %q,想要 %q", body.Error.Message, "请求被内容策略拒绝")
+		}
+		if strings.Contains(w.Body.String(), `"code":null`) {
+			t.Fatalf("响应体 = %s,不该含 %q", w.Body.String(), `"code":null`)
+		}
+	})
+}
+
+// T47.30 retryAfterSeconds:0 / 负数 / 不足 1 秒 ⇒ **至少 1 秒**;90 秒 ⇒ 90。
+//
+// ⚠️ **0 秒的 Retry-After 等于「现在就来」,没有意义** ⇒ 必须保底到 1。
+func TestRetryAfterSecondsAtLeastOne(t *testing.T) {
+	cases := []struct {
+		name string
+		d    time.Duration
+		want int
+	}{
+		{"0 ⇒ 1", 0, 1},
+		{"负数 ⇒ 1", -5 * time.Second, 1},
+		{"不足 1 秒 ⇒ 1", 500 * time.Millisecond, 1},
+		{"90 秒 ⇒ 90", 90 * time.Second, 90},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := retryAfterSeconds(c.d); got != c.want {
+				t.Fatalf("retryAfterSeconds(%s) = %d,想要 %d", c.d, got, c.want)
 			}
 		})
 	}
