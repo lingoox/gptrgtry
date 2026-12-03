@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,7 +57,15 @@ func TestConfigFileArgs_MatchesRegtestParseFlags(t *testing.T) {
 	}
 
 	// 二、cmd/regtest 的 parseFlags 实际吃进去的值。
-	o, err := parseFlags([]string{"-config", path}, os.Stderr)
+	//
+	// ⚠️ 必须**先**清环境变量再调 parseFlags:旗标的默认值是在
+	// **注册旗标那一刻**读的环境变量,清晚了就来不及了。
+	// (同 cmd/regtest/main_test.go 里 parseFlagsOffline 的做法。)
+	//
+	// ⚠️ **不能用 parseFlagsOffline**:它会断言 opts.proxyFile == "",
+	// 而本用例的配置文件**恰恰**设了 proxy-file ⇒ 用它会当场 Fatalf,把测试改坏。
+	clearNetworkEnv(t)
+	o, err := parseFlags([]string{"-config", path}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags 报错: %v", err)
 	}
