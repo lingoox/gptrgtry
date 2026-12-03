@@ -1,16 +1,15 @@
 {
-  "generated_at": "2026-12-04 06:21:42",
+  "generated_at": "2026-12-04 06:34:48",
   "counts": {
-    "done": 39,
-    "doing": 2,
+    "done": 40,
+    "doing": 1,
     "todo": 15,
     "blocked": 0,
     "human": 4
   },
-  "next": "X-5",
+  "next": "P5-3",
   "next_todo": "X-6",
   "in_flight": [
-    "X-5",
     "P5-3"
   ],
   "tasks": [
@@ -241,18 +240,18 @@
       "title": "额度 remaining 的 null 与 0 必须分开（别把「上游没报数」当成额度用完）",
       "phase": "X",
       "tier": "now",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P3-6"
       ],
-      "stage": "impl",
+      "stage": "archive",
       "fix_round": "",
       "goal": "让 internal/imgapi 保住上游 remaining 的「null（没报数）」与「0（真用完了）」的区别，并让账号池侧的额度桥包按「未知」落库。",
       "result": "上游 remaining 为 null 时账号池落的是 NULL（未知），该账号不会被误标成额度耗尽；上游真的报 0 时才落成 quota_exhausted。",
       "human_only": false,
       "agent": "exec=subagent(afb7f027ab4145809)",
       "updated": "2026-12-04",
-      "commit": "",
+      "commit": "62f34ba,ef95371,555e769,6003a0a",
       "file": "docs/orchestration/tasks/X-5.md"
     },
     {

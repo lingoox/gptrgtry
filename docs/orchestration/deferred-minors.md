@@ -9315,3 +9315,30 @@
 - **为什么重要**：**只有 `docs/` 那份有 git 历史可查** ⇒ 复盘、评审、审计都只能看它。
 - **处置建议**：以 **`docs/orchestration/reports/`** 那份为准；后续轮次的报告**只写 `docs/` 那份**。
 - **状态**：todo（实现者把报告写在了 `.superpowers/sdd/…/task-1-report.md`（被 gitignore ⇒ 不入库）；**为什么可以留**：属观察项，不改变现状语义 ⇒ 已转交下游卡 / 整分支评审，合入后一并处置）
+
+## M670 · `cmd/regtest` 打印额度时，「上游没报数」显示成 `0`
+
+- **来源卡**：[X-5](tasks/X-5.md) · 执行者的顾虑 1
+- **位置**：`cmd/regtest/image.go` 的额度打印（`remaining=%d`）
+- **事实**：`imgapi.Quota.Remaining` 是 `int` ⇒ 「上游没报数」与「0 次可用」在这一个数上分不开 ⇒ 打印出来都是 `0`
+  （X-5 已把**数据层**分开了：新增 `RemainingKnown bool`，但**打印口径**没跟着改）
+- **为什么重要**：这是**给人看的工具输出** ⇒ 人会读成「额度是 0」⇒ 排查时走错方向（实际是「未知」）。
+  ⇒ 属**显示口径**问题，**不影响生产路径**（池侧落的是 NULL）。
+- **处置建议**：打印时带上 `RemainingKnown`（或在 `RemainingKnown == false` 时打 `unknown`）；
+  ⚠️ 卡片明令**不许**把 `Remaining` 改成 `*int`（会牵连 `cmd/regtest/image.go` 的打印与既有测试）⇒ 这里只能改打印。
+- **状态**：todo（`cmd/regtest` 是**人工排查工具**，生产路径不受影响；**为什么可以留**：属显示口径的打磨项 ⇒ 合入后由整枝评审一并处置）
+
+## M671 · 「上游没报数 ⇒ 池侧额度落 NULL ⇒ 健康号不被下架」没有端到端用例
+
+- **来源卡**：[X-5](tasks/X-5.md) · 执行者的顾虑 3
+- **事实**：X-5 的用例分别钉住**两层** —— `internal/imgapi` 层（`RemainingKnown` 的取值）
+  与 `internal/pool/imgquota` 层（池侧 `QuotaInfo.Remaining == nil`）；
+  但**没有一条**从 `Prober` 一路走到「账号被下架 / 不下架」。
+- **为什么重要**：「`nil ⇒ 不下架`、`0 ⇒ 下架成 quota_exhausted」是**池侧**（`internal/pool/quota.go` 的 `applyQuota`）的守卫，
+  它与桥包**隔着一个包** ⇒ 两层各自的断言都绿，但**接缝**没人钉。
+- **处置建议**：端到端用例只能落在 `internal/pool` 包内（`applyQuota` 未导出）
+  ⇒ 而 `internal/pool` 反向 import `internal/pool/imgquota` 会成环（`imgquota` 已经 import `pool`）
+  ⇒ **结构上做不到**；可行的改法：把 `applyQuota` 的额度判定提成一个**可导出的小函数**（如 `QuotaVerdict(remaining *int) Status`），
+  再在 `internal/pool` 自己那边补一条「nil ⇒ 不下架 / 0 ⇒ 下架」的断言。
+- **状态**：todo（两层的断言都已各自钉住 —— X-5 的两条变异（去掉桥包判定 / 不再置 `RemainingKnown`）都**红在指定用例上**；
+  **为什么可以留**：接缝的缺口属测试覆盖打磨项，不影响正确性 ⇒ 合入后由整枝评审一并处置）
