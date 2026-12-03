@@ -1,0 +1,292 @@
+// Package agent 是「节点」侧:向主控注册、周期心跳。
+//
+// ⚠️ **它不关心主控是怎么实现的** —— 只按 internal/control 的协议发 HTTP。
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"sync"
+	"time"
+
+	"gptrgtry/internal/control"
+)
+
+// ErrUnknownNode 是「主控不认识这个节点」—— 收到它就要重新注册。
+var ErrUnknownNode = errors.New("主控不认识这个节点")
+
+// 退避参数。
+const (
+	// initialBackoff 是第一次出错后的等待。
+	initialBackoff = time.Second
+	// maxBackoff 是退避的上限。
+	//
+	// ⚠️ **必须有上限** —— 主控长时间不可用时,没有上限的退避会让等待越拉越长。
+	maxBackoff = 30 * time.Second
+)
+
+// Config 是 agent 的配置。
+type Config struct {
+	// MasterURL 是主控的根地址(如 http://10.0.0.1:9000)。
+	MasterURL string
+	// NodeID 是本节点的稳定名;为空 ⇒ 取主机名。
+	NodeID string
+	// Secret 是注册用的密钥。
+	//
+	// ⚠️ **只从环境变量 / 配置文件的 ${NAME} 注入** —— 不落盘明文、不进命令行。
+	Secret string
+	// Addr 是本节点自己的监听地址(报给主控)。
+	Addr string
+	// Version 是本节点程序版本。
+	Version string
+	// HeartbeatInterval 是本地兜底的心跳间隔;<= 0 ⇒ 用 control.DefaultHeartbeatInterval。
+	//
+	// ⚠️ **主控给的间隔优先** —— 两边的时间参数必须一致,不能各说各话。
+	HeartbeatInterval time.Duration
+	// Metrics 是业务指标的来源;nil ⇒ 不上报。
+	Metrics func() map[string]int64
+	// HTTPClient 是发请求用的客户端;nil ⇒ 默认(带 10 秒超时)。
+	HTTPClient *http.Client
+	// Wait 是「等一会儿」的注入点;nil ⇒ 按 ctx 定时等待。
+	//
+	// ⚠️ 测试注入一个**立刻返回**的实现 ⇒ 不 sleep、不 flaky。
+	Wait func(ctx context.Context, d time.Duration) error
+	// Now 是时钟来源;nil ⇒ time.Now。
+	Now func() time.Time
+}
+
+// Agent 是节点侧的注册客户端。
+//
+// ⚠️ **不是并发安全的** —— 一个 Agent 只由一个 goroutine 驱动(通常是 Run)。
+type Agent struct {
+	cfg     Config
+	client  *http.Client
+	session string
+	wait    func(ctx context.Context, d time.Duration) error
+	now     func() time.Time
+
+	mu       sync.Mutex
+	interval time.Duration
+}
+
+// New 造一个 agent。
+func New(cfg Config) (*Agent, error) {
+	if cfg.MasterURL == "" {
+		return nil, errors.New("agent: 必须给主控地址")
+	}
+	if cfg.Secret == "" {
+		return nil, errors.New("agent: 必须给注册密钥")
+	}
+	if cfg.NodeID == "" {
+		host, err := os.Hostname()
+		if err != nil || host == "" {
+			host = "unknown-node"
+		}
+		cfg.NodeID = host
+	}
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = control.DefaultHeartbeatInterval
+	}
+	session, err := newSessionID()
+	if err != nil {
+		return nil, err
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	wait := cfg.Wait
+	if wait == nil {
+		wait = waitCtx
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Agent{
+		cfg:      cfg,
+		client:   client,
+		session:  session,
+		wait:     wait,
+		now:      now,
+		interval: cfg.HeartbeatInterval,
+	}, nil
+}
+
+// SessionID 返回本次进程的 session id。
+func (a *Agent) SessionID() string {
+	return a.session
+}
+
+// Register 向主控注册本节点。
+func (a *Agent) Register(ctx context.Context) error {
+	body := control.RegisterRequest{
+		NodeID:    a.cfg.NodeID,
+		SessionID: a.session,
+		Addr:      a.cfg.Addr,
+		Version:   a.cfg.Version,
+		StartedAt: a.now().UTC(),
+		Metrics:   a.metrics(),
+	}
+	var resp control.RegisterResponse
+	if err := a.post(ctx, control.PathRegister, body, &resp); err != nil {
+		return err
+	}
+	// ⚠️ **主控给的心跳间隔优先于本地的** —— 主控说了算。
+	if resp.HeartbeatIntervalSeconds > 0 {
+		a.mu.Lock()
+		a.interval = time.Duration(resp.HeartbeatIntervalSeconds) * time.Second
+		a.mu.Unlock()
+	}
+	return nil
+}
+
+// Heartbeat 报一次心跳。
+func (a *Agent) Heartbeat(ctx context.Context) error {
+	body := control.HeartbeatRequest{
+		NodeID:    a.cfg.NodeID,
+		SessionID: a.session,
+		Metrics:   a.metrics(),
+	}
+	var resp control.HeartbeatResponse
+	return a.post(ctx, control.PathHeartbeat, body, &resp)
+}
+
+// Run 注册 + 周期心跳,直到 ctx 被取消。
+//
+// ⚠️ **这是节点侧唯一的长期循环** —— 它负责:
+//   - 启动时注册;
+//   - 之后每个心跳间隔心跳一次;
+//   - 主控不认识我们(404)⇒ **重新注册**;
+//   - 出错 ⇒ **指数退避**重试(有上限),不许把主控打爆。
+func (a *Agent) Run(ctx context.Context) error {
+	registered := false
+	backoff := initialBackoff
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !registered {
+			err := a.Register(ctx)
+			if err != nil {
+				if werr := a.wait(ctx, backoff); werr != nil {
+					return werr
+				}
+				backoff = nextBackoff(backoff)
+				continue
+			}
+			registered = true
+			backoff = initialBackoff
+		} else {
+			err := a.Heartbeat(ctx)
+			if errors.Is(err, ErrUnknownNode) {
+				// ⚠️ **主控重启了(或我们换了节点名)** —— 下一轮重新注册。
+				registered = false
+				continue
+			}
+			if err != nil {
+				if werr := a.wait(ctx, backoff); werr != nil {
+					return werr
+				}
+				backoff = nextBackoff(backoff)
+				continue
+			}
+			backoff = initialBackoff
+		}
+		if werr := a.wait(ctx, a.currentInterval()); werr != nil {
+			return werr
+		}
+	}
+}
+
+// currentInterval 读当前生效的心跳间隔。
+func (a *Agent) currentInterval() time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.interval
+}
+
+// metrics 取业务指标;没有来源就返回 nil。
+func (a *Agent) metrics() map[string]int64 {
+	if a.cfg.Metrics == nil {
+		return nil
+	}
+	return a.cfg.Metrics()
+}
+
+// post 发一次请求。
+func (a *Agent) post(ctx context.Context, path string, body, out any) error {
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("agent: 编码请求体失败: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.MasterURL+path, bytes.NewReader(buf))
+	if err != nil {
+		return fmt.Errorf("agent: 造请求失败: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// ⚠️ **密钥只在请求头里** —— 不进 URL、不进 body、不进日志、不进错误文本。
+	req.Header.Set("Authorization", "Bearer "+a.cfg.Secret)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("agent: 请求主控失败: %w", err)
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		return ErrUnknownNode
+	case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden:
+		return fmt.Errorf("agent: 主控拒绝了请求(状态码 %d)", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		// ⚠️ **不回显响应体** —— 主控的响应体不该被原样带回错误文本。
+		return fmt.Errorf("agent: 主控返回状态码 %d", resp.StatusCode)
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("agent: 解析主控响应失败: %w", err)
+	}
+	return nil
+}
+
+// newSessionID 生成一个随机的 session id。
+func newSessionID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("agent: 生成 session id 失败: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// nextBackoff 把退避翻倍(有上限)。
+func nextBackoff(cur time.Duration) time.Duration {
+	next := cur * 2
+	if next > maxBackoff {
+		return maxBackoff
+	}
+	return next
+}
+
+// waitCtx 按 ctx 定时等待。
+func waitCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
