@@ -837,3 +837,208 @@ func TestExpiryScannerCountsReleaseFailure(t *testing.T) {
 		}
 	})
 }
+
+// ---- 修复轮 2(2026-12-04):T53.30 ----
+
+// T53.30:ctx 在**处理某个号的过程中**被取消 ⇒ 那个号的租约仍被归还。
+//
+// ⚠️ **与 T53.27 的区别** —— T53.27 的取消点落在「一号处理完、二号未处理」**之间**
+//
+//	⇒ 它验的是**批量**路径(releaseClaims);本条的取消点落在「**某个号正在处理时**」
+//	⇒ 它验的是**单条**归还路径(releaseClaim)。
+//
+// ⚠️ **取消点不许用 time.Sleep** —— 用「**调用发生的那一刻**」来取消:
+//
+//	假续期器被调用的那一刻 ⇒ 租约**已经盖上**、状态**还没落**、租约**还没归还**
+//	⇒ 正是「一次认领 ⇒ 恰好一次收尾」最脆的那个窗口。
+//
+// ⚠️ **这条用例同时钉住「单条归还要用不被取消的 ctx」** —— 若实现拿已取消的 ctx 去归还,
+//
+//	`database/sql` 的 ctx 检查会直接把它拒掉 ⇒ 归还失败 ⇒ 下面的「再认领」那步就红。
+func TestRefreshWorkerReleasesClaimWhenContextCancelledMidFlight(t *testing.T) {
+	st, now, _ := newAdvanceableStore(t, maintBaseTime)
+	ids := make([]int64, 0, 2)
+	for i := 0; i < 2; i++ {
+		ids = append(ids, insertAccount(t, st, pool.Account{
+			Email:        fmt.Sprintf("t5330-%d@example.invalid", i),
+			Status:       pool.StatusNeedRefresh,
+			AccessToken:  "old-access-token",
+			RefreshToken: "old-refresh-token",
+		}))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// ⚠️ **取消点落在「续期器被调用的那一刻」** —— 此刻第一个号的租约已经盖上,
+	//   而状态还没落、租约还没归还 ⇒ 正是那个最脆的窗口。
+	f := &fakeRefresher{refresh: func(ctx context.Context, acc pool.Account) (pool.RefreshOutcome, error) {
+		cancel()
+		// ⚠️ 系统级失败(不是账号侧的终态)⇒ worker 走「归还租约」那条路。
+		return pool.RefreshOutcome{}, errors.New("上游续期失败")
+	}}
+
+	w := pool.NewRefreshWorker(st, f, pool.RefreshWorkerOptions{Now: now})
+	rep, err := w.Sweep(ctx)
+
+	// ⚠️ **取消仍然要往上传** —— 不许把取消吞掉(调用方要靠它知道 worker 停了)。
+	if err == nil {
+		t.Fatal("Sweep 的错误 = nil,想要 ctx.Err()(取消仍然要往上传)")
+	}
+	if !errors.Is(err, ctx.Err()) {
+		t.Errorf("Sweep 的错误 = %v,想要 %v", err, ctx.Err())
+	}
+	// ⚠️ **续期器只被调了 1 次** —— 第二个号走的是「ctx 取消 ⇒ 批量归还」那条路。
+	if f.calls != 1 {
+		t.Errorf("续期器被调用了 %d 次,想要 1(取消之后不该再动手)", f.calls)
+	}
+
+	// ⚠️ **这是本用例的牙** —— 取消发生时**正在处理**的那个号(第一个)的租约**已被归还**
+	//   ⇒ 立刻就能被再次认领(租约两列已被清空)。
+	again, err := st.ClaimForMaintenanceIDs(context.Background(), ids[:1], pool.RefreshMaintenanceTTL)
+	if err != nil {
+		t.Fatalf("再认领第一个账号: %v", err)
+	}
+	if len(again) != 1 {
+		t.Errorf("再认领数 = %d,想要 1(正在处理的那个号的租约必须被归还 ⇒ 立刻能再认领)", len(again))
+	}
+
+	// ⚠️ **状态一个字都不许动** —— 取消时不该落状态(它还是 need_refresh)。
+	acc, err := st.GetAccount(context.Background(), ids[0])
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Status != pool.StatusNeedRefresh {
+		t.Errorf("正在处理的账号 status=%q,想要 %q(取消时不该落状态)", acc.Status, pool.StatusNeedRefresh)
+	}
+	if acc.AccessToken != "old-access-token" || acc.RefreshToken != "old-refresh-token" {
+		t.Errorf("token 被换了:access=%q refresh=%q", acc.AccessToken, acc.RefreshToken)
+	}
+
+	// ⚠️ **失败明细里不许有凭据** —— token / 邮箱一个字都不许出现。
+	for _, fail := range rep.Failures {
+		for _, bad := range []string{"old-access-token", "old-refresh-token", "t5330-0@example.invalid"} {
+			if strings.Contains(fail.Reason, bad) {
+				t.Errorf("失败明细里出现了凭据 %q: %q", bad, fail.Reason)
+			}
+		}
+		// ⚠️ **归还不许失败** —— 归还失败会被拼进这条明细(「归还维护租约失败 …」)。
+		if strings.Contains(fail.Reason, "归还维护租约失败") {
+			t.Errorf("失败明细里出现了「归还维护租约失败」: %q(归还不许被 ctx 取消打掉)", fail.Reason)
+		}
+	}
+	// ⚠️ **系统级失败仍然要看得见** —— 不许因为「取消」就把失败也吞掉。
+	if rep.Failed != 1 {
+		t.Errorf("Failed=%d,想要 1(上游续期失败仍然要计入 Failed)", rep.Failed)
+	}
+	if len(rep.Failures) != 1 {
+		t.Fatalf("失败明细条数 = %d,想要 1", len(rep.Failures))
+	}
+	if rep.Failures[0].ID != ids[0] {
+		t.Errorf("失败明细里的账号 id = %d,想要 %d", rep.Failures[0].ID, ids[0])
+	}
+}
+
+// ---- 到期扫描器的同款覆盖(**不占 T53 编号**) ----
+
+// cancelSharedState 是两个假 Store(外层 / 事务内)之间共享的取消状态。
+type cancelSharedState struct {
+	// cancel 是取消用的函数。
+	cancel context.CancelFunc
+	// fired 保证**只取消一次**。
+	fired bool
+}
+
+// cancelOnGuardedStatusStore 是「落状态的那一刻取消 ctx」的假存储层。
+//
+// ⚠️ **为什么在 SetStatusGuarded 里取消** —— 到期扫描器的「处理」全在事务里
+//
+//	(读 → 判 → 带守卫落状态)⇒ 「处理某个号的过程中」= 事务里的那一刻。
+//	取消之后事务回滚 ⇒ 状态一个字都没变 ⇒ 而 worker 会走「系统级失败 ⇒ 归还租约」那条路
+//	⇒ **那正是单条归还路径**(与续期 worker 的那条同形)。
+//
+// ⚠️ **必须覆写 WithTx** —— worker 在事务里调的是**事务绑定的那份 Store**。
+type cancelOnGuardedStatusStore struct {
+	pool.Store
+	// shared 是外层与事务内那两份假 Store 共享的状态。
+	shared *cancelSharedState
+}
+
+// WithTx 把事务绑定的那份 Store 也包一层假 Store。
+func (s *cancelOnGuardedStatusStore) WithTx(ctx context.Context, fn func(pool.Store) error) error {
+	return s.Store.WithTx(ctx, func(tx pool.Store) error {
+		return fn(&cancelOnGuardedStatusStore{Store: tx, shared: s.shared})
+	})
+}
+
+// SetStatusGuarded 取消 ctx 并报错(模拟「处理这个号的过程中 ctx 被取消」)。
+func (s *cancelOnGuardedStatusStore) SetStatusGuarded(ctx context.Context, id int64, st pool.Status, until time.Time, reason string, leaseToken string) error {
+	if s.shared != nil && !s.shared.fired {
+		s.shared.fired = true
+		s.shared.cancel()
+	}
+	return errors.New("测试:带租约改状态失败")
+}
+
+// TestExpiryScannerReleasesClaimWhenContextCancelledMidFlight 是 T53.30 的**到期扫描器同款**。
+//
+// ⚠️ **为什么还要写** —— `internal/pool/expiry.go` 里也有一份**同形**的单条归还路径
+//
+//	(`releaseClaim`)⇒ 不验就等于**改完没人知道对不对**。
+func TestExpiryScannerReleasesClaimWhenContextCancelledMidFlight(t *testing.T) {
+	st, now, _ := newAdvanceableStore(t, maintBaseTime)
+	ids := make([]int64, 0, 2)
+	for i := 0; i < 2; i++ {
+		ids = append(ids, insertAccount(t, st, pool.Account{
+			Email:       fmt.Sprintf("expiry-midflight-%d@example.invalid", i),
+			Status:      pool.StatusCooldown,
+			StatusUntil: maintBaseTime.Add(-time.Minute),
+		}))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ss := &cancelOnGuardedStatusStore{Store: st, shared: &cancelSharedState{cancel: cancel}}
+
+	sc := pool.NewExpiryScanner(ss, pool.ExpiryScannerOptions{Now: now})
+	rep, err := sc.Sweep(ctx)
+
+	// ⚠️ **取消仍然要往上传**。
+	if err == nil {
+		t.Fatal("Sweep 的错误 = nil,想要 ctx.Err()(取消仍然要往上传)")
+	}
+	if !errors.Is(err, ctx.Err()) {
+		t.Errorf("Sweep 的错误 = %v,想要 %v", err, ctx.Err())
+	}
+
+	// ⚠️ **这是本用例的牙** —— 取消发生时**正在处理**的那个号(第一个)的租约**已被归还**
+	//   ⇒ 立刻就能被再次认领(租约两列已被清空)。
+	again, err := st.ClaimForMaintenanceIDs(context.Background(), ids[:1], pool.ExpiryMaintenanceTTL)
+	if err != nil {
+		t.Fatalf("再认领第一个账号: %v", err)
+	}
+	if len(again) != 1 {
+		t.Errorf("再认领数 = %d,想要 1(正在处理的那个号的租约必须被归还 ⇒ 立刻能再认领)", len(again))
+	}
+
+	// ⚠️ **状态一个字都不许动** —— 取消时不该落状态(它还是 cooldown)。
+	acc, err := st.GetAccount(context.Background(), ids[0])
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Status != pool.StatusCooldown {
+		t.Errorf("正在处理的账号 status=%q,想要 %q(取消时不该落状态)", acc.Status, pool.StatusCooldown)
+	}
+
+	// ⚠️ **失败明细里不许有凭据**。
+	for _, fail := range rep.Failures {
+		for _, bad := range []string{"expiry-midflight-0@example.invalid"} {
+			if strings.Contains(fail.Reason, bad) {
+				t.Errorf("失败明细里出现了凭据 %q: %q", bad, fail.Reason)
+			}
+		}
+		if strings.Contains(fail.Reason, "归还维护租约失败") {
+			t.Errorf("失败明细里出现了「归还维护租约失败」: %q(归还不许被 ctx 取消打掉)", fail.Reason)
+		}
+	}
+}

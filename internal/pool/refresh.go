@@ -391,8 +391,20 @@ func (w *RefreshWorker) refreshOne(ctx context.Context, claim Lease) (refreshOut
 //	把**所有**错误都吞了 ⇒ 存储抖动时号在 need_refresh 里卡 20 分钟,
 //	而报告里 `Failed=0`、`Failures` 为空 ⇒ **运维看不出「号为什么没被续」**
 //	⇒ **不可观测比失败更糟**。
+//
+// ⚠️ **归还要用「不被取消的 ctx」** —— **统一在这里套一层** `context.WithoutCancel`:
+//
+//	网关每次优雅停机都会用 ctx 取消 worker;若取消恰好落在**某个号正在处理**
+//	的那一刻(上游调用 / 事务),单条归还路径就会拿着**已取消的 ctx** 去写库
+//	⇒ `database/sql` 的 ctx 检查直接把它拒掉 ⇒ **归还等于没做**
+//	⇒ 那个号的租约挂到 TTL(20 分钟)⇒ **「一次认领 ⇒ 恰好一次收尾」在这一条上不成立**。
+//
+//	⚠️ **为什么套在函数内部而不是逐个改调用点** —— 调用点有 7 处(跳过 / 系统级失败 /
+//	空 token / 事务失败 / 判死 ……),逐个改**迟早会漏一处**;套在内部 ⇒ **一次改动覆盖全部**。
+//	批量路径 `releaseClaims` 的调用点本来就已经套了 `context.WithoutCancel`(上一轮修的),
+//	**不许**再动它。
 func (w *RefreshWorker) releaseClaim(ctx context.Context, claim Lease) error {
-	return w.store.ReleaseMaintenance(ctx, claim.Token)
+	return w.store.ReleaseMaintenance(context.WithoutCancel(ctx), claim.Token)
 }
 
 // releaseClaims 归还**一批**维护租约(**逐个**做)。
