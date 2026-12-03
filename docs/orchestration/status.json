@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-03 17:49:39",
+  "generated_at": "2026-12-03 17:51:49",
   "counts": {
     "done": 32,
-    "doing": 0,
-    "todo": 18,
+    "doing": 1,
+    "todo": 17,
     "blocked": 0,
     "human": 4
   },
   "next": "P4-9",
-  "next_todo": "P4-9",
-  "in_flight": [],
+  "next_todo": "P4-10",
+  "in_flight": [
+    "P4-9"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -647,16 +649,16 @@
       "title": "网关后台 worker（续期 / 额度巡检 / 租约回收）",
       "phase": "P4",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P4-8"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "网关进程把账号池的三个后台 worker 跑起来：401 自动续期、额度状态自动更新、过期租约定时回收。",
       "result": "网关跑着的时候，账号池会自己续期、自己更新额度、自己回收过期租约 —— 不用人工干预。",
       "human_only": false,
-      "agent": "",
+      "agent": "subagent(a7c5d0d73b6b8eb47)",
       "updated": "2026-12-03",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-9.md"
