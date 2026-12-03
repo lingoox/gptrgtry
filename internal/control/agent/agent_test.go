@@ -342,40 +342,78 @@ func TestAgentRunBackoffOnServerError(t *testing.T) {
 }
 
 // T51.10 · 401/403 ⇒ **退避**(不是重新注册)—— 密钥不对重试也没用,但也不能打爆主控。
+//
+// ⚠️ **403 与 401 都要测** —— 403 恰是主控在**真实故障**里最可能的鉴权码:
+// `master/server.go` 的「node_id 与密钥不匹配」⇒ 403(401 是密钥根本不对)
+// ⇒ 「节点名/密钥配错」这个最常见的部署事故不能零覆盖。
 func TestAgentRunAuthFailureBacksOff(t *testing.T) {
-	f := &fakeMaster{registerStatus: http.StatusUnauthorized}
-	srv := newFakeMaster(t, f)
+	for _, tc := range []struct {
+		name string
+		code int
+	}{
+		{"401(密钥根本不对)", http.StatusUnauthorized},
+		{"403(节点名与密钥不匹配)", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeMaster{registerStatus: tc.code}
+			srv := newFakeMaster(t, f)
 
-	var waits []time.Duration
-	const wantWaits = 4
-	a := mustNew(t, Config{
-		MasterURL: srv.URL,
-		NodeID:    "node-a",
-		Secret:    testSecret,
-		Wait: func(ctx context.Context, d time.Duration) error {
-			waits = append(waits, d)
-			if len(waits) >= wantWaits {
-				return errStop
+			var waits []time.Duration
+			const wantWaits = 4
+			var reported []error
+			a := mustNew(t, Config{
+				MasterURL: srv.URL,
+				NodeID:    "node-a",
+				Secret:    testSecret,
+				OnError: func(err error) {
+					reported = append(reported, err)
+				},
+				Wait: func(ctx context.Context, d time.Duration) error {
+					waits = append(waits, d)
+					if len(waits) >= wantWaits {
+						return errStop
+					}
+					return nil
+				},
+			})
+
+			err := a.Run(context.Background())
+			if !errors.Is(err, errStop) {
+				t.Fatalf("Run 的错误 = %v, 期望 %v", err, errStop)
 			}
-			return nil
-		},
-	})
-
-	err := a.Run(context.Background())
-	if !errors.Is(err, errStop) {
-		t.Fatalf("Run 的错误 = %v, 期望 %v", err, errStop)
-	}
-	want := []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
-	if len(waits) != len(want) {
-		t.Fatalf("等待次数 = %d, 期望 %d(实际=%v)", len(waits), len(want), waits)
-	}
-	for i := range want {
-		if waits[i] != want[i] {
-			t.Fatalf("第 %d 次等待 = %v, 期望 %v(实际=%v)", i+1, waits[i], want[i], waits)
-		}
-	}
-	if got := f.heartbeats(); got != 0 {
-		t.Fatalf("心跳次数 = %d, 期望 0(注册没过鉴权 ⇒ 不该发心跳)", got)
+			want := []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+			if len(waits) != len(want) {
+				t.Fatalf("等待次数 = %d, 期望 %d(实际=%v)", len(waits), len(want), waits)
+			}
+			for i := range want {
+				if waits[i] != want[i] {
+					t.Fatalf("第 %d 次等待 = %v, 期望 %v(实际=%v)", i+1, waits[i], want[i], waits)
+				}
+			}
+			t.Logf("%d ⇒ 退避序列=%v 注册次数=%d 心跳次数=%d",
+				tc.code, waits, f.registrations(), f.heartbeats())
+			// ⚠️ **每次退避后重试一次注册** —— 不许把重试吞掉。
+			if got := f.registrations(); got != wantWaits {
+				t.Fatalf("注册次数 = %d, 期望 %d(每次退避后重试一次注册)", got, wantWaits)
+			}
+			// ⚠️ **没注册成功过 ⇒ 不该发心跳**(更不该发心跳去「验证」)。
+			if got := f.heartbeats(); got != 0 {
+				t.Fatalf("心跳次数 = %d, 期望 0(注册没过鉴权 ⇒ 不该发心跳)", got)
+			}
+			// ⚠️ **错误文本里不许回显密钥**。
+			if len(reported) == 0 {
+				t.Fatalf("OnError 一次都没被调用(错误被吞掉了)")
+			}
+			for i, e := range reported {
+				if e == nil {
+					t.Fatalf("第 %d 次 OnError 收到的是 nil", i+1)
+				}
+				if strings.Contains(e.Error(), testSecret) {
+					t.Fatalf("第 %d 次 OnError 的错误文本里出现了密钥 %q: %v", i+1, testSecret, e)
+				}
+			}
+			t.Logf("%d 的错误文本 = %q", tc.code, reported[0].Error())
+		})
 	}
 }
 
@@ -597,4 +635,203 @@ func TestAgentRunContextCancel(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run 的错误 = %v, 期望 context.Canceled", err)
 	}
+}
+
+// T51.10 · I-2 · 出错必须**通知调用方** —— 否则节点连不上主控时会静默重试,运维零抓手。
+//
+// ⚠️ **agent 自己不写日志** —— 怎么记由调用方决定 ⇒ 只能靠 `Config.OnError` 这个钩子。
+func TestAgentRunReportsErrorsToOnError(t *testing.T) {
+	t.Run("注册失败 ⇒ OnError 被调用", func(t *testing.T) {
+		f := &fakeMaster{registerStatus: http.StatusInternalServerError}
+		srv := newFakeMaster(t, f)
+
+		var waits []time.Duration
+		var reported []error
+		a := mustNew(t, Config{
+			MasterURL: srv.URL,
+			NodeID:    "node-a",
+			Secret:    testSecret,
+			OnError:   func(err error) { reported = append(reported, err) },
+			Wait: func(ctx context.Context, d time.Duration) error {
+				waits = append(waits, d)
+				if len(waits) >= 3 {
+					return errStop
+				}
+				return nil
+			},
+		})
+
+		if err := a.Run(context.Background()); !errors.Is(err, errStop) {
+			t.Fatalf("Run 的错误 = %v, 期望 %v", err, errStop)
+		}
+		// ⚠️ **每一次失败都要通知** —— 少一次就等于又一次静默。
+		if len(reported) != 3 {
+			t.Fatalf("OnError 被调用 %d 次, 期望 3 次(每次失败都要通知)(实际=%v)", len(reported), reported)
+		}
+		for i, e := range reported {
+			if e == nil {
+				t.Fatalf("第 %d 次 OnError 收到的是 nil", i+1)
+			}
+			// ⚠️ **通知出去的错误里也不许有密钥**。
+			if strings.Contains(e.Error(), testSecret) {
+				t.Fatalf("第 %d 次 OnError 的错误文本里出现了密钥 %q: %v", i+1, testSecret, e)
+			}
+		}
+		t.Logf("注册失败 ⇒ OnError 被调用 %d 次, 错误文本 = %q, 退避序列 = %v",
+			len(reported), reported[0].Error(), waits)
+	})
+
+	t.Run("心跳失败 ⇒ OnError 被调用", func(t *testing.T) {
+		// 注册成功,心跳一直回 500。
+		f := &fakeMaster{
+			intervalSeconds: 5,
+			heartbeatStatus: func(n int) int { return http.StatusInternalServerError },
+		}
+		srv := newFakeMaster(t, f)
+
+		var waits []time.Duration
+		var reported []error
+		a := mustNew(t, Config{
+			MasterURL: srv.URL,
+			NodeID:    "node-a",
+			Secret:    testSecret,
+			OnError:   func(err error) { reported = append(reported, err) },
+			Wait: func(ctx context.Context, d time.Duration) error {
+				waits = append(waits, d)
+				if len(waits) >= 3 {
+					return errStop
+				}
+				return nil
+			},
+		})
+
+		if err := a.Run(context.Background()); !errors.Is(err, errStop) {
+			t.Fatalf("Run 的错误 = %v, 期望 %v", err, errStop)
+		}
+		if len(reported) != 2 {
+			t.Fatalf("OnError 被调用 %d 次, 期望 2 次(两次心跳失败)(实际=%v)", len(reported), reported)
+		}
+		if !strings.Contains(reported[0].Error(), "500") {
+			t.Fatalf("OnError 收到的错误 = %q, 期望含状态码 500", reported[0].Error())
+		}
+		t.Logf("心跳失败 ⇒ OnError 被调用 %d 次, 错误文本 = %q", len(reported), reported[0].Error())
+	})
+
+	t.Run("404 ⇒ 不通知 OnError(重新注册是正常流程)", func(t *testing.T) {
+		f := &fakeMaster{
+			intervalSeconds: 5,
+			heartbeatStatus: func(n int) int {
+				if n == 1 {
+					return http.StatusNotFound
+				}
+				return http.StatusOK
+			},
+		}
+		srv := newFakeMaster(t, f)
+
+		var waits []time.Duration
+		var reported []error
+		a := mustNew(t, Config{
+			MasterURL: srv.URL,
+			NodeID:    "node-a",
+			Secret:    testSecret,
+			OnError:   func(err error) { reported = append(reported, err) },
+			Wait: func(ctx context.Context, d time.Duration) error {
+				waits = append(waits, d)
+				if len(waits) >= 3 {
+					return errStop
+				}
+				return nil
+			},
+		})
+
+		if err := a.Run(context.Background()); !errors.Is(err, errStop) {
+			t.Fatalf("Run 的错误 = %v, 期望 %v", err, errStop)
+		}
+		if len(reported) != 0 {
+			t.Fatalf("OnError 被调用 %d 次, 期望 0 次(404 是正常流程,不是错误)(实际=%v)", len(reported), reported)
+		}
+		// ⚠️ **404 之后确实重新注册了** —— 证明这条用例真的走过了 404 分支。
+		if got := f.registrations(); got != 2 {
+			t.Fatalf("注册次数 = %d, 期望 2(404 之后重新注册)", got)
+		}
+		t.Logf("404 ⇒ OnError 调用 0 次, 注册次数 = %d", f.registrations())
+	})
+
+	t.Run("OnError 为 nil ⇒ 出错也不 panic", func(t *testing.T) {
+		f := &fakeMaster{registerStatus: http.StatusInternalServerError}
+		srv := newFakeMaster(t, f)
+
+		var waits []time.Duration
+		a := mustNew(t, Config{
+			MasterURL: srv.URL,
+			NodeID:    "node-a",
+			Secret:    testSecret,
+			Wait: func(ctx context.Context, d time.Duration) error {
+				waits = append(waits, d)
+				if len(waits) >= 2 {
+					return errStop
+				}
+				return nil
+			},
+		})
+
+		if err := a.Run(context.Background()); !errors.Is(err, errStop) {
+			t.Fatalf("Run 的错误 = %v, 期望 %v", err, errStop)
+		}
+	})
+}
+
+// T51.10 · M-3 · 主控地址带**尾斜杠** ⇒ 也要能注册成功。
+//
+// ⚠️ **这是真实故障**:MasterURL 写成 `http://10.0.0.1:9000/` ⇒ 拼出来的是
+// `//control/v1/nodes/register` ⇒ ServeMux **301 重定向** ⇒ Go 客户端把 POST **降级成 GET**
+// ⇒ 主控回 **405** ⇒ **节点永远注册不上**,而错误文本只有「主控返回状态码 405」。
+//
+// ⚠️ 这里对着**真主控**(`master.NewServer`)测 ⇒ 才能真的复现那条 301。
+func TestAgentNewTrimsTrailingSlash(t *testing.T) {
+	reg, err := master.New(master.Options{
+		HeartbeatInterval: 10 * time.Second,
+		TTL:               30 * time.Second,
+		Grace:             30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("master.New 应当成功,却报错: %v", err)
+	}
+
+	// ⚠️ **包一层只为记录主控收到的路径** —— 记录要加锁(它在服务器的 goroutine 里)。
+	var mu sync.Mutex
+	var paths []string
+	h := master.NewServer(reg, map[string]string{"node-a": testSecret}).Handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		h.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	a := mustNew(t, Config{MasterURL: srv.URL + "/", NodeID: "node-a", Secret: testSecret})
+	if a.cfg.MasterURL != srv.URL {
+		t.Fatalf("MasterURL = %q, 期望 %q(尾斜杠应当被裁掉)", a.cfg.MasterURL, srv.URL)
+	}
+	if err := a.Register(context.Background()); err != nil {
+		t.Fatalf("对着带尾斜杠的主控注册应当成功,却失败: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), paths...)
+	mu.Unlock()
+	if len(got) == 0 {
+		t.Fatalf("主控一个请求都没收到")
+	}
+	// ⚠️ **第一个请求的路径必须就是规范路径** —— 有 `//` 就会被 ServeMux 301。
+	if got[0] != control.PathRegister {
+		t.Fatalf("主控收到的第 1 个路径 = %q, 期望 %q(实际全部路径=%v)", got[0], control.PathRegister, got)
+	}
+	nodes := reg.List()
+	if len(nodes) != 1 {
+		t.Fatalf("主控的节点数 = %d, 期望 1", len(nodes))
+	}
+	t.Logf("带尾斜杠注册成功:路径=%v 节点数=%d", got, len(nodes))
 }

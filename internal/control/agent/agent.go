@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,11 +61,20 @@ type Config struct {
 	Wait func(ctx context.Context, d time.Duration) error
 	// Now 是时钟来源;nil ⇒ time.Now。
 	Now func() time.Time
+	// OnError 是「出错时通知调用方」的钩子;nil ⇒ 不通知。
+	//
+	// ⚠️ **agent 自己不写日志** —— 怎么记(日志文件 / 告警 / 丢弃)由调用方决定。
+	// ⚠️ **回调必须快速返回、不要阻塞** —— 它在 agent 的主循环里被**同步**调用。
+	//
+	// ⚠️ **404 不走这个钩子** —— 「主控不认识我 ⇒ 重新注册」是正常流程,不是错误。
+	OnError func(error)
 }
 
 // Agent 是节点侧的注册客户端。
 //
-// ⚠️ **不是并发安全的** —— 一个 Agent 只由一个 goroutine 驱动(通常是 Run)。
+// ⚠️ **Run 不是并发安全的** —— 一个 Agent 只由一个 goroutine 驱动(通常是 Run)。
+// ⚠️ **但导出的 Register / Heartbeat 是并发安全的** —— 它们只读配置,
+// 只写 session 与 interval(后者有锁保护)。
 type Agent struct {
 	cfg     Config
 	client  *http.Client
@@ -81,6 +91,10 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.MasterURL == "" {
 		return nil, errors.New("agent: 必须给主控地址")
 	}
+	// ⚠️ **裁掉尾斜杠** —— 否则拼出来的是 `//control/v1/nodes/register`,
+	// ServeMux 会 301 重定向 ⇒ Go 客户端把 POST 降级成 GET ⇒ 主控回 405
+	// ⇒ **节点永远注册不上**,而错误文本只有「主控返回状态码 405」。
+	cfg.MasterURL = strings.TrimRight(cfg.MasterURL, "/")
 	if cfg.Secret == "" {
 		return nil, errors.New("agent: 必须给注册密钥")
 	}
@@ -176,6 +190,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		if !registered {
 			err := a.Register(ctx)
 			if err != nil {
+				// ⚠️ **出错要通知调用方** —— 否则节点连不上主控时会每 30s 静默重试,
+				// 运维零抓手(密钥配错 ⇒ 401/403 也是这样静默失败)。
+				a.reportError(err)
 				if werr := a.wait(ctx, backoff); werr != nil {
 					return werr
 				}
@@ -192,6 +209,8 @@ func (a *Agent) Run(ctx context.Context) error {
 				continue
 			}
 			if err != nil {
+				// ⚠️ **出错要通知调用方** —— 同上。
+				a.reportError(err)
 				if werr := a.wait(ctx, backoff); werr != nil {
 					return werr
 				}
@@ -204,6 +223,17 @@ func (a *Agent) Run(ctx context.Context) error {
 			return werr
 		}
 	}
+}
+
+// reportError 把错误交给调用方。
+//
+// ⚠️ **agent 自己不写日志** —— 怎么记由调用方决定(见 Config.OnError)。
+// ⚠️ **404 不走这里** —— 重新注册是正常流程,不是错误。
+func (a *Agent) reportError(err error) {
+	if a.cfg.OnError == nil || err == nil {
+		return
+	}
+	a.cfg.OnError(err)
 }
 
 // currentInterval 读当前生效的心跳间隔。
