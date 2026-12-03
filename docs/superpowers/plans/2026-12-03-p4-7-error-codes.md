@@ -696,6 +696,11 @@ const (
 
 ⚠️ **值不变** ⇒ `token_test.go` 的既有断言不动。
 
+⚠️ **顺手把 `token.go` 里那句过时的注释改成现在时** —— 它写的是
+「P4-7（对外错误码定稿）**要**把这一组收进它的表」，但 Task 1 的 `errors.go`
+**早就引用**了这两个常量 ⇒ 将来时留在代码里会误导读者。改成「**已**收进 `errors.go` 的表」。
+（**只改注释**，不改任何值。）
+
 ### 3.5 改 `internal/gateway/openai.go`（三处字面量 → 常量）
 
 - `badRequest()` 里的 `Type: "invalid_request_error"` ⇒ `Type: kindInvalidRequest`；
@@ -709,6 +714,7 @@ const (
 func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 	// ⚠️ **状态码 / type / code / 文案都从表里取** —— 表是唯一真源,
 	// 这里不许再写一份字面量(否则表改了、这里没改,两处就分叉了)。
+	// ⚠️ **Retry-After 必须在写状态码之前设好** —— 头一旦写出就改不了了。
 	oc := outwardFor(catRateLimited)
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retryAfter)))
 	writeJSON(w, oc.status, ErrorResponse{
@@ -1092,3 +1098,16 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
   那是方案的通用规则（表给默认文案、调用点可覆盖），今天只有 `catUpstreamFailure` 一行适用；
   M-4（`ErrorKind` 占用了 `invalid_request_error` / `rate_limit_error` 两个语义）**记 P4-8 前瞻**；
   M-5（报告里 M8/M9 的锚点写成单行，与 brief 的「带上下文行」字面要求不符）**记遗留**。
+
+### 第六轮（2026-12-03 16:4x）：Task 3 评审后 —— **补回被丢掉的「为什么」注释**
+
+- **评审结论**：Approved；**十一项值逐条核对全部相同**（含中文文案的**字节级**一致、
+  秒数算法逐字相同、`waitFor` 的 1 小时上限未动）⇒ 本卡的行为**完全没变**。
+- **唯一一条 Important（plan-mandated）**：§三·3.6 的参考实现把 `writeRateLimited` 原来的
+  「⚠️ **Retry-After 必须在写状态码之前设好** —— 头一旦写出就改不了了」**这条不变量注释
+  换掉了** ⇒ 实现者照抄无过，但「为什么不能重排」的知识就此消失
+  （同仓库的 `server.go` 里还留着几乎逐字相同的一句 ⇒ 这是本仓库的成体系约定）。
+- **订正方案**：§三·3.6 的参考实现把那句注释**加回去**（放在表注释之后、
+  `oc := outwardFor(...)` 之前）；§三·3.4 顺带把 `token.go` 那句「将要收进表」的
+  **过时**注释改成现在时。
+- **性质**：**只改注释，零行为变化** ⇒ 仍**不设变异**（没有行为变化 ⇒ 设变异就是假红）。
