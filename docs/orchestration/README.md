@@ -180,15 +180,15 @@ acceptance:
 | P3 | 账号池 | 12 | 0 | 1 | 0 | 0 | 13 |
 | P4 | 网关 | 11 | 0 | 0 | 0 | 0 | 11 |
 | P5 | 分布式控制面 | 2 | 1 | 1 | 0 | 0 | 4 |
-| X | 横切 | 2 | 0 | 7 | 0 | 1 | 10 |
+| X | 横切 | 2 | 1 | 6 | 0 | 1 | 10 |
 
-**合计 60 张卡片**：✅ done 39 · 🔄 doing 1 · ⬜ todo 16 · ⚠️ blocked 0 · 👤 human 4
+**合计 60 张卡片**：✅ done 39 · 🔄 doing 2 · ⬜ todo 15 · ⚠️ blocked 0 · 👤 human 4
 
-**正在做（loop 优先处理）**：`P5-3`
+**正在做（loop 优先处理）**：`X-5`, `P5-3`
 
-**下一个该干的任务**：`P5-3`
+**下一个该干的任务**：`X-5`
 
-（队列里排在下一个的待办卡：`X-5`）
+（队列里排在下一个的待办卡：`X-6`）
 
 ## 全量任务表
 
@@ -206,7 +206,7 @@ acceptance:
 | [`P2-4`](tasks/P2-4.md) | 🔴 now | internal/imgapi 的会话 + SSE + 资产两跳下载 | ✅ done | P2-3 | 打通生图主链：prepare → finalize → conversation(prep… |
 | [`P2-5`](tasks/P2-5.md) | 🔴 now | 错误分类 —— 正文文案与重试时间 | ✅ done | P2-4 | 把上游响应分类成：额度用尽 / 内容策略拒绝 / 429 限流 / 401 token 失… |
 | [`P2-6`](tasks/P2-6.md) | 🔴 now | -image 动作 + 端到端 + 删临时探针 | ✅ done | P2-5 | 给 cmd/regtest 加 -image 动作串起全链路，并清掉临时探针 cmd/im… |
-| [`X-5`](tasks/X-5.md) | 🔴 now | 额度 remaining 的 null 与 0 必须分开（别把「上游没报数」当成额度用完） | ⬜ todo | P3-6 | 让 internal/imgapi 保住上游 remaining 的「null（没报数）」… |
+| [`X-5`](tasks/X-5.md) | 🔴 now | 额度 remaining 的 null 与 0 必须分开（别把「上游没报数」当成额度用完） | 🔄 doing | P3-6 | 让 internal/imgapi 保住上游 remaining 的「null（没报数）」… |
 | [`X-6`](tasks/X-6.md) | 🔴 now | 错误文本与代理脱敏的凭据面收口（sig= 兜底 / transport 错误一律脱敏 / 标签形状扩充 / 无协议代理） | ⬜ todo | P2-3, P2-4, P2-5, P3-5 | 把 internal/imgapi 与 internal/proxy 里剩下的凭据泄漏面（… |
 | [`P1-3`](tasks/P1-3.md) | 🟡 next | 与 gptrgtry proxy 源对接（粘性身份） | ⬜ todo | P1-1, P1-2 | 把 v6-proxy 接进 internal/proxy 的代理源抽象，身份与账号绑定。 |
 | [`P3-1`](tasks/P3-1.md) | 🟡 next | 存储接口与 SQLite 实现 | ✅ done | P2-3 | 定义账号池存储接口（预留分布式租约的位置），并给出 SQLite 实现。 |
