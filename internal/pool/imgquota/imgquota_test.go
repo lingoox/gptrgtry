@@ -123,6 +123,30 @@ func TestProber_ZeroRemainingIsZeroNotNil(t *testing.T) {
 	}
 }
 
+// ⚠️ **本卡的核心用例**:上游给了 image_gen 这一项,但 remaining 是 null
+// (上游没报这个数)⇒ 池侧额度字段必须是 nil(未知),**不是 &0**。
+//
+// 为什么最贵:池侧的 applyQuota 是
+// 「Remaining == nil ⇒ 不下架;Remaining == 0 ⇒ 下架成 quota_exhausted」。
+// 把「上游没报数」落成 &0 ⇒ **健康号被当成额度用完给下架**
+// (规格 §4.1 要求这种号停小时～天)。
+func TestProber_NullRemainingYieldsUnknown(t *testing.T) {
+	srv, _ := newFixtureServer(t, `{
+  "limits_progress": [
+    {"feature_name": "image_gen", "remaining": null, "reset_after": "2026-12-02T05:42:33.504559+00:00"}
+  ]
+}`)
+
+	p := &Prober{BaseURL: srv.URL}
+	q, err := p.ProbeQuota(context.Background(), testAccount())
+	if err != nil {
+		t.Fatalf("ProbeQuota: %v", err)
+	}
+	if q.Remaining != nil {
+		t.Fatalf("Remaining=%d,想要 nil(上游没报数 ≠ 额度用完)", *q.Remaining)
+	}
+}
+
 // T2.19:上游 401 ⇒ 报错,且错误文本**不含** access token。
 //
 // ⚠️ **假服务器要回显 Authorization 头的值** —— 否则这条断言是**恒真**的:

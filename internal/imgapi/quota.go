@@ -10,7 +10,19 @@ import (
 // Quota 是一个账号的生图额度。
 type Quota struct {
 	// Remaining 是剩余可生成次数。
+	//
+	// ⚠️ **这个数只有在 RemainingKnown 为 true 时才有意义** ——
+	// 上游的 remaining 可能是 null(上游没报这个数),
+	// 那是「未知」,不是「0 次可用」。
+	// 零值 0 与 null 必须能分开:混成同一个值时,
+	// 账号池会把**健康号**当成额度用完给下架(最贵的一类误判)。
 	Remaining int
+	// RemainingKnown 表示上游**报了** remaining 这个数。
+	//
+	// false = 上游没给(remaining 为 null)⇒ 额度未知,不是用完了。
+	// 它与 HasLimit 是两件事:HasLimit 说「上游给了 image_gen 这一项」,
+	// RemainingKnown 说「这一项里带没带着可用的次数」。
+	RemainingKnown bool
 	// ResetAt 是额度重置时刻(上游给的是 UTC)。
 	ResetAt time.Time
 	// HasLimit 表示上游给了 image_gen 这一项。
@@ -50,8 +62,12 @@ func (c *Client) Quota(ctx context.Context) (Quota, error) {
 			continue
 		}
 		q := Quota{HasLimit: true}
+		// ⚠️ **只在真拿到数的时候才置 RemainingKnown** ——
+		// 上游给了 image_gen 但 remaining 为 null ⇒ 「上游没报数」,
+		// 与「0 次可用」是两回事,必须能分开。
 		if it.Remaining != nil {
 			q.Remaining = *it.Remaining
+			q.RemainingKnown = true
 		}
 		if it.ResetAfter != "" {
 			if t, err := time.Parse(time.RFC3339Nano, it.ResetAfter); err == nil {

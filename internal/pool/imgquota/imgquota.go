@@ -54,6 +54,11 @@ func NewClient(acc pool.Account) (*imgapi.Client, error) {
 //
 // ⚠️ **上游没报 image_gen 限额时返回 Remaining == nil** ——
 // 不是 0。0 是「额度用完了」,两者必须能分开。
+//
+// ⚠️ **上游报了 image_gen 但 remaining 是 null 时也一样返回 nil** ——
+// 那是「上游没报数」,不是「0 次可用」。
+// 把「未知」落成 &0 会让账号池把**健康号**当成额度用完给下架
+// (规格 §4.1 要求这种号停小时～天,是本项目最贵的一类误判)。
 func (p *Prober) ProbeQuota(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
 	c, err := NewClient(acc)
 	if err != nil {
@@ -67,7 +72,11 @@ func (p *Prober) ProbeQuota(ctx context.Context, acc pool.Account) (pool.QuotaIn
 		return pool.QuotaInfo{}, err
 	}
 	out := pool.QuotaInfo{ResetAt: q.ResetAt}
-	if q.HasLimit {
+	// ⚠️ **两个条件缺一不可**:
+	//   - HasLimit:上游给了 image_gen 这一项;
+	//   - RemainingKnown:上游**报了** remaining 这个数。
+	// 少任何一个都会把「额度未知」当成「额度用完」落库。
+	if q.HasLimit && q.RemainingKnown {
 		remaining := q.Remaining
 		out.Remaining = &remaining
 	}
