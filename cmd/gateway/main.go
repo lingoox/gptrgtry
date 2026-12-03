@@ -258,18 +258,17 @@ func registerFlags(fs *flag.FlagSet, o *options) {
 
 // run 按子命令分发。
 //
-// ⚠️ **Task 2 只装 `serve` 分支** —— `token` / `import` 的分支分别由
-// **Task 3** / **Task 4** 往这个 switch 里**各加一行**:
-// Task 3 加 `case cmdToken: return runToken(ctx, cmd, stdout, stderr)`;
-// Task 4 加 `case cmdImport: return runImport(ctx, cmd, stdout, stderr)`。
-// ⚠️ **这样每个 Task 单独交付时都编译得过** ——
-// 三个分支一次写齐的话,Task 2 会引用还不存在的 `runToken` / `runImport` ⇒ 编译不过。
+// ⚠️ **三个分支一次写齐** —— `serve` / `token` / `import`:
+// `serve` 起网关,`token` 管对外访问令牌,`import` 把一批账号灌进账号池。
+// ⚠️ **各分支的实现在各自的文件里** —— runServe / runToken / runImport。
 func run(ctx context.Context, cmd *command, stdout, stderr io.Writer) error {
 	switch cmd.name {
 	case cmdServe:
 		return runServe(ctx, cmd.opts, stdout, stderr)
 	case cmdToken:
 		return runToken(ctx, cmd, stdout, stderr)
+	case cmdImport:
+		return runImport(ctx, cmd, stdout, stderr)
 	default:
 		return fmt.Errorf("未知子命令 %q", cmd.name)
 	}
