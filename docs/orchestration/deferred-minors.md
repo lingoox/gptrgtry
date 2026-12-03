@@ -7837,3 +7837,41 @@
 - **建议**：Task 3 的 brief 已写明「**不许动** `waitFor` 里那处上限」；若要更稳，
   可给 `limiter_test.go` 补一条「上限搬家前后行为一致」的断言。
 - **状态**：todo（Minor / 覆盖缺口，Task 3 带着提醒）
+
+---
+
+## M533 · `retryable` 的判据从「池的 trigger」换成了「对外类别」—— **裸 sentinel** 形态下行为不同
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 2 的实现者自报（协调方已裁决：**不改**）
+- **位置**：`internal/gateway/images.go` 的 `retryable: cat != catPolicyRejected`
+  （原先是 `retryable: trigger != pool.TriggerContentPolicy`）
+- **事实**：对 `*imgapi.Error` 形态两者完全一致；对**裸 sentinel**（`imgapi.ErrContentPolicy`
+  不包在 `*imgapi.Error` 里）策略拒绝由「重试」变成「不重试」。
+- **为什么不是缺陷**：**生产里 `internal/imgapi` 永远给 `*imgapi.Error`**
+  （`classifyText` 返回的就是 `&Error{Kind: …}`）⇒ `errmap.From` 认得 ⇒ **线上行为不变**；
+  而且新口径**更安全**（策略拒绝任何形态都不该换号重试）。
+- **建议**：不改。若将来 `internal/imgapi` 改成返回裸 sentinel，要重新审视这条。
+- **状态**：accepted（Minor / 语义等价 + 更严）
+
+---
+
+## M534 · `TestUsageRecordsFailure` 用的是**裸 sentinel** ⇒ 池的 trigger 是 `Transient`，而对外说「额度已用尽」
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 2 的实现者自报
+- **位置**：`internal/gateway/usage_test.go` 的 `TestUsageRecordsFailure`
+- **事实**：fixture 直接用 `imgapi.ErrQuotaExhausted`（裸 sentinel）⇒ `errmap.From`
+  认不出（它要 `*imgapi.Error`）⇒ trigger 落成 `Transient`；而对外类别是「额度耗尽」。
+- **为什么不是缺陷**：**fixture 不真实**，生产路径永远是 `*imgapi.Error`；
+  该用例断言的是**用量行**（状态码 429 / `ErrorKind=rate_limit_error`），不受影响。
+- **建议**：若要更真实，可把 fixture 换成 `&imgapi.Error{Kind: imgapi.ErrQuotaExhausted}`。
+- **状态**：todo（Minor / fixture 真实性）
+
+---
+
+## M535 · Task 2 改过的五个文件**工作区行尾是 LF**（索引也是 LF）
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 2 的实现者自报
+- **事实**：仓库 `core.autocrlf=true` ⇒ 正常 checkout 是 CRLF；这五个文件被写成 LF。
+- **为什么不是缺陷**：**行尾噪音**，不是逻辑问题；diff 与 `gofmt` 都干净。
+- **建议**：不必处理；下次谁动这些文件时 Git 会按 `autocrlf` 还原成 CRLF。
+- **状态**：accepted（Minor / 行尾噪音）
