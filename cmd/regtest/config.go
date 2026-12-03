@@ -1,110 +1,22 @@
 package main
 
 import (
-	"errors"
-	"fmt"
-	"os"
-	"regexp"
-	"strings"
+	"gptrgtry/internal/cliconf"
 )
-
-// 配置文件支持。
-//
-// 为什么要有:代理那几套配置(池文件、池 API、粘性网关、探活地址、状态文件)
-// 每次敲一遍又长又容易错;而它们又都是**不常变**的东西
-// (货源换得少,换来换去就那几个值)。
-// 所以让它们能写进一个文件,命令行只管当次的动作(邮箱、验证码、跑第几个号)。
-//
-// 格式:**一行一个开关**,和命令行一模一样:
-//
-//	-proxy-file=proxies.txt
-//	-proxy-token=${RESIN_PROXY_TOKEN}
-//
-// 规则:
-//   - `#` 开头是注释,空行忽略;
-//   - 开关名以 `-` 开头(也接受 `--`);
-//   - 值里可以写 `${NAME}`,解析时换成环境变量的值 ——
-//     口令/token 用这个写法,文件里就不留明文凭据了;
-//   - 命令行里给的开关**覆盖**配置文件里的同名开关
-//     (配置文件的参数排在前面,flag 包是后者覆盖前者)。
-//
-// 注意:配置文件**不能**引用环境变量的默认值以外的 shell 展开
-// (没有 `$(...)`、没有 `~`),要复杂的东西自己在外面处理好再写进来。
-
-// envVarRe 匹配 ${NAME} 形式的环境变量引用。
-var envVarRe = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)
 
 // splitConfigArg 从参数里摘出 -config,返回配置文件路径与剩下的参数。
 //
-// 单独摘出来而不是交给 flag 包:配置文件的内容必须在解析**之前**读出来,
-// 才能排在命令行参数前面(让命令行覆盖它)。
-func splitConfigArg(args []string) (path string, rest []string, err error) {
-	rest = make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		switch {
-		case a == "-config" || a == "--config":
-			if i+1 >= len(args) {
-				return "", nil, errors.New("-config 后面要跟配置文件路径")
-			}
-			path = args[i+1]
-			i++
-		case strings.HasPrefix(a, "-config="), strings.HasPrefix(a, "--config="):
-			path = strings.SplitN(a, "=", 2)[1]
-		default:
-			rest = append(rest, a)
-		}
-	}
-	return path, rest, nil
+// ⚠️ **实现搬到 internal/cliconf 了** —— cmd/gateway 要读同一种格式的配置文件,
+// 而格式规则只有一份(抄成两份,规则一改就只改一处 ⇒ 迟早漂)。
+//
+// 这里保留同名薄封装,是为了 **cmd/regtest 现有的测试一个字都不用改**。
+func splitConfigArg(args []string) (string, []string, error) {
+	return cliconf.SplitConfigArg(args)
 }
 
 // configFileArgs 读配置文件,返回可以喂给 flag 包的参数列表。
-func configFileArgs(path string) ([]string, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("读配置文件 %s 失败: %w", path, err)
-	}
-	var out []string
-	for i, line := range strings.Split(string(raw), "\n") {
-		lineNo := i + 1
-		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if !strings.HasPrefix(line, "-") {
-			return nil, fmt.Errorf("配置文件 %s 第 %d 行不是开关(要以 - 开头): %q", path, lineNo, line)
-		}
-		// `--flag` 和 `-flag` 都认。
-		line = strings.TrimPrefix(strings.TrimPrefix(line, "-"), "-")
-		if line == "" {
-			return nil, fmt.Errorf("配置文件 %s 第 %d 行是个空的开关", path, lineNo)
-		}
-		expanded, err := expandEnv(line)
-		if err != nil {
-			return nil, fmt.Errorf("配置文件 %s 第 %d 行: %w", path, lineNo, err)
-		}
-		out = append(out, "-"+expanded)
-	}
-	return out, nil
-}
-
-// expandEnv 把 ${NAME} 换成环境变量的值。
 //
-// 为什么支持:配置文件里经常有网关口令、代理密码、API token。
-// 写成明文就等于把凭据存盘(还得担心误提交),引用环境变量就只剩名字。
-func expandEnv(s string) (string, error) {
-	var missing []string
-	out := envVarRe.ReplaceAllStringFunc(s, func(m string) string {
-		name := strings.TrimSuffix(strings.TrimPrefix(m, "${"), "}")
-		v, ok := os.LookupEnv(name)
-		if !ok {
-			missing = append(missing, name)
-			return ""
-		}
-		return v
-	})
-	if len(missing) > 0 {
-		return "", fmt.Errorf("引用了没设置的环境变量: %s", strings.Join(missing, ", "))
-	}
-	return out, nil
+// ⚠️ 同样只是薄封装 —— 真正的实现在 internal/cliconf。
+func configFileArgs(path string) ([]string, error) {
+	return cliconf.ConfigFileArgs(path)
 }
