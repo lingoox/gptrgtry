@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-03 12:51:37",
+  "generated_at": "2026-12-03 12:58:18",
   "counts": {
     "done": 30,
-    "doing": 0,
-    "todo": 15,
+    "doing": 1,
+    "todo": 14,
     "blocked": 0,
     "human": 4
   },
   "next": "P4-7",
-  "next_todo": "P4-7",
-  "in_flight": [],
+  "next_todo": "P4-8",
+  "in_flight": [
+    "P4-7"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -608,17 +610,17 @@
       "title": "对外错误码映射",
       "phase": "P4",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P4-1",
         "P2-5"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "把内部错误分类映射成对外 HTTP 状态码。",
       "result": "策略拒绝 400、额度耗尽 429、上游故障 502、白名单拒绝 403，均有测试。",
       "human_only": false,
-      "agent": "",
+      "agent": "a4483ce283f93af5d",
       "updated": "2026-12-03",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-7.md"
