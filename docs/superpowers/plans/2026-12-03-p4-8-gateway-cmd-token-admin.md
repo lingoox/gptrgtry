@@ -1348,6 +1348,7 @@ stderr: 空
 | P48-M10 | **导入不是一个事务** | `cmd/gateway/import.go`：把 `pool.Importer` 的用法改成**逐条自己写**（绕开 `Importer.Import`） | T48.28 |
 | P48-M11 | **用量 sink 没装** | `cmd/gateway/main.go`：`buildServer` 里 `UsageSink: usageStore` ⇒ `UsageSink: nil` | T48.15 |
 | P48-M12 | **`-whitelist-by=token` 不检查前提** | `cmd/gateway/main.go`：`buildServer` 里 `if !o.requireToken { … 报错 }` ⇒ 删掉 | T48.10 |
+| P48-M13 | **参数顺序反了（命令行不再覆盖文件）** | `cmd/gateway/main.go` 的 `parseCommand` 里 `parseArgs = append(fileArgs, rest...)` ⇒ 改成 `parseArgs = append(rest, fileArgs...)` ⚠️ **这是第六轮补的 T48.29 的配套变异** —— 在 T48.29 落地之前，本卡**没有任何用例钉住**这条硬约束（§6.1 原先的十二条里**没有一条**动的是这个顺序）⇒ 顺序写反了也没人红 | T48.29 |
 
 ### 6.2 硬约束（**与前几卡同款**）
 
@@ -1635,7 +1636,7 @@ Task 2 的实现者交回了 `cmd/gateway` 的 `serve` 装配。协调方独立�
    ⚠️ 顺序写反 ⇒ **覆盖方向反过来**（文件里写的会盖掉命令行）⇒ 是个**运维级的静默错误**。
    **订正**：§5.3 补 **T48.29**（编号沿用全局连续号，所以落在本表最后）。
 
-### 第六轮（2026-12-03 18:1x）：Task 2 评审交回（Needs fixes）⇒ **方案的两处自相矛盾才是根因**
+### 第六轮（2026-12-03 16:1x）：Task 2 评审交回（Needs fixes）⇒ **方案的两处自相矛盾才是根因**
 
 - Task 2 的评审结论：**Needs fixes** —— 零 Critical、**两条 Important**：
   ① `cmd/gateway/main_test.go` **缺 T48.29**（覆盖方向那条用例）；
@@ -1653,3 +1654,22 @@ Task 2 的实现者交回了 `cmd/gateway` 的 `serve` 装配。协调方独立�
   - Step 7 的 `git add --` 与 `git commit --` **两处** pathspec **都补上 `config/README.md`**。
 - ⚠️ **本轮只改方案文字，不改任何实现** ⇒ 修复轮 1 **只补测试与一行文档登记** ⇒
   **不要求变异自证**（在测试/文档上做变异是**假红**，违反 loop-prompt 硬约束 #13）。
+
+### 第七轮（2026-12-03 16:2x）：Task 2 修复轮 1 交回 ⇒ **§6.1 补 P48-M13**
+
+- Task 2 修复轮 1 交回：代码 `d027250`（`cmd/gateway/main_test.go` + `config/README.md`，**恰好 2 个文件**）
+  + 报告 `592eff3`。
+- **协调方独立验收（不信报告，信命令）**：
+  ① 代码提交的范围 = **恰好 2 个文件**（`git show --stat d027250`），无越界文件；
+  ② `config/README.md` 的 diff = **1 行新增、0 行删除**（表格里紧跟 `regtest.example.conf` 之后）；
+  ③ 索引版 gofmt `git show :cmd/gateway/main_test.go | gofmt -d` **无输出**；
+  ④ `go build ./... && go vet ./... && go test ./... -count=1` **全绿**；
+  ⑤ 新用例 `TestCommandLineOverridesConfigFile` 存在且通过。
+- ⚠️ **本轮补了一条变异** —— **§6.1 原先的十二条里没有一条动的是「参数顺序」** ⇒
+  「文件参数在前 ⇒ 命令行覆盖文件」这条硬约束**从头到尾没有用例、也没有变异钉它**
+  ⇒ 这正是 T48.29 漏掉、评审判 Important 的**同一个根**（只是这回露在用例层）。
+  ⇒ **补 P48-M13**（锚点：`parseArgs = append(fileArgs, rest...)` ⇒ `append(rest, fileArgs...)`）。
+- ⚠️ **协调方已独立复现 P48-M13**（仓库外副本 `D:/tmp/p48m13`，用完即删）：
+  **锚点命中 1**、**rc=1**、**纯断言失败**（红在 `TestCommandLineOverridesConfigFile`，
+  报「文件与命令行都给 -addr 时生效的 = "127.0.0.1:1111",想要命令行的 "127.0.0.1:2222"」）、
+  **无编译失败、无 panic**；**还原后** `go test ./cmd/gateway/ -count=1` **全绿** ⇒ **真红**。
