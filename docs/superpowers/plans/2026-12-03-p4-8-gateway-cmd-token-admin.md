@@ -1339,21 +1339,23 @@ stderr: 空
 | P48-M1 | **环境变量没设置时静默换成空串** | `internal/cliconf/cliconf.go`：`ExpandEnv` 里 `missing` 的收集**整块删掉** | T48.4 |
 | P48-M2 | **行号从 0 开始** | `internal/cliconf/cliconf.go`：`ConfigFileArgs` 里 `lineNo := i + 1` ⇒ `lineNo := i` | T48.2 |
 | P48-M3 | **DSN 的查询参数被丢掉** | `cmd/gateway/main.go`：`dsnWithPath` 里 `return "file:" + path + query, nil` ⇒ 改成 `_ = query` + `return "file:" + path, nil` ⚠️ **只把 `+ query` 删掉会编译失败**（`query` 变成「declared and not used」）⇒ 那是**假红**，必须带上 `_ = query` | T48.8 |
-| P48-M4 | **默认不要求令牌** | `cmd/gateway/main.go`：`registerFlags` 里 `fs.BoolVar(&o.requireToken, "require-token", true, …)` ⇒ `false` | T48.9 / T48.11 |
+| P48-M4 | **默认不要求令牌** | `cmd/gateway/main.go`：`registerFlags` 里 `fs.BoolVar(&o.requireToken, "require-token", true,` ⇒ 改成 `fs.BoolVar(&o.requireToken, "require-token", false,`（**只改 `true` 这一个字**，后面的说明串一个字都不许动） | T48.9 / T48.11 |
 | P48-M5 | **白名单永远按 IP 判** | `cmd/gateway/main.go`：`buildServer` 里 `wopts.Key = gateway.TokenWhitelistKey` ⇒ 删掉（改成按 IP 判） | T48.12 |
-| P48-M6 | **限流器没装** | `cmd/gateway/main.go`：`buildServer` 里 `if o.rate > 0 || o.globalRate > 0 {` ⇒ `if false {` | T48.14 |
-| P48-M7 | **令牌创建绕过 `token.Service`** | `cmd/gateway/token.go`：`tokenCreate` 里 `svc.Create(ctx, o.tokenName)` ⇒ 改成手搓 `store.Create(...)` + 自己造 secret | T48.18 |
-| P48-M8 | **整体打印 `token.Token`** | `cmd/gateway/token.go`：`tokenList` 里 `fmt.Fprintf(stdout, "%s\t%s\t…", t.ID, t.Name, …)` ⇒ `fmt.Fprintf(stdout, "%+v\n", t)` | T48.20 |
-| P48-M9 | **明文也打到 stderr** | `cmd/gateway/token.go`：`tokenCreate` 里 `fmt.Fprintf(stdout, "secret: %s\n", secret)` ⇒ 改成 `fmt.Fprintf(stderr, …)` | T48.18 |
-| P48-M10 | **导入不是一个事务** | `cmd/gateway/import.go`：把 `pool.Importer` 的用法改成**逐条自己写**（绕开 `Importer.Import`） | T48.28 |
+| P48-M6 | **限流器没装** | `cmd/gateway/main.go`：`buildServer` 里 `if o.rate > 0 \|\| o.globalRate > 0 {` ⇒ 改成 `if false {`（**两个条件一起去掉**） | T48.14 |
+| P48-M7 | **令牌创建绕过 `token.Service`** | `cmd/gateway/token.go`：`tokenCreate` 里 `svc.Create(ctx, o.tokenName)` ⇒ 改成手搓 `store.Create(...)` + 自己造 secret ⚠️ 改完**不要把 `svc` 留成未使用**（`declared and not used` ⇒ 编译失败 ⇒ 假红）—— 要么继续用 `svc` 取别的信息，要么把那个形参删掉 | T48.18 |
+| P48-M8 | **整体打印 `token.Token`** | `cmd/gateway/token.go`：`tokenList` 循环体里**那三行** —— `state := "有效"` / `if t.Revoked() {` / `state = "已吊销 " + t.RevokedAt.UTC().Format(time.RFC3339)` / `}` / `fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n",` / `t.ID, t.Name, t.CreatedAt.UTC().Format(time.RFC3339), state)` —— **整块**换成 `fmt.Fprintf(stdout, "%+v\n", t)` ⚠️ **只换 `Fprintf` 那两行会编译失败**（下一行的参数留在那儿 ⇒ `too many arguments`）；**只换成两行、不删 `state := "有效"` 那几行也会编译失败**（`state` 变成 `declared and not used`）⇒ **两个坑都会踩到** ⇒ 必须是**整块替换** | T48.20 |
+| P48-M9 | **明文也打到 stderr** | `cmd/gateway/token.go`：`tokenCreate` 里 `fmt.Fprintf(stdout, "secret: %s\n", secret)` ⇒ 改成 `fmt.Fprintf(stderr, "secret: %s\n", secret)`（**只把 `stdout` 换成 `stderr`**，格式串与参数一个字都不许动） | T48.18 |
+| P48-M10 | **导入不是一个事务** | `cmd/gateway/import.go`：`runImport` 里 `imp := pool.NewImporter(store, alloc, pool.ImportOptions{})` ⇒ 改成**逐条自己写**（绕开 `Importer.Import`，**整批不再是一个事务**） ⚠️ 改完**不要把 `imp` 留成未使用**（`declared and not used` ⇒ 编译失败 ⇒ 假红）—— 那行 `imp := …` 要**一起删掉** | T48.28 |
 | P48-M11 | **用量 sink 没装** | `cmd/gateway/main.go`：`buildServer` 里 `UsageSink: usageStore` ⇒ `UsageSink: nil` | T48.15 |
-| P48-M12 | **`-whitelist-by=token` 不检查前提** | `cmd/gateway/main.go`：`buildServer` 里 `if !o.requireToken { … 报错 }` ⇒ 删掉 | T48.10 |
+| P48-M12 | **`-whitelist-by=token` 不检查前提** | `cmd/gateway/main.go`：`buildServer` 里 `if !o.requireToken {`（**紧跟的三行**是 `closeAll()` / `return nil, nil, errors.New("-whitelist-by=token 需要 -require-token=true")` / `}`）⇒ **整块删掉** | T48.10 |
 | P48-M13 | **参数顺序反了（命令行不再覆盖文件）** | `cmd/gateway/main.go` 的 `parseCommand` 里 `parseArgs = append(fileArgs, rest...)` ⇒ 改成 `parseArgs = append(rest, fileArgs...)` ⚠️ **这是第六轮补的 T48.29 的配套变异** —— 在 T48.29 落地之前，本卡**没有任何用例钉住**这条硬约束（§6.1 原先的十二条里**没有一条**动的是这个顺序）⇒ 顺序写反了也没人红 | T48.29 |
 
 ### 6.2 硬约束（**与前几卡同款**）
 
 - 做法：**仓库外副本**上改坏 ⇒ 跑测试 ⇒ 打印证据 ⇒ **还原**（重新拷一份，**不许用 `git checkout --`**）⇒ 还原后必须全绿。**工作区全程不要放改坏的代码。**
 - 脚本必须**打印锚点命中次数**，≠ 1 立即中止。
+- ⚠️ **锚点必须逐字取自参考实现、且在那个文件里唯一** —— 本表「锚点」列给的就是**可以直接拿去 grep 的那段**。表里**不许**出现 `…` 这种缩写（照抄去 grep 会命中 0 ⇒ 脚本当场中止 ⇒ 等于这条变异没做）。
+- ⚠️ **表格里的 `|` 要转义** —— 例如 `if a || b` 写成 `if a \|\| b`，否则这行会多出一列 ⇒ **锚点列与「期望红在」列串位**（读到的锚点是错的、读不到用例编号）。
 - **不能是编译失败、不能是 panic** —— 那叫**假红**，必须改写这条变异（见 §6.3）。
 - 必须红在**指定用例**上（连带红要**一并贴出来**）。
 
@@ -1673,3 +1675,55 @@ Task 2 的实现者交回了 `cmd/gateway` 的 `serve` 装配。协调方独立�
   **锚点命中 1**、**rc=1**、**纯断言失败**（红在 `TestCommandLineOverridesConfigFile`，
   报「文件与命令行都给 -addr 时生效的 = "127.0.0.1:1111",想要命令行的 "127.0.0.1:2222"」）、
   **无编译失败、无 panic**；**还原后** `go test ./cmd/gateway/ -count=1` **全绿** ⇒ **真红**。
+
+### 第八轮（2026-12-03 16:3x）：**派发 Task 3 之前**核 §6.1 的锚点 ⇒ 抓出两类硬伤
+
+⚠️ **本轮是自己核出来的，不是评审提的** —— 派发 Task 3 之前，协调方把 §6.1 的**每一条锚点**
+拿到参考实现（§3.3 / §3.4 / §3.5 的代码块）里去 **grep 命中次数**，结果抓出两类硬伤：
+
+1. **表格行被 `||` 破坏** —— P48-M6 那行的锚点含 `if o.rate > 0 || o.globalRate > 0 {`，
+   里面的 `|` **没转义** ⇒ 这一行在 markdown 里**变成 6 列**（其余行都是 4 列）⇒
+   **「锚点」列被截成 `if o.rate > 0`、多出来的那一列变成了「期望红在」**（读到的用例编号是错的）。
+2. **四条锚点是描述性缩写（含 `…`），照抄去 grep 命中 0** ——
+   P48-M4（`fs.BoolVar(&o.requireToken, "require-token", true, …)`）、
+   P48-M8（`fmt.Fprintf(stdout, "%s\t%s\t…", t.ID, t.Name, …)`）、
+   P48-M9（替换目标写成 `fmt.Fprintf(stderr, …)`）、
+   P48-M12（`if !o.requireToken { … 报错 }`）。
+   ⚠️ §6.2 的硬约束是「脚本必须**打印锚点命中次数**，≠ 1 立即中止」——
+   而照这些缩写去 grep，**命中数是 0 ⇒ 脚本当场中止** ⇒ 等于这条变异**没做**。
+   （实现者若把搜索放宽，锚点命中数又会 > 1 ⇒ 又一次误判。）
+
+**订正**（逐条改成**字面且唯一**的字符串，替换写法也写全）：
+
+- P48-M4 ⇒ 锚点 `fs.BoolVar(&o.requireToken, "require-token", true,`（只改 `true` 一个字）；
+- P48-M6 ⇒ 表格里把 `||` 转义成 `\|\|`；
+- P48-M8 ⇒ 锚点改成**那两行**（`fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n",` + 参数行），
+  并写明「**只换第一行会编译失败**（`too many arguments`）⇒ **假红**，必须两行一起换」；
+- P48-M9 ⇒ 替换目标写成 `fmt.Fprintf(stderr, "secret: %s\n", secret)`；
+- P48-M10 ⇒ 给出可 grep 的字面起点 `imp := pool.NewImporter(store, alloc, pool.ImportOptions{})`；
+- P48-M12 ⇒ 锚点改成 `if !o.requireToken {`（并写明要连着删掉的三行）。
+
+**§6.2 另补两条硬约束**：① 锚点必须**逐字取自参考实现且在那个文件里唯一**，表里**不许**出现 `…` 缩写；
+② 表格里的 `|` **必须转义**（否则锚点列与「期望红在」列串位）。
+
+⚠️ **本轮只改方案文字，不改任何实现** ⇒ **不要求变异自证**（在表格上做变异是**假红**，违反硬约束 #13）。
+
+### 第九轮（2026-12-03 16:4x）：**第八轮自己抓出来的 M8 修法仍然编译不过** ⇒ 再修
+
+⚠️ **第八轮把 P48-M8 的锚点从「缩写」改成「字面」时，改法本身是错的** ——
+第八轮写的是「**两行一起换**」（`Fprintf` 那两行 ⇒ `fmt.Fprintf(stdout, "%+v\n", t)`）。
+协调方在**仓库外副本**（`D:/tmp/p48t3m2`，用完即删）上实测：
+
+- **两行一起换 ⇒ `go build` 失败**：`cmd\gateway\token.go:72:3: declared and not used: state`
+  —— 因为 `state := "有效"` 那几行**还在**，而 `state` **只有那个 `Fprintf` 在用** ⇒ 替换掉就没人用了。
+- **只换第一行 ⇒ 也失败**：`cmd\gateway\token.go:77:63: syntax error: unexpected ), expected := or = or comma`
+  ⇒ 证实第八轮写的那句警告是真的。
+
+⇒ **两个坑都会踩到**，而 §6.2 的硬约束明写「**不能是编译失败** ⇒ 那是**假红**」。
+⇒ **第九轮把 M8 改成「整块替换」**：把 `state := "有效"` / `if t.Revoked() {` / `state = …` / `}` /
+`Fprintf` 那两行**整块**换成 `fmt.Fprintf(stdout, "%+v\n", t)`。
+
+**顺带**给 M7 与 M10 各补一句「**别把变量留成未使用**」——
+它们都是「重写式」变异，改完极易留下 `svc` / `imp` 没人用 ⇒ **编译失败** ⇒ 又一次假红。
+
+⚠️ **本轮只改方案文字，不改任何实现** ⇒ **不要求变异自证**。

@@ -8110,3 +8110,39 @@
   其它数字也要重新核）。
 - **建议**：整分支评审时把报告里的计数改成实际值。
 - **状态**：todo（Minor / 报告数字，整分支评审处置）
+
+---
+
+## M553 · `browserfp.Templates()[0].ID` 在模板库被清空时会 panic，而不是给出清晰失败
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 2 修复轮 1 的 scoped re-review（Minor 1）
+- **位置**：`cmd/gateway/main_test.go` 的 `insertAccount`
+- **事实**：`Templates()` 返回空切片时，`Templates()[0]` 是 **index out of range panic** ⇒
+  测试**当场崩**，而不是给出一句「模板库是空的」这类能指认原因的失败。
+  ⚠️ 今天模板库有 12 条 ⇒ 触发不了。
+- **建议**：取之前先 `tpl := browserfp.Templates(); if len(tpl) == 0 { t.Fatalf("指纹模板库是空的") }`。
+- **状态**：todo（Minor / 测试健壮性，整分支评审处置）
+
+---
+
+## M554 · Task 2 修复轮 1 报告里的用例计数也不准（写 16，实际 17 个顶层用例）
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 2 修复轮 1 的 scoped re-review（Minor 2）
+- **位置**：`docs/orchestration/reports/P4-8-task2-fix1-report.md` §1 与 §4.3
+- **事实**：报告自称「**16 个**顶层用例 + 7 个子用例」，但它自己贴的 `-v` 输出与实际文件
+  （`grep -c "^func Test"` = **17**）都是 **17** 个顶层用例。
+  ⚠️ 与 **M552**（Task 2 报告写 18）**同族** —— 两份报告的计数都与实际对不上。
+- **建议**：整分支评审时把两份报告的计数改成实际值（`cmd/gateway/main_test.go` = 17 个顶层用例 + 7 个子用例）。
+- **状态**：todo（Minor / 报告数字，整分支评审处置）
+
+---
+
+## M555 · T48.29 只钉了 `-addr` 一个开关的覆盖方向，布尔开关未单独钉
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 2 修复轮 1 的 scoped re-review（Minor 3）
+- **位置**：`cmd/gateway/main_test.go` 的 `TestCommandLineOverridesConfigFile`
+- **事实**：覆盖方向的机制对**所有**开关通用（flag 包同名的开关，后者覆盖前者），
+  但用例只钉了 `-addr`（字符串）。**布尔开关**（文件里 `-require-token=false` + 命令行 `-require-token=true`）没单独钉。
+  ⚠️ 实现者已在报告里自陈这条。
+- **建议**：补一条布尔开关的用例（`parseCommand` 走 `flag.BoolVar` ⇒ 文件里的 `false` 被命令行的 `true` 覆盖）。
+- **状态**：todo（Minor / 用例覆盖，整分支评审处置）
