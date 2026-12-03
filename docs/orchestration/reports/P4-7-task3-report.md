@@ -268,3 +268,200 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- \
   ② `kindRateLimited` / `codeRateLimited` 常量的**归属**没搬（纯搬运，属遗留 Minor）；
   ③ 工作区这三个文件的行尾被编辑工具写成 LF（索引仍是 LF，diff 干净，无实际影响）；
   ④ `waitFor` 的 1 小时上限**零覆盖**（本卡不许动，建议评审统一处置）。
+
+---
+
+## 修复轮 1
+
+- **来源**：Task 3 评审结论 **Approved**（**十一项值逐条核对全部相同** —— 含中文文案的
+  字节级一致、秒数算法逐字相同、`waitFor` 的 1 小时上限未动）；
+  提了 **1 条 Important（plan-mandated）** + 4 条 Minor。
+- **本轮做**：**只改注释、零行为变化** ⇒ **仍不设变异**（没有行为变化 ⇒ 设变异就是假红）。
+  守门人：既有测试全绿 + 下面「值一个都没变」的逐字对照。
+- **commit**：`25a0ff8`
+- **状态**：**DONE**
+
+### 一、Important（采纳）：`writeRateLimited` 的「为什么」注释被丢掉了
+
+**评审原文**：
+
+> 原有「为什么」注释被替换掉：丢了「`Retry-After` 必须在写状态码之前设好 —— 头一旦写出就改不了」
+> 这条不变量。改后只剩「从表里取」的理由，**没有任何地方说明为什么 `Header().Set` 必须在
+> `writeJSON` 之前** ⇒ 下一个人把 `w.Header().Set` 挪到 `writeJSON` 之后不会有人拦他，
+> 而 net/http 写出响应头后就改不了了 ⇒ 客户端拿到没有 `Retry-After` 的 429，重试策略直接坏掉。
+> 该规则在本仓库是**成体系的既有约定**：`server.go:220` 至今保留着几乎逐字相同的一句
+> 「⚠️ **Retry-After 必须在写响应头之前设** —— 头一旦写出去就改不了。」
+
+**改前 → 改后（逐字对照）**：
+
+| # | 位置 | 改前 | 改后 |
+|---|---|---|---|
+| 1 | `limiter.go` `writeRateLimited` 的**函数体注释** | 注释在**函数体外**（doc 注释块里）：<br>`// writeRateLimited 写限流拒绝。`<br>`//`<br>`// ⚠️ **状态码 / type / code / 文案都从表里取** —— 表是唯一真源,`<br>`// 这里不许再写一份字面量(否则表改了、这里没改,两处就分叉了)。` | 注释**移进函数体**（`func` 之后、`oc := ...` 之前）：<br>`// writeRateLimited 写限流拒绝。`<br>`func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {`<br>`	// ⚠️ **状态码 / type / code / 文案都从表里取** —— 表是唯一真源,`<br>`	// 这里不许再写一份字面量(否则表改了、这里没改,两处就分叉了)。`<br>`	// ⚠️ **Retry-After 必须在写状态码之前设好** —— 头一旦写出就改不了了。` |
+| 2 | 同上 | **没有**「为什么不能重排」的说明 | **新增一行**：<br>`// ⚠️ **Retry-After 必须在写状态码之前设好** —— 头一旦写出就改不了了。` |
+
+**改后的完整函数（与 brief 的参考实现逐字一致）**：
+
+```go
+// writeRateLimited 写限流拒绝。
+func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
+	// ⚠️ **状态码 / type / code / 文案都从表里取** —— 表是唯一真源,
+	// 这里不许再写一份字面量(否则表改了、这里没改,两处就分叉了)。
+	// ⚠️ **Retry-After 必须在写状态码之前设好** —— 头一旦写出就改不了了。
+	oc := outwardFor(catRateLimited)
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retryAfter)))
+	writeJSON(w, oc.status, ErrorResponse{
+		Error: ErrorDetail{
+			Message: oc.message,
+			Type:    oc.kind,
+			Code:    oc.code,
+		},
+	})
+}
+```
+
+⚠️ **`oc := outwardFor(catRateLimited)` 那一行的位置没动**（仍在 `w.Header().Set` 之前），
+**代码一行都没动** ⇒ `Header().Set` 仍在 `writeJSON` **之前** ⇒ 线上行为不变。
+
+### 二、Minor 2 一并处理：`token.go` 那句「将要收进表」的注释已过时
+
+**改前 → 改后（逐字对照）**：
+
+| 位置 | 改前 | 改后 |
+|---|---|---|
+| `token.go` 第 18 行 | `// ⚠️ **P4-7（对外错误码定稿）要把这一组收进它的表** ⇒ 见方案的「交给下游的义务」。` | `// ⚠️ **P4-7（对外错误码定稿）已把这一组收进 `errors.go` 的表** —— 见 errors.go 的 outwardTable。` |
+
+⚠️ **将来时（「要」）⇒ 现在时（「已」）** —— 因为 Task 1 的 `errors.go` **早就已经引用**了
+`kindInvalidAPIKey` / `codeInvalidAPIKey`（`outwardTable` 的 `catInvalidToken` 那一行）。
+
+### 三、明确：**值一个都没变**
+
+本轮 **diff 只含注释行**。实测（`git diff --cached -U0` 过滤掉注释行与空行）：
+
+```
+$ git diff --cached -U0 | grep -E "^[+-]" | grep -vE "^(\+\+\+|---)" | grep -vE "^[+-]\s*//" | grep -vE "^[+-]$"
+(none — 纯注释改动)
+```
+
+逐项复核（与 Task 3 那一轮的值**逐字相同**，一个字节都没改）：
+
+| 项 | 值 | 本轮是否变 |
+|---|---|---|
+| `kindInvalidAPIKey` | `kindInvalidRequest`（= `"invalid_request_error"`） | ❌ 未变 |
+| `codeInvalidAPIKey` | `"invalid_api_key"` | ❌ 未变 |
+| `openai.go` 三处 `Type` | `kindInvalidRequest` | ❌ 未变（本轮根本没碰 `openai.go`） |
+| `writeRateLimited` 状态码 | `oc.status` = 429 | ❌ 未变 |
+| `writeRateLimited` `type` | `oc.kind` = `rate_limit_error` | ❌ 未变 |
+| `writeRateLimited` `code` | `oc.code` = `rate_limit_exceeded` | ❌ 未变 |
+| `writeRateLimited` 文案 | `oc.message` = 「请求过于频繁,请稍后再试」 | ❌ 未变 |
+| `Retry-After` 秒数算法 | `retryAfterSeconds(d)`（`int(d.Seconds())` + 至少 1 秒） | ❌ 未变 |
+| `waitFor` 的 1 小时上限 | `maxRetryAfterSeconds` = 3600 | ❌ 未变 |
+| `Header().Set` 与 `writeJSON` 的先后 | Set 在前 | ❌ 未变（顺序不变） |
+
+### 四、验收命令的真实输出
+
+**索引版 gofmt（**输出必须为空**）**：
+
+```bash
+$ git add -- internal/gateway/limiter.go internal/gateway/token.go
+$ for f in internal/gateway/limiter.go internal/gateway/token.go; do
+>   git show ":$f" | gofmt -d
+> done
+=== internal/gateway/limiter.go (index) ===
+(above must be empty)
+=== internal/gateway/token.go (index) ===
+(above must be empty)
+```
+
+两个文件**全部无输出**。
+
+**`go build` / `go vet`**：
+
+```bash
+$ go build ./... && go vet ./...
+BUILD_OK
+VET_OK
+```
+
+均无输出，rc = 0。
+
+**`go test ./... -count=1`（**剥掉 4 个 `OPENAI_*` 变量**）**：
+
+```bash
+$ env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN -u OPENAI_SESSION_TOKEN -u OPENAI_ACCOUNT_ID \
+    go test ./... -count=1
+ok  	gptrgtry/cmd/regtest	0.543s
+ok  	gptrgtry/internal/auth	0.233s
+ok  	gptrgtry/internal/browserfp	0.675s
+ok  	gptrgtry/internal/fingerprint	0.698s
+ok  	gptrgtry/internal/gateway	0.355s
+ok  	gptrgtry/internal/httpclient	0.768s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.409s
+ok  	gptrgtry/internal/mailbox	1.377s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.611s
+ok  	gptrgtry/internal/pool	4.509s
+ok  	gptrgtry/internal/pool/authrefresh	0.193s
+ok  	gptrgtry/internal/pool/errmap	0.580s
+ok  	gptrgtry/internal/pool/imgquota	0.206s
+ok  	gptrgtry/internal/pool/sqlite	2.878s
+ok  	gptrgtry/internal/prooftoken	0.816s
+ok  	gptrgtry/internal/proxy	0.236s
+ok  	gptrgtry/internal/register	0.378s
+ok  	gptrgtry/internal/sentinel	0.416s
+ok  	gptrgtry/internal/so	0.650s
+ok  	gptrgtry/internal/token	1.297s
+ok  	gptrgtry/internal/totp	0.582s
+ok  	gptrgtry/internal/turnstile	0.907s
+ok  	gptrgtry/internal/usage	1.263s
+ok  	gptrgtry/internal/util	0.739s
+TEST_RC=0
+```
+
+**26 个包全 PASS，rc = 0。**
+
+**提交**（显式 pathspec，**没有** `git add -A`）：
+
+```bash
+$ git add -- internal/gateway/limiter.go internal/gateway/token.go
+$ git commit -m "docs(gateway): 补回 Retry-After 的不变量注释,并订正一处过时注释
+...
+Co-Authored-By: Claude Code <noreply@anthropic.com>" -- \
+    internal/gateway/limiter.go internal/gateway/token.go
+[worktree-feature+p2-imgapi-fingerprint-templates 25a0ff8] docs(gateway): 补回 Retry-After 的不变量注释,并订正一处过时注释
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+```
+
+⚠️ **只动了 `limiter.go` 与 `token.go` 两个文件**（`openai.go` 本轮**没碰**）。
+⚠️ **既有断言一条都没改** —— `*_test.go` 一个字没动。
+⚠️ **不许动清单全部遵守**：`errors.go` / `images.go` / `server.go` / `whitelist.go` 未动；
+`waitFor` 的 1 小时上限未动；`kindInvalidAPIKey` 与 `kindInvalidRequest` **未合并**；
+`internal/imgapi|pool|usage/**` 未碰；无新依赖/新包。
+
+### 五、顾虑
+
+1. **上一轮顾虑 ① 已关闭** —— `token.go` 那句「要把这一组收进它的表」已改成现在时。
+2. **评审 Minor 5 记录（不改）** —— `server.go` 里还有三处 `"invalid_request_error"` 字面量
+   （`server.go:153` 405 「该端点只支持 POST」、`server.go:191` 400 「读请求体失败」、
+   `server.go:201` 400 「请求不合法」）⇒ **本卡不许动**（方案 §3.7：鉴权 / 白名单 / 限流 /
+   参数校验四道门不许动）⇒ **仅记录**，留给整分支评审统一处置。
+   ⚠️ 提醒：这四处**不在** `outwardTable` 的管辖范围内（L1：路由层的 404 / 405 与
+   「读请求体失败」的 400 不在表内）⇒ 将来若要收口，**需要先在方案里补决策**，
+   不能直接往表里加行。
+3. **注释的「位置」变了（不是「内容」变了）** —— 「从表里取」那两条注释从**函数体外的 doc 注释**
+   移进了**函数体内**（与 brief 的参考实现逐字一致）。这是**纯注释**改动，
+   `gofmt` 不重排注释 ⇒ diff 里表现为 4 删 4 增，且**增的全是注释行**。
+4. **工作区行尾** —— 同上一轮：编辑工具把这三个文件写成 LF，索引仍是 LF（`core.autocrlf=true`
+   ⇒ 提交时归一）⇒ `git diff` 只显示预期的那几行，索引版 gofmt 干净 ⇒ 无实际影响。
+
+### 六、回传（给协调方）
+
+- **状态**：**DONE**
+- **commit SHA**：`25a0ff8`
+- **测试摘要**：`go build` / `go vet` / `go test ./... -count=1`（剥掉 4 个 `OPENAI_*` 变量）全绿
+  —— **26 个包全 PASS**；索引版 gofmt 两个文件全空；diff **纯注释、值一个都没变**。
+- **顾虑**：① 上一轮顾虑 ①（过时注释）**已关闭**；
+  ② 评审 Minor 5（`server.go` 里三处 `"invalid_request_error"` 字面量）**按 §3.7 不动，仅记录**
+  —— 将来要收口得先在方案里补决策（那几处本就不在 `outwardTable` 管辖内）；
+  ③ 「从表里取」那两条注释的**位置**从函数体外移进了函数体（纯注释，与 brief 逐字一致）；
+  ④ 工作区行尾 LF / 索引 LF（无实际影响）。
