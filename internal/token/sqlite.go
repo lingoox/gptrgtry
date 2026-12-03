@@ -8,9 +8,10 @@ import (
 	"fmt"
 	"time"
 
-	// ⚠️ **空导入** —— 它的 init 把 "sqlite" 驱动注册进 database/sql;
-	//   本包只用驱动名,不用它的类型(不像 internal/pool/sqlite 要读它的错误码)。
-	_ "modernc.org/sqlite"
+	// ⚠️ **具名导入** —— 除了让它的 init 把 "sqlite" 驱动注册进 database/sql,
+	//   还要读它的错误码(唯一性约束冲突 ⇒ ErrDuplicate)。
+	//   与 internal/pool/sqlite 用同一个驱动,不需要也不应该再注册一次。
+	msqlite "modernc.org/sqlite"
 )
 
 //go:embed schema.sql
@@ -22,6 +23,16 @@ var schemaSQL string
 // 注册一次,两个包都用 "sqlite" 是正常的(不需要也不应该再注册一次)。
 const driverName = "sqlite"
 
+// SQLite 的约束错误码。
+//
+// ⚠️ **驱动返回的是扩展码** —— 主码 SQLITE_CONSTRAINT 是 19。
+// 而 UNIQUE / PRIMARYKEY 冲突各有自己的扩展码(2067 / 1555)。
+const (
+	sqliteConstraint           = 19
+	sqliteConstraintPrimaryKey = 1555
+	sqliteConstraintUnique     = 2067
+)
+
 // DefaultDSN 是单机场景推荐的 DSN。
 //
 // ⚠️ 三个参数缺一不可:
@@ -32,25 +43,16 @@ const DefaultDSN = "file:tokens.db?_pragma=journal_mode(WAL)&_pragma=busy_timeou
 
 // SQLiteStore 是 Store 的 SQLite 实现。
 type SQLiteStore struct {
-	db  *sql.DB
-	now func() time.Time
+	db *sql.DB
 }
 
 // ⚠️ 编译期断言:这个实现必须真的满足 Store —— 少一个方法要到换实现时才暴露。
 var _ Store = (*SQLiteStore)(nil)
 
-// Option 是 Open 的选项。
-type Option func(*SQLiteStore)
-
-// WithClock 换掉「现在」的来源,供测试确定性地控制吊销时刻。
-func WithClock(f func() time.Time) Option {
-	return func(s *SQLiteStore) { s.now = f }
-}
-
 // OpenSQLite 打开(或创建)一个 SQLite 库,并把 schema 建好。
 //
 // dsn 为空时用 DefaultDSN;测试传 ":memory:"。
-func OpenSQLite(dsn string, opts ...Option) (*SQLiteStore, error) {
+func OpenSQLite(dsn string) (*SQLiteStore, error) {
 	if dsn == "" {
 		dsn = DefaultDSN
 	}
@@ -59,16 +61,14 @@ func OpenSQLite(dsn string, opts ...Option) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("打开 sqlite 库: %w", err)
 	}
 	// ⚠️ 单机场景下把连接数压到 1:SQLite 的写是整库串行的。
+	//   ⚠️ `:memory:` 是**每连接一个独立库** ⇒ 连接数必须压到 1,
+	//   否则同一个进程会连到好几个互不相干的空库。
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("建表: %w", err)
 	}
-	s := &SQLiteStore{db: db, now: time.Now}
-	for _, o := range opts {
-		o(s)
-	}
-	return s, nil
+	return &SQLiteStore{db: db}, nil
 }
 
 // Close 关闭底层连接。
@@ -78,10 +78,22 @@ func (s *SQLiteStore) Close() error {
 
 // Create 落一条新令牌。
 func (s *SQLiteStore) Create(ctx context.Context, t Token) error {
+	// ⚠️ **存储层也拒收明文** —— 只靠 Service.Create 算哈希是不够的:
+	//   Store 是导出接口,直接调它的代码可能把明文 secret 写进库。
+	if !isSecretHash(t.SecretHash) {
+		return ErrInvalidSecretHash
+	}
+	// ⚠️ **写入前归一时间** —— 与内存实现保持同一口径。
+	t = normalizeToken(t)
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO access_token (id, name, secret_hash, created_at, revoked_at) VALUES (?, ?, ?, ?, ?)`,
 		t.ID, t.Name, t.SecretHash, t.CreatedAt.Unix(), nullableTime(t.RevokedAt))
 	if err != nil {
+		// ⚠️ **撞 id / 撞 secret_hash ⇒ 同一个 sentinel** ——
+		//   内存实现也返回 ErrDuplicate,换存储实现不该换语义。
+		if isUniqueViolation(err) {
+			return fmt.Errorf("%w: %w", ErrDuplicate, err)
+		}
 		return fmt.Errorf("落令牌: %w", err)
 	}
 	return nil
@@ -125,6 +137,14 @@ func (s *SQLiteStore) List(ctx context.Context) ([]Token, error) {
 
 // Revoke 记下吊销时刻。
 func (s *SQLiteStore) Revoke(ctx context.Context, id string, at time.Time) error {
+	// ⚠️ **零值时刻会让吊销静默失效** —— 零值会写成 NULL = 令牌没被吊销,
+	//   却返回 nil(成功)⇒ 调用方拿到「假成功」。
+	//   与内存实现一致:宁可报错,也不给假成功。
+	if at.IsZero() {
+		return ErrInvalidTime
+	}
+	// ⚠️ **写入前归一时间** —— 与内存实现保持同一口径。
+	at = normalizeTime(at)
 	// ⚠️ **重复吊销不改时间** —— 第一次吊销的时刻才是「失效时刻」;
 	//   所以这里只在 revoked_at 还是 NULL 时才写。
 	res, err := s.db.ExecContext(ctx,
@@ -148,6 +168,22 @@ func (s *SQLiteStore) Revoke(ctx context.Context, id string, at time.Time) error
 		}
 	}
 	return nil
+}
+
+// isUniqueViolation 判断 err 是不是「id 主键撞了」或「secret_hash 撞了」。
+//
+// ⚠️ **只看主码会把 NOT NULL 也算进来** —— 主码 19 是所有约束共用的。
+// 所以这里比**扩展码**:1555 = PRIMARYKEY,2067 = UNIQUE。
+func isUniqueViolation(err error) bool {
+	var se *msqlite.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	code := se.Code()
+	if code&0xff != sqliteConstraint {
+		return false
+	}
+	return code == sqliteConstraintPrimaryKey || code == sqliteConstraintUnique
 }
 
 // scanner 是 *sql.Row 与 *sql.Rows 的公共部分。

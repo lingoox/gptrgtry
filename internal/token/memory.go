@@ -2,11 +2,13 @@ package token
 
 import (
 	"context"
-	"errors"
 	"sort"
 	"sync"
 	"time"
 )
+
+// ⚠️ 编译期断言:这个实现必须真的满足 Store —— 少一个方法要到换实现时才暴露。
+var _ Store = (*MemoryStore)(nil)
 
 // MemoryStore 是令牌存储的**内存实现**。
 //
@@ -30,13 +32,20 @@ func NewMemoryStore() *MemoryStore {
 
 // Create 落一条新令牌。
 func (m *MemoryStore) Create(ctx context.Context, t Token) error {
+	// ⚠️ **存储层也拒收明文** —— 只靠 Service.Create 算哈希是不够的:
+	//   Store 是导出接口,直接调它的代码可能把明文 secret 写进库。
+	if !isSecretHash(t.SecretHash) {
+		return ErrInvalidSecretHash
+	}
+	// ⚠️ **写入前归一时间** —— 与 SQLite 实现(整数秒)保持同一口径。
+	t = normalizeToken(t)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.byID[t.ID]; ok {
-		return errors.New("令牌 id 已存在")
+		return ErrDuplicate
 	}
 	if _, ok := m.byHash[t.SecretHash]; ok {
-		return errors.New("令牌 secret 哈希已存在")
+		return ErrDuplicate
 	}
 	m.byID[t.ID] = t
 	m.byHash[t.SecretHash] = t.ID
@@ -73,6 +82,14 @@ func (m *MemoryStore) List(ctx context.Context) ([]Token, error) {
 
 // Revoke 记下吊销时刻。
 func (m *MemoryStore) Revoke(ctx context.Context, id string, at time.Time) error {
+	// ⚠️ **零值时刻会让吊销静默失效** —— 写回零值 = 令牌没被吊销,
+	//   却返回 nil(成功)⇒ 调用方拿到「假成功」。
+	//   与 SQLite 实现一致:宁可报错,也不给假成功。
+	if at.IsZero() {
+		return ErrInvalidTime
+	}
+	// ⚠️ **写入前归一时间** —— 与 SQLite 实现(整数秒)保持同一口径。
+	at = normalizeTime(at)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	t, ok := m.byID[id]

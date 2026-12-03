@@ -82,7 +82,7 @@ func TestHashSecret(t *testing.T) {
 	}
 }
 
-// TestStoreSuite —— T45.4~T45.10:内存实现与 SQLite 实现**共用同一套用例**。
+// TestStoreSuite —— T45.4~T45.10 + T45.24~T45.28:内存实现与 SQLite 实现**共用同一套用例**。
 func TestStoreSuite(t *testing.T) {
 	t.Run("内存实现", func(t *testing.T) {
 		runStoreSuite(t, func(t *testing.T) Store { return NewMemoryStore() })
@@ -107,7 +107,10 @@ func runStoreSuite(t *testing.T, open func(t *testing.T) Store) {
 	// ⚠️ **时钟是可变的** —— T45.9 要证明「重复吊销不改时刻」,
 	// 那就得让两次吊销发生在**不同时刻**。
 	now := fixedNow
-	svc, err := NewService(open(t), func() time.Time { return now })
+	// ⚠️ **存储句柄单独留着** —— T45.24~T45.27 钉的是 **Store 层**的契约,
+	//   走 Service 层就绕过了它们。
+	store := open(t)
+	svc, err := NewService(store, func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("造服务: %v", err)
 	}
@@ -141,10 +144,18 @@ func runStoreSuite(t *testing.T, open func(t *testing.T) Store) {
 	if len(list) != 1 {
 		t.Fatalf("列出了 %d 个令牌,想要 1 个", len(list))
 	}
-	for _, f := range []string{list[0].ID, list[0].Name, list[0].SecretHash} {
+	for _, f := range []string{list[0].ID, list[0].Name} {
 		if strings.Contains(f, secret) {
 			t.Fatalf("存储里有字段含明文 secret")
 		}
+	}
+	// ⚠️ **SecretHash 这一栏单独查** —— 64 位 hex 里几乎不可能嵌进 43 位 base64url,
+	//   「含明文」这个断言在它身上近乎恒真;真正要钉的是「它是哈希、且不是明文」。
+	if list[0].SecretHash == secret {
+		t.Fatalf("存储里的 SecretHash 就是明文")
+	}
+	if !isSecretHash(list[0].SecretHash) {
+		t.Fatalf("存储里的 SecretHash 不是合法哈希: %q", list[0].SecretHash)
 	}
 
 	// T45.6:按明文解析 ⇒ 得到同一个 id。
@@ -193,6 +204,83 @@ func runStoreSuite(t *testing.T, open func(t *testing.T) Store) {
 	// T45.10:吊销不存在的 id ⇒ ErrNotFound。
 	if err := svc.Revoke(ctx, "tok_0000000000000000"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("吊销不存在的令牌 = %v,想要 ErrNotFound", err)
+	}
+
+	// T45.24:撞 id ⇒ ErrDuplicate。
+	// ⚠️ **两个实现必须给同一个错误** —— 换存储实现不该换语义。
+	dupID := Token{ID: tok.ID, Name: "撞 id", SecretHash: HashSecret("撞 id 用的")}
+	if err := store.Create(ctx, dupID); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("撞 id 的错误 = %v,想要 ErrDuplicate", err)
+	}
+
+	// T45.25:撞 secret 哈希 ⇒ ErrDuplicate。
+	dupHash := Token{ID: "tok_1111111111111111", Name: "撞哈希", SecretHash: tok.SecretHash}
+	if err := store.Create(ctx, dupHash); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("撞哈希的错误 = %v,想要 ErrDuplicate", err)
+	}
+
+	// T45.26:secret 哈希不是 64 位小写 hex ⇒ ErrInvalidSecretHash(存储层不许落明文)。
+	plain := Token{ID: "tok_2222222222222222", Name: "明文", SecretHash: "THIS-IS-PLAINTEXT-NOT-A-HASH"}
+	if err := store.Create(ctx, plain); !errors.Is(err, ErrInvalidSecretHash) {
+		t.Fatalf("落明文的错误 = %v,想要 ErrInvalidSecretHash", err)
+	}
+	afterPlain, err := svc.List(ctx)
+	if err != nil {
+		t.Fatalf("列令牌: %v", err)
+	}
+	for _, tk := range afterPlain {
+		if tk.SecretHash == plain.SecretHash {
+			t.Fatalf("明文被落进存储了")
+		}
+	}
+
+	// T45.27:吊销时刻是零值 ⇒ ErrInvalidTime(不许「假成功」)。
+	live, liveSecret, err := svc.Create(ctx, "还没吊销的")
+	if err != nil {
+		t.Fatalf("创建令牌: %v", err)
+	}
+	if err := store.Revoke(ctx, live.ID, time.Time{}); !errors.Is(err, ErrInvalidTime) {
+		t.Fatalf("零值时刻吊销的错误 = %v,想要 ErrInvalidTime", err)
+	}
+	// ⚠️ **零值时刻不许把令牌变成已吊销,也不许让它失效** ——
+	//   「假成功」比报错更危险。
+	if _, err := svc.Resolve(ctx, liveSecret); err != nil {
+		t.Fatalf("零值时刻吊销后令牌不该失效: %v", err)
+	}
+	if live.Revoked() {
+		t.Fatalf("零值时刻吊销后令牌被标成已吊销了")
+	}
+
+	// T45.28:时间口径统一为 **UTC 整秒** —— 两个实现读回的时刻必须一致。
+	now = time.Unix(1700000000, 123456789).In(time.FixedZone("东八区", 8*3600))
+	precise, _, err := svc.Create(ctx, "带纳秒")
+	if err != nil {
+		t.Fatalf("创建令牌: %v", err)
+	}
+	if precise.CreatedAt.Nanosecond() != 0 {
+		t.Fatalf("创建时刻带纳秒 = %v", precise.CreatedAt)
+	}
+	if precise.CreatedAt.Location() != time.UTC {
+		t.Fatalf("创建时刻不是 UTC = %v", precise.CreatedAt.Location())
+	}
+	list3, err := svc.List(ctx)
+	if err != nil {
+		t.Fatalf("列令牌: %v", err)
+	}
+	var readBack Token
+	for _, tk := range list3 {
+		if tk.ID == precise.ID {
+			readBack = tk
+		}
+	}
+	if readBack.ID == "" {
+		t.Fatalf("读回不到刚建的令牌")
+	}
+	if !readBack.CreatedAt.Equal(precise.CreatedAt) {
+		t.Fatalf("读回的时刻 = %v,想要 %v", readBack.CreatedAt, precise.CreatedAt)
+	}
+	if readBack.CreatedAt.Nanosecond() != 0 || readBack.CreatedAt.Location() != time.UTC {
+		t.Fatalf("读回的时刻口径不对 = %v", readBack.CreatedAt)
 	}
 }
 
