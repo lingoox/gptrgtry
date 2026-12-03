@@ -178,17 +178,15 @@ acceptance:
 | P1 | v6-proxy（独立仓库） | 0 | 0 | 3 | 0 | 0 | 3 |
 | P2 | imgapi 纯协议生图核心 | 6 | 0 | 3 | 0 | 2 | 11 |
 | P3 | 账号池 | 12 | 0 | 1 | 0 | 0 | 13 |
-| P4 | 网关 | 3 | 1 | 3 | 0 | 0 | 7 |
+| P4 | 网关 | 4 | 0 | 3 | 0 | 0 | 7 |
 | P5 | 分布式控制面 | 0 | 0 | 3 | 0 | 0 | 3 |
 | X | 横切 | 0 | 0 | 2 | 0 | 1 | 3 |
 
-**合计 48 张卡片**：✅ done 27 · 🔄 doing 1 · ⬜ todo 16 · ⚠️ blocked 0 · 👤 human 4
+**合计 48 张卡片**：✅ done 28 · 🔄 doing 0 · ⬜ todo 16 · ⚠️ blocked 0 · 👤 human 4
 
-**正在做（loop 优先处理）**：`P4-4`
+**正在做（loop 优先处理）**：无
 
-**下一个该干的任务**：`P4-4`
-
-（队列里排在下一个的待办卡：`P4-5`）
+**下一个该干的任务**：`P4-5`
 
 ## 全量任务表
 
@@ -222,7 +220,7 @@ acceptance:
 | [`P4-1`](tasks/P4-1.md) | 🟡 next | POST /v1/images/generations（OpenAI 兼容接口） | ✅ done | P3-4, P2-4 | 对外暴露 OpenAI 兼容的生图接口。 |
 | [`P4-2`](tasks/P4-2.md) | 🟡 next | 多图拆分（n 次单请求） | ✅ done | P4-1 | 用户一次要 n 张图时，拆成 n 次单请求打到下游再聚合。 |
 | [`P4-3`](tasks/P4-3.md) | 🟡 next | 令牌桶限流 | ✅ done | P4-1 | 对 gpt-img2 网关接口做基础限流。 |
-| [`P4-4`](tasks/P4-4.md) | 🟡 next | IP 白名单 | 🔄 doing | P4-1 | 对接口做 IP 白名单防护，防刷接口与爆破。 |
+| [`P4-4`](tasks/P4-4.md) | 🟡 next | IP 白名单 | ✅ done | P4-1 | 对接口做 IP 白名单防护，防刷接口与爆破。 |
 | [`P4-5`](tasks/P4-5.md) | 🟡 next | 访问 token 创建与绑定 | ⬜ todo | P4-3 | 创建对外访问 token，并把它绑定到白名单与限流策略。 |
 | [`P4-6`](tasks/P4-6.md) | 🟡 next | usage 落库（按 apikey 查生图用量） | ⬜ todo | P4-2, P4-5 | 记录每次生图的使用情况，支持按 apikey 查询。 |
 | [`P4-7`](tasks/P4-7.md) | 🟡 next | 对外错误码映射 | ⬜ todo | P4-1, P2-5 | 把内部错误分类映射成对外 HTTP 状态码。 |

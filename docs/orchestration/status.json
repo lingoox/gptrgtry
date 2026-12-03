@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-03 07:54:37",
+  "generated_at": "2026-12-03 08:27:43",
   "counts": {
-    "done": 27,
-    "doing": 1,
+    "done": 28,
+    "doing": 0,
     "todo": 16,
     "blocked": 0,
     "human": 4
   },
-  "next": "P4-4",
+  "next": "P4-5",
   "next_todo": "P4-5",
-  "in_flight": [
-    "P4-4"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -552,18 +550,18 @@
       "title": "IP 白名单",
       "phase": "P4",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P4-1"
       ],
-      "stage": "impl",
-      "fix_round": "1/5",
+      "stage": "archive",
+      "fix_round": "2/5",
       "goal": "对接口做 IP 白名单防护，防刷接口与爆破。",
       "result": "非白名单 IP 的请求被拒；白名单可热更新。",
       "human_only": false,
-      "agent": "subagent(a1f6ee5823cfd6ef5)",
-      "updated": "2026-12-03 07:54",
-      "commit": "",
+      "agent": "impl1=subagent(ac397fb677daf79b4); review1=subagent(a2f090d372b3e0e12); fix1=impl1(resumed); re-review1=subagent(a29703c3ed95e4f01); impl2=subagent(a1f6ee5823cfd6ef5); review2=subagent(ac0b63ccb8a110d71); fix2=impl2(resumed); re-review2=subagent(abfc37479a7848af3); fix3=impl2(resumed); re-review3=subagent(a07303e6e0e55534f)",
+      "updated": "2026-12-03 08:27",
+      "commit": "0eb1bce, bcf0355, 643612b, c06447f, b573a42, a78c6c9",
       "file": "docs/orchestration/tasks/P4-4.md"
     },
     {
