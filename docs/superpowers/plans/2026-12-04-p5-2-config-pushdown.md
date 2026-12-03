@@ -420,6 +420,15 @@ func NewServer(reg *Registry, secrets map[string]string, opts ...ServerOption) *
 	//
 	// ⚠️ **由 mu 保护** —— 心跳与注册可能来自不同的 goroutine。
 	configVersion uint64
+	// applyMu 把「比版本 → 应用 → 记版本」这一串**串行化**。
+	//
+	// ⚠️ **必须是独立的锁,不许复用 mu** —— `ApplyConfig` 是**调用方回调**,
+	// 回调里可能反过来调 agent(比如取 metrics)⇒ 持 `mu` 去调它会**死锁**。
+	//
+	// ⚠️ **为什么需要它** —— 「比版本」与「记版本」之间隔着一次**任意的回调**,
+	// 两步**不在同一把锁里** ⇒ 两个并发的 applySnapshot 可以**都**通过版本比较、
+	// **都**去应用 ⇒ 旧的那份可能在新的之后生效(节点退回旧配置)。
+	applyMu sync.Mutex
 ```
 
 新增三个方法：
@@ -430,10 +439,16 @@ func NewServer(reg *Registry, secrets map[string]string, opts ...ServerOption) *
 // ⚠️ **只接受版本号更大的** —— 乱序到达的旧配置必须丢掉(见 control.Newer)。
 // ⚠️ **version=0 不应用** —— 那表示「主控没有配置」。
 // ⚠️ **应用失败 ⇒ 版本号不更新** ⇒ 下次心跳会再试;失败要走 OnError。
+//
+// ⚠️ **整串必须串行化(applyMu)** —— 「比版本 → 应用 → 记版本」是一个**整体**:
+// 不然两个并发调用可以**都**通过版本比较、都去应用 ⇒ **旧配置后到先赢**。
+// ⇒ **不许复用 mu** —— ApplyConfig 是调用方回调,回调里可能反过来调 agent。
 func (a *Agent) applySnapshot(s *control.ConfigSnapshot) {
 	if s == nil || s.Version == 0 {
 		return
 	}
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
 	if !control.Newer(s.Version, a.currentConfigVersion()) {
 		return
 	}
@@ -467,7 +482,12 @@ func (a *Agent) setConfigVersion(v uint64) {
 //
 // ⚠️ **只在「主控不认识我们」时调用** —— 那意味着主控重启过,
 // 它的版本号从 1 重新开始 ⇒ 不清零的话节点会永远拒绝新版本(见方案的 D3)。
+//
+// ⚠️ **必须与 applySnapshot 同一把锁(applyMu)** —— 否则「归零」可能插在
+// 「比版本 → 应用 → 记版本」的中间 ⇒ 刚应用完的版本号被抹掉。
 func (a *Agent) resetConfigVersion() {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.configVersion = 0
@@ -956,6 +976,7 @@ agent 报错走 OnError ⇒ cmd/gateway 打到日志里
 | **T52.22** | 不许半改半留 | 下发的限流规则被拒(桶容量 < MaxImages)⇒ **整份配置不生效** ⇒ **并发数也不许变** |
 | **T52.23** | 字段名拼错必须报错 | 规则文件里写 `globalRate`(tag 是 `global_rate`)⇒ **必须报错并沿用旧配置** ⇒ **不许静默忽略**(静默忽略 = 全局限流被悄悄关掉) |
 | **T52.24** | 没有 `ApplyConfig` 回调 | 节点**不记版本**（本地版本仍是 0）⇒ **不许记成「已生效」** —— 记了等于骗主控「这个节点在用配置」，主控从 `config_version` 就看不出来它根本没在用 |
+| **T52.25** | 并发应用 | 两个**并发**的 `applySnapshot` ⇒ **同一时刻只有一个在 `ApplyConfig` 回调里** ⇒ 旧配置**不能**后到先赢 |
 
 ---
 
@@ -978,6 +999,7 @@ agent 报错走 OnError ⇒ cmd/gateway 打到日志里
 | **P52-M11** | `applyControlConfig` 里**先改并发、后设限流**(顺序反了 ⇒ 半改半留) | T52.22 |
 | **P52-M12** | `ConfigStore.Reload` 里**去掉** `DisallowUnknownFields()` | T52.23 |
 | **P52-M13** | `Agent.applySnapshot` 里**没有 `ApplyConfig` 回调时也记版本**（在「没有回调就不记版本」那个分支里补一句 `a.setConfigVersion(s.Version)`） | T52.24 |
+| **P52-M14** | `Agent.applySnapshot` 里**去掉 `applyMu` 的串行化**（把 `a.applyMu.Lock()` 与 `defer a.applyMu.Unlock()` 去掉） | T52.25 |
 
 ### 6.2 硬约束（**与前几卡同款**）
 
@@ -1296,3 +1318,43 @@ git add -- internal/gateway/limiter.go internal/gateway/limiter_test.go \
   - **「P52-M5 按字面写会连带打红三条」** —— 已按上面第 3 点**订正方案**。
   - **「T52.15 用端到端事件序列断言『归零在重新注册之前』」** —— 合理
     （直接观测归零瞬间需要内部探针）⇒ 记 **M653**。
+
+### 第七轮（Task 2 评审：**规格 ✅ / 质量需修改**，0 Critical / **1 Important** / 2 Minor ⇒ 修复轮 1/5）
+
+- ⚠️ **唯一一条 Important（I-1）= 并发 TOCTOU**：
+  `applySnapshot` 的「比版本 → 应用 → 记版本」**不是原子的** ——
+  「比版本」与「记版本」之间隔着一次**任意的调用方回调**，两步不在同一把锁里
+  ⇒ 两个并发的 `applySnapshot` 可以**都**通过版本比较、**都**去应用。
+- ⚠️ **协调方自己写了探针复核（打真实代码，用完即删）** ——
+  **两个并发的 `applySnapshot` 确实都进入了 `ApplyConfig` 回调** ⇒ **TOCTOU 成立**；
+  且在「旧的等新的应用完再应用」的交错下，**最终生效的是旧的那份（v5）**，
+  **本地记录的版本也一起退回 5** ⇒ **节点退回旧配置**。
+  ⚠️ **对评审者机制描述的一处订正**：评审报告写的是
+  「最后生效的是旧的 v5，而**本地记录的版本是 6**」——
+  ⚠️ **在当前代码下这一条不可达**（`setConfigVersion(s.Version)` 是无条件执行的，
+  记下来的必然是**刚应用的那份**）⇒ 真实的可达后果是
+  「**旧配置后到先赢、记录的版本一起退回**」，**不是**「记录 6 却跑 v5」。
+  ⚠️ **但 Important 的判定不变** —— 非原子的「比→用→记」本身就是缺陷，
+  而且下一轮主控仍会重发新版本 ⇒ 会自愈，**但自愈之前节点跑的是旧配置**
+  （并发更宽、限流更松）⇒ 属于本卡要消灭的那类**静默回退**。
+- ⚠️ **根因在方案 §3.5 的参考实现里 ⇒ 先订正方案，再修代码**：
+  ① **`Agent` 加一把独立的 `applyMu`** —— ⚠️ **不许复用 `mu`**：
+     `ApplyConfig` 是**调用方回调**，回调里可能反过来调 agent（比如取 metrics）
+     ⇒ 持 `mu` 去调它会**死锁**；
+  ② `applySnapshot` 的「比版本 → 应用 → 记版本」**整串持 `applyMu`**；
+  ③ **`resetConfigVersion` 同一把锁** —— 否则「归零」可能插在那一串的中间
+     ⇒ 刚应用完的版本号被抹掉；
+  ④ 锁序固定为 **`applyMu` → `mu`**（`mu` **从不在持 `applyMu` 时被回调方间接持有**）
+     ⇒ 不会死锁；
+  ⑤ §五 加 **T52.25**（并发应用 ⇒ 回调**不得重入**）、§六 加 **P52-M14**。
+- ⚠️ **T52.25 的写法要求（写 brief 时要说清）**：
+  这条是「**证明没发生**」的断言 ⇒ 必须用**有界等待**
+  （`select { case <-ch: …; case <-time.After(…): … }`），
+  **不许**用裸 `time.Sleep` 做同步；
+  ⚠️ **有界等待的方向性**：机器越慢越**不会误红**（慢只可能让「第二个没进来」更容易成立）
+  ⇒ **不会 flaky**；而变异 P52-M14 去掉锁之后，第二个会**立刻**进来 ⇒ **必定变红**。
+- ⚠️ **另两条 Minor（不进修复轮）**：
+  **M654**（`Agent` 的文档注释已过时 —— 仍写「只写 session 与 interval」，
+  而本任务新增了第三个受保护的字段）、
+  **M655**（**注册路径的 404 不清版本** —— `resetConfigVersion` 只挂在心跳 404 分支，
+  当前主控的注册端点不回 404 ⇒ **潜伏**）。
