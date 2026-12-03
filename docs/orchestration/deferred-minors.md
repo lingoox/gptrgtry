@@ -8419,3 +8419,75 @@
 - **事实**：报告里那条「⚠️【要 Task 2 配合】两个常量放哪儿」读起来像**待办**；而卡片 §3.2.1 已订正成「**不许在 `main.go` 里再声明一遍**」⇒ 照报告的旧文字去 Task 2 会**重复声明** ⇒ 编译不过。
 - **建议**：协调方在报告里补一句「已由卡片 §十 第二轮订正 ⇒ 保留 `worker.go` 这一份，`main.go` 不许再声明」。
 - **状态**：**fixed**（2026-12-03 协调方已回填该说明）
+
+## M582 · 假续期器**完全忽略 ctx**，而注释的措辞超出了它实际证明的范围
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 的评审（Minor 1）
+- **位置**：`cmd/gateway/worker_test.go:667-669`（注释）、`:690-703`（`wireRefresher.RefreshTokens`）
+- **事实**：假续期器的 `<-r.release` **不看 `ctx.Done()`**，注释却写「停机的 cancel 不该打断它 ⇒ 这就是要观察的现象」。**实证**：把 `worker.go` 的 `context.WithTimeout(context.WithoutCancel(ctx), timeout)` 换成 `context.WithTimeout(ctx, timeout)`（P49-M5）后，**T49.12 仍然全绿**（红的是 T49.6）⇒ 这条用例**证不了 L2/L3**。
+- **建议**：要么把注释改成「假续期器故意忽略 ctx ⇒ 这里只用来造时序；『在飞的那一轮不被取消』由 T49.6 钉」；要么让假续期器**尊重 ctx**（`<-r.release` 与 `<-ctx.Done()` 竞速）—— 后者能在接线层多钉一层。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M583 · T49.12 只证「交出来的库是同一个库文件」，没证「是同一个连接对象」
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 的评审（Minor 2）
+- **位置**：`cmd/gateway/worker_test.go:811-849`
+- **事实**：① 若 `buildServer` 另开一个连到**同一文件**的连接（L9 说的「两个写者」），这条断言**照样绿**；② `store == nil` 只挡 untyped nil，挡不住 typed-nil（`(*poolsqlite.Store)(nil)`）。
+- **建议**：补一条 `store == capture.get()`（**指针相等**）——那才真的钉住「worker 用的就是网关自己开的那一个」；typed-nil 本仓当前不会产生，风险低。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M584 · SIGINT/SIGTERM **不取消** worker 的 ctx ⇒ 停机窗口里 worker 还会开新一轮
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 的评审（Minor 3）
+- **位置**：`cmd/gateway/main.go:414` + `:442`（`signal.NotifyContext` 在**起完 worker 之后**才建）
+- **事实**：worker 用的是**外层** ctx（`main.go:172` 传的是 `context.Background()`）⇒ 停机信号**不取消** worker 的 ctx ⇒ worker 要等 `defer workers.Stop()`（排在 `srv.Shutdown` 之后，最长 10s）才停 ⇒ 停机窗口里 worker **还会开新一轮** ⇒ 那一轮正好可能被 drain 截断 ⇒ 把「截断在飞的那一轮」的风险窗口**放宽了约 10 秒**。这是方案 §3.2.4 **逐字规定**的写法（不是实现者的自由发挥）。
+- **建议**：真修法是把 `signal.NotifyContext` 提到起 worker 之前，或让 worker 用那个派生 ctx。**本卡不改**（要与 §3.2.4 逐字一致）⇒ 记给 P4-11 的手册或后续卡。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M585 · `net.Listen` 失败 ⇒ 退出会等 `-worker-drain`（默认 30s）
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 的评审（Minor 4）
+- **位置**：`cmd/gateway/main.go:435-437`
+- **事实**：「端口被占 ⇒ 进程起不来」是**最常见的运维场景**，却会被拖成 30s 才退出 ⇒ 编排器可能误判成「卡住」而强杀（强杀 = 截断在飞的那一轮）。行为**没错**（规格要求 fail-fast）。
+- **建议**：在 P4-11 的手册里写一句「监听失败时退出会等 `-worker-drain`」；或让 `Listen` 失败这条路径用更短的 drain。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M586 · 「库关了」的判据依赖 sqlite 驱动的文案 ⇒ 文案一变就**静默假绿**
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 的评审（Minor 5）
+- **位置**：`cmd/gateway/worker_test.go:759-770`（`storeClosed`）
+- **事实**：判据是**错误文本里含 `closed`**（依赖 `sql: database is closed`）⇒ 文案一变 ⇒ 永远判成「没关」⇒ 这条断言**静默失效（假绿）**。方向是保守的（宁可漏判），但漏判 = 漏红。
+- **建议**：换成更稳的判据（如 `errors.Is(err, sql.ErrConnDone)` / `driver.ErrBadConn`），或在注释里显式标注这条依赖 sqlite 驱动文案。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M587 · 「库还没关」那段是裸 `time.Sleep(50ms)` 的轮询
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 的评审（Minor 6）
+- **位置**：`cmd/gateway/worker_test.go:911-916`
+- **事实**：与 L12「一律用带超时的等待」的**字面**要求有出入。有总上界（20 次 ⇒ 1s）⇒ 不会挂死，但形式上不是 `waitFor`。仓库里已有的 `waitFor`（`worker_test.go:182`）也是 `Sleep(10ms)` 轮询 ⇒ **风格一致**。
+- **建议**：记一笔即可，**不建议改**。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M588 · `waitForAddr` 超时 30s ⇒ 复现一条变异 ≈ 60s+
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 的评审（Minor 7）
+- **位置**：`cmd/gateway/worker_test.go:891`（`waitForAddr`）
+- **事实**：P49-M10 变红时，T49.12 与 T48.17 都要**各等 30s** 才红 ⇒ 复现一条变异 ≈ 60s+。有界、不算挂死（L12 合规），但复现体验偏慢。
+- **建议**：可给 `waitForAddr` 一个更短的超时（网关起不来是 fail-fast，5s 足够）—— 但那是 `main_test.go` 的既有代码，本卡不许改 ⇒ 记给后续。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M589 · 「轮次计数」其实是**每账号的调用次数**，字段名会漂
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 的评审（Minor 8）
+- **位置**：`cmd/gateway/worker_test.go:692`（`r.calls++`）
+- **事实**：当前库里有且只有 1 个候选号 ⇒ 「次数 == 轮次」；将来这个用例里多插一个号，计数就不再等于轮次 ⇒ 断言的**语义会漂**。
+- **建议**：字段名改成 `attempts`，或在注释里点明「一个候选 ⇒ 次数 == 轮次」。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M590 · 额度/到期两路的周期也给了 20ms ⇒ 三个 worker 一起 20ms 打同一个 SQLite 库
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 的评审（Minor 9）
+- **位置**：`cmd/gateway/worker_test.go:862-864`（`quotaInterval`/`expiryInterval`）
+- **事实**：约 150 次 sweep/秒 ⇒ 纯浪费 CPU；而且额度那一路会**真的去探测**（探针恒失败）⇒ 把「轮次计数在涨」这个观测对象（续期那一路）与另外两路搅在一起。
+- **建议**：这两路在用例里**根本不被断言** ⇒ 周期调大到 1s 即可（T49.12 只盯续期那一路）。
+- **状态**：todo（Minor / 整分支评审处置）

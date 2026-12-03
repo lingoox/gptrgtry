@@ -849,7 +849,11 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- \
 
 **Files:**
 - Modify: `cmd/gateway/main.go`（**四处**，逐字照抄 §3.2）
-- Modify: `cmd/gateway/main_test.go`（**只许改 3 处 `buildServer` 调用点** —— 各加一个 `_`；**其余一个字都不许改**）
+- Modify: `cmd/gateway/main_test.go`（**只许改 3 处 `buildServer` 调用点** —— 各加一个 `_`；
+  **另外**（第七轮订正）只许在 `TestRunServeShutsDownGracefully`（T48.17）里装一个
+  **永不联网**的假 worker 依赖（`workerDepsFactory` 的假实现 + `t.Cleanup` 还原）——
+  为此**允许加一行 import**（`errors`）与**新增那个辅助函数**；
+  **其余一个字都不许改**）
 - Modify: `cmd/gateway/worker_test.go`（**只许加 T49.12**；已有的用例一个字都不许改）
 
 **Interfaces:**
@@ -869,7 +873,46 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- \
 - [ ] **Step 3**: 改 `runServe` —— 起 worker + `defer workers.Stop()`，逐字照抄 §3.2.4。
   - ⚠️ **`defer workers.Stop()` 必须在 `defer closeAll()` **之后**注册** ⇒ LIFO ⇒ worker 先停、库后关（L11）。
   - ⚠️ **起 worker 失败 ⇒ `return err`** ⇒ 进程起不来（L4）。
-- [ ] **Step 4**: 改 `cmd/gateway/main_test.go` 的 **3 处** `buildServer` 调用点（各加一个 `_`），**其余一个字都不许改**。
+- [ ] **Step 4**: 改 `cmd/gateway/main_test.go` 的 **3 处** `buildServer` 调用点（各加一个 `_`），
+  **并且**给 `TestRunServeShutsDownGracefully`（T48.17）装上**永不联网**的假 worker 依赖；
+  **其余一个字都不许改**。
+  - ⚠️ **为什么**（第七轮订正）—— `runServe` 无条件用**真的** `workerDepsFactory`
+    ⇒ 网关一起来，三个 worker **立刻**开跑（`runWorker` 的第一轮不等 interval），扫的是**真账号库**。
+    T48.17 只装了 `useFakeClient(t)`（换的是 `clientFactory`，**不是** `workerDepsFactory`）
+    ⇒ 现在之所以还离线，**纯粹因为那条用例的账号库是空的**
+    ⇒ 一旦有人往那条用例的库里插一个号，测试就会**真的**打到
+    `auth.openai.com` / `chatgpt.com` ⇒ 续期是**轮换操作** ⇒ 运营的号被轮换掉（**不可逆**）
+    ⇒ **「测试全部离线」这条全局硬约束不能靠「库恰好是空的」这种隐式前提维持**。
+  - ⚠️ **允许的方向**（不许动生产代码）：**只许动测试侧**，且**只许动 `cmd/gateway/main_test.go`**；
+    **不许**改 `worker.go` / `main.go` 的**生产代码**来关这个缝。
+  - ⚠️ **怎么装**（与 `useFakeClient(t)` 同一个套路：换掉全局接线点 + `t.Cleanup` 还原）：
+    ```go
+    // useFakeWorkerDeps 把 workerDepsFactory 换成**永不联网**的假依赖,测试结束自动还原。
+    //
+    // ⚠️ **为什么要有它**:runServe 无条件用真的 workerDepsFactory
+    // ⇒ 网关一起来,三个 worker 就立刻开跑,扫的是**真账号库**
+    // ⇒ 测试一旦往那条用例的库里插一个号,就会真的打到 auth.openai.com / chatgpt.com
+    // ⇒ 续期是**轮换操作** ⇒ 运营的号会被轮换掉(不可逆)。
+    func useFakeWorkerDeps(t *testing.T) {
+        t.Helper()
+        old := workerDepsFactory
+        workerDepsFactory = func(store pool.Store) workerDeps {
+            return workerDeps{
+                store:     store,
+                refresher: &fakeRefresher{err: errors.New("占位续期失败:测试不许联网")},
+                prober:    &fakeProber{err: errors.New("占位额度失败:测试不许联网")},
+            }
+        }
+        t.Cleanup(func() { workerDepsFactory = old })
+    }
+    ```
+    - `fakeRefresher` / `fakeProber` **复用 `worker_test.go` 里已有的那两个**
+      （同一个 package `main` ⇒ 直接可用）⇒ **不许**在 `main_test.go` 里再抄一份。
+    - 两个假实现都**恒失败** ⇒ 不改任何账号的状态，也不发任何网络请求。
+    - ⚠️ `main_test.go` 的 import 块当前**没有** `"errors"` ⇒ **允许加这一行**。
+    - ⚠️ `TestRunServeShutsDownGracefully` 里**加一行 `useFakeWorkerDeps(t)`**
+      （紧挨 `useFakeClient(t)`）。
+    - ⚠️ 凭据一律占位；错误文本里**不许**出现任何真实邮箱 / token。
 - [ ] **Step 5**: 在 `cmd/gateway/worker_test.go` 里**加 T49.12**。
 - [ ] **Step 6**: 跑测试确认绿 ——
   ```bash
@@ -1013,3 +1056,36 @@ Task 2 已把该不变量**写进 `-worker-drain` 的开关说明**（L5 的 ①
 **L5 的 ②（P4-11 的运维手册）尚未销** ⇒ 义务留给 P4-11。
 
 ⚠️ **Task 2 已实现，待评审**。
+
+### 第七轮（Task 2 评审交回后 —— **「测试离线」这条硬约束不能靠隐式前提维持**）
+
+Task 2 评审者 `a469e10c7237ad006`：**规格 ✅ / 质量 Approved**（**零 Critical**、**一条 Important**、**9 条 Minor**）。
+
+- ⚠️ **Important-1** —— `runServe` 无条件用**真的** `workerDepsFactory`（`main.go:423`），
+  而 T48.17（`main_test.go:705`）只装了 `useFakeClient(t)`（换的是 `clientFactory`，**不是** `workerDepsFactory`）
+  ⇒ 网关一起来，三个 worker **立刻**开跑，扫的是**真账号库**。
+  ⇒ **当前之所以仍然离线，纯粹是因为那条用例的账号库是空的** ——
+  一旦有人往那条用例的库里插一个 `need_refresh` 或 `fresh` 的号，
+  测试就会**真的**去 `auth.openai.com` / `chatgpt.com` 发请求，
+  而**续期是轮换操作** ⇒ 那是记忆里「`go test` 真去 auth.openai.com 把运营的号轮换掉」的**同款事故**。
+  ⇒ 评审者判定：**不阻塞**（不是规格违规，当前也没有任何测试会打到真上游），
+  但它指出：**「测试全部离线」这条全局硬约束现在靠一个隐式前提维持着** ——
+  隐式前提最容易被下一个人无意破坏，而破坏的后果是**不可逆的号损失**。
+
+- ⇒ **第七轮订正**（**先订正方案，再修代码**；**不动已交付的生产代码**）：
+  ① **Task 2 的 Files 行**放开 `main_test.go` 的**第二类**改动：
+     「在 `TestRunServeShutsDownGracefully` 里装一个**永不联网**的假 worker 依赖
+     （`workerDepsFactory` 的假实现 + `t.Cleanup` 还原），并为此加一行 `errors` import」；
+  ② **Task 2 的 Step 4** 重写：写明**为什么**（含「离线靠隐式前提维持」这条论证）、
+     **允许的方向**（**只许动测试侧、只许动 `main_test.go`、
+     不许动 `worker.go`/`main.go` 的生产代码**）、以及**怎么装**
+     （给出 `useFakeWorkerDeps` 的完整代码 + 复用 `worker_test.go` 已有的
+     `fakeRefresher`/`fakeProber` ⇒ **不许重抄一份**）。
+  ⇒ 修的是评审者建议的**第 2 条**（「给 T48.17 补上与 `useFakeClient(t)` 同款的 `t.Cleanup` 假工厂」）。
+
+- ⚠️ 评审者另两条建议**本卡不做**：
+  - 第 1 条（`TestMain` 全局兜底）—— 会改**整个 package** 的默认行为，
+    与 T49.12 自己换 `workerDepsFactory` 的做法叠在一起 ⇒ 风险大于收益；
+  - 第 3 条（守卫用例：把 `authrefresh`/`imgquota` 的 `BaseURL` 指到不可路由地址）——
+    要动 `internal/pool/authrefresh` / `internal/pool/imgquota` 的构造
+    ⇒ 撞 **§3.3 不许改清单**（`internal/pool/**` 一个字都不许动）⇒ 记入后续卡。
