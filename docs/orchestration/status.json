@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 18:31:33",
+  "generated_at": "2026-12-03 18:48:56",
   "counts": {
     "done": 32,
     "doing": 1,
@@ -653,14 +653,14 @@
       "deps": [
         "P4-8"
       ],
-      "stage": "impl",
+      "stage": "review",
       "fix_round": "",
       "goal": "网关进程把账号池的三个后台 worker 跑起来：401 自动续期、额度状态自动更新、过期租约定时回收。",
       "result": "网关跑着的时候，账号池会自己续期、自己更新额度、自己回收过期租约 —— 不用人工干预。",
       "human_only": false,
-      "agent": "subagent(a5a903e877e15523d)",
+      "agent": "subagent(a469e10c7237ad006)",
       "updated": "2026-12-03",
-      "commit": "281eda8",
+      "commit": "281eda8,f542229",
       "file": "docs/orchestration/tasks/P4-9.md"
     },
     {

@@ -565,6 +565,7 @@ func failureKind(err error) string {
 #### 3.2.3 `registerFlags`（加在 `suspectWindow` 那行之后）
 
 ```go
+	// ⚠️ **后台 worker 的间隔 / 批量 / 超时 / 收尾** —— 走的是同一张开关表(L6)。
 	fs.DurationVar(&o.refreshInterval, "refresh-interval", pool.DefaultRefreshInterval, "续期巡检周期")
 	fs.IntVar(&o.refreshBatch, "refresh-batch", pool.DefaultRefreshBatch, "一轮最多续期多少个账号")
 	fs.DurationVar(&o.quotaInterval, "quota-interval", pool.DefaultQuotaInterval, "额度巡检周期(也是同一个账号两次巡检的最小间隔)")
@@ -572,7 +573,15 @@ func failureKind(err error) string {
 	fs.DurationVar(&o.expiryInterval, "expiry-interval", pool.DefaultExpiryInterval, "到期扫描周期")
 	fs.IntVar(&o.expiryBatch, "expiry-batch", pool.DefaultExpiryBatch, "一轮最多恢复多少个账号")
 	fs.DurationVar(&o.workerTimeout, "worker-timeout", defaultWorkerTimeout, "一轮巡检的最长时长")
-	fs.DurationVar(&o.workerDrain, "worker-drain", defaultWorkerDrain, "停机时最多等后台 worker 收尾多久")
+	// ⚠️ **-worker-drain 必须 >= 一轮续期的最长时间** ——
+	// 停机时 cancel **不会**打断在飞的那一轮(那轮操作跑在 context.WithoutCancel 上)
+	// ⇒ drain 等不到它 ⇒ 那一轮被截断 ⇒ 若那一轮是续期:
+	// **上游已经轮换了 refresh_token,新 token 落不了库**
+	// ⇒ 库里那份已作废 ⇒ 下一轮 invalid_grant ⇒ **号被判死、不可逆**(要人工重新导入)。
+	// ⚠️ **默认的 drain(30 秒)小于默认的 timeout(10 分钟)** ⇒ 默认配置下就有这个风险
+	// ⇒ 一轮续期的最长时间 = -refresh-batch 个号 × 单号续期耗时 ⇒ 按这个数调 drain。
+	fs.DurationVar(&o.workerDrain, "worker-drain", defaultWorkerDrain,
+		"停机时最多等后台 worker 收尾多久;必须 >= 一轮续期的最长时间(否则在飞的那一轮被截断,已轮换的 token 落不了库,号会被判死)")
 ```
 
 #### 3.2.4 `buildServer` 的签名 + `runServe` 的接线
@@ -750,6 +759,8 @@ SIGINT / SIGTERM
 | **P49-M9** | **批量上限被写死** | `cmd/gateway/worker.go`：`Limit: p.RefreshBatch,` ⇒ 换成 `Limit: pool.DefaultRefreshBatch,` | T49.11 |
 | **P49-M10** | **`buildServer` 不交出账号库** | `cmd/gateway/main.go`：`	return gw, poolStore, closeAll, nil` ⇒ 换成 `	return gw, nil, closeAll, nil` ⇒ worker 拿到 nil 库 ⇒ fail-fast ⇒ **网关起不来** | T49.12 |
 
+⚠️ **P49-M10 会连带点红 T48.17**（`TestRunServeShutsDownGracefully`）—— 变异让网关彻底起不来 ⇒ 连累「优雅退出」那条 ⇒ **连带红、不是假红**（协调方与实现者都实测过）。
+
 ⚠️ **表里的 `|` 不许出现**（有的话要转义成 `\|`）—— 否则那一行的列会串位。
 
 ### 6.2 硬约束（**与前几卡同款**）
@@ -853,7 +864,8 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- \
     ⇒ 丢已轮换的 token ⇒ **号被判死、不可逆**）⇒ **这句话是 Task 2 的交付内容之一**。
 - [ ] **Step 2**: 改 `buildServer` 的**签名与 12 处 return**（**11 处错误 return + 1 处成功 return**）—— 逐字照抄 §3.2.4。
   - ⚠️ **末尾的 return 必须带上 `poolStore`** ⇒ worker 用的是**同一个库**（L9）。
-  - ⚠️ **改完再数一遍**：`grep -c "return nil, nil, " cmd/gateway/main.go` 改前是 **11** ⇒ 改后应为 **0**（那 11 处都要变成四个返回值）。
+  - ⚠️ **改完再数一遍** —— ⚠️ **别用 `grep -c "return nil, nil, "`**（**它是子串**，改后的 `return nil, nil, nil, err` **仍然以它开头** ⇒ 改前改后都是 11 ⇒ **照字面数会误判成漏改**）。
+    ⇒ **正确的检查**：`grep -c "return nil, nil, nil, " cmd/gateway/main.go` = **11** **且** `grep -c "return nil, nil, err" cmd/gateway/main.go` = **0**。
 - [ ] **Step 3**: 改 `runServe` —— 起 worker + `defer workers.Stop()`，逐字照抄 §3.2.4。
   - ⚠️ **`defer workers.Stop()` 必须在 `defer closeAll()` **之后**注册** ⇒ LIFO ⇒ worker 先停、库后关（L11）。
   - ⚠️ **起 worker 失败 ⇒ `return err`** ⇒ 进程起不来（L4）。
@@ -978,4 +990,26 @@ Task 2 的 brief 生成出来后，发现 **§八 Task 2 的 Step 2 还写着「
 ⇒ **订正**：Step 2 改成「**12 处 return（11 + 1）**」，并写明「**改完再数一遍**
 （`grep -c "return nil, nil, " cmd/gateway/main.go` 改前是 11，改后应为 0）」。
 
-⚠️ **Task 1 已关闭；Task 2 本轮派发**。
+### 第六轮（Task 2 交回后 —— **又一处方案缺陷 + 一处 §3.2 与交付不同步**）
+
+Task 2 实现者交回时提的三条顾虑里，**第一条是方案的错**：
+
+- ⚠️ **方案给的「改完再数一遍」检查是错的** —— 方案写
+  `grep -c "return nil, nil, " cmd/gateway/main.go` 改后应为 **0**，
+  但**改后的 `return nil, nil, nil, err` 仍然以 `return nil, nil, ` 开头** ⇒
+  那个 pattern 改前改后都是 **11** ⇒ **照字面数会误判成漏改**。
+  ⇒ **订正**：正确的检查是
+  **`grep -c "return nil, nil, nil, "` = 11** **且** **`grep -c "return nil, nil, err"` = 0**。
+
+- ⚠️ **§3.2.3 与交付不同步** —— Task 2 Step 1 要求「`-worker-drain` 的开关说明必须写明
+  『它必须 ≥ 一轮续期的最长时间』」，而 §3.2.3 的代码块里**没有这句话**
+  ⇒ 实现者**照 Step 1 的要求**加上了 ⇒ §3.2.3 与交付不一致 ⇒ 「逐字照抄」这条对不上。
+  ⇒ **订正**：§3.2.3 的代码块**换成实际交付的那一段**（含解释性注释与 drain 的说明文字）⇒ 恢复一致。
+
+- **P49-M10 的连带红**已补进 §6.1 的那一行（T48.17 `TestRunServeShutsDownGracefully` 连带红 ⇒ 不是假红）。
+
+⚠️ **默认值的错配仍未消**（卡片级，`worker.go` 与 §3.1 逐字一致 ⇒ 本卡不改它）：
+Task 2 已把该不变量**写进 `-worker-drain` 的开关说明**（L5 的 ① 已销），
+**L5 的 ②（P4-11 的运维手册）尚未销** ⇒ 义务留给 P4-11。
+
+⚠️ **Task 2 已实现，待评审**。
