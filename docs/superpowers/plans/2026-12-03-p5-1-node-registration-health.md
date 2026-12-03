@@ -538,6 +538,13 @@ import (
 	"gptrgtry/internal/control"
 )
 
+// maxBodyBytes 是请求体的上限(1 MiB)。
+//
+// ⚠️ **必须有上限** —— 只靠「持有合法密钥」这一层是不够的:
+// 一个节点就能 POST 超大 body(或超大的 metrics map)把主控内存打爆;
+// 主控一挂,全部节点的心跳都拿到 404 ⇒ 重新注册风暴 ⇒ **单点故障放大成全网故障**。
+const maxBodyBytes = 1 << 20
+
 // Server 是主控的 HTTP 面。
 type Server struct {
 	reg     *Registry
@@ -599,9 +606,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未授权"})
 		return
 	}
+	// ⚠️ **先卡住请求体大小** —— 解码前限流,超大 body 直接 400,不许进内存。
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var req control.RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法的 JSON"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法的 JSON 或超过大小上限"})
 		return
 	}
 	// ⚠️ **节点名必须与密钥对应的那一个一致** —— 否则拿着 A 的密钥能注册成 B。
@@ -627,9 +636,11 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未授权"})
 		return
 	}
+	// ⚠️ **先卡住请求体大小** —— 同注册路径。
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var req control.HeartbeatRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法的 JSON"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法的 JSON 或超过大小上限"})
 		return
 	}
 	if req.NodeID != caller {
@@ -1353,7 +1364,7 @@ control agent ──(按主控给的间隔)──POST /control/v1/nodes/heartbea
 | **T51.5** | session 不符 | 心跳的 `session_id` 与注册的不一致 ⇒ **404** |
 | **T51.6** | 主动下线 | 心跳带 `draining=true` ⇒ 状态 `draining`；再推过 TTL+Grace ⇒ **仍是 `draining`**（终态） |
 | **T51.7** | 排序 | 注册三个乱序的节点 ⇒ 列表按 `node_id` 升序 |
-| **T51.8** | 鉴权 | 错密钥 ⇒ **401**；正确密钥 + **别的 `node_id`** ⇒ **403**；没带 `Authorization` ⇒ **401** |
+| **T51.8** | 鉴权 | 错密钥 ⇒ **401**；正确密钥 + **别的 `node_id`** ⇒ **403**；没带 `Authorization` ⇒ **401**。⚠️ **注册与心跳两条路径都要测** —— 心跳那处的 `node_id` 校验是「拿着 A 的密钥不能冒充 B」的**唯一**防线（`session_id` 会随节点列表泄露给任意已鉴权节点，当不了第二因子） |
 | **T51.9** | 目录清空 | 换一个空目录 ⇒ 心跳 ⇒ **404** ⇒ agent 重新注册 |
 | **T51.10** | agent 循环 | 对着假主控跑 `Run`：注册一次 ⇒ 之后周期心跳；假主控回 404 ⇒ **重新注册**；假主控挂掉 ⇒ **退避重试**（等待时长递增且有上限） |
 | **T51.11** | 构造期校验 | `TTL <= HeartbeatInterval` ⇒ `master.New` **直接报错** |
@@ -1377,6 +1388,7 @@ control agent ──(按主控给的间隔)──POST /control/v1/nodes/heartbea
 | **P51-M6** | `Agent.Run` 里把 `registered = false`（404 分支）删掉 | T51.10 |
 | **P51-M7** | `master.New` 里把 `o.TTL <= o.HeartbeatInterval` 的报错去掉 | T51.11 |
 | **P51-M8** | `Registry.Register` 里改成「同 `node_id` 已存在就报错」而不是 upsert | T51.2 |
+| **P51-M10** | `Server.handleHeartbeat` 里把 `req.NodeID != caller ⇒ 403` 的判断去掉 | T51.8（**新增的心跳子用例**） |
 
 ### 6.2 硬约束（**与前几卡同款**）
 
@@ -1435,6 +1447,9 @@ control agent ──(按主控给的间隔)──POST /control/v1/nodes/heartbea
 - [ ] **Step 5: 写 `server_test.go`** —— 覆盖 **T51.8、T51.9、T51.12、T51.13**：
   用 `net/http/httptest` 起假主控；**密钥一律用占位值**（`test-control-secret`）；
   T51.12 要**逐条**断言错误文本里**不出现**那个密钥（**断言真实值不出现，不要断言「*** 出现没出现」**）。
+  ⚠️ **T51.8 必须覆盖「注册」与「心跳」两条路径** —— 心跳那处的 `node_id` 校验是唯一防线，
+  只测注册路径的话**删掉心跳那处校验整套测试仍然全绿**（实测过 ⇒ 那是假覆盖）。
+  ⚠️ **还要测请求体上限**：POST 一个超过 `maxBodyBytes` 的 body ⇒ **400**（不是 500、不是连接被掐断）。
 - [ ] **Step 6: 跑测试**：
   ```bash
   env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN -u OPENAI_SESSION_TOKEN -u OPENAI_ACCOUNT_ID \
@@ -1600,3 +1615,38 @@ Task 1 实现者交回（`61d9c07` 实现 / `98eaafa` 补测 / `14214ee` 报告�
 实现者另报了「`List()`/`Get()` 是『Sweep 一次 → 再加锁读』两步 ⇒ 并发下状态可能晚一个扫描间隔」。
 协调方**先不改**：那是**方案 §3.2 参考实现的原样**，且目录是**活性视图**（运维读列表拿到的是一个时间点的快照，
 晚一个扫描间隔无害）⇒ **改成合并加锁会偏离已验证的参考实现** ⇒ 交由评审判定是否升级为 Important。
+
+### 第三轮（Task 1 评审后 —— **先订正方案，再修代码**）
+
+Task 1 评审（`3143b25`）结论：**规格 ✅ / 质量「需修改」**（**0 Critical、2 Important、8 Minor**）。
+
+#### 协调方对两条 Important 的独立复核
+
+- **I-1（心跳路径的 `node_id` 校验零覆盖）—— 成立**。
+  协调方在仓库外副本把 `handleHeartbeat` 里那 4 行 `403` 分支删掉（`caller` 改成 `_`）
+  ⇒ `go test ./internal/control/master/ -count=1` **仍然全绿** ⇒ 这条护栏确实**没有任何测试**。
+  ⇒ 修法：**在 `TestServerAuth` 补一条心跳子用例**（用 `node-a` 的密钥发 `node_id="node-b"` 的心跳 ⇒ 断言 403）。
+- **I-2（请求体没有大小上限）—— 成立，且属**方案层面缺口** ⇒ 先订正方案**：
+  §3.3 的参考实现**原样**就没有 `http.MaxBytesReader` ⇒ 若让实现者直接改，就**偏离了「逐字照抄」的基准**；
+  ⇒ 正确次序是**先把上限写进 §3.3**，再让实现者照新方案改代码。
+  ⇒ 改法：加 `const maxBodyBytes = 1 << 20`；注册与心跳两条路径**解码前**都做
+  `r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)`；超限回 **400**（文案改成「不是合法的 JSON 或超过大小上限」）。
+  ⚠️ **为什么这条不是「过度设计」**：只靠「持有合法密钥」这一层挡不住 —— 一个节点就能 POST 超大 body
+  把主控内存打爆 ⇒ 主控一挂，全部节点心跳拿 404 ⇒ 重新注册风暴 ⇒ **单点故障被放大成全网故障**，
+  恰恰是本卡想避免的形态。
+
+#### 本轮同步订正的两处口径（防后面几张卡踩同一个坑）
+
+- **§五 T51.8** 补一句：**注册与心跳两条路径都要测** —— 心跳那处校验是唯一防线
+  （`session_id` 会随节点列表泄露给任意已鉴权节点，**当不了第二因子**）。
+- **§6.1** 补一条新变异 **P51-M10**：`Server.handleHeartbeat` 里去掉 `req.NodeID != caller ⇒ 403` ⇒ 应红在 T51.8 的**新子用例**。
+  ⚠️ **编号避开实现者自加的 P51-M9**（它那条是「把 `Grace` 兜底写成 `< 0`」⇒ 与本方案第一轮修掉的是同一个 bug）。
+
+#### ⚠️ 本轮抓到的**我自己的两处错**
+
+1. **brief 附六把 Task 2 / Task 3 对调了**（写「`cmd/control` 与 `internal/control/agent` 是 Task 2 / Task 3 的活」，
+   而方案里是 **Task 2 = agent、Task 3 = cmd/control**）⇒ 实现者的报告照抄了 brief ⇒ 报告也跟着写反。
+   ⇒ **对 Task 1 无实质影响**（Task 1 两个都不做），但 **Task 2 的 brief 必须用正确口径**。
+2. **协调方先前那句「§3.1/§3.2/§3.3 与交付 sha1 全等」在 §3.2 上是错的** ——
+   那是**在订正 §3.2 的空格之前**说的；订正后（`86455f9`）才全等，评审者拿的是**旧 brief 片段**做的比对。
+   ⇒ **结论不变**：该修的是 brief/方案片段（它本来就不是 gofmt-clean），交付文件是对的。
