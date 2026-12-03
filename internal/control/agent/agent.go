@@ -83,7 +83,8 @@ type Config struct {
 //
 // ⚠️ **Run 不是并发安全的** —— 一个 Agent 只由一个 goroutine 驱动(通常是 Run)。
 // ⚠️ **但导出的 Register / Heartbeat 是并发安全的** —— 它们只读配置,
-// 只写 session 与 interval(后者有锁保护)。
+// 只写 session、interval 与 configVersion(都有锁保护);applyMu 负责把
+// 「比版本 → 应用 → 记版本」这一串串行化。
 type Agent struct {
 	cfg     Config
 	client  *http.Client
@@ -97,6 +98,15 @@ type Agent struct {
 	//
 	// ⚠️ **由 mu 保护** —— 心跳与注册可能来自不同的 goroutine。
 	configVersion uint64
+	// applyMu 把「比版本 → 应用 → 记版本」这一串**串行化**。
+	//
+	// ⚠️ **必须是独立的锁,不许复用 mu** —— `ApplyConfig` 是**调用方回调**,
+	// 回调里可能反过来调 agent(比如取 metrics)⇒ 持 `mu` 去调它会**死锁**。
+	//
+	// ⚠️ **为什么需要它** —— 「比版本」与「记版本」之间隔着一次**任意的回调**,
+	// 两步**不在同一把锁里** ⇒ 两个并发的 applySnapshot 可以**都**通过版本比较、
+	// **都**去应用 ⇒ 旧的那份可能在新的之后生效(节点退回旧配置)。
+	applyMu sync.Mutex
 }
 
 // New 造一个 agent。
@@ -295,10 +305,16 @@ func (a *Agent) metrics() map[string]int64 {
 // ⚠️ **只接受版本号更大的** —— 乱序到达的旧配置必须丢掉(见 control.Newer)。
 // ⚠️ **version=0 不应用** —— 那表示「主控没有配置」。
 // ⚠️ **应用失败 ⇒ 版本号不更新** ⇒ 下次心跳会再试;失败要走 OnError。
+//
+// ⚠️ **整串必须串行化(applyMu)** —— 「比版本 → 应用 → 记版本」是一个**整体**:
+// 不然两个并发调用可以**都**通过版本比较、都去应用 ⇒ **旧配置后到先赢**。
+// ⇒ **不许复用 mu** —— ApplyConfig 是调用方回调,回调里可能反过来调 agent。
 func (a *Agent) applySnapshot(s *control.ConfigSnapshot) {
 	if s == nil || s.Version == 0 {
 		return
 	}
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
 	if !control.Newer(s.Version, a.currentConfigVersion()) {
 		return
 	}
@@ -332,7 +348,12 @@ func (a *Agent) setConfigVersion(v uint64) {
 //
 // ⚠️ **只在「主控不认识我们」时调用** —— 那意味着主控重启过,
 // 它的版本号从 1 重新开始 ⇒ 不清零的话节点会永远拒绝新版本(见方案的 D3)。
+//
+// ⚠️ **必须与 applySnapshot 同一把锁(applyMu)** —— 否则「归零」可能插在
+// 「比版本 → 应用 → 记版本」的中间 ⇒ 刚应用完的版本号被抹掉。
 func (a *Agent) resetConfigVersion() {
+	a.applyMu.Lock()
+	defer a.applyMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.configVersion = 0

@@ -1393,3 +1393,180 @@ func TestAgentMetricsWithoutSourceStillCarryConfigVersion(t *testing.T) {
 		t.Fatalf("metrics = %v, 期望只有 config_version 一个键", m)
 	}
 }
+
+// T52.25 · 并发应用 —— 「比版本 → 应用 → 记版本」必须是一个**整体**。
+//
+// ⚠️ **这条是「证明没发生」的断言** —— 用**有界等待**(不是裸 time.Sleep):
+// 第二个 applySnapshot 应当在 300ms 内**进不去** `ApplyConfig` 回调。
+// ⚠️ **为什么这样写不会 flaky** —— 证明「缺席」时,**机器越慢越不容易误红**
+// (慢只可能让「第二个进不去」更容易成立);而**去掉串行化**之后,
+// 第二个会**立刻**进去 ⇒ **必定**变红。
+//
+// ⚠️ **本机没有 gcc ⇒ `go test -race` 跑不了** ⇒ 这条用例是并发正确性的
+// **唯一护栏** ⇒ 写得扎实一点:
+//   - 断言一:**同一时刻在回调里的最大个数 == 1**(可重入的探针);
+//   - 断言二:**新版本必须赢** —— 旧的那份不许后到先赢。
+func TestAgentApplySnapshotIsSerialized(t *testing.T) {
+	oldCfg := control.NodeConfig{Concurrency: 5}
+	newCfg := control.NodeConfig{Concurrency: 6}
+
+	var mu sync.Mutex
+	// inside 是「当前在回调里的个数」;maxInside 是它的**最大值**。
+	inside := 0
+	maxInside := 0
+	// applied 按调用顺序记下每次拿到的配置。
+	applied := make([]control.NodeConfig, 0, 2)
+
+	// enteredOld / enteredNew 是「进过回调」的信号(容量 1,重复进也不会阻塞)。
+	enteredOld := make(chan struct{}, 1)
+	enteredNew := make(chan struct{}, 1)
+	// releaseOld 是「放行旧的那份」的闸门 —— 让它**后到**。
+	releaseOld := make(chan struct{})
+
+	apply := func(c control.NodeConfig) error {
+		mu.Lock()
+		inside++
+		if inside > maxInside {
+			maxInside = inside
+		}
+		applied = append(applied, c)
+		mu.Unlock()
+
+		if c.Concurrency == oldCfg.Concurrency {
+			select {
+			case enteredOld <- struct{}{}:
+			default:
+			}
+			// ⚠️ **旧的那份在这里等着** —— 让它**后到**(制造「旧配置后到先赢」的现场)。
+			<-releaseOld
+		} else {
+			select {
+			case enteredNew <- struct{}{}:
+			default:
+			}
+		}
+
+		mu.Lock()
+		inside--
+		mu.Unlock()
+		return nil
+	}
+
+	a := mustNew(t, Config{
+		// ⚠️ **不发任何 HTTP 请求** —— 这条用例直接调 applySnapshot。
+		MasterURL:   "http://127.0.0.1:1",
+		NodeID:      "node-a",
+		Secret:      testSecret,
+		ApplyConfig: apply,
+	})
+
+	// release 幂等 —— t.Fatal 会提前退出,得保证闸门一定被放行(不留死锁的 goroutine)。
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseOld) }) }
+	defer release()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// ⚠️ **旧的那份先动手**(v5) —— 它会在回调里等着不放手。
+	go func() {
+		defer wg.Done()
+		a.applySnapshot(&control.ConfigSnapshot{Version: 5, Config: oldCfg})
+	}()
+
+	// 等旧的那份**确实进了回调** —— 后面才有「第二个进不去」可言。
+	select {
+	case <-enteredOld:
+	case <-time.After(5 * time.Second):
+		t.Fatal("旧的 applySnapshot 没有进入 ApplyConfig 回调(测试本身有问题)")
+	}
+
+	// ⚠️ **新的那份(v6)并发动手** —— 在旧的那份还卡在回调里的时候。
+	go func() {
+		defer wg.Done()
+		a.applySnapshot(&control.ConfigSnapshot{Version: 6, Config: newCfg})
+	}()
+
+	// ⚠️ **证明缺席** —— 第二个**进不去**回调(300ms 内)。
+	select {
+	case <-enteredNew:
+		t.Fatal("两个 applySnapshot 同时进入了 ApplyConfig 回调 ⇒ 版本比较与应用不是原子的")
+	case <-time.After(300 * time.Millisecond):
+		// 第二个确实没进来 ⇒ 串行化生效。
+	}
+
+	// 放行旧的那份 —— 它会**后到**;串行化下,新的那份随后才轮到。
+	release()
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("两个 applySnapshot 都没结束(疑似死锁)")
+	}
+
+	mu.Lock()
+	gotMax := maxInside
+	gotApplied := append([]control.NodeConfig(nil), applied...)
+	mu.Unlock()
+
+	// ⚠️ **同一时刻只允许一个在回调里** —— 回调不可重入。
+	if gotMax != 1 {
+		t.Fatalf("同一时刻在 ApplyConfig 回调里的最大个数 = %d, 期望 1(必须串行化)", gotMax)
+	}
+	if len(gotApplied) != 2 {
+		t.Fatalf("ApplyConfig 被调用 %d 次, 期望 2 次(实际=%v)", len(gotApplied), gotApplied)
+	}
+	// ⚠️ **新版本必须赢** —— 旧的那份后到,也不许把生效的配置退回去。
+	if gotApplied[1] != newCfg {
+		t.Fatalf("最后一次应用的配置 = %+v, 期望 %+v(旧配置不许后到先赢)", gotApplied[1], newCfg)
+	}
+	if v := a.currentConfigVersion(); v != 6 {
+		t.Fatalf("本地配置版本 = %d, 期望 6(新版本必须赢,旧的不许把它退回去)", v)
+	}
+}
+
+// T52.25b · `ApplyConfig` 回调里**可以反过来调 agent**(比如取 metrics)—— 不许死锁。
+//
+// ⚠️ **这条钉住「applyMu 必须是一把独立的锁」** —— 如果有人图省事**复用 `mu`**
+// (持 `mu` 去调回调),回调里再取 `mu` 就**死锁** ⇒ 本例会超时失败。
+// ⚠️ 这条是 brief 之外的**补充护栏**(brief 只点名了 T52.25)——
+// 但「不许复用 mu」是这一轮修复的**根因约束**,值得钉死。
+func TestAgentApplyConfigMayReenterAgent(t *testing.T) {
+	// ⚠️ **回调里要用的 a** —— 先声明再赋值(闭包捕获变量)。
+	var a *Agent
+	var gotVersion int64
+	finished := make(chan struct{})
+
+	a = mustNew(t, Config{
+		// ⚠️ **不发任何 HTTP 请求** —— 这条用例直接调 applySnapshot。
+		MasterURL: "http://127.0.0.1:1",
+		NodeID:    "node-a",
+		Secret:    testSecret,
+		ApplyConfig: func(control.NodeConfig) error {
+			// ⚠️ **回调里反过来调 agent** —— metrics → currentConfigVersion → 持 `mu`。
+			gotVersion = a.metrics()["config_version"]
+			return nil
+		},
+	})
+
+	go func() {
+		a.applySnapshot(&control.ConfigSnapshot{Version: 3, Config: control.NodeConfig{Concurrency: 3}})
+		close(finished)
+	}()
+
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("回调里反过来调 agent 之后一直没返回 ⇒ 死锁了(applyMu 必须独立于 mu)")
+	}
+
+	// ⚠️ **回调执行时版本还没记上** —— 记版本发生在回调**之后**。
+	if gotVersion != 0 {
+		t.Fatalf("回调里看到的 config_version = %d, 期望 0(记版本发生在回调之后)", gotVersion)
+	}
+	if v := a.currentConfigVersion(); v != 3 {
+		t.Fatalf("本地配置版本 = %d, 期望 3", v)
+	}
+}
