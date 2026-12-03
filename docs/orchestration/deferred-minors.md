@@ -8491,3 +8491,27 @@
 - **事实**：约 150 次 sweep/秒 ⇒ 纯浪费 CPU；而且额度那一路会**真的去探测**（探针恒失败）⇒ 把「轮次计数在涨」这个观测对象（续期那一路）与另外两路搅在一起。
 - **建议**：这两路在用例里**根本不被断言** ⇒ 周期调大到 1s 即可（T49.12 只盯续期那一路）。
 - **状态**：todo（Minor / 整分支评审处置）
+
+## M591 · `useFakeWorkerDeps` **跨文件依赖** `worker_test.go` 的两个假实现
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 修复轮 1 的复评（Minor 1）
+- **位置**：`cmd/gateway/main_test.go:68-87`
+- **事实**：辅助函数用的 `fakeRefresher` / `fakeProber` 定义在 `cmd/gateway/worker_test.go`（同一个 package `main`）⇒ **跨文件耦合**。这是方案 Step 4 **明确要求**的（「复用 `worker_test.go` 里已有的那两个 ⇒ **不许**在 `main_test.go` 里再抄一份」），**实现是对的**，只是留痕。
+- **风险**：若将来把那两个假实现挪走或改名，`main_test.go` 会编译不过（**响亮的失败**，不是静默失效）⇒ 风险可接受。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M592 · 这个缝**没有自检** —— 将来 `runServe` 改成直接调 `defaultWorkerDeps`，`useFakeWorkerDeps` 会**静默失效**
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 修复轮 1 的复评（Minor 2）
+- **位置**：`cmd/gateway/main_test.go:68-87`（与 `cmd/gateway/main.go:423` 的接线点）
+- **事实**：现在的保证是「`runServe` 通过全局 `workerDepsFactory` 取依赖」⇒ 假依赖才装得上。**若将来有人把 `main.go:423` 改成直接调 `defaultWorkerDeps(...)`**，`useFakeWorkerDeps` 就**不再生效** ⇒ 而 T48.17 **仍会全绿**（账号库是空的）⇒ **静默失效**，正是本轮 Important-1 的老毛病换个姿势回来。
+- **建议**：后续卡加一条断言（例：`runServe` 用的依赖的 `refresher` 类型是 `*fakeRefresher`），或让 `useFakeWorkerDeps` 装的假依赖在**被绕过时**留下可观测痕迹。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M593 · 两个全局替换不冲突的前提是**全包 `t.Parallel()` 为零处**
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 2 修复轮 1 的复评（Minor 3）
+- **位置**：`cmd/gateway/main_test.go:78-79`（`workerDepsFactory` 全局）+ `cmd/gateway/worker_test.go:874-885`（T49.12 那套替换）
+- **事实**：两处都在换**同一个包级变量** `workerDepsFactory` ⇒ 「不冲突」的唯一前提是**全包没有并行测试**（本轮复评已核：`t.Parallel()` **零处**）。将来一旦引入 `t.Parallel()`，两个用例可能同时换/还原这个全局 ⇒ **互相踩** ⇒ 表现为**偶发的假红/假绿**。
+- **建议**：引入并行测试**之前**先把包级 var 接线改成 per-test 注入（`runServe` 收一个 deps 参数），或给每个用例各自独立的 seam。
+- **状态**：todo（Minor / 整分支评审处置）
