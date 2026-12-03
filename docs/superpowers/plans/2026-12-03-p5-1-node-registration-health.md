@@ -759,7 +759,10 @@ type Config struct {
 	// ⚠️ **agent 自己不写日志** —— 怎么记(日志文件 / 告警 / 丢弃)由调用方决定。
 	// ⚠️ **回调必须快速返回、不要阻塞** —— 它在 agent 的主循环里被**同步**调用。
 	//
-	// ⚠️ **404 不走这个钩子** —— 「主控不认识我 ⇒ 重新注册」是正常流程,不是错误。
+	// ⚠️ **心跳的 404 不走这个钩子** —— 「主控不认识我 ⇒ 重新注册」是正常流程,不是错误。
+	//
+	// ⚠️ **注册路径的 404 仍会通知** —— 主控的注册端点正常只回 200/400/401/403;
+	// 真回 404 说明「主控不认识这个节点名」,那是**要人介入**的部署事故,不该被静默。
 	OnError func(error)
 }
 
@@ -781,13 +784,16 @@ type Agent struct {
 
 // New 造一个 agent。
 func New(cfg Config) (*Agent, error) {
-	if cfg.MasterURL == "" {
-		return nil, errors.New("agent: 必须给主控地址")
-	}
+	// ⚠️ **先裁尾斜杠,再判空** —— 反过来会留一道缝:`MasterURL="/"` 能通过「非空」校验,
+	// 裁完却变成空地址,最后造出一个**没有主控**的 agent。
+	//
 	// ⚠️ **裁掉尾斜杠** —— 否则拼出来的是 `//control/v1/nodes/register`,
 	// ServeMux 会 301 重定向 ⇒ Go 客户端把 POST 降级成 GET ⇒ 主控回 405
 	// ⇒ **节点永远注册不上**,而错误文本只有「主控返回状态码 405」。
 	cfg.MasterURL = strings.TrimRight(cfg.MasterURL, "/")
+	if cfg.MasterURL == "" {
+		return nil, errors.New("agent: 必须给主控地址")
+	}
 	if cfg.Secret == "" {
 		return nil, errors.New("agent: 必须给注册密钥")
 	}
@@ -1184,7 +1190,7 @@ func run(ctx context.Context, cmd *command, stdout io.Writer, stderr io.Writer) 
 	case cmdMaster:
 		return runMaster(ctx, cmd, stdout)
 	case cmdAgent:
-		return runAgent(ctx, cmd, stdout)
+		return runAgent(ctx, cmd, stdout, stderr)
 	}
 	return fmt.Errorf("未知子命令 %q", cmd.name)
 }
@@ -1230,13 +1236,22 @@ func runMaster(ctx context.Context, cmd *command, stdout io.Writer) error {
 }
 
 // runAgent 跑节点侧的注册客户端。
-func runAgent(ctx context.Context, cmd *command, stdout io.Writer) error {
+func runAgent(ctx context.Context, cmd *command, stdout io.Writer, stderr io.Writer) error {
 	a, err := agent.New(agent.Config{
 		MasterURL: cmd.opts.masterURL,
 		NodeID:    cmd.opts.nodeID,
 		Secret:    cmd.opts.secret,
 		Addr:      cmd.opts.nodeAddr,
 		Version:   "control/1",
+		// ⚠️ **必须接上 OnError** —— agent 自己不写日志(见 agent.Config.OnError),
+		// 不接的话节点连不上主控时只会每 30s 静默重试,**运维零抓手**
+		// (密钥配错 ⇒ 401/403 也是这样静默失败)。
+		//
+		// ⚠️ **错误文本里不回显凭据** —— agent 给的 err 已保证不含密钥/邮箱,
+		// 原样打出来即可,**不要**把响应体或密钥拼进去。
+		OnError: func(err error) {
+			fmt.Fprintf(stderr, "控制面: 节点 %s 出错: %v\n", cmd.opts.nodeID, err)
+		},
 	})
 	if err != nil {
 		return err
@@ -1397,10 +1412,11 @@ control agent ──(按主控给的间隔)──POST /control/v1/nodes/heartbea
 | **T51.8** | 鉴权 | 错密钥 ⇒ **401**；正确密钥 + **别的 `node_id`** ⇒ **403**；没带 `Authorization` ⇒ **401**。⚠️ **注册与心跳两条路径都要测** —— 心跳那处的 `node_id` 校验是「拿着 A 的密钥不能冒充 B」的**唯一**防线（`session_id` 会随节点列表泄露给任意已鉴权节点，当不了第二因子） |
 | **T51.9** | 目录清空 | 换一个空目录 ⇒ 心跳 ⇒ **404** ⇒ agent 重新注册 |
 | **T51.10** | agent 循环 | 对着假主控跑 `Run`：注册一次 ⇒ 之后周期心跳；假主控回 404 ⇒ **重新注册**；假主控挂掉 ⇒ **退避重试**（等待时长递增且有上限）。⚠️ **401 与 403 都要有独立用例**（403 = 「节点名与密钥不匹配」，是最常见的部署事故）；⚠️ **出错必须能通知调用方**（`Config.OnError`）—— 否则节点连不上主控时会每 30s 静默重试、运维零抓手；⚠️ **`MasterURL` 带尾斜杠要能正常工作**（否则 ServeMux 301 ⇒ POST 降级 ⇒ 405 ⇒ 节点永远注册不上） |
-| **T51.11** | 构造期校验 | `TTL <= HeartbeatInterval` ⇒ `master.New` **直接报错** |
+| **T51.11** | 构造期校验 | `TTL <= HeartbeatInterval` ⇒ `master.New` **直接报错**；⚠️ **`MasterURL` 全是斜杠** ⇒ `agent.New` **直接报错**（**先裁斜杠、再判空** ⇒ 只由斜杠组成的地址裁完是空地址，不能放行）|
 | **T51.12** | 凭据卫生 | 错误文本里**不出现**注册密钥（逐条断言：鉴权失败、主控 4xx、连接失败） |
 | **T51.13** | 主控自检 | `GET /control/v1/health` ⇒ 200 且带节点数 |
 | **T51.14** | 端到端 | `cmd/control master` 起真服务器 + `cmd/control agent` 跑起来 ⇒ 主控的列表里有那个节点 |
+| **T51.15** | agent 出错的**可见性** | 假主控的注册路径回 **500** ⇒ 跑 `control agent` ⇒ **stderr 上出现出错行**(不是静默重试)。⚠️ **出错行里不许出现注册密钥**。⚠️ **404 不算错** —— 404 是「请重新注册」的正常流程,**不该**因此报错 |
 
 ---
 
@@ -1421,6 +1437,8 @@ control agent ──(按主控给的间隔)──POST /control/v1/nodes/heartbea
 | **P51-M10** | `Server.handleHeartbeat` 里把 `req.NodeID != caller ⇒ 403` 的判断去掉 | T51.8（**新增的心跳子用例**） |
 | **P51-M12** | `agent.New` 里把 `strings.TrimRight(cfg.MasterURL, "/")` 删掉 | T51.10（**尾斜杠用例**） |
 | **P51-M13** | `agent.Run` 里把 `a.reportError(err)` 去掉 | T51.10（**OnError 通知用例**） |
+| **P51-M14** | `runAgent` 里把 `OnError` 那段接线去掉 | T51.15（**stderr 出错行**） |
+| **P51-M15** | `agent.New` 里把判空挪回 `TrimRight` **之前** | T51.11（**斜杠地址用例**） |
 
 ### 6.2 硬约束（**与前几卡同款**）
 
@@ -1682,3 +1700,59 @@ Task 1 评审（`3143b25`）结论：**规格 ✅ / 质量「需修改」**（**
 2. **协调方先前那句「§3.1/§3.2/§3.3 与交付 sha1 全等」在 §3.2 上是错的** ——
    那是**在订正 §3.2 的空格之前**说的；订正后（`86455f9`）才全等，评审者拿的是**旧 brief 片段**做的比对。
    ⇒ **结论不变**：该修的是 brief/方案片段（它本来就不是 gofmt-clean），交付文件是对的。
+
+### 第四轮（Task 2 评审后 —— 又一次「先订正方案，再修代码」）
+
+> ⚠️ 本轮的**方案订正内容**在 `081d370` 已落盘；这里补记**方案自己的订正台账**（原先只记在卡片的「执行记录」里）。
+
+- **Task 2 评审**：规格 ✅ / 质量「需修改」—— **0 Critical、2 Important、10 Minor**。
+  协调方**独立复核**三条**皆成立**：
+  - **I-1**：`agent_test.go` 只有 401 的用例，**403 零覆盖**（测试注释却写着「401/403」）——
+    403 = 「节点名与密钥不匹配」，是最常见的部署事故。
+  - **I-2**：`Run` 把注册/心跳的 `err` **全丢掉** + 包内零日志 ⇒ 节点失联时每 30s 静默重试、**运维零抓手**。
+  - **M-3（升级为 Important）**：实测主控地址带尾斜杠 ⇒ `ServeMux` 301 ⇒ POST 降级 GET ⇒ **405**
+    ⇒ **节点永远注册不上**，而错误文本只有「主控返回状态码 405」。
+- **修法（先订正方案 §3.4，再让实现者照新方案改）**：
+  ① 加 `Config.OnError func(error)` + `reportError`（**agent 自己不写日志**，怎么记由调用方决定；**404 不走这个钩子**）；
+  ② `New` 里加 `strings.TrimRight(cfg.MasterURL, "/")`；
+  ③ 订正「不是并发安全」的注释措辞（`Run` 不安全，但导出的 `Register`/`Heartbeat` 是安全的）。
+- **§五 T51.10** 补三条口径；**§六** 新增变异 **P51-M12**（去 `TrimRight`）与 **P51-M13**（去 `reportError`）。
+- **仓库外实测**：新 §3.4 `gofmt` 干净、`build`/`vet` rc=0、**尾斜杠 ⇒ 注册成功**、
+  **`OnError` 确实被调用**、现有测试仍全绿。
+- ⚠️ **本轮遗留的缺口（第五轮才补）**：`Config.OnError` 当时**只加在库层** ——
+  **没有任何调用方用它** ⇒ `cmd/control` 这个二进制拿到的 agent **照样静默**。
+
+### 第五轮（派发 Task 3 之前 —— 补上 `cmd/control` 的 `OnError` 接线）
+
+- **自查发现的缺口**：§3.5 的 `runAgent` 构造 `agent.Config{…}` 时**没有接 `Config.OnError`**
+  ⇒ agent 库有钩子，却**没有任何调用方用它** ⇒ 节点连不上主控时
+  `control agent` 只打一行「开始向 … 注册」，然后**每 30s 静默重试**、**运维零抓手**
+  ⇒ **I-2 在产品层根本没闭环**（只闭环在库层）。
+  ⇒ 这与第三轮的 I-2 是**同一个缺陷的两半**：库层补了钩子，**接线那一半漏了**。
+- **修法（只改方案 §3.5，代码一个字未动）**：
+  ① `run` 把 `stderr` 传给 `runAgent`；
+  ② `runAgent` 给 `agent.Config` 接上 `OnError` 回调，把错误写到 **stderr**。
+  ⚠️ **错误文本里不回显凭据** —— agent 给的 `err` 已保证不含密钥/邮箱，原样打出来即可。
+- **§五** 新增用例 **T51.15**（agent 出错的**可见性**：stderr 上出现出错行；出错行**不含密钥**；**404 不算错**）。
+- **§六** 新增变异 **P51-M14**（`runAgent` 里去掉 `OnError` 接线 ⇒ 应红在 T51.15）。
+- **仓库外实测**（`D:/tmp/p51v5` = `git archive HEAD` 出的干净树 + 抽出 §3.5 全文）：
+  `go build ./...` rc=0、`go vet ./cmd/control/` rc=0、**gofmt 干净**（只差文件末尾一个换行，已补）、
+  临时探针跑通：**stderr 里出现「控制面: 节点 node-a 出错: agent: 主控返回状态码 500」且不含密钥**、
+  全仓 `go test ./... -count=1` 全绿；**探针用完即删**。
+
+#### 本轮末尾追加的两处小订正（Task 2 复评的 M625 / M626 —— **又一处「方案自身缺口」**）
+
+- **M-625**：「`404 不走这个钩子`」这句**不成立** —— 真正不走钩子的只有**心跳**的 404
+  （注册路径的 404 会走）。⇒ **方案 §3.4 与 `agent.go` 同步**把注释改成
+  「**心跳的 404 不走这个钩子**」，并补一句「注册路径的 404 仍会通知」。
+  （纯注释，**零行为变化**。）
+- **M-626**：`TrimRight` 排在判空**之后** ⇒ 只由斜杠组成的地址通过了「非空」校验、
+  裁完却变成空地址 ⇒ 造出一个**没有主控**的 agent，之后只会拿到
+  「unsupported protocol scheme」这种天书错误。
+  ⇒ **方案 §3.4 与 `agent.go` 同步**改成**先裁斜杠、再判空**；
+  §五 T51.11 补一条斜杠地址用例；§六 新增变异 **P51-M15**。
+- **自证**：新增 `TestAgentNewRejectsSlashOnlyMasterURL`；
+  变异 P51-M15（把判空挪回裁斜杠之前，**锚点命中 1**）⇒ **真红**在
+  「`MasterURL=/ 应当构造失败,却成功了`」（**断言失败，不是编译失败/panic**）；
+  还原用**仓库外 pristine 副本** `cp`（**没用 `git checkout --`**），
+  还原后 sha1 回到 `4d0773948b69`（= 订正后 §3.4 的 sha1，**逐字一致**），复跑整包全绿。

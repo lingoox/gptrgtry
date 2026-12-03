@@ -66,7 +66,10 @@ type Config struct {
 	// ⚠️ **agent 自己不写日志** —— 怎么记(日志文件 / 告警 / 丢弃)由调用方决定。
 	// ⚠️ **回调必须快速返回、不要阻塞** —— 它在 agent 的主循环里被**同步**调用。
 	//
-	// ⚠️ **404 不走这个钩子** —— 「主控不认识我 ⇒ 重新注册」是正常流程,不是错误。
+	// ⚠️ **心跳的 404 不走这个钩子** —— 「主控不认识我 ⇒ 重新注册」是正常流程,不是错误。
+	//
+	// ⚠️ **注册路径的 404 仍会通知** —— 主控的注册端点正常只回 200/400/401/403;
+	// 真回 404 说明「主控不认识这个节点名」,那是**要人介入**的部署事故,不该被静默。
 	OnError func(error)
 }
 
@@ -88,13 +91,16 @@ type Agent struct {
 
 // New 造一个 agent。
 func New(cfg Config) (*Agent, error) {
-	if cfg.MasterURL == "" {
-		return nil, errors.New("agent: 必须给主控地址")
-	}
+	// ⚠️ **先裁尾斜杠,再判空** —— 反过来会留一道缝:`MasterURL="/"` 能通过「非空」校验,
+	// 裁完却变成空地址,最后造出一个**没有主控**的 agent。
+	//
 	// ⚠️ **裁掉尾斜杠** —— 否则拼出来的是 `//control/v1/nodes/register`,
 	// ServeMux 会 301 重定向 ⇒ Go 客户端把 POST 降级成 GET ⇒ 主控回 405
 	// ⇒ **节点永远注册不上**,而错误文本只有「主控返回状态码 405」。
 	cfg.MasterURL = strings.TrimRight(cfg.MasterURL, "/")
+	if cfg.MasterURL == "" {
+		return nil, errors.New("agent: 必须给主控地址")
+	}
 	if cfg.Secret == "" {
 		return nil, errors.New("agent: 必须给注册密钥")
 	}

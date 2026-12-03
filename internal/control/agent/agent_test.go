@@ -835,3 +835,24 @@ func TestAgentNewTrimsTrailingSlash(t *testing.T) {
 	}
 	t.Logf("带尾斜杠注册成功:路径=%v 节点数=%d", got, len(nodes))
 }
+
+// T51.11 · M-626 · `MasterURL` **全是斜杠** ⇒ 构造期就该报错。
+//
+// ⚠️ **这是「先判空、后裁斜杠」留下的缝** —— `MasterURL="/"` 能通过「非空」校验,
+// 裁完却变成空地址 ⇒ 造出一个**没有主控**的 agent ⇒ 之后只会拿到
+// 「unsupported protocol scheme」这种天书错误,运维看不出是自己把地址写错了。
+func TestAgentNewRejectsSlashOnlyMasterURL(t *testing.T) {
+	for _, u := range []string{"/", "//", "///"} {
+		_, err := New(Config{MasterURL: u, NodeID: "node-a", Secret: testSecret})
+		if err == nil {
+			t.Fatalf("MasterURL=%q 应当构造失败,却成功了", u)
+		}
+		if !strings.Contains(err.Error(), "主控地址") {
+			t.Fatalf("MasterURL=%q 的错误 = %v, 期望提到「主控地址」", u, err)
+		}
+		// ⚠️ **错误文本里不回显凭据** —— 这里压根没给密钥,断言一下更稳。
+		if strings.Contains(err.Error(), testSecret) {
+			t.Fatalf("MasterURL=%q 的错误里出现了密钥: %v", u, err)
+		}
+	}
+}
