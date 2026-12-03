@@ -60,6 +60,16 @@ type LimiterConfig struct {
 	MaxBuckets int
 	// IdleTTL 是桶多久没被用到就回收。
 	IdleTTL time.Duration
+	// Unlimited 表示「不限流」—— 桶全都不限。
+	//
+	// ⚠️ **用来支持「主控下发限流规则」** —— 节点本地启动时可能没给速率
+	// (那时**不装**限流器),但主控后来下发了一条 ⇒ 要能热装上
+	// ⇒ 必须有一个「已装、但不限流」的状态。
+	//
+	// ⚠️ **与 nil 限流器的行为完全一致**(都直接放行),区别在于:
+	// **Unlimited 的可以被 SetConfig 改成有限流**,而 nil 的改不了
+	// (ServerOptions.Limiter 是构造时注入的)。
+	Unlimited bool
 }
 
 // RateLimitKeyFunc 决定「这个请求算在哪个桶上」。
@@ -141,6 +151,13 @@ func (c LimiterConfig) withDefaults() LimiterConfig {
 //
 // ⚠️ **桶容量必须 >= MaxImages** —— 否则 n=MaxImages 的请求永远进不来(成本 > 容量)。
 func (c LimiterConfig) validate() error {
+	// ⚠️ **不限流就没什么可校验的** —— 而且必须提前放行:
+	// 不限流时桶容量填的是默认值,不会 < MaxImages;但**调用方可能传了别的 burst**
+	// (例如 `-burst=2` 不带 `-rate`)⇒ 以前不装限流器、根本不校验,
+	// 现在装了 ⇒ 若还校验就会把「以前能起」变成「起不来」⇒ **回归**。
+	if c.Unlimited {
+		return nil
+	}
 	if c.PerKeyBurst < MaxImages {
 		return fmt.Errorf("限流: 每桶容量 %d < MaxImages(%d) => n=%d 的请求永远进不来", c.PerKeyBurst, MaxImages, MaxImages)
 	}
@@ -166,6 +183,11 @@ func (l *Limiter) Allow(key string, cost int) (bool, time.Duration) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	// ⚠️ **不限流直接放行** —— 与 l == nil 的行为一致(见上面的 nil 检查)。
+	if l.cfg.Unlimited {
+		return true, 0
+	}
 
 	now := l.now()
 	l.refill(l.global, now, l.cfg.GlobalRate, float64(l.cfg.GlobalBurst))

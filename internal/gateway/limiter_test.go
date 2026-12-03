@@ -507,3 +507,53 @@ func TestLimiterRetryAfterCoversBothLayers(t *testing.T) {
 		t.Fatalf("Retry-After = %v,想要 >= 10s(global 速率 0.1)", retryAfter)
 	}
 }
+
+// T52.17 —— `Unlimited` 的限流器:直接放行;SetConfig 改成有限流之后开始限流。
+//
+// ⚠️ **为什么要有「已装、但不限流」这个状态** —— 节点本地启动时可能没给速率
+// (从前是**不装**限流器),但主控后来下发了一条 ⇒ 要能**热装上** ⇒ 必须有一个
+// 「已装、但不限流」的状态 ⇒ 这就是 `Unlimited`。
+//
+// ⚠️ **与 nil 限流器的区别**:两者都直接放行,但 **Unlimited 的能被 SetConfig
+// 改成有限流**,而 nil 的改不了(ServerOptions.Limiter 是构造时注入的)。
+func TestLimiterUnlimitedAllowsThenSetConfigLimits(t *testing.T) {
+	clk := newFakeClock()
+
+	// ① **validate 必须提前放行** —— Unlimited 时桶容量填的是默认值(不会 < MaxImages),
+	// 但**调用方可能传了别的 burst**(例如 `-burst=2` 不带 `-rate`)
+	// ⇒ 从前不装限流器、根本不校验 ⇒ 现在装了 ⇒ 若还校验就是「以前能起,现在起不来」的回归。
+	if _, err := NewLimiter(LimiterConfig{Unlimited: true, PerKeyBurst: 2}, clk.now); err != nil {
+		t.Fatalf("Unlimited 的限流器不该校验桶容量: %v", err)
+	}
+
+	l, err := NewLimiter(LimiterConfig{Unlimited: true}, clk.now)
+	if err != nil {
+		t.Fatalf("造限流器: %v", err)
+	}
+	// ② **不限流 ⇒ 一直放行** —— 桶再大也不该被抽干。
+	//
+	// ⚠️ **假时钟不推进** ⇒ 桶一点都补不上 ⇒ 这 100 次全靠桶里的初始令牌
+	// ⇒ 一旦「不限流的短路」没了,第 11 次(默认桶容量 = MaxImages)就会被拒。
+	for i := 0; i < 100; i++ {
+		if ok, _ := l.Allow("a", 1); !ok {
+			t.Fatalf("Unlimited 的限流器第 %d 次就拒了(桶不该被抽干)", i+1)
+		}
+	}
+	// ③ **SetConfig 改成有限流之后 ⇒ 开始限流** —— 这就是「主控下发一条规则就热装上」。
+	if err := l.SetConfig(LimiterConfig{
+		PerKeyRate:  0.0001,
+		PerKeyBurst: 10,
+		GlobalRate:  1000,
+		GlobalBurst: 1000,
+	}); err != nil {
+		t.Fatalf("改配置: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		if ok, _ := l.Allow("a", 1); !ok {
+			t.Fatalf("有限流之后第 %d 次应该放行", i+1)
+		}
+	}
+	if ok, _ := l.Allow("a", 1); ok {
+		t.Fatalf("有限流之后桶抽干了还放行 ⇒ SetConfig 没生效")
+	}
+}

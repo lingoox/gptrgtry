@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -13,10 +14,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"gptrgtry/internal/browserfp"
+	"gptrgtry/internal/control"
+	"gptrgtry/internal/control/agent"
+	"gptrgtry/internal/control/master"
 	"gptrgtry/internal/gateway"
 	"gptrgtry/internal/imgapi"
 	"gptrgtry/internal/pool"
@@ -241,11 +246,11 @@ func revokeToken(t *testing.T, path, id string) {
 // buildTestServer 装配一个网关,返回 handler 与「关掉三个库」的函数。
 func buildTestServer(t *testing.T, o options) (http.Handler, func()) {
 	t.Helper()
-	h, _, closeAll, err := buildServer(o, log.New(io.Discard, "", 0))
+	parts, err := buildServer(o, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("装配网关: %v", err)
 	}
-	return h, closeAll
+	return parts.Handler, parts.Close
 }
 
 // postImage 发一次生图请求,返回状态码、响应头与正文。
@@ -452,7 +457,7 @@ func TestBuildServerRejectsTokenWhitelistWithoutAuth(t *testing.T) {
 	ts := newTestStores(t)
 	o := parseOptions(t, ts, "-require-token=false", "-whitelist=tok_0123456789abcdef", "-whitelist-by=token")
 
-	if _, _, _, err := buildServer(o, log.New(io.Discard, "", 0)); err == nil {
+	if _, err := buildServer(o, log.New(io.Discard, "", 0)); err == nil {
 		t.Fatal("按令牌判白名单但没开令牌鉴权时应当报错")
 	}
 }
@@ -462,7 +467,7 @@ func TestBuildServerRejectsUnknownWhitelistBy(t *testing.T) {
 	ts := newTestStores(t)
 	o := parseOptions(t, ts, "-whitelist=tok_0123456789abcdef", "-whitelist-by=by_vibes")
 
-	if _, _, _, err := buildServer(o, log.New(io.Discard, "", 0)); err == nil {
+	if _, err := buildServer(o, log.New(io.Discard, "", 0)); err == nil {
 		t.Fatal("不认识的白名单判定主体应当报错")
 	}
 }
@@ -819,4 +824,425 @@ func TestCommandLineOverridesConfigFile(t *testing.T) {
 		t.Fatalf("只给文件时生效的 = %q,想要文件里的 %q",
 			cmd.opts.addr, "127.0.0.1:1111")
 	}
+}
+
+// ─── T52.17~T52.22 —— 控制面(配置下发)热生效 ────────────────────
+//
+// ⚠️ **这一整段都是离线的** —— 主控、节点都用 `net/http/httptest` 起在本地,
+// 一律不访问真实域名。
+
+// 控制面测试用的**占位**凭据。
+//
+// ⚠️ **只是占位串** —— 任何地方都不许把它当真凭据用。
+const (
+	controlSecretPlaceholder = "test-control-secret"
+	controlNodeIDPlaceholder = "node-test-1"
+)
+
+// writeControlRules 写一份主控的规则文件。
+//
+// ⚠️ **字段名必须是 json tag** —— 主控用 `DisallowUnknownFields` 解析,
+// 拼错一个字段名整份配置就读不进去。
+func writeControlRules(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content+"\n"), 0o600); err != nil {
+		t.Fatalf("写规则文件 %s: %v", path, err)
+	}
+}
+
+// waitUntil 轮询到条件成立为止(带 deadline)。
+//
+// ⚠️ **不许裸 time.Sleep** —— 这里用 ticker + 超时通道,两个都是**有界**的。
+func waitUntil(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timeoutCh := time.After(timeout)
+	for {
+		if cond() {
+			return
+		}
+		select {
+		case <-timeoutCh:
+			t.Fatalf("等「%s」超时(%s)", what, timeout)
+		case <-ticker.C:
+		}
+	}
+}
+
+// observeQuiet 在一个**有界**窗口里盯着条件 —— 条件一旦成立就立刻失败。
+//
+// ⚠️ **这是给「不该发生的事」用的** —— 比如「没接主控时主控一次都不该被访问」。
+func observeQuiet(t *testing.T, window time.Duration, what string, cond func() bool) {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.After(window)
+	for {
+		if cond() {
+			t.Fatalf("「%s」不该发生,却发生了", what)
+		}
+		select {
+		case <-deadline:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// assertBurst 断言限流器「连放行 n 次之后,第 n+1 次被拒」。
+//
+// ⚠️ **用新 key** —— 同一个 key 的桶是接着上次算的(桶不会自动清零)。
+func assertBurst(t *testing.T, lim *gateway.Limiter, key string, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		if ok, _ := lim.Allow(key, 1); !ok {
+			t.Fatalf("第 %d 次应该放行(桶容量 %d)", i+1, n)
+		}
+	}
+	if ok, _ := lim.Allow(key, 1); ok {
+		t.Fatalf("桶抽干之后(容量 %d)还放行 ⇒ 限流规则没生效", n)
+	}
+}
+
+// limiterAllowsCost 探测限流器当前**放行**一个 cost 这么大的请求吗。
+//
+// ⚠️ **被拒不扣令牌** ⇒ 这个探测是「无副作用」的,可以反复轮询。
+func limiterAllowsCost(lim *gateway.Limiter, key string, cost int) bool {
+	ok, _ := lim.Allow(key, cost)
+	return ok
+}
+
+// postImageAt 发一次生图请求到**正在跑的**网关(地址形如 127.0.0.1:1234)。
+func postImageAt(t *testing.T, addr, authHeader, body string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+gateway.ImagesPath, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("造请求: %v", err)
+	}
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("发请求: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读响应: %v", err)
+	}
+	return resp.StatusCode, string(raw)
+}
+
+// T52.18 —— 主控下发 `rate=0` ⇒ 节点翻译成 **Unlimited**(不是限流 1 张/秒)。
+//
+// ⚠️ **LimiterConfig 的零值会被 withDefaults 填成默认值**(1.0 张/秒)
+// ⇒ 不显式翻译成 Unlimited,「下发一条不限流」就变成了「限流 1 张/秒」。
+func TestControlZeroRateBecomesUnlimited(t *testing.T) {
+	cfg := limiterConfigFrom(control.NodeConfig{Concurrency: 4, Rate: 0, GlobalRate: 0})
+	if !cfg.Unlimited {
+		t.Fatalf("速率 0 应当翻译成 Unlimited,得到 %#v", cfg)
+	}
+	// ⚠️ **这里只断言到 MaxImages 次** —— 再多就变成在测「Unlimited 的短路」
+	// (那是 T52.17 的职责)⇒ 两条用例各钉各的,不会互相污染。
+	now := time.Now()
+	l, err := gateway.NewLimiter(cfg, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("造限流器: %v", err)
+	}
+	for i := 0; i < gateway.MaxImages; i++ {
+		if ok, _ := l.Allow("k", 1); !ok {
+			t.Fatalf("Unlimited 的限流器第 %d 次就拒了", i+1)
+		}
+	}
+}
+
+// T52.19(端到端)—— 真主控 + 真 agent + 真 buildServer:
+// 改规则文件 ⇒ **节点的并发数与限流规则真的变了**(不用重启)。
+//
+// ⚠️ **不许 mock 掉回调** —— ApplyConfig 里调的是真的 `applyControlConfig`,
+// 整条链路(主控 → agent → 回调 → 限流器/加载器)都是真的。
+func TestControlPlaneAppliesConfigHot(t *testing.T) {
+	ts := newTestStores(t)
+	o := testOptions(ts)
+
+	parts, err := buildServer(o, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("装配网关: %v", err)
+	}
+	defer parts.Close()
+	// ⚠️ **倍数不是导出常量** ⇒ 只用**比例**断言,不要写死倍数。
+	baseTarget := parts.Loader.Target()
+
+	// ① 第一份规则文件:并发 4、每调用方桶容量 10。
+	rules := filepath.Join(t.TempDir(), "rules.json")
+	writeControlRules(t, rules, `{"concurrency":4,"rate":0.001,"burst":10,"global_rate":0.001,"global_burst":50}`)
+
+	cs := master.NewConfigStore(rules)
+	if _, err := cs.Reload(); err != nil {
+		t.Fatalf("主控读规则文件: %v", err)
+	}
+	reg, err := master.New(master.Options{HeartbeatInterval: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("造节点目录: %v", err)
+	}
+	// ⚠️ **心跳间隔给 10ms** ⇒ 主控回的 `heartbeat_interval_seconds` 是 0
+	// ⇒ agent 沿用它自己的本地间隔(毫秒级)⇒ 用例不用干等一个心跳周期。
+	msrv := httptest.NewServer(master.NewServer(reg,
+		map[string]string{controlNodeIDPlaceholder: controlSecretPlaceholder},
+		master.WithConfigStore(cs)).Handler())
+	defer msrv.Close()
+
+	// ⚠️ **错误不许丢掉** —— agent 的错误走这个通道,用例失败时能看到原因。
+	agentErrs := make(chan error, 64)
+	a, err := agent.New(agent.Config{
+		MasterURL:         msrv.URL,
+		NodeID:            controlNodeIDPlaceholder,
+		Secret:            controlSecretPlaceholder,
+		Addr:              "127.0.0.1:0",
+		HeartbeatInterval: 10 * time.Millisecond,
+		ApplyConfig: func(c control.NodeConfig) error {
+			// ⚠️ **走真的 applyControlConfig** —— 不许绕过它自己改字段。
+			return applyControlConfig(parts, c)
+		},
+		OnError: func(err error) {
+			select {
+			case agentErrs <- err:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("造 agent: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = a.Run(ctx) }()
+
+	// ⚠️ **每次探测都用新 key** —— 同一个 key 的桶是接着上次算的。
+	probeSeq := 0
+	probeKey := func() string {
+		probeSeq++
+		return fmt.Sprintf("probe-%d", probeSeq)
+	}
+
+	// ② **有界等待**第一份配置的**限流规则**生效:桶容量 10 ⇒ 代价 15 的请求被拒。
+	//
+	// ⚠️ **先等限流、再等并发** —— 这样两条断言与「先改并发还是先改限流」的顺序无关
+	// (顺序反了也只是观察到的先后不同,不会误红)。
+	waitUntil(t, 30*time.Second, "第一份配置的限流规则生效", func() bool {
+		return !limiterAllowsCost(parts.Limiter, probeKey(), 15)
+	})
+	// ③ 并发数从 8 变成 4 ⇒ Target() 减半。
+	waitUntil(t, 30*time.Second, "第一份配置的并发数生效(减半)", func() bool {
+		return parts.Loader.Target()*2 == baseTarget
+	})
+	// ④ 限流规则也生效了:桶容量 10 ⇒ 抽干之后第 11 次被拒。
+	assertBurst(t, parts.Limiter, "k1", 10)
+
+	// ⑤ 改规则文件 ⇒ 主控**直接重读**(不等定时器)⇒ 版本 +1。
+	writeControlRules(t, rules, `{"concurrency":16,"rate":0.001,"burst":20,"global_rate":0.001,"global_burst":50}`)
+	changed, err := cs.Reload()
+	if err != nil {
+		t.Fatalf("主控重读规则文件: %v", err)
+	}
+	if !changed {
+		t.Fatal("规则文件改了却没变更")
+	}
+
+	// ⑥ **有界等待**第二份配置的**限流规则**生效:桶容量 20 ⇒ 代价 15 的请求放行。
+	waitUntil(t, 30*time.Second, "第二份配置的限流规则生效", func() bool {
+		return limiterAllowsCost(parts.Limiter, probeKey(), 15)
+	})
+	// ⑦ 并发数从 4 变成 16 ⇒ Target() 相对基准翻倍。
+	waitUntil(t, 30*time.Second, "第二份配置的并发数生效(翻倍)", func() bool {
+		return parts.Loader.Target() == baseTarget*2
+	})
+	// ⑧ 限流规则也变了:桶容量从 10 变成 20 ⇒ 换个 key 能连放行 20 次。
+	assertBurst(t, parts.Limiter, "k2", 20)
+
+	// ⑨ agent 不该报过错。
+	select {
+	case e := <-agentErrs:
+		t.Fatalf("agent 报了错: %v", e)
+	default:
+	}
+}
+
+// T52.20 —— 不给 `-control-master` ⇒ 行为与从前完全一致(不注册、限流规则不变)。
+//
+// ⚠️ **这条钉的是「控制面是可选的」** —— 没接主控时网关不许偷偷去联系谁,
+// 也不许有任何配置下发。
+func TestGatewayWithoutControlMasterBehavesAsBefore(t *testing.T) {
+	useFakeClient(t)
+	useFakeWorkerDeps(t)
+	ts := newTestStores(t)
+
+	// ⚠️ **主控侧记访问次数** —— 一次都不该有。
+	var hits atomic.Int64
+	msrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer msrv.Close()
+
+	// ① 开关本身:给了就有,不给就没有。
+	withMaster := parseOptions(t, ts, "-control-master="+msrv.URL)
+	if withMaster.controlMaster != msrv.URL {
+		t.Fatalf("给了 -control-master 却没读到,得到 %q", withMaster.controlMaster)
+	}
+	o := parseOptions(t, ts,
+		"-addr=127.0.0.1:0",
+		"-control-secret="+controlSecretPlaceholder,
+		"-control-node-id="+controlNodeIDPlaceholder)
+	if o.controlMaster != "" {
+		t.Fatalf("没给 -control-master 时 controlMaster = %q,想要空", o.controlMaster)
+	}
+
+	// ② 网关照常起来(带一个号与一个令牌,好发真请求)。
+	insertAccount(t, ts.accounts, "ops@example.invalid", pool.StatusFresh)
+	_, validSecret := createToken(t, ts.tokens, "有效令牌")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out syncBuffer
+	done := make(chan error, 1)
+	go func() { done <- runServe(ctx, o, io.Discard, &out) }()
+	addr := waitForAddr(t, &out)
+
+	// ③ **行为与从前一致** —— 请求照常成功。
+	code, body := postImageAt(t, addr, "Bearer "+validSecret, `{"prompt":"一只猫"}`)
+	if code != http.StatusOK {
+		t.Fatalf("状态码 = %d,想要 200;正文: %s", code, body)
+	}
+
+	// ④ **主控一次都不该被访问**(有界观察窗口)。
+	observeQuiet(t, 500*time.Millisecond, "没接主控时却联系了主控", func() bool {
+		return hits.Load() > 0
+	})
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("退出出错: %v;stderr: %s", err, out.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("没在超时内退出;stderr: %s", out.String())
+	}
+}
+
+// T52.21 —— 节点注册密钥**一个字都不许**进错误文本、日志、metrics。
+func TestControlSecretNeverLeaks(t *testing.T) {
+	useFakeWorkerDeps(t)
+	ts := newTestStores(t)
+
+	var mu sync.Mutex
+	var bodies []string
+	// ⚠️ **主控一律拒绝** —— 逼节点走错误路径(错误文本最容易漏密钥)。
+	msrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(raw))
+		mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer msrv.Close()
+
+	// ① agent 的**错误文本**里不许有密钥。
+	a, err := agent.New(agent.Config{
+		MasterURL:         msrv.URL,
+		NodeID:            controlNodeIDPlaceholder,
+		Secret:            controlSecretPlaceholder,
+		HeartbeatInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("造 agent: %v", err)
+	}
+	if err := a.Register(context.Background()); err == nil {
+		t.Fatal("主控拒了却没报错")
+	} else if strings.Contains(err.Error(), controlSecretPlaceholder) {
+		t.Fatalf("错误文本里漏了注册密钥: %v", err)
+	}
+
+	// ② **请求体(metrics 在里头)**里不许有密钥 —— 密钥只该在请求头里。
+	mu.Lock()
+	got := strings.Join(bodies, "\n")
+	mu.Unlock()
+	if strings.Contains(got, controlSecretPlaceholder) {
+		t.Fatalf("请求体里漏了注册密钥: %s", got)
+	}
+
+	// ③ 网关的**日志**里不许有密钥。
+	o := parseOptions(t, ts,
+		"-addr=127.0.0.1:0",
+		"-control-master="+msrv.URL,
+		"-control-secret="+controlSecretPlaceholder,
+		"-control-node-id="+controlNodeIDPlaceholder)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out syncBuffer
+	done := make(chan error, 1)
+	go func() { done <- runServe(ctx, o, io.Discard, &out) }()
+	waitForAddr(t, &out)
+
+	// 等 agent 报出第一次错误(主控拒了它)。
+	waitUntil(t, 30*time.Second, "控制面报错", func() bool {
+		return strings.Contains(out.String(), "控制面:")
+	})
+	if strings.Contains(out.String(), controlSecretPlaceholder) {
+		t.Fatalf("日志里漏了注册密钥: %s", out.String())
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("退出出错: %v;stderr: %s", err, out.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("没在超时内退出;stderr: %s", out.String())
+	}
+	if strings.Contains(out.String(), controlSecretPlaceholder) {
+		t.Fatalf("日志里漏了注册密钥: %s", out.String())
+	}
+}
+
+// T52.22 —— 下发的限流规则被拒(桶容量 < MaxImages)⇒ **整份配置不生效**
+// ⇒ **并发数也不许变**(不许半改半留)。
+func TestRejectedLimitRuleLeavesWholeConfigUnapplied(t *testing.T) {
+	ts := newTestStores(t)
+	o := testOptions(ts)
+	parts, err := buildServer(o, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("装配网关: %v", err)
+	}
+	defer parts.Close()
+
+	// ① 先应用一份**合法**的配置(限流 + 并发都改)。
+	if err := applyControlConfig(parts, control.NodeConfig{
+		Concurrency: 16,
+		Rate:        0.001,
+		Burst:       10,
+	}); err != nil {
+		t.Fatalf("应用合法配置: %v", err)
+	}
+	before := parts.Loader.Target()
+
+	// ② 再应用一份**非法**的:桶容量 1 < MaxImages ⇒ 限流规则被拒。
+	err = applyControlConfig(parts, control.NodeConfig{
+		Concurrency: 32,
+		Rate:        0.001,
+		Burst:       1,
+	})
+	if err == nil {
+		t.Fatalf("桶容量 < MaxImages 的限流规则应当被拒")
+	}
+	// ③ **并发数一个字节都不许改** —— 不许半改半留。
+	if got := parts.Loader.Target(); got != before {
+		t.Fatalf("限流规则被拒时并发数也变了(%d -> %d)⇒ 半改半留", before, got)
+	}
+	// ④ 限流规则也还是上一份(桶容量 10 ⇒ 第 11 次被拒)。
+	assertBurst(t, parts.Limiter, "k", 10)
 }

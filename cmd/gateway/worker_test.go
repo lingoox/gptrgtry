@@ -808,11 +808,12 @@ func TestGatewayWiresBackgroundWorkers(t *testing.T) {
 		ts := newTestStores(t)
 		o := testOptions(ts)
 
-		_, store, closeAll, err := buildServer(o, log.New(io.Discard, "", 0))
+		parts, err := buildServer(o, log.New(io.Discard, "", 0))
 		if err != nil {
 			t.Fatalf("装配网关: %v", err)
 		}
-		defer closeAll()
+		defer parts.Close()
+		store := parts.Pool
 		if store == nil {
 			t.Fatal("buildServer 没有交出账号库")
 		}

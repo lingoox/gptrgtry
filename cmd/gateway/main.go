@@ -33,6 +33,8 @@ import (
 	"time"
 
 	"gptrgtry/internal/cliconf"
+	"gptrgtry/internal/control"
+	"gptrgtry/internal/control/agent"
 	"gptrgtry/internal/gateway"
 	"gptrgtry/internal/pool"
 	poolsqlite "gptrgtry/internal/pool/sqlite"
@@ -141,6 +143,18 @@ type options struct {
 	expiryBatch     int
 	workerTimeout   time.Duration
 	workerDrain     time.Duration
+
+	// ---- 控制面(配置下发)----
+	// controlMaster 是主控地址;**空 ⇒ 不接控制面**(行为与从前完全一致)。
+	controlMaster string
+	// controlNodeID 是本节点的稳定名;空 ⇒ 取主机名。
+	controlNodeID string
+	// controlSecret 是节点注册密钥。
+	//
+	// ⚠️ **只从环境变量 / 配置文件的 ${NAME} 注入** —— 别敲在命令行上(ps 看得见)。
+	controlSecret string
+	// controlInterval 是心跳间隔;0 ⇒ 用主控给的。
+	controlInterval time.Duration
 }
 
 // command 是一次调用的解析结果。
@@ -294,6 +308,13 @@ func registerFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.proxyIdentity, "proxy-identity", "", "粘性身份模板(占位符 {account} {platform} {email};默认 {account})")
 	fs.StringVar(&o.proxyPlatform, "proxy-platform", "", "粘性网关的 Platform(resin 用)")
 	fs.StringVar(&o.proxyToken, "proxy-token", "", "粘性网关的口令(代理密码)")
+
+	// ⚠️ **控制面是可选的** —— 没给 -control-master 就不接主控。
+	fs.StringVar(&o.controlMaster, "control-master", "", "主控地址(如 http://10.0.0.1:9000);留空 = 不接控制面")
+	fs.StringVar(&o.controlNodeID, "control-node-id", "", "本节点的稳定名;留空 = 取主机名")
+	fs.StringVar(&o.controlSecret, "control-secret", "",
+		"节点注册密钥;⚠️ 建议写 -control-secret=${NAME} 走配置文件,别直接敲在命令行上(ps 看得见)")
+	fs.DurationVar(&o.controlInterval, "control-interval", 0, "心跳间隔;0 = 用主控给的")
 }
 
 // run 按子命令分发。
@@ -416,11 +437,11 @@ func resolveWhitelistBy(by string, requireToken bool) (string, error) {
 func runServe(ctx context.Context, o options, stdout, stderr io.Writer) error {
 	logger := log.New(stderr, "gateway ", log.LstdFlags|log.LUTC)
 
-	handler, poolStore, closeAll, err := buildServer(o, logger)
+	parts, err := buildServer(o, logger)
 	if err != nil {
 		return err
 	}
-	defer closeAll()
+	defer parts.Close()
 
 	// ⚠️ **worker 在 Serve 之前起** —— 网关对外服务的同时,
 	// 账号池自己在续期 / 巡检额度 / 回收租约。
@@ -434,16 +455,58 @@ func runServe(ctx context.Context, o options, stdout, stderr io.Writer) error {
 		ExpiryBatch:     o.expiryBatch,
 		Timeout:         o.workerTimeout,
 		Drain:           o.workerDrain,
-	}, workerDepsFactory(poolStore), logger)
+	}, workerDepsFactory(parts.Pool), logger)
 	if err != nil {
 		return err
 	}
 	// ⚠️ **defer 的顺序**:后注册的先执行 ⇒ worker 先停,再关库。
 	defer workers.Stop()
 
+	// ⚠️ **控制面是可选的** —— 没给 -control-master 就不接主控,
+	// 行为与 P4-8~P4-11 完全一致。
+	if o.controlMaster != "" {
+		a, err := agent.New(agent.Config{
+			MasterURL:         o.controlMaster,
+			NodeID:            o.controlNodeID,
+			Secret:            o.controlSecret,
+			Addr:              o.addr,
+			Version:           "gateway/1",
+			HeartbeatInterval: o.controlInterval,
+			OnError: func(err error) {
+				logger.Printf("控制面: %v", err)
+			},
+			// ⚠️ **这就是「热生效」的那一刀** —— 并发数与限流规则一起改。
+			//
+			// ⚠️ **回调里不许回调进 agent 的 Register / Heartbeat** ——
+			// Task 2 之后 ApplyConfig 是**持 applyMu** 被调用的,
+			// 回调里再调 Register/Heartbeat ⇒ **同一个 goroutine 自死锁**
+			// (sync.Mutex 不可重入)。
+			//
+			// ⚠️ **回调必须快速返回、不要阻塞** —— 慢回调会**同时**堵住
+			// 「并发心跳」与「404 归零」两条路。
+			// ⇒ 这里只做「改并发 + 改限流规则」这种**内存内、毫秒级**的事。
+			ApplyConfig: func(c control.NodeConfig) error {
+				if err := applyControlConfig(parts, c); err != nil {
+					return err
+				}
+				logger.Printf("控制面: 已应用配置(并发=%d 每调用方速率=%g 全局速率=%g)", c.Concurrency, c.Rate, c.GlobalRate)
+				return nil
+			},
+		})
+		if err != nil {
+			return err
+		}
+		go func() {
+			// ⚠️ **Run 在 ctx 取消时返回** —— 停机时它自己会退出。
+			if err := a.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Printf("控制面: agent 退出: %v", err)
+			}
+		}()
+	}
+
 	srv := &http.Server{
 		Addr:              o.addr,
-		Handler:           handler,
+		Handler:           parts.Handler,
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
 	ln, err := net.Listen("tcp", o.addr)
@@ -470,6 +533,20 @@ func runServe(ctx context.Context, o options, stdout, stderr io.Writer) error {
 	return srv.Shutdown(shutCtx)
 }
 
+// serverParts 是 buildServer 装配出来的东西。
+type serverParts struct {
+	// Handler 是对外的 HTTP handler。
+	Handler http.Handler
+	// Pool 是账号库句柄 —— **后台 worker 用的就是它**。
+	Pool pool.Store
+	// Loader 是候选加载器 —— **配置下发靠它改并发数**。
+	Loader *pool.Loader
+	// Limiter 是限流器 —— **配置下发靠它改限流规则**。
+	Limiter *gateway.Limiter
+	// Close 收尾(关库等)。
+	Close func()
+}
+
 // buildServer 装配出网关的 handler。
 //
 // ⚠️ **单独拆出来是为了能测** —— 测试用 httptest.NewServer(handler),
@@ -477,7 +554,7 @@ func runServe(ctx context.Context, o options, stdout, stderr io.Writer) error {
 //
 // ⚠️ **它还要把账号库交出去** —— 三个后台 worker 用的就是这个库
 // ⇒ **必须是网关自己开的这一个** ⇒ 另开一个连接就是两个写者。
-func buildServer(o options, logger *log.Logger) (http.Handler, pool.Store, func(), error) {
+func buildServer(o options, logger *log.Logger) (*serverParts, error) {
 	var closers []func() error
 	closeAll := func() {
 		for i := len(closers) - 1; i >= 0; i-- {
@@ -489,7 +566,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, pool.Store, func(
 	poolStore, err := openPoolStore(o.accountsDB)
 	if err != nil {
 		closeAll()
-		return nil, nil, nil, err
+		return nil, err
 	}
 	closers = append(closers, poolStore.Close)
 
@@ -501,20 +578,20 @@ func buildServer(o options, logger *log.Logger) (http.Handler, pool.Store, func(
 	}, policy)
 	if err != nil {
 		closeAll()
-		return nil, nil, nil, err
+		return nil, err
 	}
 
 	// ③ 令牌存储与服务
 	tokenStore, err := openTokenStore(o.tokensDB)
 	if err != nil {
 		closeAll()
-		return nil, nil, nil, err
+		return nil, err
 	}
 	closers = append(closers, tokenStore.Close)
 	tokenSvc, err := token.NewService(tokenStore, time.Now)
 	if err != nil {
 		closeAll()
-		return nil, nil, nil, err
+		return nil, err
 	}
 
 	// ④ 鉴权器:要令牌才装(L8 默认开)。
@@ -523,23 +600,30 @@ func buildServer(o options, logger *log.Logger) (http.Handler, pool.Store, func(
 		auth, err = gateway.NewTokenAuthenticator(tokenSvc)
 		if err != nil {
 			closeAll()
-			return nil, nil, nil, err
+			return nil, err
 		}
 	}
 
-	// ⑤ 限流器:没给速率就不装(L11)。
-	var lim *gateway.Limiter
-	if o.rate > 0 || o.globalRate > 0 {
-		lim, err = gateway.NewLimiter(gateway.LimiterConfig{
-			PerKeyRate:  o.rate,
-			PerKeyBurst: o.burst,
-			GlobalRate:  o.globalRate,
-			GlobalBurst: o.globalBurst,
-		}, time.Now)
-		if err != nil {
-			closeAll()
-			return nil, nil, nil, err
-		}
+	// ⑤ 限流器:**总是装**(即使没给速率)。
+	//
+	// ⚠️ **以前是「没给速率就不装」** —— 但主控可能后来下发一条限流规则,
+	// 而限流器是**构造时**注入的 ⇒ 不装就永远装不上 ⇒ 只能重启 ⇒ 违背本卡的结果。
+	// ⇒ 装一个 **Unlimited** 的:行为与「不装」完全一致(都放行),
+	// 但它**可以被 SetConfig 改成有限流**。
+	//
+	// ⚠️ **Unlimited 的判定是 `o.rate <= 0 && o.globalRate <= 0`** ——
+	// 与从前「`o.rate > 0 || o.globalRate > 0` 才装」是**互补**的
+	// ⇒ 启动时的行为**一模一样**。
+	lim, err := gateway.NewLimiter(gateway.LimiterConfig{
+		PerKeyRate:  o.rate,
+		PerKeyBurst: o.burst,
+		GlobalRate:  o.globalRate,
+		GlobalBurst: o.globalBurst,
+		Unlimited:   o.rate <= 0 && o.globalRate <= 0,
+	}, time.Now)
+	if err != nil {
+		closeAll()
+		return nil, err
 	}
 
 	// ⑥ 白名单:没给条目就不装(L10);判定主体按 -whitelist-by 定(L9)。
@@ -548,7 +632,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, pool.Store, func(
 		by, err := resolveWhitelistBy(o.whitelistBy, o.requireToken)
 		if err != nil {
 			closeAll()
-			return nil, nil, nil, err
+			return nil, err
 		}
 		wopts := gateway.WhitelistOptions{Logger: logger}
 		switch by {
@@ -557,7 +641,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, pool.Store, func(
 			//   否则 context 里没有令牌,白名单 fail-closed ⇒ 全员 403。
 			if !o.requireToken {
 				closeAll()
-				return nil, nil, nil, errors.New("-whitelist-by=token 需要 -require-token=true")
+				return nil, errors.New("-whitelist-by=token 需要 -require-token=true")
 			}
 			wopts.Key = gateway.TokenWhitelistKey
 		case whitelistByIP:
@@ -566,7 +650,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, pool.Store, func(
 		wl, err = gateway.NewWhitelist(items, wopts)
 		if err != nil {
 			closeAll()
-			return nil, nil, nil, err
+			return nil, err
 		}
 	}
 
@@ -574,7 +658,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, pool.Store, func(
 	usageStore, err := openUsageStore(o.usageDB)
 	if err != nil {
 		closeAll()
-		return nil, nil, nil, err
+		return nil, err
 	}
 	closers = append(closers, usageStore.Close)
 
@@ -590,7 +674,44 @@ func buildServer(o options, logger *log.Logger) (http.Handler, pool.Store, func(
 	})
 	if err != nil {
 		closeAll()
-		return nil, nil, nil, err
+		return nil, err
 	}
-	return gw, poolStore, closeAll, nil
+	return &serverParts{Handler: gw, Pool: poolStore, Loader: loader, Limiter: lim, Close: closeAll}, nil
+}
+
+// applyControlConfig 把主控下发的配置应用到**正在跑的**网关上。
+//
+// ⚠️ **这就是「热生效」的那一刀** —— 并发数与限流规则一起改,不用重启。
+// ⚠️ **先验限流规则,再改任何东西** —— 限流规则被拒时(桶容量 < MaxImages)
+// 整份配置就不该生效 ⇒ 也不能只改一半(并发改了、限流没改 ⇒ **半改半留**)。
+// ⚠️ **顺序不能反** —— SetConcurrency 不会失败,所以它放在最后。
+//
+// ⚠️ **SetConcurrency 的语义**:`pool.Loader.SetConcurrency(n)` 在 `n <= 0` 时
+// **视为 1** ⇒ 主控下发 `concurrency=0` 不会把并发打成 0。
+func applyControlConfig(p *serverParts, c control.NodeConfig) error {
+	if p == nil || p.Loader == nil || p.Limiter == nil {
+		return errors.New("控制面: 网关还没装配好")
+	}
+	if err := p.Limiter.SetConfig(limiterConfigFrom(c)); err != nil {
+		return err
+	}
+	p.Loader.SetConcurrency(c.Concurrency)
+	return nil
+}
+
+// limiterConfigFrom 把主控下发的配置翻译成限流器的配置。
+//
+// ⚠️ **速率 0 = 不限流** —— 但 LimiterConfig 的零值会被填成默认值(1.0 张/秒)!
+// ⇒ 这里显式翻译成 Unlimited,否则「下发一条不限流」会变成「限流 1 张/秒」。
+func limiterConfigFrom(c control.NodeConfig) gateway.LimiterConfig {
+	cfg := gateway.LimiterConfig{
+		PerKeyRate:  c.Rate,
+		PerKeyBurst: c.Burst,
+		GlobalRate:  c.GlobalRate,
+		GlobalBurst: c.GlobalBurst,
+	}
+	if c.Rate <= 0 && c.GlobalRate <= 0 {
+		cfg.Unlimited = true
+	}
+	return cfg
 }
