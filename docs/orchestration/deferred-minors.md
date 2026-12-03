@@ -8631,3 +8631,79 @@
 - **影响**：运维以为「开关写在子命令后就够了」，在 `token` 上踩一次。
   （与 **M602**「§10.1 漏了『未知动作』这条文案」是同一处痛点的两面。）
 - **状态**：todo（Minor / 整分支评审处置）
+
+## M606 · 节点列表把 `session_id` 泄露给任意已鉴权的节点
+
+- **来源卡**：[P5-1](P5-1.md) · Task 1 评审（Minor 1）
+- **位置**：`internal/control/protocol.go:59`（`NodeInfo.SessionID`）+ `internal/control/master/server.go:133`（`handleList` 直接回 `s.reg.List()`）
+- **事实**：`/control/v1/nodes` 的响应里带每个节点的 `session_id`，而该接口只要**任意一把合法密钥**就能调
+  ⇒ 集群内任一节点都能看到其它节点的 `session_id`。
+  ⚠️ **目前不构成冒充**（心跳还要求 `node_id` 与密钥对应，`session_id` 当不了第二因子），
+  但它把「`node_id` 与密钥一致」那条校验变成了**唯一**防线。
+- **影响**：一旦那条校验被改坏或漏测（**评审的 I-1 就是它零覆盖**），冒充即可成立。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M607 · `draining` 不是严格终态：节点继续发心跳会被改回 `healthy`
+
+- **来源卡**：[P5-1](P5-1.md) · Task 1 评审（Minor 2）
+- **位置**：`internal/control/master/registry.go:135-140`（`Heartbeat` 里 `if req.Draining {…} else { info.State = healthy }`）
+- **事实**：`Sweep` 会跳过 `draining` 的节点（终态），但 `Heartbeat` 的 else 分支**无条件**写回 `healthy`
+  ⇒ 节点说过「我要下线」之后**只要还在发心跳**，状态就被翻回 `healthy`。
+  按方案 D6 的字面口径这是符合的（agent 不带 `draining` 就是「我不下线了」）。
+- **影响**：运维看到 `healthy` 可能误以为节点没在下线；`draining` 的语义偏弱。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M608 · `handleHealth` 为取一个数量走了完整的 `List()`（含排序）
+
+- **来源卡**：[P5-1](P5-1.md) · Task 1 评审（Minor 3）
+- **位置**：`internal/control/master/server.go:140`（`"nodes": len(s.reg.List())`）
+- **事实**：`List()` 会先 `Sweep()` 再加锁遍历 + **排序**；而 `/control/v1/health` 只要一个计数。
+- **影响**：高频探针（k8s liveness/readiness）下是纯浪费；节点多时更明显。可加一个 `Count()`。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M609 · `List()` / `Get()` 是「先 `Sweep()` 一次、再加锁读」两步
+
+- **来源卡**：[P5-1](P5-1.md) · Task 1 评审（Minor 4，**评审者独立判定：无功能后果**）
+- **位置**：`internal/control/master/registry.go:178-189`（`List`）、`:191-201`（`Get`）
+- **事实**：`Sweep()` 自己加锁改一遍状态，`List()`/`Get()` 随后**再**加锁读一遍 ⇒ 两步之间有窗口。
+  评审者的判定：状态是 `LastHeartbeat` 的**纯函数**、每次读前重算 ⇒ 读到的值**永远正确**，
+  代价只是多一次加解锁与一次多余排序 ⇒ **不需要改**。
+- **状态**：todo（Minor / 整分支评审处置；评审者已判定无功能后果）
+
+## M610 · `authenticate` 整体并非常量时间，注释的措辞强于实现
+
+- **来源卡**：[P5-1](P5-1.md) · Task 1 评审（Minor 5）
+- **位置**：`internal/control/master/server.go:33-35`（注释）vs `:46-50`（实现）
+- **事实**：注释说「逐个用 `subtle.ConstantTimeCompare` 比对 —— 普通的字符串比较会因短路而泄露前缀长度；
+  按 map 查表则比对的耗时随命中位置变化」。但实现是**线性扫描 + 命中即返回** ⇒
+  ① 命中位置不同 ⇒ 耗时不同；② `ConstantTimeCompare` 在**长度不等时直接返回 0** ⇒ 泄露长度。
+- **影响**：远程时序攻击不现实；问题是**注释读起来像「完全消除侧信道」**，容易误导后来人。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M611 · 协议契约测试没钉住 `metrics` 字段名
+
+- **来源卡**：[P5-1](P5-1.md) · Task 1 评审（Minor 6）
+- **位置**：`internal/control/master/server_test.go:365-431`（`TestProtocolJSONContract`）、`:423`
+- **事实**：`metrics` 字段带 `omitempty` ⇒ **零值结构体序列化后根本没有这个字段**
+  ⇒ 契约测试改不掉字段名照样绿 ⇒ 它想防的那种漂移恰恰防不住。
+- **影响**：协议字段名漂移不会被这条测试拦住（其它字段不受 `omitempty` 影响，是好的）。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M612 · `registry_test.go` 里忽略 `Get` 的错误；`regOpts` 是空壳包装
+
+- **来源卡**：[P5-1](P5-1.md) · Task 1 评审（Minor 7）
+- **位置**：`internal/control/master/registry_test.go:203`（忽略 `Get` 的返回错误）、`:43-47`（`regOpts` 包装）
+- **事实**：`:203` 拿 `Get` 的结果却不判错误；`regOpts` 是个不改变任何行为的空壳函数。
+- **影响**：测试可读性；忽略错误会让「取不到节点」这类失败静默通过。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M613 · Task 1 报告把 Task 2 / Task 3 的归属写反了（**根因在 brief，不在代码**）
+
+- **来源卡**：[P5-1](P5-1.md) · Task 1 评审（Minor 8）
+- **位置**：`docs/orchestration/reports/P5-1-task1-report.md:46-47`、`:218`、`:222`
+- **事实**：brief 附六写「`cmd/control` 与 `internal/control/agent` 是 **Task 2 / Task 3** 的活」，
+  而方案 §八 是 **Task 2 = agent、Task 3 = cmd/control** ⇒ **brief 写反了**，实现者照抄 ⇒ 报告也写反。
+  ⇒ **不是代码缺陷、也不是实现者的错**。
+- **影响**：对 Task 1 无实质影响（Task 1 两个都不做）；
+  **但 Task 2 的 brief 必须用正确口径**，否则 agent 实现者会以为不归自己。
+- **状态**：**由协调方修**（Task 2 brief 纠正口径）；代码侧无需改动
