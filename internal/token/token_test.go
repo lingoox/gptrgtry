@@ -308,6 +308,36 @@ func runStoreSuite(t *testing.T, open func(t *testing.T) Store) {
 	if !readRaw.CreatedAt.Equal(time.Unix(1700000000, 0).UTC()) {
 		t.Fatalf("存储层归一后的时刻 = %v,想要 %v", readRaw.CreatedAt, time.Unix(1700000000, 0).UTC())
 	}
+
+	// T45.31:吊销时刻也要在**存储层**归一到 UTC 整秒。
+	// ⚠️ **必须直连 Store** —— 走 Service 的话归一在服务层就做完了,
+	//   存储层那半截永远不会被观测到。
+	revokeRaw := Token{
+		ID:         "tok_6666666666666666",
+		Name:       "直接吊销",
+		SecretHash: HashSecret("直接吊销"),
+		CreatedAt:  time.Unix(1700000001, 0).UTC(),
+	}
+	if err := store.Create(ctx, revokeRaw); err != nil {
+		t.Fatalf("落待吊销的令牌: %v", err)
+	}
+	revokeAt := time.Unix(1700000002, 987654321).In(time.FixedZone("东八区", 8*3600))
+	if err := store.Revoke(ctx, revokeRaw.ID, revokeAt); err != nil {
+		t.Fatalf("直接吊销: %v", err)
+	}
+	readRevoked, err := store.GetByHash(ctx, revokeRaw.SecretHash)
+	if err != nil {
+		t.Fatalf("读回被吊销的令牌: %v", err)
+	}
+	if readRevoked.RevokedAt.Nanosecond() != 0 {
+		t.Fatalf("存储层没把吊销时刻的纳秒截掉 = %v", readRevoked.RevokedAt)
+	}
+	if readRevoked.RevokedAt.Location() != time.UTC {
+		t.Fatalf("存储层没把吊销时刻的时区归到 UTC = %v", readRevoked.RevokedAt.Location())
+	}
+	if !readRevoked.RevokedAt.Equal(time.Unix(1700000002, 0).UTC()) {
+		t.Fatalf("存储层归一后的吊销时刻 = %v,想要 %v", readRevoked.RevokedAt, time.Unix(1700000002, 0).UTC())
+	}
 }
 
 // TestSQLiteUniqueViolationIsPrecise —— T45.29:唯一性冲突的判定必须**精确到扩展码**。
