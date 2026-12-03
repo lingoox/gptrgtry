@@ -8194,3 +8194,71 @@
 - **建议**：将来给 `token.Service` 加一个**注入缝**（把「怎么造 secret / 怎么算哈希」抽出来可替换），
   或加一条**结构性检查**（例如断言 `token.go` 里没有直接调 `store.Create`）。
 - **状态**：todo（Minor / 结构性覆盖缺口，整分支评审处置；**不在本卡改** —— 要改 `internal/token` 的接口）
+
+---
+
+## M560 · `token.go` / `import.go` 的顶部注释紧挨 `package main` ⇒ 变成第二段**包注释**
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 4 的实现者顾虑 #1
+- **位置**：`cmd/gateway/token.go` 第 1~4 行、`cmd/gateway/import.go` 第 1~4 行
+  （那几行注释**直接贴在** `package main` **上面** ⇒ go/doc 把它当成**包注释**）
+- **事实**：`cmd/gateway` 现在有**三个**文件各带一段「贴在 `package main` 上面的注释」
+  （`main.go` / `token.go` / `import.go`）⇒ `go doc` 只会显示其中一段（取 `main.go` 的），
+  另外两段的意图在包文档里**看不见**。
+  `go build` / `go vet` / `gofmt` **全绿**（不是编译问题）⇒ 只是**文档可读性**问题。
+- **建议**：在**两个**文件里把那几行注释与 `package main` 之间**加一个空行**
+  ⇒ 变回普通文件注释 ⇒ 各自的文件意图在源码里仍然可见。
+  ⚠️ `cmd/gateway/import.go` 与 `cmd/gateway/token.go` 都是**逐字照抄方案 §3.5 / §3.4** 的 ⇒
+  要改就得**先改方案**（同 P4-8 的「先订正方案，再修代码」规矩）。
+- **状态**：todo（Minor / 文档可读性，整分支评审处置）
+
+---
+
+## M561 · `-proxy-token` 走命令行 ⇒ 会被 `ps` 看到
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 4 的实现者顾虑 #3
+- **位置**：`cmd/gateway/main.go` 的 `registerFlags` 里 `-proxy-token`
+- **事实**：命令行参数在同机的 `ps` 里**对所有用户可见** ⇒ 代理口令不该走命令行。
+  `config/gateway.example.conf` **已经演示了正确写法**（配置文件里写 `${NAME}` 展开），
+  但**没有任何地方强制**这件事。
+- **建议**：① 手册里明确推荐配置文件写法（**已落进 [P4-11](tasks/P4-11.md) 的「坑」**）；
+  ② 将来可考虑「命令行给了 `-proxy-token` 就打一条警告」。
+- **状态**：todo（Minor / 运维姿势，整分支评审处置）
+
+---
+
+## M562 · **账号导入文件的字段格式没有任何文档**
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 4 的实现者顾虑 #2
+- **位置**：`internal/pool/import.go` 的 `ImportRecord`（JSON 标签是唯一事实源）
+- **事实**：P4-8 的卡片「不许改清单」里**没有 `docs/`** ⇒ 运维**没有任何地方**能查到
+  一行 JSONL 该写哪些字段 ⇒ 只能去读 Go 源码。
+- **处置**：**已落成独立卡片 [P4-11](tasks/P4-11.md)**（网关的运维手册）⇒ 本条**不在整分支评审里改**。
+- **状态**：accepted（已转卡片 P4-11）
+
+---
+
+## M563 · `runImport` 的 `stderr` 形参**完全没用**
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 4 的实现者顾虑 #5
+- **位置**：`cmd/gateway/import.go` 的 `func runImport(ctx context.Context, cmd *command, stdout, stderr io.Writer) error`
+- **事实**：`stderr` **在整个函数体里没被引用** ⇒ 签名有误导性
+  （看签名会以为导入过程会往 stderr 写东西，其实所有错误都走返回值）。
+  与 **M549**（`runServe` 的 `stdout` 没被用）**同款**。
+- **建议**：要么真的用它（比如把「导入文件里没有记录」这类**警告**写到 stderr），
+  要么把形参去掉。
+- **状态**：todo（Minor / 签名误导，整分支评审处置）
+
+---
+
+## M564 · `打开导入文件: %w` 的错误文本里**带着文件路径**
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 4 的实现者顾虑 #6
+- **位置**：`cmd/gateway/import.go` 的 `fmt.Errorf("打开导入文件: %w", err)`
+- **事实**：`%w` 里是 `os.Open` 的错误 ⇒ **含完整路径**。
+  若运维把导入文件命名为 `alice@example.invalid.jsonl`（**用邮箱命名是很自然的事**）
+  ⇒ 文件不存在时**邮箱就进了错误文本** ⇒ 与全局约束「错误信息里不回显凭据」**擦边**。
+  （导入器**自己**的报错是干净的：只有行号、没有邮箱。）
+- **建议**：路径不进错误文本，或只保留**文件名**、或对路径做脱敏。
+  ⚠️ 本条**要改 `cmd/gateway/import.go`**（逐字照抄方案 §3.5 的文件）⇒ 要改得**先改方案**。
+- **状态**：todo（Minor / 凭据纪律的边角，整分支评审处置）
