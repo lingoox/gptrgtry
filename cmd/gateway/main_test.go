@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"gptrgtry/internal/browserfp"
 	"gptrgtry/internal/gateway"
 	"gptrgtry/internal/imgapi"
 	"gptrgtry/internal/pool"
@@ -143,9 +144,9 @@ func parseOptions(t *testing.T, ts testStores, extra ...string) options {
 
 // insertAccount 往账号库里插一个**占位**账号,返回它的 id。
 //
-// ⚠️ **FingerprintID 必须是 1** —— pool.Account.Identity() 要去查指纹模板,
-//
-//	模板不存在 ⇒ 取号那一步就失败(模板 id=1 是 browserfp 模板库里的第一条)。
+// ⚠️ **FingerprintID 必须是模板库里真有的那个** —— pool.Account.Identity()
+// 要去查指纹模板,模板不存在 ⇒ 取号那一步就失败(失败表现很含糊,看不出是模板的问题)。
+// 所以这里从 browserfp 的模板库里取,**不写死 id** —— 模板库改了 id,这条也不会失效。
 func insertAccount(t *testing.T, path, email string, status pool.Status) int64 {
 	t.Helper()
 	dsn, err := dsnWithPath(poolsqlite.DefaultDSN, path)
@@ -162,7 +163,7 @@ func insertAccount(t *testing.T, path, email string, status pool.Status) int64 {
 		AccessToken:   "test-access-token",
 		RefreshToken:  "test-refresh-token",
 		Status:        status,
-		FingerprintID: 1,
+		FingerprintID: browserfp.Templates()[0].ID,
 		DeviceID:      "test-device-id-" + email,
 	})
 	if err != nil {
@@ -329,6 +330,15 @@ func TestDsnWithPathKeepsQuery(t *testing.T) {
 		want := "file:" + path + def[strings.Index(def, "?"):]
 		if got != want {
 			t.Fatalf("%s: DSN = %q,想要 %q", name, got, want)
+		}
+		// ⚠️ **字面量断言** —— 上面的期望值是**从被测常量自己推导**的,
+		//   哪天 DefaultDSN 自己掉了 journal_mode / _txlock,那条断言**不会红**。
+		//   所以再钉两个**字面量**:它们缺了,SQLite 就会出「database is locked」
+		//   或事务升级死锁(照抄 internal/pool/sqlite.DefaultDSN 里的原文写法)。
+		for _, literal := range []string{"_txlock=immediate", "journal_mode(WAL)"} {
+			if !strings.Contains(got, literal) {
+				t.Fatalf("%s: DSN = %q,里面必须有字面量 %q", name, got, literal)
+			}
 		}
 	}
 }
@@ -744,4 +754,44 @@ func waitForAddr(t *testing.T, buf *syncBuffer) string {
 	}
 	t.Fatalf("没等到网关启动;stderr: %s", buf.String())
 	return ""
+}
+
+// ─── T48.29 —— 覆盖方向(文件参数在前 ⇒ 命令行覆盖文件)────────────
+
+// TestCommandLineOverridesConfigFile —— T48.29:
+// 同一份配置文件给 `-addr`,命令行**再给一次** `-addr` ⇒ **命令行的那个生效**;
+// 只给文件不给命令行 ⇒ 用**文件里**的值。
+//
+// ⚠️ **顺序写反 ⇒ 覆盖方向反过来** ⇒ 运维在命令行临时改 `-addr` 却不生效,
+//
+//	**不报错、不进日志、不留痕迹** ⇒ 运维级的静默错误,极难发现。
+//	这条用例就是钉那个「文件参数在前」的顺序。
+//
+// ⚠️ **不碰数据库、不起服务器、不发网络请求** —— parseCommand 只做解析。
+func TestCommandLineOverridesConfigFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.conf")
+	// ⚠️ 配置文件**只认 `-开关=值`** —— 这是**一整个**参数,不拆成两个。
+	if err := os.WriteFile(path, []byte("-addr=127.0.0.1:1111\n"), 0o600); err != nil {
+		t.Fatalf("写配置文件: %v", err)
+	}
+
+	// ① 文件与命令行**都**给 `-addr` ⇒ **命令行的赢**。
+	cmd, err := parseCommand([]string{"-config", path, "serve", "-addr=127.0.0.1:2222"}, io.Discard)
+	if err != nil {
+		t.Fatalf("解析命令行: %v", err)
+	}
+	if cmd.opts.addr != "127.0.0.1:2222" {
+		t.Fatalf("文件与命令行都给 -addr 时生效的 = %q,想要命令行的 %q",
+			cmd.opts.addr, "127.0.0.1:2222")
+	}
+
+	// ② **只**给文件 ⇒ 用**文件里**的值。
+	cmd, err = parseCommand([]string{"-config", path, "serve"}, io.Discard)
+	if err != nil {
+		t.Fatalf("解析命令行: %v", err)
+	}
+	if cmd.opts.addr != "127.0.0.1:1111" {
+		t.Fatalf("只给文件时生效的 = %q,想要文件里的 %q",
+			cmd.opts.addr, "127.0.0.1:1111")
+	}
 }

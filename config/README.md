@@ -7,6 +7,7 @@
 | 文件 | 用途 |
 |---|---|
 | [`regtest.example.conf`](regtest.example.conf) | CLI 的配置文件(一行一个开关,含三种代理来源的写法) |
+| [`gateway.example.conf`](gateway.example.conf) | 网关的配置文件模板(一行一个开关,含鉴权/限流/白名单的写法) |
 | [`proxies.example.txt`](proxies.example.txt) | 代理池文件(每行一个代理,列了所有支持的写法) |
 | [`resin/`](resin/) | 粘性会话网关 [Resinat/Resin](https://github.com/Resinat/Resin) 的部署配置 |
 | [`v6-proxy/`](v6-proxy/) | IPv6 段代理 [learnLi/v6-proxy](https://github.com/learnLi/v6-proxy) 的 systemd 配置 |
