@@ -461,9 +461,13 @@ ok  	gptrgtry/internal/pool	1.273s
 | # | 提交号 | 内容 | 文件 |
 |---|---|---|---|
 | 1 | `69ebc2f` | `fix(pool): 单条归还路径改用不被取消的 ctx(F-4)` | `internal/pool/{refresh.go,expiry.go,maintenance_test.go}` |
-| 2 | 见下 | `docs(orchestration): P5-3 Task 2 修复轮 2/5 报告(F-4 收口 + 变异证据)` | `docs/orchestration/reports/P5-3-task2-fix2-report.md` |
+| 2 | `af2062c` | `docs(orchestration): P5-3 Task 2 修复轮 2/5 报告(F-4 收口 + 变异证据)` | `docs/orchestration/reports/P5-3-task2-fix2-report.md` |
 
-两个提交信息末尾都有:
+⚠️ **提交 3**(`补记本报告自己的提交号`)是**第三个小提交** ——
+原因:**不许 `--amend`**(§6 的硬约束)⇒ 报告在写的时候还不知道自己的提交号
+⇒ 只能事后补记(与上一轮同一个做法:上一轮也是三个提交)。
+
+三个提交信息末尾都有:
 
 ```
 Co-Authored-By: Claude Code <noreply@anthropic.com>
