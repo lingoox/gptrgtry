@@ -268,6 +268,8 @@ func run(ctx context.Context, cmd *command, stdout, stderr io.Writer) error {
 	switch cmd.name {
 	case cmdServe:
 		return runServe(ctx, cmd.opts, stdout, stderr)
+	case cmdToken:
+		return runToken(ctx, cmd, stdout, stderr)
 	default:
 		return fmt.Errorf("未知子命令 %q", cmd.name)
 	}
