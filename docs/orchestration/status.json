@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-03 12:58:18",
+  "generated_at": "2026-12-03 15:02:36",
   "counts": {
-    "done": 30,
-    "doing": 1,
+    "done": 31,
+    "doing": 0,
     "todo": 14,
     "blocked": 0,
     "human": 4
   },
-  "next": "P4-7",
+  "next": "P4-8",
   "next_todo": "P4-8",
-  "in_flight": [
-    "P4-7"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -610,19 +608,19 @@
       "title": "对外错误码映射",
       "phase": "P4",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P4-1",
         "P2-5"
       ],
-      "stage": "impl",
-      "fix_round": "",
+      "stage": "archive",
+      "fix_round": "1/5",
       "goal": "把内部错误分类映射成对外 HTTP 状态码。",
       "result": "策略拒绝 400、额度耗尽 429、上游故障 502、白名单拒绝 403，均有测试。",
       "human_only": false,
-      "agent": "a4483ce283f93af5d",
+      "agent": "impl1=subagent(a4483ce283f93af5d); fix1=impl1(resumed); fix2=impl1(resumed); review1=subagent(a6495119ef01b0af8); rereview1=subagent(aec78bd833e3a4cd3); impl2=subagent(a093ea4fa0e9c2269); review2=subagent(a0022f1469a8e0d72); impl3=subagent(a49705cc8a6f4dd57); review3=subagent(ab4e79b6da1a2bc69)",
       "updated": "2026-12-03",
-      "commit": "",
+      "commit": "709f85b,5ea0ea1,c8d4458,e5f1be5,43836de,09f3f85,25a0ff8",
       "file": "docs/orchestration/tasks/P4-7.md"
     },
     {
