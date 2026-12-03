@@ -863,6 +863,10 @@ func (s *Store) ClaimForMaintenance(ctx context.Context, statuses []pool.Status,
 // ⚠️ 与 acquireLease 的拆法一样:**领号逻辑只有一份**,
 // 顶层与事务内跑的是同一段代码,不存在「事务内的 Store 走另一套语义」的问题。
 func (s *Store) claimForMaintenance(ctx context.Context, statuses []pool.Status, limit int, ttl time.Duration, q querier) ([]pool.Lease, error) {
+	// ⚠️ **维护认领永远不碰 fresh 的号** —— 请求路径(AcquireLease)只领 fresh 的号;
+	//   两者共用同一对租约列 ⇒ 撞上就是两个 worker 同时动一个号。
+	//   ⇒ 由**代码**保证(而不是靠注释提醒调用方)。
+	statuses = withoutFresh(statuses)
 	if len(statuses) == 0 {
 		return nil, nil
 	}
@@ -896,6 +900,23 @@ func (s *Store) claimForMaintenance(ctx context.Context, statuses []pool.Status,
 	return claims, nil
 }
 
+// withoutFresh 把「fresh」从状态列表里去掉。
+//
+// ⚠️ **维护认领永远不碰 fresh 的号** —— 请求路径(AcquireLease)只领 fresh 的号;
+//
+//	两者共用同一对租约列 ⇒ 同一个号被两边同时动 ⇒ 正是本卡要防的那个窗口。
+//	⇒ 就算调用方把 fresh 传进来,实现层也**去掉它**(由代码保证,不由注释保证)。
+func withoutFresh(statuses []pool.Status) []pool.Status {
+	out := make([]pool.Status, 0, len(statuses))
+	for _, st := range statuses {
+		if st == pool.StatusFresh {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
 // claimMaintenance 尝试把某个账号领下来做维护。
 //
 // ⚠️ **守卫有两段** —— 状态对得上 **且** 租约空着或已过期。
@@ -927,6 +948,11 @@ func claimMaintenance(ctx context.Context, q querier, id int64, statuses []pool.
 // ReleaseMaintenance 归还维护租约。
 //
 // ⚠️ **令牌对不上 ⇒ pool.ErrLeaseLost** —— 与 RenewLease / ReleaseLease 同一个口径。
+// ⚠️ **只核对 `lease_token`,不核对租约是否过期** ——
+//
+//	⇒ 「已过期但**还没被别人接管**」的租约**仍然可以归还**(返回 nil);
+//	⇒ 「已过期**且已被接管**」⇒ 令牌对不上 ⇒ `pool.ErrLeaseLost`(ABA 防护)。
+//
 // ⚠️ **不改 status** —— 维护租约不是请求租约。
 //
 // ⚠️ **用 s.q 而不是新开事务** —— 与 ReleaseLease 同一个口径:
@@ -942,6 +968,43 @@ WHERE lease_token = ?`, toDBTime(now), token)
 	n, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("看归还影响行数: %w", err)
+	}
+	if n != 1 {
+		return pool.ErrLeaseLost
+	}
+	return nil
+}
+
+// SetStatusGuarded 在持有维护租约的前提下改状态,并消费掉这个租约。
+//
+// ⚠️ **守卫是 `lease_token = ?`** —— 令牌对不上 ⇒ 影响 0 行 ⇒ pool.ErrLeaseLost ⇒ 一个字都不写。
+// ⚠️ **租约被消费** —— 状态与租约两列在**同一条 UPDATE** 里改,
+//
+//	所以不存在「状态改了、租约还在」的中间态。
+//
+// ⚠️ **不改额度字段**(与 SetStatus 同一个口径)。
+//
+// ⚠️ **用 s.q 而不是新开事务** —— 与 ReleaseLease / ReleaseMaintenance 同一个口径:
+//
+//	s.q 在事务里就是那条事务的 querier ⇒ 事务内调用也安全。
+func (s *Store) SetStatusGuarded(ctx context.Context, id int64, st pool.Status, until time.Time, reason string, leaseToken string) error {
+	if !st.Valid() {
+		return fmt.Errorf("状态 %q 不在词表里", st)
+	}
+	now := s.nowSec()
+	res, err := s.q.ExecContext(ctx, `
+UPDATE accounts SET
+  status = ?, status_until = ?, last_error = ?, updated_at = ?,
+  lease_token = NULL, lease_expires_at = NULL
+WHERE id = ? AND lease_token = ?`,
+		string(st), toDBTime(until), nullString(reason), toDBTime(now), id, leaseToken,
+	)
+	if err != nil {
+		return fmt.Errorf("带租约改状态 id=%d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("看带租约改状态影响行数: %w", err)
 	}
 	if n != 1 {
 		return pool.ErrLeaseLost

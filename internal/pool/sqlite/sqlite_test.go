@@ -79,14 +79,17 @@ func insertWithStatus(t *testing.T, st *Store, email string, status pool.Status)
 // ⚠️ **时钟可变** —— T53.9 要证明「维护租约过期后能再认领」,
 // 那就得让时间真的往前走 ⇒ 用注入的时钟推,不用 time.Sleep。
 func TestStoreSuite(t *testing.T) {
-	pooltest.RunStoreSuite(t, func(t *testing.T) (pool.Store, func(time.Duration)) {
+	pooltest.RunStoreSuite(t, func(t *testing.T) (pool.Store, pooltest.Clock) {
 		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 		st, err := Open(testDSN(t), WithClock(func() time.Time { return now }))
 		if err != nil {
 			t.Fatalf("开库: %v", err)
 		}
 		t.Cleanup(func() { _ = st.Close() })
-		return st, func(d time.Duration) { now = now.Add(d) }
+		return st, pooltest.Clock{
+			Now:     func() time.Time { return now },
+			Advance: func(d time.Duration) { now = now.Add(d) },
+		}
 	})
 }
 

@@ -15,27 +15,45 @@ import (
 	"gptrgtry/internal/pool"
 )
 
-// RunStoreSuite 跑 pool.Store 的契约套件(T53.1~T53.9)。
+// Clock 是「被测实现自己的时钟」。
+//
+// ⚠️ **为什么套件要拿到它** ——
+// ① T53.6 要断言「到期时刻 = 现在 + TTL」⇒ **TTL 的大小必须被钉住**
+// (用「两次认领的到期时刻之差」那种写法 ⇒ TTL 写错也测不出来);
+// ② T53.9 要**确定性地**推时间;
+// 而 **time.Sleep 是 flaky 的根源**(本仓的硬规矩)。
+//
+// ⚠️ **两个实现都必须支持注入时钟** —— SQLite 已有 `WithClock`(见
+// `internal/pool/sqlite/sqlite.go`);Postgres 实现**照抄一个**。
+// ⚠️ 这也**正是 D4 要求的**:SQLite 的「现在」来自 **Go 的时钟**(不是数据库时间),
+// Postgres 若用数据库的 `now()` ⇒ 两套实现的时间口径就会漂移 ⇒ 套件会失真。
+type Clock struct {
+	// Now 读实现自己的时钟。
+	Now func() time.Time
+	// Advance 把实现自己的时钟往前推 d。
+	Advance func(time.Duration)
+}
+
+// RunStoreSuite 跑 pool.Store 的契约套件。
 //
 // ⚠️ **open 是参数** —— 同一套用例要跑 SQLite 与 Postgres 两个实现。
 //
-// ⚠️ **open 的第二个返回值是「把实现自己的时钟往前推」** ——
-//
-//	T53.9(「维护租约可过期 ⇒ 过期后能再认领」)要**确定性地**推时间,
-//	而 **time.Sleep 是 flaky 的根源**(本仓的硬规矩)。
-//
 // ⚠️ **每条用例都要有牙** —— 「断言了但恒真」= 没写。
-func RunStoreSuite(t *testing.T, open func(t *testing.T) (pool.Store, func(time.Duration))) {
+func RunStoreSuite(t *testing.T, open func(t *testing.T) (pool.Store, Clock)) {
 	t.Helper()
-	ctx := context.Background()
-	_ = ctx
+	runCases(t, open)
+}
+
+// runCases 跑全部用例组。
+func runCases(t *testing.T, open openStore) {
+	t.Helper()
 	runCRUDCases(t, open)
 	runLeaseCases(t, open)
 	runMaintenanceCases(t, open)
 }
 
 // openStore 是套件内部到处要用的「开一份自己的库」的形状。
-type openStore func(t *testing.T) (pool.Store, func(time.Duration))
+type openStore func(t *testing.T) (pool.Store, Clock)
 
 // testEmail 生成一个占位邮箱。
 //
@@ -416,7 +434,7 @@ func runMaintenanceCases(t *testing.T, open openStore) {
 	})
 
 	t.Run("T53.6 维护认领", func(t *testing.T) {
-		s, advance := open(t)
+		s, clk := open(t)
 		id := insertAccount(t, s, "maint-1", pool.StatusNeedRefresh)
 
 		claims, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusNeedRefresh}, 10, time.Minute)
@@ -432,11 +450,13 @@ func runMaintenanceCases(t *testing.T, open openStore) {
 		if claims[0].Token == "" {
 			t.Fatalf("维护租约令牌是空的(id=%d)", id)
 		}
-		if claims[0].ExpiresAt.IsZero() {
-			t.Fatalf("维护租约的到期时间是零值(id=%d)", id)
-		}
-		if !claims[0].ExpiresAt.Equal(claims[0].ExpiresAt.Truncate(time.Second)) {
-			t.Fatalf("维护租约的到期时间不是整秒(id=%d)", id)
+
+		// ⚠️ **到期时刻 == 实现自己的「现在」+ TTL** ——
+		//   这条把 **TTL 的大小钉死**(用「两次认领的到期时刻之差」那种写法 ⇒ TTL 写错也测不出来)。
+		//   ⚠️ Truncate(time.Second):实现把到期时刻**截断到整秒**。
+		want := clk.Now().Add(time.Minute).Truncate(time.Second)
+		if !claims[0].ExpiresAt.Equal(want) {
+			t.Fatalf("维护租约的到期时刻 = %v,想要 %v(实现自己的现在 + TTL)(id=%d)", claims[0].ExpiresAt, want, id)
 		}
 
 		// ⚠️ **认领不改状态** —— 状态机只归 SetStatus 管。
@@ -452,21 +472,6 @@ func runMaintenanceCases(t *testing.T, open openStore) {
 		//   (ReleaseMaintenance 的 WHERE 是 lease_token = ?,盖不上就影响 0 行 ⇒ ErrLeaseLost)。
 		if err := s.ReleaseMaintenance(ctx, claims[0].Token); err != nil {
 			t.Fatalf("归还维护租约 id=%d: %v", id, err)
-		}
-
-		// ⚠️ 到期时刻 = 「存储的现在」+ TTL ——
-		//   套件拿不到实现的时钟,就用**推时钟的差值**证明:
-		//   时钟往前推 2 分钟,到期时刻也必须跟着往后推 2 分钟。
-		advance(2 * time.Minute)
-		again, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusNeedRefresh}, 10, time.Minute)
-		if err != nil {
-			t.Fatalf("再认领维护租约 id=%d: %v", id, err)
-		}
-		if len(again) != 1 {
-			t.Fatalf("再认领数 = %d,想要 1", len(again))
-		}
-		if got := again[0].ExpiresAt.Sub(claims[0].ExpiresAt); got != 2*time.Minute {
-			t.Fatalf("两次认领的到期时刻之差 = %v,想要 2m(到期时刻 = 存储的现在 + TTL)(id=%d)", got, id)
 		}
 	})
 
@@ -556,7 +561,7 @@ func runMaintenanceCases(t *testing.T, open openStore) {
 	})
 
 	t.Run("T53.9 维护租约可过期", func(t *testing.T) {
-		s, advance := open(t)
+		s, clk := open(t)
 		id := insertAccount(t, s, "maint-expire", pool.StatusNeedRefresh)
 
 		claims, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusNeedRefresh}, 10, time.Minute)
@@ -576,8 +581,19 @@ func runMaintenanceCases(t *testing.T, open openStore) {
 			t.Fatalf("再认领数 = %d,想要 0(租约还没到期)", len(again))
 		}
 
-		// ⚠️ **推注入的时钟,不是 sleep**。
-		advance(2 * time.Minute)
+		// ⚠️ **推注入的时钟,不是 sleep** —— 推到 TTL 的**一半**。
+		clk.Advance(30 * time.Second)
+
+		half, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusNeedRefresh}, 10, time.Minute)
+		if err != nil {
+			t.Fatalf("推到 TTL 一半后认领维护租约 id=%d: %v", id, err)
+		}
+		if len(half) != 0 {
+			t.Fatalf("推到 TTL 一半后认领数 = %d,想要 0(租约还没到期)", len(half))
+		}
+
+		// ⚠️ 再推过 TTL ⇒ **能抢走**(拿到同一个号,且**令牌不同**)。
+		clk.Advance(31 * time.Second)
 
 		third, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusNeedRefresh}, 10, time.Minute)
 		if err != nil {
@@ -588,6 +604,226 @@ func runMaintenanceCases(t *testing.T, open openStore) {
 		}
 		if third[0].Account.ID != id {
 			t.Fatalf("推进时钟后认领到的 id = %d,想要 %d", third[0].Account.ID, id)
+		}
+		if third[0].Token == claims[0].Token {
+			t.Fatalf("过期后重新认领拿到的令牌与原来相同(id=%d)", id)
+		}
+	})
+
+	t.Run("T53.10 事务内可调用", func(t *testing.T) {
+		s, _ := open(t)
+		// ⚠️ 三个子场景用**三种不同的状态** ——
+		//   认领会一次领走**所有**候选(不只一条)⇒ 状态不同才能把每个子场景隔离开。
+		idRollback := insertAccount(t, s, "maint-tx-rollback", pool.StatusNeedRefresh)
+		idGuarded := insertAccount(t, s, "maint-tx-guarded", pool.StatusQuotaExhausted)
+		idRelease := insertAccount(t, s, "maint-tx-release", pool.StatusSuspect)
+
+		// ① **事务回滚 ⇒ 认领随事务回滚** ——
+		//   回调返回非 nil 错误 ⇒ WithTx 回滚 ⇒ 租约不留下脏数据。
+		rollbackErr := errors.New("回滚")
+		err := s.WithTx(ctx, func(tx pool.Store) error {
+			claims, err := tx.ClaimForMaintenance(ctx, []pool.Status{pool.StatusNeedRefresh}, 10, time.Minute)
+			if err != nil {
+				return err
+			}
+			if len(claims) != 1 || claims[0].Account.ID != idRollback {
+				return fmt.Errorf("事务内认领到的 = %v,想要 [%d]", claimIDs(claims), idRollback)
+			}
+			return rollbackErr
+		})
+		if !errors.Is(err, rollbackErr) {
+			t.Fatalf("WithTx 的错误 = %v,想要 %v", err, rollbackErr)
+		}
+		// 回滚之后**再认领拿得到同一个号** ⇒ 没有脏租约留下。
+		after, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusNeedRefresh}, 10, time.Minute)
+		if err != nil {
+			t.Fatalf("回滚后认领维护租约: %v", err)
+		}
+		if len(after) != 1 || after[0].Account.ID != idRollback {
+			t.Fatalf("回滚后再认领拿到的 = %v,想要 [%d](脏租约留下了)", claimIDs(after), idRollback)
+		}
+		if err := s.ReleaseMaintenance(ctx, after[0].Token); err != nil {
+			t.Fatalf("归还维护租约: %v", err)
+		}
+
+		// ② 事务内 **SetStatusGuarded** 可用 ⇒ 状态真改了、租约被消费。
+		var guardedToken string
+		err = s.WithTx(ctx, func(tx pool.Store) error {
+			claims, err := tx.ClaimForMaintenance(ctx, []pool.Status{pool.StatusQuotaExhausted}, 10, time.Minute)
+			if err != nil {
+				return err
+			}
+			if len(claims) != 1 {
+				return fmt.Errorf("事务内认领数 = %d,想要 1", len(claims))
+			}
+			guardedToken = claims[0].Token
+			return tx.SetStatusGuarded(ctx, idGuarded, pool.StatusFresh, time.Time{}, "续期完成", claims[0].Token)
+		})
+		if err != nil {
+			t.Fatalf("事务内带守卫改状态: %v", err)
+		}
+		a, err := s.GetAccount(ctx, idGuarded)
+		if err != nil {
+			t.Fatalf("取账号 id=%d: %v", idGuarded, err)
+		}
+		if a.Status != pool.StatusFresh {
+			t.Fatalf("事务内带守卫改状态后的状态 = %q,想要 %q(id=%d)", a.Status, pool.StatusFresh, idGuarded)
+		}
+		// 租约被消费 ⇒ 旧令牌再也还不掉。
+		if err := s.ReleaseMaintenance(ctx, guardedToken); !errors.Is(err, pool.ErrLeaseLost) {
+			t.Fatalf("归还已消费的维护租约的错误 = %v,想要 ErrLeaseLost", err)
+		}
+
+		// ③ 事务内 **ReleaseMaintenance** 可用。
+		err = s.WithTx(ctx, func(tx pool.Store) error {
+			claims, err := tx.ClaimForMaintenance(ctx, []pool.Status{pool.StatusSuspect}, 10, time.Minute)
+			if err != nil {
+				return err
+			}
+			if len(claims) != 1 {
+				return fmt.Errorf("事务内认领数 = %d,想要 1", len(claims))
+			}
+			return tx.ReleaseMaintenance(ctx, claims[0].Token)
+		})
+		if err != nil {
+			t.Fatalf("事务内归还维护租约: %v", err)
+		}
+		// 归还成功 ⇒ 租约没了 ⇒ 再认领拿得到它。
+		again, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusSuspect}, 10, time.Minute)
+		if err != nil {
+			t.Fatalf("再认领维护租约: %v", err)
+		}
+		if len(again) != 1 || again[0].Account.ID != idRelease {
+			t.Fatalf("事务内归还后再认领拿到的 = %v,想要 [%d]", claimIDs(again), idRelease)
+		}
+	})
+
+	t.Run("T53.11 维护不碰 fresh", func(t *testing.T) {
+		s, _ := open(t)
+		freshID := insertAccount(t, s, "fresh-1", pool.StatusFresh)
+		needID := insertAccount(t, s, "maint-2", pool.StatusNeedRefresh)
+
+		// ⚠️ 只传 fresh ⇒ **拿到 0 条**(实现层直接去掉 fresh)。
+		only, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusFresh}, 10, time.Minute)
+		if err != nil {
+			t.Fatalf("只传 fresh 认领: %v", err)
+		}
+		if len(only) != 0 {
+			t.Fatalf("只传 fresh 时认领数 = %d,想要 0(维护认领永远不碰 fresh)", len(only))
+		}
+
+		// ⚠️ 混合传 ⇒ **只拿到那个 need_refresh 的号**。
+		mixed, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusFresh, pool.StatusNeedRefresh}, 10, time.Minute)
+		if err != nil {
+			t.Fatalf("混合认领: %v", err)
+		}
+		if len(mixed) != 1 {
+			t.Fatalf("混合认领数 = %d,想要 1", len(mixed))
+		}
+		if mixed[0].Account.ID != needID {
+			t.Fatalf("混合认领到的 id = %d,想要 %d", mixed[0].Account.ID, needID)
+		}
+
+		// ⚠️ 那个 fresh 的号**仍然能被请求路径领走** ⇒ 证明维护压根没碰它。
+		lease, err := s.AcquireLease(ctx, pool.AcquireRequest{Candidates: []int64{freshID}})
+		if err != nil {
+			t.Fatalf("请求路径领 fresh 号 id=%d: %v", freshID, err)
+		}
+		if lease.Account.ID != freshID {
+			t.Fatalf("请求路径领到的 id = %d,想要 %d", lease.Account.ID, freshID)
+		}
+	})
+
+	t.Run("T53.12 落状态带租约守卫", func(t *testing.T) {
+		s, _ := open(t)
+		id := insertAccount(t, s, "maint-guarded", pool.StatusNeedRefresh)
+
+		claims, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusNeedRefresh}, 10, time.Minute)
+		if err != nil {
+			t.Fatalf("认领维护租约 id=%d: %v", id, err)
+		}
+		if len(claims) != 1 {
+			t.Fatalf("维护认领数 = %d,想要 1", len(claims))
+		}
+
+		// ⚠️ 令牌对不上 ⇒ ErrLeaseLost,**状态一个字都没变**。
+		if err := s.SetStatusGuarded(ctx, id, pool.StatusDead, time.Time{}, "错令牌", "wrong-token"); !errors.Is(err, pool.ErrLeaseLost) {
+			t.Fatalf("错令牌改状态的错误 = %v,想要 ErrLeaseLost", err)
+		}
+		a, err := s.GetAccount(ctx, id)
+		if err != nil {
+			t.Fatalf("取账号 id=%d: %v", id, err)
+		}
+		if a.Status != pool.StatusNeedRefresh {
+			t.Fatalf("错令牌后状态变成了 %q,想要 %q(id=%d)", a.Status, pool.StatusNeedRefresh, id)
+		}
+		if a.LastError != "" {
+			t.Fatalf("错令牌后 last_error = %q,想要空(id=%d)", a.LastError, id)
+		}
+
+		// ⚠️ 令牌对得上 ⇒ nil,状态真的改了。
+		if err := s.SetStatusGuarded(ctx, id, pool.StatusFresh, time.Time{}, "续期完成", claims[0].Token); err != nil {
+			t.Fatalf("带租约改状态 id=%d: %v", id, err)
+		}
+		a, err = s.GetAccount(ctx, id)
+		if err != nil {
+			t.Fatalf("取账号 id=%d: %v", id, err)
+		}
+		if a.Status != pool.StatusFresh {
+			t.Fatalf("带租约改状态后的状态 = %q,想要 %q(id=%d)", a.Status, pool.StatusFresh, id)
+		}
+		if a.LastError != "续期完成" {
+			t.Fatalf("带租约改状态后的 last_error = %q,想要 %q(id=%d)", a.LastError, "续期完成", id)
+		}
+
+		// ⚠️ **租约被消费** ⇒ 旧令牌再也还不掉。
+		if err := s.ReleaseMaintenance(ctx, claims[0].Token); !errors.Is(err, pool.ErrLeaseLost) {
+			t.Fatalf("归还已消费的维护租约的错误 = %v,想要 ErrLeaseLost(id=%d)", err, id)
+		}
+	})
+
+	t.Run("T53.13 归还不核对过期", func(t *testing.T) {
+		s, clk := open(t)
+		// ⚠️ 两个子场景用**两种不同的状态** ——
+		//   认领会一次领走**所有**候选(不只一条)⇒ 状态不同才能把两个子场景隔离开。
+		idExpired := insertAccount(t, s, "maint-expired", pool.StatusNeedRefresh)
+		idTaken := insertAccount(t, s, "maint-taken", pool.StatusQuotaExhausted)
+
+		// ① 租约**已过期但还没被接管** ⇒ 归还**返回 nil**(能归还)。
+		first, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusNeedRefresh}, 10, time.Minute)
+		if err != nil {
+			t.Fatalf("认领维护租约 id=%d: %v", idExpired, err)
+		}
+		if len(first) != 1 {
+			t.Fatalf("维护认领数 = %d,想要 1", len(first))
+		}
+		clk.Advance(2 * time.Minute)
+		if err := s.ReleaseMaintenance(ctx, first[0].Token); err != nil {
+			t.Fatalf("过期但未被接管的租约归还错误 = %v,想要 nil(id=%d)", err, idExpired)
+		}
+
+		// ② 租约**已过期且已被接管** ⇒ 旧令牌归还 ⇒ ErrLeaseLost(ABA 防护)。
+		second, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusQuotaExhausted}, 10, time.Minute)
+		if err != nil {
+			t.Fatalf("认领维护租约 id=%d: %v", idTaken, err)
+		}
+		if len(second) != 1 {
+			t.Fatalf("维护认领数 = %d,想要 1", len(second))
+		}
+		clk.Advance(2 * time.Minute)
+		// 另一个节点把同一个号接管了(令牌换了)。
+		taken, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusQuotaExhausted}, 10, time.Minute)
+		if err != nil {
+			t.Fatalf("接管维护租约 id=%d: %v", idTaken, err)
+		}
+		if len(taken) != 1 {
+			t.Fatalf("接管后的认领数 = %d,想要 1", len(taken))
+		}
+		if taken[0].Token == second[0].Token {
+			t.Fatalf("接管后的令牌与原来相同(id=%d)", idTaken)
+		}
+		if err := s.ReleaseMaintenance(ctx, second[0].Token); !errors.Is(err, pool.ErrLeaseLost) {
+			t.Fatalf("旧令牌归还的错误 = %v,想要 ErrLeaseLost(id=%d)", err, idTaken)
 		}
 	})
 }

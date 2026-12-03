@@ -267,32 +267,56 @@ type Store interface {
 	// ⇒ **动手之前先认领**,认领带 TTL ⇒ 崩了的节点留下的租约会自动过期。
 	//
 	// ⚠️ **认领不改变 status** —— 状态机只归 SetStatus 管。
-	//   维护租约与请求租约**共用同一对列**(lease_token / lease_expires_at):
-	//   两者不会撞,因为请求路径只领 fresh 的号,
-	//   而维护只认领 need_refresh / quota_exhausted / cooldown 这类**非 fresh** 的号。
+	//   维护租约与请求租约**共用同一对列**(lease_token / lease_expires_at)
+	//   ⇒ **实现层会直接去掉 statuses 里的 fresh** —— 调用方传了也没用。
+	//   ⇒ 原因:请求路径(AcquireLease)只领 fresh 的号,两者共用同一对租约列,
+	//     撞上就是两个 worker 同时动一个号。
+	//   ⚠️ **落状态请用 SetStatusGuarded**(带维护租约守卫的那个):
+	//     普通 SetStatus 在新状态不是 in_use 时会**清掉租约两列**
+	//     ⇒ 维护租约当场消失 ⇒ 别的节点能抢同一个号。
 	//
 	// ⚠️ **到期依据是 lease_expires_at** —— 与请求租约同一个口径
 	//   (见方案的 D3:租约回收只认租约自己的到期时间,不看节点存活)。
 	//
 	// ⚠️ **limit <= 0 表示不限**;limit > 0 时**上限必须在存储侧生效**
 	//   (不许把整表读进内存再截)。
+	//   ⚠️ **limit 限的是「候选数」,不是「认领成功数」** —— 被别人抢走的候选会**跳过**
+	//     (不重试、不补位)⇒ 实际认领到的条数**可能少于 limit**。
 	//
 	// ⚠️ **返回值是 []Lease** —— 复用已有的 Lease 结构(Account + Token + ExpiresAt),
 	//   不新造结构体。**Token 是维护租约的令牌**,归还与判死都要拿它核对。
 	//
 	// ⚠️ **认领到的号带上了维护租约** —— 调用方**必须**在干完活之后调
-	//   ReleaseMaintenance 把它还回去;否则要等 TTL 到了才能再被认领。
+	//   ReleaseMaintenance 或 SetStatusGuarded 把它还回去;否则要等 TTL 到了才能再被认领。
 	//
 	// ⚠️ **事务内可调用** —— 与 AcquireLease / RenewLease / ReleaseLease 同一个口径:
 	//   在事务里调用时**复用外层事务**,不去开新事务。
 	ClaimForMaintenance(ctx context.Context, statuses []Status, limit int, ttl time.Duration) ([]Lease, error)
 	// ReleaseMaintenance 归还维护租约:清掉租约两列,**不改 status**。
 	//
-	// ⚠️ **令牌对不上(已被别人接管 / 已过期)⇒ 返回 pool.ErrLeaseLost**
-	//   —— 与 RenewLease / ReleaseLease 同一个口径。
+	// ⚠️ **令牌对不上 ⇒ 返回 pool.ErrLeaseLost** —— 与 RenewLease / ReleaseLease 同一个口径。
+	// ⚠️ **只核对 `lease_token`,不核对租约是否过期** ——
+	//   ⇒ 「已过期但**还没被别人接管**」的租约**仍然可以归还**(返回 nil);
+	//   ⇒ 「已过期**且已被接管**」⇒ 令牌对不上 ⇒ `pool.ErrLeaseLost`(ABA 防护)。
 	// ⚠️ **不改 status** —— 维护租约不是请求租约,归还不意味着「号回到池子」。
 	// ⚠️ **事务内可调用** —— 同一个口径。
 	ReleaseMaintenance(ctx context.Context, token string) error
+	// SetStatusGuarded 在**持有维护租约**的前提下改状态,并**消费掉**这个租约。
+	//
+	// ⚠️ **为什么需要它** —— 巡检 worker(续期/额度/到期)干完活要把状态落回去
+	//   (need_refresh → fresh / quota_exhausted → fresh / → dead),
+	//   而**普通 SetStatus 会把租约两列清掉**(M82 的口径:新状态不是 in_use 就清)
+	//   ⇒ **维护租约当场消失** ⇒ 另一个节点立刻能抢同一个号,
+	//   而第一个 worker 可能还在动它 ⇒ **正是本卡要防的那个窗口**。
+	// ⇒ 所以落状态**必须带租约守卫**:令牌对不上 ⇒ `pool.ErrLeaseLost` ⇒ 一个字都不写。
+	//
+	// ⚠️ **租约被消费** —— 改完状态,租约两列被清空(不用再调 ReleaseMaintenance)。
+	//   ⇒ 要保留租约就别用这个方法,用 ReleaseMaintenance。
+	//
+	// ⚠️ **令牌对不上 ⇒ pool.ErrLeaseLost** —— 与 RenewLease / ReleaseLease 同一个口径。
+	// ⚠️ **这是「维护租约」专用的原语** —— 请求租约(in_use 的号)不要用它。
+	// ⚠️ **事务内可调用** —— 同一个口径。
+	SetStatusGuarded(ctx context.Context, id int64, st Status, until time.Time, reason string, leaseToken string) error
 
 	// ListExpired 列出「状态自带到期时间且已经到期」的账号,最多 limit 条。
 	//
