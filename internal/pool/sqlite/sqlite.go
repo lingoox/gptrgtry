@@ -903,7 +903,7 @@ func (s *Store) claimForMaintenance(ctx context.Context, statuses []pool.Status,
 // ClaimForMaintenanceIDs 认领**指定的几个**账号(盖上维护租约)。
 //
 // ⚠️ **形状照抄 claimForMaintenance** —— 逐个 id 跑一条带守卫的 UPDATE,影响 1 行才算领到。
-// ⚠️ **守卫是「不是 fresh 且 租约空着或已过期」** —— 原子性就靠它。
+// ⚠️ **守卫是「不是 fresh、不是 in_use 且 租约空着或已过期」** —— 原子性就靠它。
 // ⚠️ **事务里也要能用** —— inTx 时复用外层事务,不去开新事务(连接池上限 1,开新事务会死等)。
 func (s *Store) ClaimForMaintenanceIDs(ctx context.Context, ids []int64, ttl time.Duration) ([]pool.Lease, error) {
 	if s.inTx {
@@ -957,13 +957,14 @@ func (s *Store) claimForMaintenanceIDs(ctx context.Context, ids []int64, ttl tim
 
 // claimMaintenanceByID 尝试把某个账号领下来做维护(**按 id 认领**)。
 //
-// ⚠️ **守卫是「不是 fresh 且 租约空着或已过期」** —— 与 claimMaintenance 同口径。
+// ⚠️ **守卫是「不是 fresh、不是 in_use 且 租约空着或已过期」** —— 与 claimMaintenance 同口径。
+// ⚠️ **「永不碰 in_use」是第八轮补的**(任务评审发现)—— 理由见 §3.1 的接口注释。
 // ⚠️ **只更新租约两列,不动 status** —— 状态机只归 SetStatus / SetStatusGuarded 管。
 // ⚠️ **「已过期」用 `<=`** —— 与 ReclaimExpiredLeases 的口径一致。
 func claimMaintenanceByID(ctx context.Context, q querier, id int64, token string, expires, now time.Time) (bool, error) {
 	query := `UPDATE accounts SET lease_token = ?, lease_expires_at = ?, updated_at = ?
-WHERE id = ? AND status <> ? AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
-	res, err := q.ExecContext(ctx, query, token, toDBTime(expires), toDBTime(now), id, string(pool.StatusFresh), toDBTime(now))
+WHERE id = ? AND status NOT IN (?, ?) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
+	res, err := q.ExecContext(ctx, query, token, toDBTime(expires), toDBTime(now), id, string(pool.StatusFresh), string(pool.StatusInUse), toDBTime(now))
 	if err != nil {
 		return false, fmt.Errorf("按 id 认领维护账号 id=%d: %w", id, err)
 	}

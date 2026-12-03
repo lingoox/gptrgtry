@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -34,6 +35,12 @@ const (
 	//   到期扫描**只做本地读写**,没有上游调用 ⇒ 可以短;
 	//   但**不许比扫描周期短**:认领到落状态之间至少跨过一次扫描周期
 	//   ⇒ TTL < 周期 ⇒ 租约在手里就过期了 ⇒ **守卫失效**。
+	//
+	// ⚠️ **这个 TTL 只覆盖「一次调用」** —— 一轮最多 DefaultExpiryBatch(100)个号,
+	//   而每个号的处理都要开一次事务、落一次状态
+	//   ⇒ **排在后面的那些号,它们的租约可能在还没轮到时就已过期**
+	//   ⇒ 别的节点那时能认领它们 ⇒ 两个 worker 同时动一个号。
+	//   ⇒ **这是本轮评审的 Minor 1**:本轮**只补注释、不改行为、不改 TTL 取值**。
 	ExpiryMaintenanceTTL = 120 * time.Second
 )
 
@@ -118,6 +125,10 @@ func NewExpiryScanner(store Store, opts ExpiryScannerOptions) *ExpiryScanner {
 //	**不能按状态**(ClaimForMaintenance):按状态会领到「同状态但还没到期」的号
 //	⇒ 候选按 id 升序 ⇒ **没到期的那批号一直占着名额**
 //	⇒ **真到期的号永远轮不到**(饥饿)⇒ 到期的号一直下架。
+//
+// ⚠️ **ctx 取消 ⇒ 本批还没处理的 claim 全部归还** —— 一次认领 ⇒ **恰好一次**收尾。
+//
+//	(直接 return 会让那些租约挂到 TTL 才释放 ⇒ 号滞留 2 分钟。)
 func (s *ExpiryScanner) Sweep(ctx context.Context) (ExpirySweepReport, error) {
 	var rep ExpirySweepReport
 	if s.store == nil {
@@ -140,8 +151,17 @@ func (s *ExpiryScanner) Sweep(ctx context.Context) (ExpirySweepReport, error) {
 	}
 	// ⚠️ **Candidates = 真正认领到的条数** —— 候选被别的节点抢走的那些不在里面。
 	rep.Candidates = len(claims)
-	for _, claim := range claims {
+	for i, claim := range claims {
 		if err := ctx.Err(); err != nil {
+			// ⚠️ **本批还没处理的 claim 全部归还** —— 一次认领 ⇒ **恰好一次**收尾。
+			//   直接 return(旧实现)⇒ 这些租约既不归还、也不被 SetStatusGuarded 消费
+			//   ⇒ 号滞留到 TTL(到期扫描的 TTL 是 2 分钟)才释放。
+			//
+			// ⚠️ **归还要用不被取消的 ctx** —— 用已取消的 ctx 归还 ⇒ ReleaseMaintenance
+			//   自己就立刻失败 ⇒ **归还等于没做** ⇒ 正是要修的那个洞。
+			fails := s.releaseClaims(context.WithoutCancel(ctx), claims[i:])
+			rep.Failed += len(fails)
+			rep.Failures = append(rep.Failures, fails...)
 			return rep, err
 		}
 		ok, err := s.recover(ctx, claim, now)
@@ -212,13 +232,17 @@ func (s *ExpiryScanner) recover(ctx context.Context, claim Lease, now time.Time)
 			return false, nil
 		}
 		// ⚠️ **系统级失败** ⇒ 归还租约(恰好一次收尾),状态不动。
-		s.releaseClaim(ctx, claim)
+		if rerr := s.releaseClaim(ctx, claim); rerr != nil && !errors.Is(rerr, ErrLeaseLost) {
+			return false, fmt.Errorf("%w; %s", err, releaseFailureReason(claim.Account.ID, rerr))
+		}
 		return false, err
 	}
 	if !recovered {
 		// ⚠️ 跳过(状态机说还没到期 / 状态已经变了)⇒ 租约还在我们手上
 		//   ⇒ **归还**(恰好一次收尾)。
-		s.releaseClaim(ctx, claim)
+		if rerr := s.releaseClaim(ctx, claim); rerr != nil && !errors.Is(rerr, ErrLeaseLost) {
+			return false, errors.New(releaseFailureReason(claim.Account.ID, rerr))
+		}
 	}
 	return recovered, nil
 }
@@ -229,13 +253,34 @@ func (s *ExpiryScanner) recover(ctx context.Context, claim Lease, now time.Time)
 //
 //	(SetStatusGuarded 成功 ⇒ 租约已被消费;ErrLeaseLost ⇒ 租约已经不是我们的了。)
 //
-// ⚠️ **归还失败不影响本轮结果** ——
+// ⚠️ **返回值语义** ——
+//   - nil ⇒ 归还成功;
+//   - ErrLeaseLost ⇒ 租约已经被别人接管了 ⇒ **正常的并发现象** ⇒ 忽略(算「跳过」,不算失败);
+//   - 其它错误(写库失败)⇒ **必须看得见** —— 计入 Failed + 进失败明细。
 //
-//	ErrLeaseLost = 租约已经被别人接管了 ⇒ 正常的并发现象,忽略;
-//	其它错误(写库失败)也一样忽略:租约最迟在 TTL 到期时自动释放
-//	⇒ **不会**让号永远卡住。
-func (s *ExpiryScanner) releaseClaim(ctx context.Context, claim Lease) {
-	_ = s.store.ReleaseMaintenance(ctx, claim.Token)
+// ⚠️ **为什么不再吞掉写库失败** —— 旧实现把**所有**错误都吞了
+//
+//	⇒ 存储抖动时号卡在冷却里,而报告里 `Failed=0`、`Failures` 为空
+//	⇒ **运维看不出「号为什么没回池」** ⇒ **不可观测比失败更糟**。
+func (s *ExpiryScanner) releaseClaim(ctx context.Context, claim Lease) error {
+	return s.store.ReleaseMaintenance(ctx, claim.Token)
+}
+
+// releaseClaims 归还**一批**维护租约(**逐个**做)。
+//
+// ⚠️ **逐个做** —— 一个失败不能影响后面的那些。
+//
+// ⚠️ **ErrLeaseLost 不算失败** —— 那是正常的并发现象(租约已被别人接管)。
+//
+// ⚠️ **返回值只含「真失败」** —— 每个失败带**账号 id**,**不带任何凭据**。
+func (s *ExpiryScanner) releaseClaims(ctx context.Context, claims []Lease) []ExpiryFailure {
+	var fails []ExpiryFailure
+	for _, claim := range claims {
+		if err := s.store.ReleaseMaintenance(ctx, claim.Token); err != nil && !errors.Is(err, ErrLeaseLost) {
+			fails = append(fails, ExpiryFailure{ID: claim.Account.ID, Reason: releaseFailureReason(claim.Account.ID, err)})
+		}
+	}
+	return fails
 }
 
 // Run 周期性地扫描,直到 ctx 结束。

@@ -2,7 +2,10 @@ package pool_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,8 +17,11 @@ import (
 // ⚠️ 本文件是 **package pool_test**(外部测试包)—— 同 package pool 的话
 // import internal/pool/sqlite 会成 import cycle,包根本编译不过。
 //
-// ⚠️ 本文件是 P5-3 Task 2 的新用例(T53.16 ~ T53.19):
-// 「巡检 worker 改成**先认领、后动手**」的那几条断言。
+// ⚠️ 本文件是 P5-3 Task 2 的新用例(T53.16 ~ T53.19)
+// ＋ **修复轮 1 的新用例(T53.27 ~ T53.29)**:
+// 「巡检 worker 改成**先认领、后动手**」与「ctx 取消时归还 / 归还失败可见」的那几条断言。
+// (T53.26 在**共享契约套件** internal/pool/pooltest/suite.go ——
+//  Task 3 的 Postgres 实现也要跑它。)
 //
 // ⚠️ **既有的 refresh_test.go / expiry_test.go / quota_test.go 一个字都没改** ——
 // 那些文件里的断言(尤其断言 rep.Candidates 的那几条)是本卡的**回归护栏**。
@@ -345,4 +351,337 @@ func TestExpiryScannerRecoverUsesGuardedStatus(t *testing.T) {
 	if rep.Recovered != 0 {
 		t.Errorf("Recovered=%d,想要 0", rep.Recovered)
 	}
+}
+
+// ---- 修复轮 1(2026-12-04):T53.27 ~ T53.29 ----
+
+// cancelAfterTxStore 是「第一个账号处理完之后就取消 ctx」的假存储层。
+//
+// ⚠️ **为什么在 WithTx 里取消** —— 取消必须发生在**第一个账号彻底处理完之后**
+//
+//	(它的租约已被 SetStatusGuarded 消费)⇒ 若在续期器里取消,
+//	第一个账号自己的事务也会跟着失败 ⇒ 「第一个账号已被处理」这条断言就不成立。
+//
+// ⚠️ **必须覆写 WithTx** —— worker 在事务里调的是**事务绑定的那份 Store**。
+type cancelAfterTxStore struct {
+	pool.Store
+	// cancel 是取消用的函数;nil = 不取消。
+	cancel context.CancelFunc
+	// fired 保证**只取消一次**(第一个账号的事务之后)。
+	fired bool
+}
+
+// WithTx 跑完事务(成功之后)就取消 ctx。
+func (s *cancelAfterTxStore) WithTx(ctx context.Context, fn func(pool.Store) error) error {
+	err := s.Store.WithTx(ctx, fn)
+	if err == nil && s.cancel != nil && !s.fired {
+		s.fired = true
+		s.cancel()
+	}
+	return err
+}
+
+// T53.27:ctx 取消时,**本批还没处理的 claim 全部归还**。
+//
+// ⚠️ **一次认领 ⇒ 恰好一次收尾** —— 旧实现(ctx 取消就直接 return)会让那些租约
+//
+//	既不归还、也不被 SetStatusGuarded 消费 ⇒ 号滞留到 TTL(20 分钟)才释放。
+//
+// ⚠️ **归还要用不被取消的 ctx** —— 用已取消的 ctx 归还 ⇒ ReleaseMaintenance
+//
+//	自己就立刻失败 ⇒ **归还等于没做** ⇒ 这条用例的「再认领」那步会红。
+func TestRefreshWorkerReleasesUnprocessedClaimsOnCancel(t *testing.T) {
+	st, now, _ := newAdvanceableStore(t, maintBaseTime)
+	ids := make([]int64, 0, 3)
+	for i := 0; i < 3; i++ {
+		ids = append(ids, insertAccount(t, st, pool.Account{
+			Email:        fmt.Sprintf("t5327-%d@example.invalid", i),
+			Status:       pool.StatusNeedRefresh,
+			AccessToken:  "old-access-token",
+			RefreshToken: "old-refresh-token",
+		}))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ss := &cancelAfterTxStore{Store: st, cancel: cancel}
+
+	f := &fakeRefresher{}
+	w := pool.NewRefreshWorker(ss, f, pool.RefreshWorkerOptions{Now: now})
+	rep, err := w.Sweep(ctx)
+
+	// ⚠️ **取消仍然要往上传** —— 不许把取消吞掉(调用方要靠它知道 worker 停了)。
+	if err == nil {
+		t.Fatal("Sweep 的错误 = nil,想要 ctx.Err()(取消仍然要往上传)")
+	}
+	if !errors.Is(err, ctx.Err()) {
+		t.Errorf("Sweep 的错误 = %v,想要 %v", err, ctx.Err())
+	}
+
+	// ⚠️ **第一个账号已被处理** —— 续期成功 ⇒ 它的租约已被 SetStatusGuarded **消费**
+	//   ⇒ 状态回到 fresh。
+	acc, err := st.GetAccount(context.Background(), ids[0])
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Status != pool.StatusFresh {
+		t.Errorf("第一个账号 status=%q,想要 %q(它已经被处理完了)", acc.Status, pool.StatusFresh)
+	}
+	if rep.Refreshed != 1 {
+		t.Errorf("Refreshed=%d,想要 1(只有第一个账号被处理了)", rep.Refreshed)
+	}
+
+	// ⚠️ **这是本用例的牙** —— 第二、三个账号的租约**已被归还**
+	//   ⇒ 立刻就能被再次认领(租约两列已被清空)。
+	again, err := st.ClaimForMaintenanceIDs(context.Background(), ids[1:], pool.RefreshMaintenanceTTL)
+	if err != nil {
+		t.Fatalf("再认领第二、三个账号: %v", err)
+	}
+	if len(again) != 2 {
+		t.Errorf("再认领数 = %d,想要 2(未处理的 claim 必须被归还 ⇒ 立刻能再认领)", len(again))
+	}
+
+	// ⚠️ **状态一个字都不许动** —— 归还的是租约,不是状态。
+	for _, id := range ids[1:] {
+		acc, err := st.GetAccount(context.Background(), id)
+		if err != nil {
+			t.Fatalf("GetAccount: %v", err)
+		}
+		if acc.Status != pool.StatusNeedRefresh {
+			t.Errorf("未处理的账号 status=%q,想要 %q(id=%d)", acc.Status, pool.StatusNeedRefresh, id)
+		}
+	}
+}
+
+// claimSpyStore 是「记下认领请求」的假存储层。
+//
+// ⚠️ **为什么需要它** —— 「续期器一次都没被调用」这条断言**咬不住**:
+//
+//	旧实现(先无条件认领、再在 refreshOne 里跳过)同样不会调续期器
+//	⇒ 差别只在**有没有发起认领** ⇒ 必须把「认领请求」记下来。
+type claimSpyStore struct {
+	pool.Store
+	// claimed 是被要求认领的账号 id(按请求顺序)。
+	claimed []int64
+}
+
+// ClaimForMaintenanceIDs 记下认领请求,再转给真库。
+func (s *claimSpyStore) ClaimForMaintenanceIDs(ctx context.Context, ids []int64, ttl time.Duration) ([]pool.Lease, error) {
+	s.claimed = append(s.claimed, ids...)
+	return s.Store.ClaimForMaintenanceIDs(ctx, ids, ttl)
+}
+
+// T53.28:`RefreshOne` 对**不是 need_refresh** 的号**不续期、也不认领**。
+//
+// ⚠️ **为什么必须钉住「不认领」** —— 认领面过宽 ⇒ 一个 dead / cooldown / **in_use** 的号
+//
+//	也会被认领 ⇒ 归还时清空租约两列 ⇒ 在途请求的号停在 in_use + lease_expires_at IS NULL
+//	⇒ ReclaimExpiredLeases 永远收不回来 ⇒ **号永久退出池子**。
+//
+// ⚠️ **返回值语义不许变** —— 「它现在是不是 fresh」⇒ 对 cooldown / dead 都是 false。
+func TestRefreshOneSkipsNonNeedRefreshAccounts(t *testing.T) {
+	st, now, _ := newAdvanceableStore(t, maintBaseTime)
+	idA := insertAccount(t, st, pool.Account{
+		Email:        "t5328-a@example.invalid",
+		Status:       pool.StatusNeedRefresh,
+		AccessToken:  "old-access-token",
+		RefreshToken: "old-refresh-token",
+	})
+	idB := insertAccount(t, st, pool.Account{
+		Email:        "t5328-b@example.invalid",
+		Status:       pool.StatusCooldown,
+		AccessToken:  "keep-access-token",
+		RefreshToken: "keep-refresh-token",
+	})
+	idC := insertAccount(t, st, pool.Account{
+		Email:        "t5328-c@example.invalid",
+		Status:       pool.StatusDead,
+		AccessToken:  "keep-access-token",
+		RefreshToken: "keep-refresh-token",
+	})
+
+	f := &fakeRefresher{}
+	spy := &claimSpyStore{Store: st}
+	w := pool.NewRefreshWorker(spy, f, pool.RefreshWorkerOptions{Now: now})
+
+	// 点名一个 cooldown 的号 ⇒ 什么都不做。
+	ok, err := w.RefreshOne(context.Background(), idB)
+	if err != nil {
+		t.Fatalf("RefreshOne(cooldown): %v", err)
+	}
+	if ok {
+		t.Error("点名一个 cooldown 的号,返回值应该是 false(它不在池子里)")
+	}
+
+	// 点名一个 dead 的号 ⇒ 什么都不做。
+	ok, err = w.RefreshOne(context.Background(), idC)
+	if err != nil {
+		t.Fatalf("RefreshOne(dead): %v", err)
+	}
+	if ok {
+		t.Error("点名一个 dead 的号,返回值应该是 false(它不在池子里)")
+	}
+
+	// ⚠️ **这是本用例的牙之一** —— 续期器一个都不许被调用。
+	if f.calls != 0 {
+		t.Errorf("续期器被调用了 %d 次,想要 0(不是 need_refresh 的号不该续)", f.calls)
+	}
+	// ⚠️ **这是本用例的牙之二** —— **连认领都不许发起**
+	//   (认了再归还 ⇒ 可能毁掉在途请求的号 ⇒ **号永久退出池子**)。
+	if len(spy.claimed) != 0 {
+		t.Errorf("发起了认领请求 %v,想要 0(不是 need_refresh 的号一律不许认领)", spy.claimed)
+	}
+	// ⚠️ 状态与凭据一个字节都不许变。
+	accB, err := st.GetAccount(context.Background(), idB)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if accB.AccessToken != "keep-access-token" || accB.RefreshToken != "keep-refresh-token" {
+		t.Errorf("token 被换了:access=%q refresh=%q(id=%d)", accB.AccessToken, accB.RefreshToken, idB)
+	}
+	if accB.Status != pool.StatusCooldown {
+		t.Errorf("cooldown 的号 status=%q,想要 %q", accB.Status, pool.StatusCooldown)
+	}
+	accC, err := st.GetAccount(context.Background(), idC)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if accC.AccessToken != "keep-access-token" || accC.RefreshToken != "keep-refresh-token" {
+		t.Errorf("token 被换了:access=%q refresh=%q(id=%d)", accC.AccessToken, accC.RefreshToken, idC)
+	}
+	if accC.Status != pool.StatusDead {
+		t.Errorf("dead 的号 status=%q,想要 %q", accC.Status, pool.StatusDead)
+	}
+
+	// ⚠️ **不许把正常的续期路径一起改坏了** —— 点名一个 need_refresh 的号 ⇒ 续期器被调 1 次。
+	ok, err = w.RefreshOne(context.Background(), idA)
+	if err != nil {
+		t.Fatalf("RefreshOne(need_refresh): %v", err)
+	}
+	if !ok {
+		t.Error("点名一个 need_refresh 的号,续期成功后返回值应该是 true")
+	}
+	if f.calls != 1 {
+		t.Errorf("续期器被调用了 %d 次,想要 1(正常的续期路径不许被改坏)", f.calls)
+	}
+	if len(spy.claimed) != 1 || spy.claimed[0] != idA {
+		t.Errorf("发起的认领请求 = %v,想要恰好 [%d]", spy.claimed, idA)
+	}
+}
+
+// releaseFailStore 是「归还维护租约必定失败」的假存储层。
+//
+// ⚠️ **只覆写 ReleaseMaintenance** —— 其余方法全部转给真库。
+//
+// ⚠️ **mutate 在认领之后改状态** —— 模拟「另一个节点把这个号抢走了」
+//
+//	⇒ worker 在事务里重读时状态已经不是 need_refresh ⇒ 走**跳过**那条路
+//	⇒ 跳过这条路**要归还租约** ⇒ 归还失败必须看得见。
+type releaseFailStore struct {
+	pool.Store
+	// relErr 是 ReleaseMaintenance 一律返回的错误。
+	relErr error
+	// mutate 在认领成功之后被调用;ids 是刚认领到的那些账号 id。
+	mutate func(ctx context.Context, ids []int64)
+}
+
+// ClaimForMaintenance 认领之后立刻改状态。
+func (s *releaseFailStore) ClaimForMaintenance(ctx context.Context, statuses []pool.Status, limit int, ttl time.Duration) ([]pool.Lease, error) {
+	leases, err := s.Store.ClaimForMaintenance(ctx, statuses, limit, ttl)
+	if err != nil {
+		return nil, err
+	}
+	if s.mutate != nil {
+		s.mutate(ctx, leaseIDs(leases))
+	}
+	return leases, nil
+}
+
+// ReleaseMaintenance 一律返回 relErr(模拟写库失败)。
+func (s *releaseFailStore) ReleaseMaintenance(ctx context.Context, token string) error {
+	return s.relErr
+}
+
+// T53.29:归还失败**不被静默吞掉**。
+//
+// ⚠️ **不可观测比失败更糟** —— 旧实现 `_ = ReleaseMaintenance(...)` 把**所有**错误都吞了
+//
+//	⇒ 存储抖动时号在 need_refresh 里卡 20 分钟,而报告里 `Failed=0`、`Failures` 为空
+//	⇒ 运维看不出「号为什么没被续」。
+//
+// ⚠️ **ErrLeaseLost 仍然只算 Skipped** —— 那是正常的并发现象(租约已被别人接管),
+//
+//	**不许**被这条修复改坏(简报 §4.0 的规则二)。
+func TestRefreshWorkerCountsReleaseFailure(t *testing.T) {
+	// 场景:一个 need_refresh 的号;认领之后被「另一个节点」改成 in_use
+	//       ⇒ worker 走**跳过**那条路 ⇒ 那条路要归还租约。
+	run := func(t *testing.T, relErr error) (pool.RefreshSweepReport, int64) {
+		t.Helper()
+		st, now, _ := newAdvanceableStore(t, maintBaseTime)
+		id := insertAccount(t, st, pool.Account{
+			Email:        "t5329@example.invalid",
+			Status:       pool.StatusNeedRefresh,
+			AccessToken:  "old-access-token",
+			RefreshToken: "old-refresh-token",
+		})
+		ss := &releaseFailStore{
+			Store:  st,
+			relErr: relErr,
+			mutate: func(ctx context.Context, ids []int64) {
+				for _, id := range ids {
+					// ⚠️ 改成 in_use —— SetStatus 对 in_use **保留租约两列**
+					//   (M82:离开 in_use 才清)⇒ 那把维护租约还在我们手上
+					//   ⇒ 这次归还**真的要还** ⇒ 它的失败才有意义。
+					if err := st.SetStatus(ctx, id, pool.StatusInUse, time.Time{}, "被别的节点领走了"); err != nil {
+						t.Errorf("改状态: %v", err)
+					}
+				}
+			},
+		}
+		f := &fakeRefresher{}
+		w := pool.NewRefreshWorker(ss, f, pool.RefreshWorkerOptions{Now: now})
+		rep, err := w.Sweep(context.Background())
+		if err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
+		return rep, id
+	}
+
+	t.Run("写库失败 ⇒ 计入 Failed 并进失败明细", func(t *testing.T) {
+		rep, id := run(t, errors.New("写库失败"))
+
+		// ⚠️ **这是本用例的牙** —— 归还失败必须看得见。
+		if rep.Failed != 1 {
+			t.Errorf("Failed=%d,想要 1(归还失败必须计入 Failed)", rep.Failed)
+		}
+		if len(rep.Failures) != 1 {
+			t.Fatalf("失败明细条数 = %d,想要 1", len(rep.Failures))
+		}
+		// ⚠️ **失败明细里要有这个账号的 id**。
+		if rep.Failures[0].ID != id {
+			t.Errorf("失败明细里的账号 id = %d,想要 %d", rep.Failures[0].ID, id)
+		}
+		// ⚠️ **失败明细里不许有凭据** —— token / 邮箱一个字都不许出现。
+		for _, bad := range []string{"old-access-token", "old-refresh-token", "t5329@example.invalid"} {
+			if strings.Contains(rep.Failures[0].Reason, bad) {
+				t.Errorf("失败明细里出现了凭据 %q: %q", bad, rep.Failures[0].Reason)
+			}
+		}
+		if !strings.Contains(rep.Failures[0].Reason, "归还维护租约失败") {
+			t.Errorf("失败明细 = %q,想要提到「归还维护租约失败」", rep.Failures[0].Reason)
+		}
+	})
+
+	t.Run("ErrLeaseLost ⇒ 仍然只算 Skipped", func(t *testing.T) {
+		rep, _ := run(t, pool.ErrLeaseLost)
+		if rep.Failed != 0 {
+			t.Errorf("Failed=%d,想要 0(ErrLeaseLost 是正常的并发现象,不算失败)", rep.Failed)
+		}
+		if rep.Skipped != 1 {
+			t.Errorf("Skipped=%d,想要 1(ErrLeaseLost ⇒ 跳过)", rep.Skipped)
+		}
+		if len(rep.Failures) != 0 {
+			t.Errorf("失败明细 = %v,想要空", rep.Failures)
+		}
+	})
 }

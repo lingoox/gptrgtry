@@ -301,10 +301,21 @@ type Store interface {
 	//   ⇒ 而候选按 id 升序取前 N 个 ⇒ **没到期的那批号一直占着名额**
 	//   ⇒ **真到期的号永远轮不到**(饥饿)⇒ 到期的号一直下架。
 	//
-	// ⚠️ **守卫与 ClaimForMaintenance 同一套** ——
-	//   「租约空着或已过期」⇒ 不抢别人已经认领走的号;
-	//   「**永不碰 fresh**」⇒ 与 ClaimForMaintenance 同一个口径
-	//   (请求路径只领 fresh 的号 ⇒ 两者共用同一对租约列 ⇒ 撞上就是两个 worker 同时动一个号)。
+	// ⚠️ **守卫 =「租约空着或已过期」+「永不碰 fresh、永不碰 in_use」** ——
+	//   「租约空着或已过期」⇒ 不抢别人已经认领走的号(与 ClaimForMaintenance 同一套);
+	//   「**永不碰 fresh**」⇒ 请求路径只领 fresh 的号 ⇒ 两者共用同一对租约列
+	//     ⇒ 撞上就是两个 worker 同时动一个号;
+	//   「**永不碰 in_use**」⇒ 在途请求的号归请求路径管 ——
+	//     ⚠️ **这一条是第八轮补的**(任务评审发现,见 §十):
+	//     「**租约已过期但还没被回收**」的 in_use 号 ⇒ 它的 lease_expires_at <= now
+	//     ⇒ 「租约已过期」那一半**成立** ⇒ 若不挡 in_use,
+	//     维护认领会**覆盖**它的 lease_token ⇒ 随后的归还(ReleaseMaintenance 不看 status)
+	//     把租约两列清空 ⇒ 该号停在 `in_use` + `lease_expires_at IS NULL`
+	//     ⇒ ReclaimExpiredLeases 要求 `lease_expires_at IS NOT NULL` ⇒ **永远收不回来**
+	//     ⇒ **号永久退出池子**。
+	//   ⇒ ⚠️ **状态那半与 ClaimForMaintenance 不同** ——
+	//     它是 `status IN (给定集合)`,本原语是「不是 fresh 也不是 in_use」
+	//     ⇒ **Postgres 实现必须照抄这一段的措辞**,否则两套实现的语义会漂。
 	// ⚠️ **认领不改变 status** —— 状态机只归 SetStatus / SetStatusGuarded 管。
 	// ⚠️ **领不到的(id 不存在 / 已被别人认领 / 已经是 fresh)不返回、不报错** ——
 	//   候选集是调用方在事务外读的,随时可能过时 ⇒ 过时是**正常**的。

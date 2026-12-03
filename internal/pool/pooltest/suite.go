@@ -951,4 +951,53 @@ func runMaintenanceCases(t *testing.T, open openStore) {
 			t.Fatalf("归还重新认领到的维护租约 id=%d: %v", third[0].Account.ID, err)
 		}
 	})
+
+	t.Run("T53.26 按 id 认领绝不领 in_use", func(t *testing.T) {
+		s, clk := open(t)
+		id := insertAccount(t, s, "ids-inuse", pool.StatusFresh)
+
+		// ① 请求路径领走它 ⇒ 它变成 **in_use**,带一把**请求租约**(1 分钟到期)。
+		req, err := s.AcquireLease(ctx, pool.AcquireRequest{Candidates: []int64{id}, TTL: time.Minute})
+		if err != nil {
+			t.Fatalf("请求路径领号 id=%d: %v", id, err)
+		}
+		if req.Account.ID != id {
+			t.Fatalf("请求路径领到的 id = %d,想要 %d", req.Account.ID, id)
+		}
+
+		// ② **推注入的时钟,不是 sleep** —— 让租约过期,但**还没被回收**
+		//    (回收是 ReclaimExpiredLeases 的活,这里没调它)。
+		//
+		// ⚠️ **这一步是本用例的关键** —— 「租约空着或已过期」那一半**成立**
+		//   ⇒ 只挡 fresh 的旧守卫**会领到它** ⇒ 归还时清空租约两列
+		//   ⇒ 号停在 in_use + lease_expires_at IS NULL
+		//   ⇒ ReclaimExpiredLeases 要求 lease_expires_at IS NOT NULL
+		//   ⇒ **永远收不回来** ⇒ **号永久退出池子**。
+		clk.Advance(2 * time.Minute)
+
+		// ③ 维护认领(按 id)⇒ **领不到**。
+		claims, err := s.ClaimForMaintenanceIDs(ctx, []int64{id}, time.Minute)
+		if err != nil {
+			t.Fatalf("按 id 认领维护租约: %v", err)
+		}
+		if len(claims) != 0 {
+			t.Fatalf("按 id 认领数 = %d,想要 0(in_use 的号永远不许被维护认领)", len(claims))
+		}
+
+		// ④ 状态**一个字都没变** —— 还是 in_use(没被回池,也没被换状态)。
+		a, err := s.GetAccount(ctx, id)
+		if err != nil {
+			t.Fatalf("取账号 id=%d: %v", id, err)
+		}
+		if a.Status != pool.StatusInUse {
+			t.Fatalf("状态变成了 %q,想要 %q(id=%d)", a.Status, pool.StatusInUse, id)
+		}
+
+		// ⑤ **它的请求租约没被动过** —— 用「拿原令牌归还」来验。
+		//    ⚠️ Account 不带租约列 ⇒ 唯一的公开抓手就是令牌:
+		//       维护认领若覆盖了 lease_token ⇒ 这次归还拿到 ErrLeaseLost。
+		if err := s.ReleaseLease(ctx, req.Token, pool.StatusFresh, time.Time{}); err != nil {
+			t.Fatalf("归还请求租约 id=%d: %v(维护认领不许覆盖在途请求的租约)", id, err)
+		}
+	})
 }
