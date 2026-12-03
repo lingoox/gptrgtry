@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 16:41:31",
+  "generated_at": "2026-12-03 16:56:14",
   "counts": {
     "done": 31,
     "doing": 1,
@@ -634,14 +634,14 @@
       "deps": [
         "P4-5"
       ],
-      "stage": "impl",
+      "stage": "review",
       "fix_round": "",
       "goal": "给网关一个可运行的 cmd/ 入口，并提供运维用的对外访问令牌创建/吊销入口。",
       "result": "运维能用一条命令起网关、能创建/吊销对外访问令牌；令牌明文只在创建时输出一次。",
       "human_only": false,
-      "agent": "a863646ba9b2c7375",
+      "agent": "afcbb57e811094a80",
       "updated": "2026-12-03",
-      "commit": "3101890,0baa0c6,f3b56e8,d027250",
+      "commit": "3101890,0baa0c6,f3b56e8,d027250,a36eb2d",
       "file": "docs/orchestration/tasks/P4-8.md"
     },
     {

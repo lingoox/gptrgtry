@@ -1313,7 +1313,7 @@ stderr: 空
 |---|---|---|
 | T48.18 | `token create` | stdout 上**恰好出现一次**明文 secret；**stderr 是空的**；**stdout 里不含哈希**；库里那条记录的 `SecretHash` == `token.HashSecret(明文)` |
 | T48.19 | `token create` 的**一次性** | 同一个库里建两次 ⇒ 两次的明文**不同**、id **不同**；第一次的明文在第二次的输出里**不出现** |
-| T48.20 | `token list` | 输出里**不含** secret、**不含**哈希（逐字节查）；每行四列：`ID / 名字 / 创建时刻 / 状态`；吊销后状态变成「已吊销 <时刻>」 |
+| T48.20 | `token list` | 输出里**不含** secret、**不含**哈希（逐字节查）；每行四列：`ID / 名字 / 创建时刻 / 状态`；吊销后状态变成「已吊销 <时刻>」 ⚠️ **不要断言行的顺序** —— 存储层是 `ORDER BY created_at, id` ⇒ 同一秒内建的两个令牌**顺序不保证** ⇒ 按 **ID 回查**库里那条记录，再逐列比对 |
 | T48.21 | `token revoke` | 吊销后 `svc.Resolve` 返回 `token.ErrRevoked`；**再吊销一次不报错**（幂等，`Store.Revoke` 的契约）；吊销不存在的 id ⇒ 报错、退出码 1 |
 | T48.22 | 缺参数 | `token create` 没给 `-name` ⇒ 报错；`token revoke` 没给 `-id` ⇒ 报错 |
 
@@ -1342,9 +1342,9 @@ stderr: 空
 | P48-M4 | **默认不要求令牌** | `cmd/gateway/main.go`：`registerFlags` 里 `fs.BoolVar(&o.requireToken, "require-token", true,` ⇒ 改成 `fs.BoolVar(&o.requireToken, "require-token", false,`（**只改 `true` 这一个字**，后面的说明串一个字都不许动） | T48.9 / T48.11 |
 | P48-M5 | **白名单永远按 IP 判** | `cmd/gateway/main.go`：`buildServer` 里 `wopts.Key = gateway.TokenWhitelistKey` ⇒ 删掉（改成按 IP 判） | T48.12 |
 | P48-M6 | **限流器没装** | `cmd/gateway/main.go`：`buildServer` 里 `if o.rate > 0 \|\| o.globalRate > 0 {` ⇒ 改成 `if false {`（**两个条件一起去掉**） | T48.14 |
-| P48-M7 | **令牌创建绕过 `token.Service`** | `cmd/gateway/token.go`：`tokenCreate` 里 `svc.Create(ctx, o.tokenName)` ⇒ 改成手搓 `store.Create(...)` + 自己造 secret ⚠️ 改完**不要把 `svc` 留成未使用**（`declared and not used` ⇒ 编译失败 ⇒ 假红）—— 要么继续用 `svc` 取别的信息，要么把那个形参删掉 | T48.18 |
+| P48-M7 | **令牌创建绕过 `token.Service`** | `cmd/gateway/token.go`：`tokenCreate` 里 `svc.Create(ctx, o.tokenName)` ⇒ 改成手搓 `store.Create(...)` + 自己造 secret ⚠️ 改完**不要把 `svc` 留成未使用**（`declared and not used` ⇒ 编译失败 ⇒ 假红）—— 要么继续用 `svc` 取别的信息，要么把那个形参删掉 ⚠️ **「绕过得对」是黑盒不可区分的**（自己算同样的哈希、用同样的库 ⇒ 行为与 `Service.Create` **完全一样** ⇒ 用例不会红 ⇒ 假红）⇒ **要取「绕过得有缺陷」那一种**：让**明文直接进 `SecretHash`** ⇒ 存储层的 `isSecretHash` 守卫会挡下来 ⇒ T48.18 真红 | T48.18 |
 | P48-M8 | **整体打印 `token.Token`** | `cmd/gateway/token.go`：`tokenList` 循环体里**那三行** —— `state := "有效"` / `if t.Revoked() {` / `state = "已吊销 " + t.RevokedAt.UTC().Format(time.RFC3339)` / `}` / `fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n",` / `t.ID, t.Name, t.CreatedAt.UTC().Format(time.RFC3339), state)` —— **整块**换成 `fmt.Fprintf(stdout, "%+v\n", t)` ⚠️ **只换 `Fprintf` 那两行会编译失败**（下一行的参数留在那儿 ⇒ `too many arguments`）；**只换成两行、不删 `state := "有效"` 那几行也会编译失败**（`state` 变成 `declared and not used`）⇒ **两个坑都会踩到** ⇒ 必须是**整块替换** | T48.20 |
-| P48-M9 | **明文也打到 stderr** | `cmd/gateway/token.go`：`tokenCreate` 里 `fmt.Fprintf(stdout, "secret: %s\n", secret)` ⇒ 改成 `fmt.Fprintf(stderr, "secret: %s\n", secret)`（**只把 `stdout` 换成 `stderr`**，格式串与参数一个字都不许动） | T48.18 |
+| P48-M9 | **明文也打到 stderr** | `cmd/gateway/token.go`：`tokenCreate` 里 `fmt.Fprintf(stdout, "secret: %s\n", secret)` ⇒ 改成 `fmt.Fprintf(stderr, "secret: %s\n", secret)`（**只把 `stdout` 换成 `stderr`**，格式串与参数一个字都不许动） ⚠️ **参考实现里 `tokenCreate` 没有 `stderr` 形参** ⇒ 光换 `stdout` **编译不过** ⇒ 变异时要**额外**给 `tokenCreate` 加上 `stderr io.Writer` 形参，并从 `runToken` 里把 `stderr` 传下来（**锚点那一行本身**格式串与参数一个字都不许动） | T48.18 |
 | P48-M10 | **导入不是一个事务** | `cmd/gateway/import.go`：`runImport` 里 `imp := pool.NewImporter(store, alloc, pool.ImportOptions{})` ⇒ 改成**逐条自己写**（绕开 `Importer.Import`，**整批不再是一个事务**） ⚠️ 改完**不要把 `imp` 留成未使用**（`declared and not used` ⇒ 编译失败 ⇒ 假红）—— 那行 `imp := …` 要**一起删掉** | T48.28 |
 | P48-M11 | **用量 sink 没装** | `cmd/gateway/main.go`：`buildServer` 里 `UsageSink: usageStore` ⇒ `UsageSink: nil` | T48.15 |
 | P48-M12 | **`-whitelist-by=token` 不检查前提** | `cmd/gateway/main.go`：`buildServer` 里 `if !o.requireToken {`（**紧跟的三行**是 `closeAll()` / `return nil, nil, errors.New("-whitelist-by=token 需要 -require-token=true")` / `}`）⇒ **整块删掉** | T48.10 |
@@ -1507,6 +1507,8 @@ stderr: 空
 
 **Steps:**
 - [ ] **Step 0: 基线** —— 同上。
+  - ⚠️ **允许**：把 `cmd/gateway/main.go` 里 `run()` **上方那段注释**（写着「Task 2 只装 `serve` 分支」）改成描述**最终形态**（三条分支都在）—— Task 3 之后那段注释**字面上已过时**。
+    ⚠️ **只许动那段注释**，`run()` 的代码**只许加 `case cmdImport:` 那两行**。
 - [ ] **Step 1**: 写 `cmd/gateway/import.go` —— 照抄 §三·3.5 全文。
 - [ ] **Step 1b**: 改 `cmd/gateway/main.go` 的 `run()` —— **只加两行**：
   ```go
@@ -1725,5 +1727,31 @@ Task 2 的实现者交回了 `cmd/gateway` 的 `serve` 装配。协调方独立�
 
 **顺带**给 M7 与 M10 各补一句「**别把变量留成未使用**」——
 它们都是「重写式」变异，改完极易留下 `svc` / `imp` 没人用 ⇒ **编译失败** ⇒ 又一次假红。
+
+⚠️ **本轮只改方案文字，不改任何实现** ⇒ **不要求变异自证**。
+
+### 第十轮（2026-12-03 16:5x）：Task 3 交回 ⇒ 三处订正（**实现者提的顾虑 ⇒ 是方案的错**）
+
+- Task 3 交回：代码 `a36eb2d`（**恰好 3 个文件**：`cmd/gateway/token.go` 新建 / `token_test.go` 新建 /
+  `main.go` **只加两行** `case cmdToken:`）+ 报告 `abfa786`。
+  **协调方独立验收**：`token.go` 与 §3.4 **逐字一致**；索引版 gofmt 三个文件**全空**；
+  `go build + go vet + go test ./... -count=1` **全绿**；`cmd/gateway` **22 个 PASS、0 FAIL**；
+  **P48-M8 / M48-M9 由协调方在另起的仓库外副本上独立复现**：锚点命中 1、rc=1、**纯断言失败**
+  （M8 红在 `TestTokenListShowsColumnsWithoutCredentials`；M9 红在 4 条，含 T48.18）、
+  **无编译失败、无 panic**；**还原后全绿** ⇒ **真红**。
+- ⚠️ **实现者提的三条顾虑里有两条是方案的错** ⇒ **第十轮订正**：
+  1. **P48-M9 在编译层面做不到** —— 参考实现里 `tokenCreate` **没有 `stderr` 形参** ⇒
+     「只把 `stdout` 换成 `stderr`」**编译不过**（⇒ 假红）。实现者的做法是：变异时**额外**给 `tokenCreate`
+     加 `stderr io.Writer` 形参、并从 `runToken` 把 `stderr` 传下来，**锚点那一行**格式串与参数一个字没动。
+     ⇒ **订正**：M9 的行里写明这一点。
+  2. **P48-M7「绕过得对」是黑盒不可区分的** —— 自己算同样的哈希、用同样的库 ⇒ 行为与 `Service.Create`
+     **完全一样** ⇒ 用例不会红 ⇒ 假红。实现者取的是**「绕过得有缺陷」**那一种（明文直接进 `SecretHash`）
+     ⇒ 被存储层的 `isSecretHash` 守卫挡下 ⇒ T48.18 真红。
+     ⇒ **订正**：M7 的行里写明「**要取有缺陷的那一种**」，并写清为什么。
+  3. **`token list` 的顺序** —— 存储层是 `ORDER BY created_at, id` ⇒ 同一秒内建的两个令牌**顺序不保证**
+     ⇒ 实现者的 T48.20 **按 ID 回查**库里那条记录再逐列比对（**不按顺序断言**）—— 这是对的写法。
+     ⇒ **订正**：T48.20 补一句「**不要断言行的顺序**」。
+- **另订正 §八 Task 4**：Task 3 之后，`main.go` 里 `run()` **上方那段注释**（写着「Task 2 只装 `serve` 分支」）
+  **字面上已过时** ⇒ **允许 Task 4 把它改成描述最终形态**（只许动那段注释，代码只许加 `case cmdImport:` 两行）。
 
 ⚠️ **本轮只改方案文字，不改任何实现** ⇒ **不要求变异自证**。
