@@ -692,18 +692,22 @@ const (
 ```go
 // writeRateLimited 写限流拒绝。
 func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
+	// ⚠️ **状态码 / type / code / 文案都从表里取** —— 表是唯一真源,
+	// 这里不许再写一份字面量(否则表改了、这里没改,两处就分叉了)。
+	oc := outwardFor(catRateLimited)
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retryAfter)))
-	writeJSON(w, http.StatusTooManyRequests, ErrorResponse{
+	writeJSON(w, oc.status, ErrorResponse{
 		Error: ErrorDetail{
-			Message: "请求过于频繁,请稍后再试",
-			Type:    kindRateLimited,
-			Code:    codeRateLimited,
+			Message: oc.message,
+			Type:    oc.kind,
+			Code:    oc.code,
 		},
 	})
 }
 ```
 
-⚠️ **行为完全不变**（秒数算法搬到了 `errors.go` 的 `retryAfterSeconds`，算法逐字相同）。
+⚠️ **行为完全不变**（秒数算法搬到了 `errors.go` 的 `retryAfterSeconds`，算法逐字相同；
+状态码 / type / code / 文案四项与表里 `catRateLimited` 那行**逐字相同** ⇒ 线上响应体一模一样）。
 
 ### 3.7 **不许改**清单
 
@@ -762,6 +766,8 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 | T47.13 | `classifyUpstream` 其余一律上游故障 | 401 / 403 / 429 / 5xx / 网络错 / nil ⇒ `catUpstreamFailure` |
 | T47.14 | 未知类别兜底成 500 | `outwardFor(catUnknown)` ⇒ `500` / `internal_error`（**不许 panic**） |
 | T47.15 | `upstreamRetryAfter` | 已知重置时刻 ⇒ 差值；超 1 小时 ⇒ 截到 1 小时；未知 ⇒ 0；已过 ⇒ 0 |
+| T47.29 | `writeOutward` 的**响应体形状** | 空 `code` ⇒ JSON 里是 **`null`**（不是空串）；非空 `code` ⇒ 原样写出；`status` / `type` / `message` 照写 |
+| T47.30 | `retryAfterSeconds` | 0 / 负数 / 不足 1 秒 ⇒ **至少 1 秒**；90 秒 ⇒ 90 |
 
 ⚠️ T47.2~T47.10 的断言**写字面量**（`"invalid_request_error"` 而不是 `kindInvalidRequest`）——
 断言要钉住**线上真实值**，不能跟着常量一起漂。
@@ -814,6 +820,8 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 | P47-M8 | **策略拒绝改成可重试** | `images.go`: `retryable: cat != catPolicyRejected,` ⇒ `retryable: true,` | T47.24（`client.calls == 1`） |
 | P47-M9 | **额度耗尽不换号** | `images.go`: `retryable: cat != catPolicyRejected,` ⇒ `retryable: cat != catPolicyRejected && cat != catQuotaExhausted,` | T47.25（`client.calls == 3`） |
 | P47-M10 | **未知类别不兜底** | `errors.go`: `func outwardFor` 里的 `return outwardTable[catInternal]` ⇒ `return outwardCode{}` | T47.14 |
+| P47-M11 | **空 code 写成空串** | `errors.go`: `writeOutward` 里的 `var code any` + `if oc.code != "" { code = oc.code }` ⇒ `code := any(oc.code)` | T47.29 |
+| P47-M12 | **Retry-After 秒数不保底** | `errors.go`: `retryAfterSeconds` 里的 `if secs < 1 { secs = 1 }` **整块删掉** | T47.30 |
 
 ### 6.2 **故意不设**的变异（写清楚理由，别硬凑）
 
@@ -876,6 +884,13 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 `kindInvalidAPIKey` 改成引用它是 **Task 3** 的事）。
 
 **变异**：P47-M1 ~ P47-M4、P47-M10（五条）。
+
+**修复轮 1（2026-12-03 13:4x）追加**：
+
+- **用例**：T47.29（`writeOutward` 的响应体形状：空 `code` ⇒ JSON `null`）、T47.30（`retryAfterSeconds` 至少 1 秒）。
+- **变异**：P47-M11、P47-M12（上面两条）⇒ 变异数从 5 条变 **7 条**。
+- **理由**：评审 I-1 —— `writeOutward` 与 `retryAfterSeconds` 当时是**有实现、无直测**的
+  「死代码」，L16 的 `code` 空 ⇒ `null` 这个**线上响应体形状**没有任何测试钉住。
 
 ### Task 2：生图链路接线 + 对外响应 + 既有断言同步
 
@@ -969,3 +984,24 @@ func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
 - **订正**：§二 补上 **L21**（「日志里也不回显原始错误，只记错误**类型**」）。
 - **不改实现**：③ 那段代码**本来就是这个行为**（现有 `images.go` 已经是
   `s.logf("取号失败: 类型=%T", err)`）⇒ **只补方案，不动代码**。
+
+### 第三轮（2026-12-03 13:4x）：Task 1 评审后 —— **先订正方案**，再派修复轮 1
+
+- **评审结论**：Approved，但有 **1 条 Important 必须补**（I-1）、**1 条要写进 Task 3**（I-2）。
+- **I-1（`writeOutward` / `retryAfterSeconds` 有实现、无直测）** ⇒ **先订正方案**：
+  - §五·5.1 补 **T47.29**（`writeOutward` 的响应体形状：空 `code` ⇒ JSON **`null`**）
+    与 **T47.30**（`retryAfterSeconds` 至少 1 秒）。
+  - §六·6.1 补 **P47-M11**（空 code 写成空串）、**P47-M12**（秒数不保底）
+    ⇒ 两条新用例各有**一条能真红的变异**兜着（变异数 5 → **7**）。
+  - **两条变异都不是编译失败、不是 panic**：`code := any(oc.code)` 与删掉
+    `if secs < 1 { … }` 都不影响导入与编译 ⇒ 真红。
+- **I-2（`retryAfterSeconds` 与 `limiter.go` 的旧算法逐字重复、且新副本一度是死代码）**
+  ⇒ §三·3.6 顺势收紧：`writeRateLimited` 的**状态码 / type / code / 文案全部改成从表里取**
+  （`outwardFor(catRateLimited)`）⇒ 消掉「同一句话写两遍」的真源分裂，
+  **线上响应体逐字不变**（429 / `rate_limit_error` / `rate_limit_exceeded` /
+  「请求过于频繁,请稍后再试」四项与表里那行一致）。
+- **Minors**：M-1（`kindInvalidRequest` 与 `kindInvalidAPIKey` 同值双份，Task 3 收口）、
+  M-2（`outwardTable` 是可变 map，方案钦定形态）、M-3（测试里的 `fixedNow` 两份副本）、
+  M-4（`upstreamRetryAfter` 不看上游的 `RetryAfter`）、M-5（`catUpstreamFailure` 的
+  默认文案是空串 ⇒ Task 2 接线必须显式覆盖）、M-6（变异锚点要带上下文行）
+  ⇒ 记进 `docs/orchestration/deferred-minors.md`，由整分支评审统一处置。
