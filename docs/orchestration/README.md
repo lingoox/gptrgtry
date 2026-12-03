@@ -180,11 +180,11 @@ acceptance:
 | P3 | 账号池 | 12 | 0 | 1 | 0 | 0 | 13 |
 | P4 | 网关 | 11 | 0 | 0 | 0 | 0 | 11 |
 | P5 | 分布式控制面 | 2 | 1 | 1 | 0 | 0 | 4 |
-| X | 横切 | 1 | 1 | 7 | 0 | 1 | 10 |
+| X | 横切 | 2 | 0 | 7 | 0 | 1 | 10 |
 
-**合计 60 张卡片**：✅ done 38 · 🔄 doing 2 · ⬜ todo 16 · ⚠️ blocked 0 · 👤 human 4
+**合计 60 张卡片**：✅ done 39 · 🔄 doing 1 · ⬜ todo 16 · ⚠️ blocked 0 · 👤 human 4
 
-**正在做（loop 优先处理）**：`P5-3`, `X-4b`
+**正在做（loop 优先处理）**：`P5-3`
 
 **下一个该干的任务**：`P5-3`
 
@@ -236,7 +236,7 @@ acceptance:
 | [`P5-2`](tasks/P5-2.md) | 🟡 next | 配置下发（并发数、限流规则） | ✅ done | P5-1 | 主控能统一下发并发数与限流规则，各节点热生效。 |
 | [`P5-3`](tasks/P5-3.md) | 🟡 next | 跨节点账号分配 | 🔄 doing | P3-4, P5-1 | 账号池跨节点共享，保证同一账号不被两个节点同时使用。 |
 | [`X-4a`](tasks/X-4a.md) | 🟡 next | 遗留 Minor 的合并前分诊（前半 M1~M340） | ✅ done | P4-8 | 把 deferred-minors.md 里前一半（M1~M340）的每一条 Minor … |
-| [`X-4b`](tasks/X-4b.md) | 🟡 next | 遗留 Minor 的合并前分诊（后半 M341~M669） | 🔄 doing | P4-8, X-4a | 把 deferred-minors.md 里后一半（M341~M669）的每一条 Mino… |
+| [`X-4b`](tasks/X-4b.md) | 🟡 next | 遗留 Minor 的合并前分诊（后半 M341~M669） | ✅ done | P4-8, X-4a | 把 deferred-minors.md 里后一半（M341~M669）的每一条 Mino… |
 | [`X-4`](tasks/X-4.md) | 🟡 next | 分支整枝评审 + 遗留 Minor 的合并前 triage | ⬜ todo | P4-8, P5-3, X-4a, X-4b | 在把这条分支合回主干之前，对全分支的改动做一次整体评审，并把 deferred-minor… |
 | [`X-7`](tasks/X-7.md) | 🟡 next | 重试时长加上限钳制（time.Duration 溢出成负数 ⇒ 正在被限流的号被立刻重试） | ⬜ todo | P2-3 | 让 internal/imgapi 解析出来的重试时长有一个上限，极大值不再溢出成负数。 |
 | [`X-8`](tasks/X-8.md) | 🟡 next | pool.Store.SetStatus 不许把状态置成 in_use（否则能造出永久回收不掉的号） | ⬜ todo | P3-4, P5-3 | 在存储层挡住 SetStatus(id, in_use)，杜绝造出「status=in_u… |

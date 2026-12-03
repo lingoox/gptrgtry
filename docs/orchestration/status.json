@@ -1,8 +1,8 @@
 {
-  "generated_at": "2026-12-04 04:58:37",
+  "generated_at": "2026-12-04 05:16:43",
   "counts": {
-    "done": 38,
-    "doing": 2,
+    "done": 39,
+    "doing": 1,
     "todo": 16,
     "blocked": 0,
     "human": 4
@@ -10,8 +10,7 @@
   "next": "P5-3",
   "next_todo": "X-5",
   "in_flight": [
-    "P5-3",
-    "X-4b"
+    "P5-3"
   ],
   "tasks": [
     {
@@ -791,12 +790,12 @@
         "P3-4",
         "P5-1"
       ],
-      "stage": "impl",
+      "stage": "review",
       "fix_round": "",
       "goal": "账号池跨节点共享，保证同一账号不被两个节点同时使用。",
       "result": "跨节点场景下账号不被重复借出。",
       "human_only": false,
-      "agent": "impl2=subagent(ac4982162f02bf825)",
+      "agent": "coord=review-pending",
       "updated": "2026-12-04",
       "commit": "932296b,fc646a6,a4d21bd,753ba05,7a294ee",
       "file": "docs/orchestration/tasks/P5-3.md"
@@ -825,19 +824,19 @@
       "title": "遗留 Minor 的合并前分诊（后半 M341~M669）",
       "phase": "X",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P4-8",
         "X-4a"
       ],
-      "stage": "impl",
+      "stage": "archive",
       "fix_round": "",
       "goal": "把 deferred-minors.md 里后一半（M341~M669）的每一条 Minor 都归类成 fixed / accepted / todo 之一，并写明理由。",
       "result": "M341~M669 每一条都有明确状态与一句理由；核对脚本对这一段全绿。",
       "human_only": false,
       "agent": "exec1=subagent(a1aeafe40a25d03dd)",
       "updated": "2026-12-04",
-      "commit": "",
+      "commit": "398592b",
       "file": "docs/orchestration/tasks/X-4b.md"
     },
     {
