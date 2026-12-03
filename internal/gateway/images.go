@@ -3,7 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
-	"net/http"
+	"time"
 
 	"gptrgtry/internal/imgapi"
 	"gptrgtry/internal/pool"
@@ -37,6 +37,10 @@ type gatewayError struct {
 	status int
 	// kind 是 OpenAI 形状的 error.type。
 	kind string
+	// code 是机器可读码;空串 ⇒ 对外是 null。
+	//
+	// ⚠️ **与 kind 分开** —— type 是大类,code 是子类(P4-7 的表)。
+	code string
 	// message 是给调用方的安全文案。
 	message string
 	// retryable 表示这次失败**换号重试**有没有意义。
@@ -44,6 +48,10 @@ type gatewayError struct {
 	// ⚠️ **只有上游失败才可重试** —— 池里没号(503)与建客户端失败(500)
 	// 都是网关侧的问题,重试只会白烧额度。
 	retryable bool
+	// retryAfter 是给调用方的「多久以后再试」;零值 ⇒ 不带 Retry-After 头。
+	//
+	// ⚠️ **只有额度耗尽有** —— 上游说了「额度几小时后重置」才知道。
+	retryAfter time.Duration
 	// cause 是原始错误 —— **只进日志**。
 	cause error
 }
@@ -111,10 +119,12 @@ func (s *Server) generateWithRetry(ctx context.Context, opts imgapi.GenerateOpti
 	}
 	if last == nil {
 		// ⚠️ 理论上到不了(limit >= 1)⇒ 兜底成 500,别把 nil 交出去。
+		oc := outwardFor(catInternal)
 		return imgapi.Image{}, &gatewayError{
-			status:  http.StatusInternalServerError,
-			kind:    kindInternalError,
-			message: "网关内部错误",
+			status:  oc.status,
+			kind:    oc.kind,
+			code:    oc.code,
+			message: oc.message,
 		}
 	}
 	return imgapi.Image{}, last
@@ -130,20 +140,24 @@ func (s *Server) generateOnce(ctx context.Context, opts imgapi.GenerateOptions) 
 	if err != nil {
 		if errors.Is(err, pool.ErrNoAvailableAccount) {
 			// ⚠️ 503 = 「等一会儿再来」(池里没号了),**不是** 502(上游坏了)。
+			oc := outwardFor(catNoAccount)
 			return imgapi.Image{}, &gatewayError{
-				status:  http.StatusServiceUnavailable,
-				kind:    kindNoAccount,
-				message: "当前没有可用的账号",
+				status:  oc.status,
+				kind:    oc.kind,
+				code:    oc.code,
+				message: oc.message,
 				cause:   err,
 			}
 		}
 		// ⚠️ **L21:日志里也不回显原始错误** ⇒ 只记错误**类型**
 		// (池/sqlite 的错误文本是否带凭据**本卡判不了**,无法证伪就不放行)。
 		s.logf("取号失败: 类型=%T", err)
+		oc := outwardFor(catInternal)
 		return imgapi.Image{}, &gatewayError{
-			status:  http.StatusInternalServerError,
-			kind:    kindInternalError,
-			message: "网关内部错误",
+			status:  oc.status,
+			kind:    oc.kind,
+			code:    oc.code,
+			message: oc.message,
 			cause:   err,
 		}
 	}
@@ -168,10 +182,14 @@ func (s *Server) generateOnce(ctx context.Context, opts imgapi.GenerateOptions) 
 		// 上游**根本没被访问**,502(「上游坏了」)是误导。
 		// ⚠️ 错误文本**不回显原始错误**(可能带代理口令)⇒ 只给固定文案。
 		s.logf("生图客户端构造失败: id=%d 类型=%T", lease.Account.ID, err)
+		oc := outwardFor(catInternal)
+		// ⚠️ **文案覆盖** —— 这一类比「网关内部错误」更具体(调用方排查用得上)(L17)。
+		oc.message = "生图客户端构造失败"
 		return imgapi.Image{}, &gatewayError{
-			status:  http.StatusInternalServerError,
-			kind:    kindInternalError,
-			message: "生图客户端构造失败",
+			status:  oc.status,
+			kind:    oc.kind,
+			code:    oc.code,
+			message: oc.message,
 			cause:   err,
 		}
 	}
@@ -186,23 +204,42 @@ func (s *Server) generateOnce(ctx context.Context, opts imgapi.GenerateOptions) 
 			params = p
 		}
 		s.logf("生图失败: id=%d %s", lease.Account.ID, failureSummary(err))
+		// ⚠️ **对外错误码只从表里取**(P4-7)—— 不许在这里另写一份映射。
+		cat := classifyUpstream(err)
+		oc := outwardFor(cat)
+		// ⚠️ **上游其它故障时,文案用上游的脱敏正文**(P4-1 的既有行为);
+		// 策略拒绝与额度耗尽用**表里的固定文案**(L8)——
+		// 上游正文可能把提示词片段带回来,不该原样回给调用方。
+		if oc.message == "" {
+			oc.message = upstreamMessage(err)
+		}
+		// ⚠️ **Retry-After 只给额度耗尽** —— 上游说了「额度几小时后重置」才知道。
+		var retryAfter time.Duration
+		if cat == catQuotaExhausted {
+			retryAfter = upstreamRetryAfter(err, s.now())
+		}
 		return imgapi.Image{}, &gatewayError{
-			status:  http.StatusBadGateway,
-			kind:    kindUpstreamError,
-			message: upstreamMessage(err),
+			status:     oc.status,
+			kind:       oc.kind,
+			code:       oc.code,
+			message:    oc.message,
+			retryAfter: retryAfter,
 			// ⚠️ **策略拒绝不重试**(规格 §5.1:「不换号」,账号无罪)——
 			// 换号重试只会白烧额度,提示词本身还是会被拒。
-			retryable: trigger != pool.TriggerContentPolicy,
+			retryable: cat != catPolicyRejected,
 			cause:     err,
 		}
 	}
 	if res == nil || len(res.Images) == 0 {
 		// ⚠️ 上游说成功了却没给图(或给了个 nil)⇒ 算系统级失败(换号),不是调用方的锅。
 		trigger = pool.TriggerTransient
+		oc := outwardFor(catUpstreamFailure)
+		oc.message = "上游没有返回图片"
 		return imgapi.Image{}, &gatewayError{
-			status:    http.StatusBadGateway,
-			kind:      kindUpstreamError,
-			message:   "上游没有返回图片",
+			status:    oc.status,
+			kind:      oc.kind,
+			code:      oc.code,
+			message:   oc.message,
 			retryable: true,
 		}
 	}

@@ -331,8 +331,20 @@ func TestServerMapsUpstreamQuotaExhausted(t *testing.T) {
 		Kind: imgapi.ErrQuotaExhausted, Message: "图像生成请求上限已到",
 	})
 	_ = client
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("状态码 = %d,想要 502", rec.Code)
+	// ⚠️ **额度耗尽 ⇒ 429**(不是 502)—— 等额度重置就能再来(可重试)。
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("状态码 = %d,想要 429(不是 502);正文: %s", rec.Code, rec.Body.String())
+	}
+	resp := decodeErrorBody(t, rec)
+	if resp.Error.Type != "rate_limit_error" {
+		t.Fatalf("error.type = %q,想要 %q", resp.Error.Type, "rate_limit_error")
+	}
+	if resp.Error.Code != "upstream_quota_exhausted" {
+		t.Fatalf("error.code = %v,想要 %q", resp.Error.Code, "upstream_quota_exhausted")
+	}
+	// ⚠️ **固定文案** —— 不回显上游正文(上游正文可能带提示词片段)。
+	if resp.Error.Message != "上游账号额度已用尽" {
+		t.Fatalf("error.message = %q,想要 %q", resp.Error.Message, "上游账号额度已用尽")
 	}
 	if p.lastTrigger != pool.TriggerQuotaExhausted {
 		t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, pool.TriggerQuotaExhausted)
@@ -344,12 +356,82 @@ func TestServerMapsUpstreamContentPolicy(t *testing.T) {
 		Kind: imgapi.ErrContentPolicy, Message: "内容政策限制",
 	})
 	_ = client
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("状态码 = %d,想要 502", rec.Code)
+	// ⚠️ **策略拒绝 ⇒ 400**(不是 502)—— 调用方的锅(提示词本身会被拒)。
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d,想要 400(不是 502);正文: %s", rec.Code, rec.Body.String())
+	}
+	resp := decodeErrorBody(t, rec)
+	if resp.Error.Type != "invalid_request_error" {
+		t.Fatalf("error.type = %q,想要 %q", resp.Error.Type, "invalid_request_error")
+	}
+	if resp.Error.Code != "content_policy_rejected" {
+		t.Fatalf("error.code = %v,想要 %q", resp.Error.Code, "content_policy_rejected")
+	}
+	// ⚠️ **固定文案** —— 不回显上游正文(上游正文可能带提示词片段)。
+	if resp.Error.Message != "请求被内容策略拒绝" {
+		t.Fatalf("error.message = %q,想要 %q", resp.Error.Message, "请求被内容策略拒绝")
 	}
 	// ⚠️ **策略拒绝是调用方的锅** ⇒ 账号无罪 ⇒ 触发是 TriggerContentPolicy。
 	if p.lastTrigger != pool.TriggerContentPolicy {
 		t.Fatalf("归还的 trigger = %v,想要 %v", p.lastTrigger, pool.TriggerContentPolicy)
+	}
+}
+
+// TestServerQuotaExhaustedSetsRetryAfter —— T47.21:额度耗尽带 ResetAt ⇒ 带 Retry-After。
+//
+// ⚠️ **重置时刻是上游给的** ⇒ 告诉调用方多久后再来;
+// **头必须在写响应之前设** —— 头一旦写出去就改不了。
+func TestServerQuotaExhaustedSetsRetryAfter(t *testing.T) {
+	_, _, rec := runUpstreamFailure(t, &imgapi.Error{
+		Kind:    imgapi.ErrQuotaExhausted,
+		Message: "图像生成请求上限已到",
+		ResetAt: fixedNow.Add(90 * time.Second),
+	})
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("状态码 = %d,想要 429;正文: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Retry-After"); got != "90" {
+		t.Fatalf("Retry-After = %q,想要 %q", got, "90")
+	}
+}
+
+// TestServerQuotaExhaustedWithoutResetAtHasNoRetryAfter —— T47.22:
+// 额度耗尽**没有**重置时刻 ⇒ **不带** Retry-After。
+//
+// ⚠️ 给一个猜出来的数字比不给更坏 —— 调用方会照着那个时间再来一次,
+// 又撞上同一堵墙。
+func TestServerQuotaExhaustedWithoutResetAtHasNoRetryAfter(t *testing.T) {
+	_, _, rec := runUpstreamFailure(t, &imgapi.Error{
+		Kind:    imgapi.ErrQuotaExhausted,
+		Message: "图像生成请求上限已到",
+	})
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("状态码 = %d,想要 429;正文: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("Retry-After = %q,想要空(不知道重置时刻就不给这个头)", got)
+	}
+}
+
+// TestServerUpstreamFailureKeepsUpstreamMessage —— T47.23:
+// 上游其它故障 ⇒ 仍带**上游的脱敏正文**(P4-1 的既有行为)。
+//
+// ⚠️ 只有**策略拒绝**与**额度耗尽**用固定文案;
+// 上游其它故障的文案逐次不同 ⇒ 由调用点填。
+func TestServerUpstreamFailureKeepsUpstreamMessage(t *testing.T) {
+	const upstreamMsg = "上游说凭据无效"
+	_, _, rec := runUpstreamFailure(t, &imgapi.Error{
+		Status: 500, Message: upstreamMsg,
+	})
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("状态码 = %d,想要 502;正文: %s", rec.Code, rec.Body.String())
+	}
+	resp := decodeErrorBody(t, rec)
+	if resp.Error.Message != upstreamMsg {
+		t.Fatalf("error.message = %q,想要逐字等于上游脱敏正文 %q", resp.Error.Message, upstreamMsg)
+	}
+	if resp.Error.Type != "upstream_error" {
+		t.Fatalf("error.type = %q,想要 %q", resp.Error.Type, "upstream_error")
 	}
 }
 
@@ -599,8 +681,9 @@ func TestServerEndToEndWithRealPool(t *testing.T) {
 	id2 := insertTestAccount(t, st, "test2@example.invalid", 0)
 	client.err = &imgapi.Error{Kind: imgapi.ErrContentPolicy, Message: "内容政策限制"}
 	rec = postJSON(t, s, `{"prompt":"一只猫"}`)
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("状态码 = %d,想要 502", rec.Code)
+	// ⚠️ **策略拒绝 ⇒ 400**(调用方的锅),不是 502(上游坏了)。
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d,想要 400(不是 502);正文: %s", rec.Code, rec.Body.String())
 	}
 	a2 := getAccount(t, st, id2)
 	if a2.Status != pool.StatusFresh {

@@ -150,13 +150,16 @@ func TestUsageCountsImagesNotRequests(t *testing.T) {
 }
 
 // TestUsageRecordsFailure —— T46.13:失败的请求也要记(失败数是分母的一部分)。
+//
+// ⚠️ **T47.27**:额度耗尽现在对外是 **429**(不是 502)⇒
+// `ErrorKind` 记的是**对外的 error.type**(L6)= "rate_limit_error"。
 func TestUsageRecordsFailure(t *testing.T) {
 	sink := &recordingSink{}
 	s := newUsageServer(t, sink, &fakeImageClient{err: imgapi.ErrQuotaExhausted})
 
 	rec := postJSON(t, s, `{"prompt":"一只猫"}`)
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("状态码 = %d,想要 502;正文: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("状态码 = %d,想要 429(不是 502);正文: %s", rec.Code, rec.Body.String())
 	}
 	evs := sink.all()
 	if len(evs) != 1 {
@@ -168,8 +171,8 @@ func TestUsageRecordsFailure(t *testing.T) {
 	if evs[0].Images != 0 {
 		t.Fatalf("失败请求的消耗额 = %d,想要 0", evs[0].Images)
 	}
-	if evs[0].ErrorKind != kindUpstreamError {
-		t.Fatalf("错误类别 = %q,想要 %q", evs[0].ErrorKind, kindUpstreamError)
+	if evs[0].ErrorKind != "rate_limit_error" {
+		t.Fatalf("错误类别 = %q,想要 %q", evs[0].ErrorKind, "rate_limit_error")
 	}
 }
 

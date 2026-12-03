@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
 
 	"gptrgtry/internal/imgapi"
@@ -216,13 +217,24 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var ge *gatewayError
 		if errors.As(err, &ge) {
-			writeError(w, ge.status, ge.kind, ge.message)
+			// ⚠️ **Retry-After 必须在写响应头之前设** —— 头一旦写出去就改不了。
+			if ge.retryAfter > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(ge.retryAfter)))
+			}
+			// ⚠️ **对外错误码来自 P4-7 的表** —— 状态码、type、code 三件一起写出去。
+			writeOutward(w, outwardCode{
+				status:  ge.status,
+				kind:    ge.kind,
+				code:    ge.code,
+				message: ge.message,
+			})
 			// ⚠️ **失败也要记** —— 失败数是分母的一部分,
 			// 只记成功会让「成功率」恒等于 100%(L3)。
 			s.recordUsage(ctx, r, 0, false, ge.kind)
 			return
 		}
-		writeError(w, http.StatusInternalServerError, kindInternalError, "网关内部错误")
+		// ⚠️ **不是 gatewayError ⇒ 网关自己的错** —— 同样走表(500/internal_error)。
+		writeOutward(w, outwardFor(catInternal))
 		s.recordUsage(ctx, r, 0, false, kindInternalError)
 		return
 	}

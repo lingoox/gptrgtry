@@ -410,8 +410,20 @@ func TestServerDoesNotRetryContentPolicyRejection(t *testing.T) {
 	s := newTestServerWithMaxAttempts(t, p, okFactory(client), 0)
 
 	rec := postJSON(t, s, `{"prompt":"一只猫","n":1}`)
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("状态码 = %d,想要 502;正文: %s", rec.Code, rec.Body.String())
+	// ⚠️ **策略拒绝 ⇒ 400**(调用方的锅),不是 502(上游坏了)。
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d,想要 400(不是 502);正文: %s", rec.Code, rec.Body.String())
+	}
+	resp := decodeErrorBody(t, rec)
+	if resp.Error.Type != "invalid_request_error" {
+		t.Fatalf("error.type = %q,想要 %q", resp.Error.Type, "invalid_request_error")
+	}
+	if resp.Error.Code != "content_policy_rejected" {
+		t.Fatalf("error.code = %v,想要 %q", resp.Error.Code, "content_policy_rejected")
+	}
+	// ⚠️ **固定文案** —— 不回显上游正文(上游正文可能带提示词片段)。
+	if resp.Error.Message != "请求被内容策略拒绝" {
+		t.Fatalf("error.message = %q,想要 %q", resp.Error.Message, "请求被内容策略拒绝")
 	}
 	if client.calls != 1 {
 		t.Fatalf("生图被调 %d 次,想要 1 次(策略拒绝不该重试)", client.calls)
@@ -424,6 +436,38 @@ func TestServerDoesNotRetryContentPolicyRejection(t *testing.T) {
 	}
 	if len(p.triggers) != 1 || p.triggers[0] != pool.TriggerContentPolicy {
 		t.Fatalf("归还的 trigger = %v,想要 %v", p.triggers, pool.TriggerContentPolicy)
+	}
+}
+
+// TestServerRetriesOnQuotaExhausted —— T47.25:额度耗尽**换号重试**。
+//
+// ⚠️ 与策略拒绝相反 —— 别的号可能还有额度 ⇒ 重试有意义;
+// 但对外仍是 429(等额度重置就能再来),不是 502。
+func TestServerRetriesOnQuotaExhausted(t *testing.T) {
+	quota := &imgapi.Error{Kind: imgapi.ErrQuotaExhausted, Message: "图像生成请求上限已到"}
+	// ⚠️ 三次尝试都额度耗尽 ⇒ 每次都得给出同一个错误。
+	client := &seqClient{errs: []error{quota, quota, quota}}
+	p := &seqPool{accounts: []pool.Account{{ID: 1}, {ID: 2}, {ID: 3}}}
+	s := newTestServerWithMaxAttempts(t, p, okFactory(client), 0)
+
+	rec := postJSON(t, s, `{"prompt":"一只猫","n":1}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("状态码 = %d,想要 429(不是 502);正文: %s", rec.Code, rec.Body.String())
+	}
+	if client.calls != DefaultMaxAttempts {
+		t.Fatalf("生图被调 %d 次,想要 %d 次(额度耗尽要换号重试)", client.calls, DefaultMaxAttempts)
+	}
+	if p.calls != DefaultMaxAttempts {
+		t.Fatalf("Acquire 被调 %d 次,想要 %d 次(每次重试都重新取号)", p.calls, DefaultMaxAttempts)
+	}
+	resp := decodeErrorBody(t, rec)
+	if resp.Error.Code != "upstream_quota_exhausted" {
+		t.Fatalf("error.code = %v,想要 %q", resp.Error.Code, "upstream_quota_exhausted")
+	}
+	for i, tr := range p.triggers {
+		if tr != pool.TriggerQuotaExhausted {
+			t.Fatalf("第 %d 次归还的 trigger = %v,想要 %v", i, tr, pool.TriggerQuotaExhausted)
+		}
 	}
 }
 
