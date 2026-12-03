@@ -537,3 +537,89 @@ func fieldNames(fields map[string]json.RawMessage) []string {
 	sort.Strings(out)
 	return out
 }
+
+// T52.8 · 主控下发 —— **心跳响应**里带当前快照。
+//
+// ⚠️ **心跳是节点拿配置的主通道** —— 每一次心跳都带一份快照,
+// 节点比一次版本,大的才应用。
+func TestServer_心跳响应带配置快照(t *testing.T) {
+	clk := newTestClock()
+	path := rulesPath(t)
+	cs := NewConfigStore(path)
+	writeRules(t, path, `{"concurrency":4,"rate":2.5,"burst":8,"global_rate":10,"global_burst":20}`)
+	if changed, err := cs.Reload(); err != nil || !changed {
+		t.Fatalf("首次重读应当成功且 changed=true,实际 changed=%v err=%v", changed, err)
+	}
+	srv := newConfigServer(t, clk, map[string]string{"node-a": testSecret}, cs)
+
+	if code, body := postJSON(t, srv.URL+control.PathRegister, testSecret,
+		control.RegisterRequest{NodeID: "node-a", SessionID: "sess-1"}); code != http.StatusOK {
+		t.Fatalf("注册状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+
+	code, body := postJSON(t, srv.URL+control.PathHeartbeat, testSecret,
+		control.HeartbeatRequest{NodeID: "node-a", SessionID: "sess-1"})
+	if code != http.StatusOK {
+		t.Fatalf("心跳状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+	var resp control.HeartbeatResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("心跳响应不是合法 JSON: %v(体=%s)", err, body)
+	}
+	if resp.Config == nil {
+		t.Fatalf("心跳响应里没有配置快照(体=%s)", body)
+	}
+	assertSnapshot(t, resp.Config, 1, control.NodeConfig{
+		Concurrency: 4, Rate: 2.5, Burst: 8, GlobalRate: 10, GlobalBurst: 20,
+	})
+}
+
+// T52.9 · 注册响应里也带当前快照。
+//
+// ⚠️ **节点刚起来就该拿到配置** —— 注册响应顺手捎一份,
+// 节点就不用干等一个心跳周期(默认 10 秒)才开始按主控的规则跑。
+func TestServer_注册响应带配置快照(t *testing.T) {
+	clk := newTestClock()
+	path := rulesPath(t)
+	cs := NewConfigStore(path)
+	writeRules(t, path, `{"concurrency":3,"rate":1,"burst":4,"global_rate":5,"global_burst":6}`)
+	if changed, err := cs.Reload(); err != nil || !changed {
+		t.Fatalf("首次重读应当成功且 changed=true,实际 changed=%v err=%v", changed, err)
+	}
+	srv := newConfigServer(t, clk, map[string]string{"node-a": testSecret}, cs)
+
+	code, body := postJSON(t, srv.URL+control.PathRegister, testSecret,
+		control.RegisterRequest{NodeID: "node-a", SessionID: "sess-1"})
+	if code != http.StatusOK {
+		t.Fatalf("注册状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+	var resp control.RegisterResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("注册响应不是合法 JSON: %v(体=%s)", err, body)
+	}
+	if resp.Config == nil {
+		t.Fatalf("注册响应里没有配置快照(体=%s)", body)
+	}
+	assertSnapshot(t, resp.Config, 1, control.NodeConfig{
+		Concurrency: 3, Rate: 1, Burst: 4, GlobalRate: 5, GlobalBurst: 6,
+	})
+}
+
+// TestServer_没挂配置仓库时响应里不带配置 —— 不启用下发的老调用点不许受影响。
+func TestServer_没挂配置仓库时响应里不带配置(t *testing.T) {
+	clk := newTestClock()
+	srv, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+
+	code, body := postJSON(t, srv.URL+control.PathRegister, testSecret,
+		control.RegisterRequest{NodeID: "node-a", SessionID: "sess-1"})
+	if code != http.StatusOK {
+		t.Fatalf("注册状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+	var resp control.RegisterResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("注册响应不是合法 JSON: %v(体=%s)", err, body)
+	}
+	if resp.Config != nil {
+		t.Fatalf("没挂配置仓库时注册响应不该带配置,实际: %+v", resp.Config)
+	}
+}

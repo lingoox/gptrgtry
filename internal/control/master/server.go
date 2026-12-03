@@ -21,18 +21,36 @@ const maxBodyBytes = 1 << 20
 type Server struct {
 	reg     *Registry
 	secrets map[string]string
+	// configs 是「下发给节点的运行参数」;nil ⇒ **不下发**。
+	//
+	// ⚠️ **nil 是安全的** —— ConfigStore 的方法都做了 nil 检查。
+	configs *ConfigStore
+}
+
+// ServerOption 是 NewServer 的可选参数。
+type ServerOption func(*Server)
+
+// WithConfigStore 挂上配置仓库。
+//
+// ⚠️ **挂了就下发配置,没挂就不下发** —— 保持既有调用点不变。
+func WithConfigStore(cs *ConfigStore) ServerOption {
+	return func(s *Server) { s.configs = cs }
 }
 
 // NewServer 造主控的 HTTP 面。
 //
 // ⚠️ **secrets 是「节点名 → 密钥」** —— 每个节点一把,
 // 吊销一个节点不用动其它节点(密钥分发与轮换的流程归 P5-4)。
-func NewServer(reg *Registry, secrets map[string]string) *Server {
+func NewServer(reg *Registry, secrets map[string]string, opts ...ServerOption) *Server {
 	cp := make(map[string]string, len(secrets))
 	for id, sec := range secrets {
 		cp[id] = sec
 	}
-	return &Server{reg: reg, secrets: cp}
+	s := &Server{reg: reg, secrets: cp}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
 }
 
 // authenticate 校验请求头里的 Bearer 密钥,返回它对应的节点名。
@@ -95,6 +113,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	// ⚠️ **顺带把当前配置捎回去** —— 节点刚起来就该用主控的配置,不用干等一个心跳周期。
+	resp.Config = s.configs.Snapshot()
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -129,6 +149,8 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	// ⚠️ **心跳响应是配置的主通道** —— 每次心跳比一次版本,大的才应用。
+	resp.Config = s.configs.Snapshot()
 	writeJSON(w, http.StatusOK, resp)
 }
 

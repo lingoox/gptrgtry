@@ -99,6 +99,10 @@ type RegisterResponse struct {
 	HeartbeatIntervalSeconds int `json:"heartbeat_interval_seconds"`
 	// TTLSeconds 是主控判「心跳过期」的时限(秒)。
 	TTLSeconds int `json:"ttl_seconds"`
+	// Config 是主控当前下发的运行参数;nil ⇒ **主控没有配置**,节点保持本地设置。
+	//
+	// ⚠️ **随注册响应一起给** —— 节点刚起来就该用主控的配置,不用干等一个心跳周期。
+	Config *ConfigSnapshot `json:"config,omitempty"`
 }
 
 // HeartbeatRequest 是「心跳」的请求体。
@@ -119,6 +123,10 @@ type HeartbeatResponse struct {
 	OK bool `json:"ok"`
 	// HeartbeatIntervalSeconds 是主控要求的心跳间隔(秒)。
 	HeartbeatIntervalSeconds int `json:"heartbeat_interval_seconds"`
+	// Config 是主控当前下发的运行参数;nil ⇒ **主控没有配置**,节点保持本地设置。
+	//
+	// ⚠️ **随心跳响应一起给** —— 这是节点拿配置的主通道(每次心跳比一次版本)。
+	Config *ConfigSnapshot `json:"config,omitempty"`
 }
 
 // NodeListResponse 是「节点列表」的响应体。

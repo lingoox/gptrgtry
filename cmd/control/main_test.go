@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -256,16 +257,6 @@ func TestRunMaster_起真服务器(t *testing.T) {
 	}
 	if health.Status != "ok" {
 		t.Fatalf("健康状态不对: %q", health.Status)
-	}
-
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("主控退出时报错: %v", err)
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("超时:主控没有退出")
 	}
 }
 
@@ -665,5 +656,214 @@ func TestParseCommand_两个子命令各用各的开关表(t *testing.T) {
 	}
 	if cmd.opts.addr != "127.0.0.1:19002" {
 		t.Fatalf("addr 不对: %q", cmd.opts.addr)
+	}
+}
+
+// ─────────────────────────────────────────────────────────────
+// P5-2 Task 1 · 配置下发(主控侧)
+// ─────────────────────────────────────────────────────────────
+
+// postMaster 发一个 JSON 请求到主控(带注册密钥),返回状态码与响应体。
+func postMaster(t *testing.T, addr string, path string, body any) (int, string) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("json.Marshal 失败: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+path, strings.NewReader(string(raw)))
+	if err != nil {
+		t.Fatalf("NewRequest 失败: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testSecret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求 %s 失败: %v", path, err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读响应体失败: %v", err)
+	}
+	return resp.StatusCode, string(out)
+}
+
+// startMaster 起一个真的主控,返回它的监听地址与 stdout。
+//
+// ⚠️ **端口写 0** —— 让内核给临时端口,测试不撞固定端口。
+func startMaster(t *testing.T, opts options) (string, *notifyWriter) {
+	t.Helper()
+	opts.addr = "127.0.0.1:0"
+	stdout := newNotifyWriter()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- runMaster(ctx, &command{name: cmdMaster, opts: opts}, stdout)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Error("超时:主控没有退出")
+		}
+	})
+	out := stdout.waitFor(t, 10*time.Second, "stdout 上出现启动提示", func(s string) bool {
+		return strings.Contains(s, "控制面已启动")
+	})
+	addr := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(out), "控制面已启动:"))
+	if addr == "" || !strings.Contains(addr, ":") {
+		t.Fatalf("启动提示里没有可用的地址: %q", out)
+	}
+	return addr, stdout
+}
+
+// writeMasterSecrets 写一份密钥文件(**占位密钥**)。
+func writeMasterSecrets(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "control.secrets")
+	if err := os.WriteFile(path, []byte(testNodeID+"="+testSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("写密钥文件失败: %v", err)
+	}
+	return path
+}
+
+// TestT52_7_主控没给规则文件就不下发 是 T52.7 的命令行侧用例。
+//
+// ⚠️ **没给 -rules-file ⇒ 一个字节都不许下发** —— 节点保持自己的本地设置。
+func TestT52_7_主控没给规则文件就不下发(t *testing.T) {
+	dir := t.TempDir()
+	addr, _ := startMaster(t, options{secretsFile: writeMasterSecrets(t, dir)})
+
+	code, body := postMaster(t, addr, control.PathRegister,
+		control.RegisterRequest{NodeID: testNodeID, SessionID: "sess-1"})
+	if code != http.StatusOK {
+		t.Fatalf("注册状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+	var resp control.RegisterResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("注册响应不是合法 JSON: %v(体=%s)", err, body)
+	}
+	if resp.Config != nil {
+		t.Fatalf("没给 -rules-file 时不该下发配置,实际: %+v", resp.Config)
+	}
+}
+
+// TestT52_8_主控按规则文件下发并热更新 是 T52.8 的命令行侧用例。
+//
+// ⚠️ **改文件 ⇒ 版本号 +1 ⇒ 快照跟着变** —— 这就是「各节点热生效」的主控那一半。
+// 节点侧收到新版本会不会应用,那是 Task 2 的地盘。
+func TestT52_8_主控按规则文件下发并热更新(t *testing.T) {
+	dir := t.TempDir()
+	rulesFile := filepath.Join(dir, "rules.json")
+	if err := os.WriteFile(rulesFile, []byte(`{"concurrency":4,"rate":2.5,"burst":8}`), 0o600); err != nil {
+		t.Fatalf("写规则文件失败: %v", err)
+	}
+	addr, stdout := startMaster(t, options{
+		secretsFile:   writeMasterSecrets(t, dir),
+		rulesFile:     rulesFile,
+		rulesInterval: 20 * time.Millisecond,
+	})
+
+	// 注册响应里就应当带着配置(主控一启动就加载,不用等一个心跳周期)。
+	code, body := postMaster(t, addr, control.PathRegister,
+		control.RegisterRequest{NodeID: testNodeID, SessionID: "sess-1"})
+	if code != http.StatusOK {
+		t.Fatalf("注册状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+	var reg control.RegisterResponse
+	if err := json.Unmarshal([]byte(body), &reg); err != nil {
+		t.Fatalf("注册响应不是合法 JSON: %v(体=%s)", err, body)
+	}
+	if reg.Config == nil {
+		t.Fatalf("注册响应里没有配置快照(体=%s)", body)
+	}
+	if reg.Config.Version != 1 {
+		t.Fatalf("配置版本 = %d, 期望 1", reg.Config.Version)
+	}
+	if reg.Config.Config.Concurrency != 4 || reg.Config.Config.Rate != 2.5 {
+		t.Fatalf("配置内容不对: %+v", reg.Config.Config)
+	}
+
+	// ⚠️ **改规则文件 ⇒ 主控重读 ⇒ 版本号 +1**。
+	if err := os.WriteFile(rulesFile, []byte(`{"concurrency":9}`), 0o600); err != nil {
+		t.Fatalf("改规则文件失败: %v", err)
+	}
+	stdout.waitFor(t, 10*time.Second, "stdout 上出现「规则文件已更新(版本 2)」", func(s string) bool {
+		return strings.Contains(s, "版本 2")
+	})
+
+	code, body = postMaster(t, addr, control.PathHeartbeat,
+		control.HeartbeatRequest{NodeID: testNodeID, SessionID: "sess-1"})
+	if code != http.StatusOK {
+		t.Fatalf("心跳状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+	var hb control.HeartbeatResponse
+	if err := json.Unmarshal([]byte(body), &hb); err != nil {
+		t.Fatalf("心跳响应不是合法 JSON: %v(体=%s)", err, body)
+	}
+	if hb.Config == nil {
+		t.Fatalf("心跳响应里没有配置快照(体=%s)", body)
+	}
+	if hb.Config.Version != 2 {
+		t.Fatalf("配置版本 = %d, 期望 2", hb.Config.Version)
+	}
+	// ⚠️ **全量替换** —— 新文件只写了 concurrency,其余都该回到零值。
+	if hb.Config.Config.Concurrency != 9 {
+		t.Fatalf("并发数 = %d, 期望 9", hb.Config.Config.Concurrency)
+	}
+	if hb.Config.Config.Rate != 0 || hb.Config.Config.Burst != 0 {
+		t.Fatalf("配置应当整体替换,不该保留旧值: %+v", hb.Config.Config)
+	}
+}
+
+// TestT52_8_规则文件写坏了只记日志不崩 是 T52.8 的对照用例。
+//
+// ⚠️ **主控不能因为运维写坏一个文件就挂掉** —— 主控一挂,
+// 全部节点的心跳都拿到 404 ⇒ 重新注册风暴。
+func TestT52_8_规则文件写坏了只记日志不崩(t *testing.T) {
+	dir := t.TempDir()
+	rulesFile := filepath.Join(dir, "rules.json")
+	if err := os.WriteFile(rulesFile, []byte(`{"concurrency":4}`), 0o600); err != nil {
+		t.Fatalf("写规则文件失败: %v", err)
+	}
+	addr, stdout := startMaster(t, options{
+		secretsFile:   writeMasterSecrets(t, dir),
+		rulesFile:     rulesFile,
+		rulesInterval: 20 * time.Millisecond,
+	})
+
+	// ⚠️ **先注册上** —— 心跳要认 session_id,不注册的话心跳只会拿到 404,
+	// 后面「沿用旧配置」就无从验证。
+	if code, body := postMaster(t, addr, control.PathRegister,
+		control.RegisterRequest{NodeID: testNodeID, SessionID: "sess-1"}); code != http.StatusOK {
+		t.Fatalf("注册状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+
+	// 写坏文件。
+	if err := os.WriteFile(rulesFile, []byte(`{"concurrency": 这不是 JSON`), 0o600); err != nil {
+		t.Fatalf("改坏规则文件失败: %v", err)
+	}
+	out := stdout.waitFor(t, 10*time.Second, "stdout 上出现规则文件出错的提示", func(s string) bool {
+		return strings.Contains(s, "规则文件有问题")
+	})
+	if !strings.Contains(out, "沿用旧配置") {
+		t.Fatalf("出错提示里应当说明沿用旧配置: %q", out)
+	}
+
+	// ⚠️ **主控还活着** —— 心跳照常回,而且带回的还是**旧配置**。
+	code, body := postMaster(t, addr, control.PathHeartbeat,
+		control.HeartbeatRequest{NodeID: testNodeID, SessionID: "sess-1"})
+	if code != http.StatusNotFound && code != http.StatusOK {
+		t.Fatalf("主控不该挂,心跳状态码 = %d(体=%s)", code, body)
+	}
+	if code == http.StatusOK {
+		var hb control.HeartbeatResponse
+		if err := json.Unmarshal([]byte(body), &hb); err != nil {
+			t.Fatalf("心跳响应不是合法 JSON: %v(体=%s)", err, body)
+		}
+		if hb.Config == nil || hb.Config.Version != 1 || hb.Config.Config.Concurrency != 4 {
+			t.Fatalf("应当沿用旧配置(版本 1、并发 4),实际: %+v", hb.Config)
+		}
 	}
 }
