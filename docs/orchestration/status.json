@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 11:46:15",
+  "generated_at": "2026-12-03 12:11:38",
   "counts": {
     "done": 29,
     "doing": 1,
@@ -600,7 +600,7 @@
       "goal": "记录每次生图的使用情况，支持按 apikey 查询。",
       "result": "能按 apikey 查出历史生图次数、成功数、消耗额。",
       "human_only": false,
-      "agent": "subagent(aadaf8e069d59da02)",
+      "agent": "subagent(abf91abd09d19ed82)",
       "updated": "2026-12-03",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-6.md"
