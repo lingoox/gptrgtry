@@ -7797,3 +7797,43 @@
 - **建议**：若要全覆盖，可给 `writeOutward` 加一条**表驱动**的子用例（遍历 9 行，
   逐行断言 status/type/code）—— 一条用例覆盖全部行。
 - **状态**：todo（Minor / 覆盖广度）
+
+---
+
+## M530 · 测试里的包级 helper `errorBody` / `decodeErrorBody` **名字较通用**，将来可能撞名
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · 修复轮 2 的 scoped re-review（Minor 1）
+- **位置**：`internal/gateway/errors_test.go` 的 `errorBody` / `decodeErrorBody`
+- **事实**：`gateway` 包的测试文件已有 8 个，将来任一文件再起同名标识符 ⇒ **整包编译失败**
+  （会波及 Task 2/3 的所有测试）。
+- **为什么不是缺陷**：当前包内唯一（已核），**没有撞名**；是**预防性**建议。
+- **建议**：改成 `errorsBody` / `decodeErrorsBody`（或加本文件专属前缀）。
+- **状态**：todo（Minor / 命名）
+
+---
+
+## M531 · `retryAfterSeconds` **自身不封顶** —— 口径只写在代码注释里，测试侧没有留痕
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · 修复轮 2 的 scoped re-review（Minor 2）
+- **位置**：`internal/gateway/errors.go` 的 `retryAfterSeconds`；上限在 `errors.go` 的
+  `upstreamRetryAfter` 与 `internal/gateway/limiter.go` 的 `waitFor`
+- **事实**：函数本身**没有**上限；1 小时上限在另外两处。读者容易误以为它会封顶。
+- **为什么不是缺陷**：**刻意如此** —— 加一条「超大值不封顶」的断言会把一个在所有调用点
+  都**不可观测**的实现细节钉死，将来谁在函数内部补一个 3600 上限（对两个调用点行为等价）
+  反而会被那条用例挡下。
+- **建议**：在 `errors_test.go` 的注释里补一句「⚠️ **本函数不封顶** —— 上限在
+  `upstreamRetryAfter` / `waitFor` 里」，把口径留在读者眼前。
+- **状态**：todo（Minor / 注释）
+
+---
+
+## M532 · `limiter.go` 的 `waitFor` 里那处 **1 小时上限至今零测试覆盖**
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · 修复轮 2 的 scoped re-review（Minor 4，Task 3 前瞻）
+- **位置**：`internal/gateway/limiter.go` 的 `waitFor`（约 221 行）
+- **事实**：`limiter_test.go` 里搜不到 `3600` / `1 小时` / `waitFor` ⇒ 那处上限**没有断言咬住**。
+- **为什么不是缺陷**：**当前行为是对的**；这是**覆盖缺口**。Task 3 要把 `limiter.go` 的
+  就地算秒数换成 `retryAfterSeconds` ⇒ 搬动过程中若把上限弄丢了，**现有测试不会红**。
+- **建议**：Task 3 的 brief 已写明「**不许动** `waitFor` 里那处上限」；若要更稳，
+  可给 `limiter_test.go` 补一条「上限搬家前后行为一致」的断言。
+- **状态**：todo（Minor / 覆盖缺口，Task 3 带着提醒）
