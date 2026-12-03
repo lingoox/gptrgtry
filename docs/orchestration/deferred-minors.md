@@ -8050,3 +8050,63 @@
 - **建议**：整分支评审时把 `config/regtest.example.conf` 的措辞与
   `internal/cliconf` 的包文档**对齐**（写成「与命令行用同一个开关名」+ 补「只认 `-开关=值`」）。
 - **状态**：todo（Minor / 文案误导，跨卡范围，整分支评审处置）
+
+---
+
+## M548 · `TestUsageRecordedForTokenID` 没有 `defer closeAll()` ⇒ `t.Fatalf` 提前退出时三个库还开着
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 2 的评审（Minor 3）
+- **位置**：`cmd/gateway/main_test.go` 的 `TestUsageRecordedForTokenID`
+- **事实**：只在读完用量后显式调了一次 `closeAll` ⇒ 若前面的 `t.Fatalf` 提前退出，
+  三个 SQLite 连接仍开着 ⇒ Windows 上 `t.TempDir()` 的清理会失败 ⇒
+  在真实失败之上再叠一层「临时目录删不掉」的噪声，**掩盖真正的原因**。
+- **建议**：`buildTestServer` 之后立刻 `defer closeAll()`，保留后面那次显式调用
+  （`closeAll` 忽略错误，重复关闭无害）。
+- **状态**：todo（Minor / 测试卫生，整分支评审处置）
+
+---
+
+## M549 · `runServe` 的 `stdout` 参数完全没用 ⇒ 签名有误导性
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 2 的评审（Minor 5）
+- **位置**：`cmd/gateway/main.go` 的 `runServe`
+- **事实**：`run` 的统一签名是 `(ctx, cmd, stdout, stderr)`，但 `serve` 只有 `stderr` 生效
+  ⇒ 读代码的人会以为 `serve` 会往 stdout 写东西。
+- **建议**：在注释里点一句「`serve` 不写 stdout」；或让 `runServe` 真的用 stdout（例如起服务时打一行地址）。
+- **状态**：todo（Minor / 可读性，整分支评审处置）
+
+---
+
+## M550 · 子命令名校验在 `fs.Parse` 之后 ⇒ `gateway fly -bogus` 先报 flag 错误
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 2 的评审（Minor 6）
+- **位置**：`cmd/gateway/main.go` 的 `parseCommand`
+- **事实**：未知子命令 + 未知开关同时出现时，先报 flag 错误而不是「未知子命令」。
+  ⚠️ 这是**方案参考实现的原样行为**，不算实现缺陷。
+  （`gateway token bogus` 那半边由 Task 3 的 `runToken` 兜住。）
+- **建议**：若要改，先摘子命令再 parse（顺序调整）—— 但那会动 `parseCommand` 的行为，**须先改方案**。
+- **状态**：todo（Minor / 方案原样行为，整分支评审处置）
+
+---
+
+## M551 · `exitCode` 的 `flag.ErrHelp` 分支没有用例（`-h` 的退出码 2 未被钉住）
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 2 的评审（Minor 8）
+- **位置**：`cmd/gateway/main.go` 的 `exitCode`
+- **事实**：L16 定的是「没给子命令 ⇒ 退出码 2」，那条有用例；
+  但 `-h` 走 `flag.ErrHelp` 分支也返回 2 ⇒ **这一条没有用例钉住**。
+- **建议**：补一条 `exitCode([]string{"-h"}, &buf) == 2` 即可。
+- **状态**：todo（Minor / 用例覆盖，整分支评审处置）
+
+---
+
+## M552 · Task 2 报告里的用例计数不准（写 18 个，实际 16 个顶层 + 7 个子用例）
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 2 的评审（Minor 9）
+- **位置**：`docs/orchestration/reports/P4-8-task2-report.md` §一 与 §4.3
+- **事实**：报告写「18 个用例」，`-v` 输出实际是 **16 个顶层用例 + 7 个子用例**
+  （报告 §二 的表格里列的也正好是 16 个函数名）。
+  ⚠️ **不影响结论** —— 但「不信报告」原则下值得记一笔（报告数字与实际对不上时，
+  其它数字也要重新核）。
+- **建议**：整分支评审时把报告里的计数改成实际值。
+- **状态**：todo（Minor / 报告数字，整分支评审处置）

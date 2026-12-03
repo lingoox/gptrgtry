@@ -1436,7 +1436,7 @@ stderr: 空
 - [ ] **Step 0: 基线** —— 同上。
 - [ ] **Step 1**: 写 `cmd/gateway/main.go` —— 照抄 §三·3.3 全文（两段），
   ⚠️ **但 `run()` 只留 `serve` 分支**（`token` / `import` 两个分支是 Task 3 / Task 4 加的 —— 见 §3.3 开头的说明）。
-- [ ] **Step 2**: 写 `cmd/gateway/main_test.go` —— T48.7~T48.17。
+- [ ] **Step 2**: 写 `cmd/gateway/main_test.go` —— T48.7~T48.17 **、T48.29**（覆盖方向那条，见 §5.3 表尾）。
   - ⚠️ **测试必须替换 `clientFactory`** 成假实现（返回一张固定图片）—— 否则会真去 `chatgpt.com`。
   - ⚠️ 账号库用**临时文件**的 SQLite（`internal/pool/sqlite` 的测试里 `file:<t.TempDir()>/t.db?…` 那种 DSN）—— `internal/pool` **没有内存实现**。
   - ⚠️ 插号要带**存在的指纹模板 id**（`browserfp.Templates()[0].ID`）—— 否则 `Account.Identity()` 报错 ⇒ 取号那一步就失败。
@@ -1445,14 +1445,15 @@ stderr: 空
 - [ ] **Step 5**: 索引版 gofmt —— `git show :cmd/gateway/main.go | gofmt -d`（空 = 干净），
   `cmd/gateway/main_test.go` 同样。
   ⚠️ **`config/gateway.example.conf` 不是 Go 文件 —— `gofmt` 报 `illegal character '#'`** ⇒ 改查「UTF-8 + 无行尾空格」。
+  ⚠️ **`config/README.md` 是 markdown —— 同样不是 Go 文件** ⇒ 也只查「UTF-8 + 无行尾空格」。
 - [ ] **Step 6**: 变异自证 —— P48-M3、P48-M4、P48-M5、P48-M6、P48-M11、P48-M12。
 - [ ] **Step 7**: 提交（显式 pathspec）：
   ```bash
-  git add -- cmd/gateway/main.go cmd/gateway/main_test.go config/gateway.example.conf
+  git add -- cmd/gateway/main.go cmd/gateway/main_test.go config/gateway.example.conf config/README.md
   git commit -m "feat(gateway): cmd/gateway 的 serve —— 装配账号池/令牌/鉴权/限流/白名单并起服务
   (…)
   Co-Authored-By: Claude Code <noreply@anthropic.com>" -- \
-    cmd/gateway/main.go cmd/gateway/main_test.go config/gateway.example.conf
+    cmd/gateway/main.go cmd/gateway/main_test.go config/gateway.example.conf config/README.md
   ```
 
 ### Task 3：`cmd/gateway` 的 `token` —— 令牌管理面
@@ -1633,3 +1634,22 @@ Task 2 的实现者交回了 `cmd/gateway` 的 `serve` 装配。协调方独立�
    但 §五 的用例表里**没有对应的一格**（实现者也提了这条顾虑）。
    ⚠️ 顺序写反 ⇒ **覆盖方向反过来**（文件里写的会盖掉命令行）⇒ 是个**运维级的静默错误**。
    **订正**：§5.3 补 **T48.29**（编号沿用全局连续号，所以落在本表最后）。
+
+### 第六轮（2026-12-03 18:1x）：Task 2 评审交回（Needs fixes）⇒ **方案的两处自相矛盾才是根因**
+
+- Task 2 的评审结论：**Needs fixes** —— 零 Critical、**两条 Important**：
+  ① `cmd/gateway/main_test.go` **缺 T48.29**（覆盖方向那条用例）；
+  ② `config/README.md` 的模板文件表**没登记 `gateway.example.conf`**。
+- ⚠️ **本轮抓到的是方案自身的矛盾，不是实现的错**（与第二/三轮同类）——
+  **第五轮**把 T48.29 补进了 §5.3 的用例表、把 `config/README.md` 放进了 §八 的 Task 2 **Files**，
+  **但没同步 §八 的 Steps**：
+  - §八 Task 2 的 **Step 2 写的是「T48.7~T48.17」** ⇒ **没提 T48.29**
+    ⇒ 实现者照字面交付 ⇒ 评审者判「缺 T48.29」⇒ **正是这条漏写的直接后果**。
+  - §八 Task 2 的 **Step 7 的 pathspec 没列 `config/README.md`**
+    ⇒ 即便实现了者改了那个文件，**提交也会漏掉它** ⇒ **同样漏登记的直接后果**。
+- **订正**：
+  - Step 2 改成「T48.7~T48.17 **、T48.29**（覆盖方向那条，见 §5.3 表尾）」；
+  - Step 5 补一条「`config/README.md` 是 markdown ⇒ 也只查 UTF-8 + 无行尾空格」；
+  - Step 7 的 `git add --` 与 `git commit --` **两处** pathspec **都补上 `config/README.md`**。
+- ⚠️ **本轮只改方案文字，不改任何实现** ⇒ 修复轮 1 **只补测试与一行文档登记** ⇒
+  **不要求变异自证**（在测试/文档上做变异是**假红**，违反 loop-prompt 硬约束 #13）。
