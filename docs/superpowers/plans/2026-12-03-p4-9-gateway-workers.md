@@ -117,6 +117,16 @@ for {
 
 ⚠️ **等不到的后果要说清楚**：在飞的那一轮被截断 ⇒ 若是续期那一路,新 token 可能没落库 ⇒ 那个号会被判死（要人工重新导入）。⇒ 想要零风险就把 `-worker-drain` 调大到**覆盖一轮续期的最长时间**。
 
+⚠️⚠️ **默认值的错配（Task 1 评审后补写）**：默认 `drain` = **30 秒**，默认 `timeout` = **10 分钟**
+⇒ **默认配置下,只要在飞的那一轮超过 30 秒,停机就会截断它**。
+而一轮续期的最坏时长 = `RefreshBatch`(默认 20) 个号 × 单号续期耗时 ⇒ **完全可能超过 30 秒**。
+
+⇒ ⇒ **`-worker-drain` 必须 ≥ 一轮续期的最长时间**,否则吃的就是那条**不可逆**路径。
+
+⇒ **处置（分工）**：① **Task 2** 的 `-worker-drain` **开关说明里必须写明这一条**;
+② **P4-11** 的运维手册里**必须写明这一条**;
+③ **本卡不改 `worker.go`** —— 它要与 §3.1 **逐字一致**（⇒ 不许在 Task 2 里顺手改它）。
+
 ### L6 · **间隔 / 批量走 `cmd/gateway` 那张开关表**（卡片的「坑」第 4 条）
 
 八个新开关,与 `registerFlags` 里已有的开关**同一张表、同一套写法**（`-开关=值`）。
@@ -730,6 +740,9 @@ SIGINT / SIGTERM
 | **P49-M2** | **额度 worker 不干活** | `cmd/gateway/worker.go`：`quota.Sweep,` ⇒ 换成 `func(context.Context) (pool.QuotaSweepReport, error) { _ = quota.Sweep; return pool.QuotaSweepReport{}, nil },`（同上，**别把 `quota` 变成未使用变量**） | T49.2 / T49.3 |
 | **P49-M3** | **到期扫描不干活** | `cmd/gateway/worker.go`：`expiry.Sweep,` ⇒ 换成 `func(context.Context) (pool.ExpirySweepReport, error) { _ = expiry.Sweep; return pool.ExpirySweepReport{}, nil },`（同上） | T49.4 |
 | **P49-M4** | **循环不响应停机** | `cmd/gateway/worker.go`：**两处一起改** —— ① 删掉 `if ctx.Err() != nil {` / `return` / `}` 这三行；② `case <-ctx.Done():` ⇒ 换成 `case <-time.After(time.Hour):`（**只换这一处**）⇒ 停机后循环不再提前退出，卡在下一次 tick 上 | T49.5 |
+
+⚠️ **M4 的两处必须一起改** —— **只改 ② ⇒ 不会红**：快路径 `if ctx.Err() != nil { return }` 还在
+⇒ 循环照样提前退出 ⇒ 停机照样停得掉 ⇒ **T49.5 仍然绿**（Task 1 评审者实测）。
 | **P49-M5** | **操作 ctx 用了会取消的 ctx** | `cmd/gateway/worker.go`：`context.WithTimeout(context.WithoutCancel(ctx), timeout)` ⇒ 换成 `context.WithTimeout(ctx, timeout)` ⇒ 停机时在飞的那一轮被取消（⚠️ **锚点要带 `WithTimeout` 那一段** —— 光写 `context.WithoutCancel(ctx)` 在这个文件里**命中 3 次**：代码里 1 次 + 两处注释里 2 次） | T49.6 |
 | **P49-M6** | **fail-fast 没了** | `cmd/gateway/worker.go`：`return nil, errors.New("后台 worker 没有账号库")` ⇒ 换成 `return nil, nil`（**只换这一处**） | T49.7 |
 | **P49-M7** | **日志打上游原文** | `cmd/gateway/worker.go`：`logger.Printf("续期巡检出错: %s", failureKind(err))` ⇒ 换成 `logger.Printf("续期巡检出错: %v", err)` | T49.9 |
@@ -835,6 +848,9 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- \
 - [ ] **Step 1**: 改 `cmd/gateway/main.go` 的 **options 结构体**（加八个字段）与 **`registerFlags`**（加八个开关）—— 逐字照抄 §3.2.2 / §3.2.3。
   - ⚠️ **八个开关与其它开关同一张表、同一套写法**（L6）。
   - ⚠️⚠️ **`main.go` 里不许再声明 `defaultWorkerTimeout` / `defaultWorkerDrain`** —— 它们**已经在 `worker.go` 里了**（§3.2.1）⇒ 重复声明 ⇒ **编译不过**。
+  - ⚠️⚠️ **`-worker-drain` 的开关说明必须写明「它必须 ≥ 一轮续期的最长时间」**（L5 的默认值错配：
+    默认 `drain` 30 秒 **小于** 默认 `timeout` 10 分钟 ⇒ 默认配置下停机可能截断在飞的那一轮
+    ⇒ 丢已轮换的 token ⇒ **号被判死、不可逆**）⇒ **这句话是 Task 2 的交付内容之一**。
 - [ ] **Step 2**: 改 `buildServer` 的**签名与七处 return** —— 逐字照抄 §3.2.4。
   - ⚠️ **末尾的 return 必须带上 `poolStore`** ⇒ worker 用的是**同一个库**（L9）。
 - [ ] **Step 3**: 改 `runServe` —— 起 worker + `defer workers.Stop()`，逐字照抄 §3.2.4。
@@ -934,4 +950,23 @@ Task 1 实现者交回时提了一条顾虑：**§3.2.1 要求把 `defaultWorker
   `-quota-delay` × 账号数 是一轮额度巡检的时长下界（L5 已有）；② T49.11 额外加了
   「第一轮候选数 == 2」的断言并把第三个号的续期设为恒失败 ⇒ 对「循环跑得快」不敏感 ⇒ **未发明新用例编号**。
 
-⚠️ **Task 1 已实现，Task 2 尚未派发**。
+### 第四轮（Task 1 评审交回 —— **规格 ✅ / 质量 Approved**）
+
+评审者 `a2fe21c29f2420575`：**零 Critical**、**一条 Important（卡片级设计风险）**、**13 条 Minor**。
+
+- **规格合规 ✅**：`worker.go` 与**订正后**的 §3.1 **逐字一致**（评审者程序化抽取代码块后行级 diff = IDENTICAL）；
+  T49.1~T49.11 一条不缺且**断言非恒真**（评审者**逐条用对应变异实证会红**）；
+  P49-M1~M9 锚点命中数全 == 1、变异后 build/vet rc=0（**无编译失败、无 panic**）、test rc=1 且红在指定用例；
+  **越界改动为零**。
+- **代码质量 Approved**（零 Critical）。
+
+**那条 Important（I-1）的处置** —— **默认 `drain`(30s) < 默认 `timeout`(10min)**：
+默认配置下只要在飞的那一轮超过 30 秒，停机就会截断它 ⇒ 若是续期那一路 ⇒ 丢已轮换的 token ⇒
+**号被判死、不可逆**。⇒ **不是 Task 1 的缺陷**（`worker.go` 要与 §3.1 逐字一致）⇒
+**改 L5（写清这个不变量）+ Task 2 的开关说明 + P4-11 的手册**，**本卡不改代码**（已落进 L5 与 Task 2 Step 1）。
+
+**13 条 Minor** 按 SDD 规则**不进修复循环** ⇒ 全部记入 `docs/orchestration/deferred-minors.md`（**M569~M581**），
+留给 [X-4](X-4.md) 的整枝评审 triage。其中两条**已在本轮就地订正**：
+**M-12**（§6.1 的 M4 行补「两处必须一起改，只改一半不会红」）与 **M-13**（实现者报告 §五·1 回填「已被订正消解」）。
+
+⚠️ **Task 1 已关闭，Task 2 尚未派发**。

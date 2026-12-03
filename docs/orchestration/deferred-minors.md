@@ -8315,3 +8315,107 @@
   而 **`runServe` 就在 `main.go:374`** ⇒ 注释**与事实不符**。
 - **建议**：改成「runServe 在本文件，runToken 在 `token.go`，runImport 在 `import.go`」。
 - **状态**：todo（Minor / 注释与事实不符，整分支评审处置）
+
+## M569 · `runWorker` 进循环前不检查 ctx ⇒ 停机会多跑一整轮
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 569）
+- **位置**：`cmd/gateway/worker.go:194-209`
+- **事实**：循环体第一件事就是 `sweep(opCtx)`，**没有先看 `ctx.Err()`** ⇒ 停机若落在「worker 刚起来、第一轮还没跑完」的窗口里，三个 worker 仍会**跑完第一整轮**（额度那一路 = 全量账号 × `quota-delay`，**还可能真的打出上游请求**）；且 `select` 在 `ctx.Done()` 与 ticker 同时就绪时**可能选中 ticker**。
+- **建议**：循环体开头加一句 `if ctx.Err() != nil { return }`。⚠️ **改这里会让 §6.1 的 P49-M4 锚点命中数从 1 变成 2** ⇒ 若采纳**必须同步改卡片 §6.1 的 M4 锚点**（评审者建议留到下一张卡，别在 Task 2 里顺手改 `worker.go`）。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M570 · `Stop()` 在 drain 到点后留下一个等 `wg` 的 goroutine
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 570）
+- **位置**：`cmd/gateway/worker.go:164-174`
+- **事实**：drain 到点后 `Stop()` 直接返回，但 `go func(){ g.wg.Wait(); close(done) }()` 还在等 ⇒ 长跑进程里会攒 goroutine；`Stop()` 也没有幂等保护（重复 `cancel()` 无害但没标注）。
+- **建议**：注释里点明「这个 goroutine 会等到 worker 真结束为止」；或换个不靠额外 goroutine 的写法。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M571 · `Stop()` 与三个 report 回调都没有 nil `logger` 保护
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 571）
+- **位置**：`cmd/gateway/worker.go:173`、`:276`、`:291`、`:307`
+- **事实**：`startWorkers` 收了 `*log.Logger` 但不校验 ⇒ 传 nil 时**第一次 sweep 就 panic**。
+- **建议**：`startWorkers` 里 `if logger == nil { logger = log.New(io.Discard, "", 0) }`（或在参数注释里写死「不许 nil」）。**Task 2 一定传非 nil 的 logger ⇒ 现实风险低。**
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M572 · `deps.store == nil` 挡不住 typed-nil
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 572）
+- **位置**：`cmd/gateway/worker.go:217`
+- **事实**：接口的 nil 检查对 `(*poolsqlite.Store)(nil)` 这类「有类型但值为 nil」无效 ⇒ fail-fast 失效（后续在别处 panic）。
+- **建议**：用反射判，或让调用方保证。**Task 1 不必处理。**
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M573 · sweep panic 时 `cancelOp()` 不会执行
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 573）
+- **位置**：`cmd/gateway/worker.go:195-197`
+- **事实**：`cancelOp()` 在 `sweep` 返回之后才调；sweep panic ⇒ 这个 timer 要等到超时才释放 ⇒ 泄漏一个 timer。
+- **建议**：把 `cancelOp()` 放进迭代内的 `defer`（每次迭代一个闭包）。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M574 · 测试里有三处「只写不读」的字段
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 574）
+- **位置**：`cmd/gateway/worker_test.go:42-43`、`:78-84`
+- **事实**：`fakeProber.resetAt` / `fakeProber.calls` / `fakeRefresher.err` 没有读者 ⇒ 后人以为「探针调用次数」可断言，其实没有 `Calls()` 方法。
+- **建议**：删掉这些字段，或补上 `fakeProber.Calls()` 并在 T49.2 里断言「探针只被调 1 次」（与 T49.1 对称）。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M575 · 邮箱拼法太巧
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 575）
+- **位置**：`cmd/gateway/worker_test.go:603`
+- **事实**：`"ops" + string(rune('1'+i)) + "@example.invalid"` ⇒ `i>8` 时会拼出奇怪字符。
+- **建议**：改成 `fmt.Sprintf("ops%d@example.invalid", i+1)`。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M576 · T49.11 的断言靠解析中文日志文案（测试与日志措辞耦合）
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 576）
+- **位置**：`cmd/gateway/worker_test.go:647-663`（`firstRefreshCandidates`）
+- **事实**：这是 Task 1 **唯一**能观测「一轮候选数」的地方（`startWorkers` 不把报告交出来）⇒ 只能解析 `"续期巡检: 候选 "` 这个字面量 ⇒ 一旦有人改了日志措辞（行为没变），T49.11 会莫名其妙地红。
+- **建议**：在注释里点明这层耦合；更稳的做法是让 `startWorkers` 多返回一个可测缝（例如交出最后一次报告），**但那会改 §3.1 的逐字实现 ⇒ 要改就得先改卡片**。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M577 · brief 说「不许裸 `time.Sleep`」，测试里有两处 `time.Sleep(10ms)`
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 577）
+- **位置**：`cmd/gateway/worker_test.go:192`（`waitFor` 助手内部）、`:399`（T49.5 的「计数不再涨」检查）
+- **事实**：字面上与 brief Step 1 的「⚠️ 一律用带超时的等待（L12）—— 不许裸 `time.Sleep`」有出入。**实质上不违反 L12**：两处都在**有上界**的循环里（`waitFor` 有 deadline；T49.5 用 `deadline := time.Now().Add(300ms)` 兜着）⇒ 变异卡死时红成断言失败而不是挂死。
+- **建议**：把「这两处 sleep 在有界循环里，不违反 L12」写进注释（T49.5 那处没有）。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M578 · T49.8 的失败形态是「整个测试进程 panic」而不是「这一条用例红」
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 578）
+- **位置**：`cmd/gateway/worker_test.go:470-484`
+- **事实**：`time.NewTicker(0)` 的 panic 发生在 **worker goroutine 里** ⇒ Go 的 goroutine panic 会**打死整个测试二进制** ⇒ 将来若有一条针对 L8（零值兜底）的变异，红的会是整个测试进程 ⇒ 与 §6.2「变异不许是 panic」的取向相冲。
+- **建议**：测试里显式 `recover()` 后断言，或改成直接断言 `workerParams{}.normalize()` 的返回值（纯函数，好断言）。**当前没有针对 L8 的变异 ⇒ 不影响本轮结论。**
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M579 · `Stop()` 的两条分支没有用例覆盖
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 579）
+- **位置**：`cmd/gateway/worker.go:161-163`（`g == nil` 早退）、`:172-173`（drain 到点打日志）
+- **事实**：T49.8 调了 `g.Stop()`，但 worker 很快就收尾 ⇒ drain 超时那条**永远走不到** ⇒ 「后台 worker 没在 X 内收尾,继续关库」这条日志路径无覆盖；`Stop(nil)` 也没覆盖。
+- **建议**：不阻塞（卡片没要求）；若要覆盖，加一条「用一个卡死的 sweep + 极小 drain」的用例（记得用带超时的等待）。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M580 · 卡片 §6.1 的 M4 措辞没点明「两处必须一起改」
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 580）
+- **位置**：卡片 `docs/orchestration/tasks/P4-9.md` §6.1 的 P49-M4 行
+- **事实**：评审者实测**只改一半 ⇒ 全绿** ⇒ 后来人只改一半会得到「变异不红」的假象，误判成实现有问题。
+- **建议**：在该行补一句「⚠️ 只改其中一处 ⇒ 循环仍然会退出 ⇒ 任何用例都不会红」。
+- **状态**：**fixed**（2026-12-03 协调方在方案的 §6.1 就地补上该句，并重新逐字内联回卡片）
+
+## M581 · 实现者报告的 §五·1 顾虑已被卡片订正消解，但报告没回填
+
+- **来源卡**：[P4-9](tasks/P4-9.md) · Task 1 的评审（Minor 581）
+- **位置**：`docs/orchestration/reports/P4-9-task1-report.md:194-206`
+- **事实**：报告里那条「⚠️【要 Task 2 配合】两个常量放哪儿」读起来像**待办**；而卡片 §3.2.1 已订正成「**不许在 `main.go` 里再声明一遍**」⇒ 照报告的旧文字去 Task 2 会**重复声明** ⇒ 编译不过。
+- **建议**：协调方在报告里补一句「已由卡片 §十 第二轮订正 ⇒ 保留 `worker.go` 这一份，`main.go` 不许再声明」。
+- **状态**：**fixed**（2026-12-03 协调方已回填该说明）
