@@ -466,7 +466,7 @@ func (r *Registry) Heartbeat(req control.HeartbeatRequest) (control.HeartbeatRes
 	}
 	r.nodes[req.NodeID] = info
 	return control.HeartbeatResponse{
-		OK:                      true,
+		OK:                       true,
 		HeartbeatIntervalSeconds: int(r.opts.HeartbeatInterval / time.Second),
 	}, nil
 }
@@ -1568,3 +1568,35 @@ control agent ──(按主控给的间隔)──POST /control/v1/nodes/heartbea
      `-config local.conf` 里写 `-secret=${CTL_SECRET}` **展开可用**（`n2` 用环境变量里的密钥注册成功）；
      **错密钥 ⇒ 401**；`GET /control/v1/health` **不鉴权**也能回节点数；
   5. **临时进程全部 kill 掉**（`controlbin` 计数归零）、**临时目录用完即删** ⇒ **不入库**。
+
+### 第二轮（Task 1 交回后的独立验收 —— 不信报告，只信命令）
+
+Task 1 实现者交回（`61d9c07` 实现 / `98eaafa` 补测 / `14214ee` 报告）后，协调方**自己重跑**了一遍验收：
+
+- **改动范围**：`git show --stat` ⇒ **只有 5 个允许的文件** + 报告，**没越界**；
+- **构建/静态检查/测试**：`env -u OPENAI_* go build ./...` rc=0、`go vet ./...` rc=0、
+  `go test ./... -count=1` **29 个包全 ok**；
+- **索引版格式**：`git show :<file> | gofmt -d` 对 5 个文件**全部为空**（干净）；
+- **凭据残留**：对 `internal/control/` 与报告扫真实邮箱域 / `sk-` / `eyJ` 字面量 ⇒ **零命中**；
+- **变异自证**：协调方**自己**把 P51-M1/M2/M3/M4/M5/M7/M8 逐条打坏（还原一律用仓库外 pristine 副本 `cp` 回去，
+  **没用 `git checkout --`**）⇒ **7 条全部红在指定用例上**，且**没有编译失败 / panic 的假红**。
+  ⚠️ **协调方自己写的 P51-M5 第一版是假红**（把 `if req.NodeID != caller` 整块删掉 ⇒
+  Go 报 `declared and not used: caller` ⇒ 编译失败）⇒ **重写为 `if req.NodeID != caller && false`
+  （短路掉判断但保留 `caller` 的使用）** 后才红在 `TestServerAuth` 上。
+  ⇒ **教训：「变异自证」本身也要被复核** —— 假红不一定是实现没被测到，**也可能是变异写坏了**。
+
+#### 本轮订正方案：§3.2 的 gofmt 空格（**代码一个字未动**）
+
+- 实现者报了一条顾虑：brief / 方案 §3.2 的参考实现里 `HeartbeatResponse{OK: true, ...}` 的**对齐空格与 `gofmt` 不符**
+  ⇒ 它对 `registry.go` 跑了一次 `gofmt -w`（**纯空白、零逻辑**）。
+- 协调方逐字比对（sha1）后确认：**仓库交付版是 gofmt 正确的那个**，**方案里的参考实现是手写的、格式不合规**
+  ⇒ 属**方案自身的瑕疵**，不是实现的偏差 ⇒ 按「先订正方案、再修代码」的次序，
+  **只把方案 §3.2 那一行的空格改成 gofmt 的样子**（**仓库代码一个字未动**）。
+- 订正后复校：§3.1 / §3.2 / §3.3 三份参考实现与交付文件**逐字一致**（sha1 全等），
+  卡片「执行细则」也已按新方案**重新逐字内联**并复校 sha1 一致。
+
+#### 本轮明确**不**改参考实现的顾虑（留给评审判定）
+
+实现者另报了「`List()`/`Get()` 是『Sweep 一次 → 再加锁读』两步 ⇒ 并发下状态可能晚一个扫描间隔」。
+协调方**先不改**：那是**方案 §3.2 参考实现的原样**，且目录是**活性视图**（运维读列表拿到的是一个时间点的快照，
+晚一个扫描间隔无害）⇒ **改成合并加锁会偏离已验证的参考实现** ⇒ 交由评审判定是否升级为 Important。
