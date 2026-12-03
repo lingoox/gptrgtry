@@ -178,11 +178,11 @@ acceptance:
 | P1 | v6-proxy（独立仓库） | 0 | 0 | 3 | 0 | 0 | 3 |
 | P2 | imgapi 纯协议生图核心 | 6 | 0 | 3 | 0 | 2 | 11 |
 | P3 | 账号池 | 12 | 0 | 1 | 0 | 0 | 13 |
-| P4 | 网关 | 7 | 1 | 0 | 0 | 0 | 8 |
-| P5 | 分布式控制面 | 0 | 0 | 3 | 0 | 0 | 3 |
+| P4 | 网关 | 7 | 1 | 2 | 0 | 0 | 10 |
+| P5 | 分布式控制面 | 0 | 0 | 4 | 0 | 0 | 4 |
 | X | 横切 | 0 | 0 | 2 | 0 | 1 | 3 |
 
-**合计 49 张卡片**：✅ done 31 · 🔄 doing 1 · ⬜ todo 13 · ⚠️ blocked 0 · 👤 human 4
+**合计 52 张卡片**：✅ done 31 · 🔄 doing 1 · ⬜ todo 16 · ⚠️ blocked 0 · 👤 human 4
 
 **正在做（loop 优先处理）**：`P4-8`
 
@@ -227,6 +227,8 @@ acceptance:
 | [`P4-6`](tasks/P4-6.md) | 🟡 next | usage 落库（按 apikey 查生图用量） | ✅ done | P4-2, P4-5 | 记录每次生图的使用情况，支持按 apikey 查询。 |
 | [`P4-7`](tasks/P4-7.md) | 🟡 next | 对外错误码映射 | ✅ done | P4-1, P2-5 | 把内部错误分类映射成对外 HTTP 状态码。 |
 | [`P4-8`](tasks/P4-8.md) | 🟡 next | 网关 cmd 入口 + 令牌管理面 | 🔄 doing | P4-5 | 给网关一个可运行的 cmd/ 入口，并提供运维用的对外访问令牌创建/吊销入口。 |
+| [`P4-9`](tasks/P4-9.md) | 🟡 next | 网关后台 worker（续期 / 额度巡检 / 租约回收） | ⬜ todo | P4-8 | 网关进程把账号池的三个后台 worker 跑起来：401 自动续期、额度状态自动更新、过期… |
+| [`P4-10`](tasks/P4-10.md) | 🟡 next | 网关的用量查询命令 | ⬜ todo | P4-8 | 运维能用一条命令查某个对外访问令牌的历史用量（请求数、成功数、失败数、出的图张数）。 |
 | [`P5-1`](tasks/P5-1.md) | 🟡 next | 节点注册与健康检查 | ⬜ todo | P4-1 | 多节点部署时，节点向主控注册并上报健康。 |
 | [`P5-2`](tasks/P5-2.md) | 🟡 next | 配置下发（并发数、限流规则） | ⬜ todo | P5-1 | 主控能统一下发并发数与限流规则，各节点热生效。 |
 | [`P5-3`](tasks/P5-3.md) | 🟡 next | 跨节点账号分配 | ⬜ todo | P3-4, P5-1 | 账号池跨节点共享，保证同一账号不被两个节点同时使用。 |
@@ -235,6 +237,7 @@ acceptance:
 | [`P2-9`](tasks/P2-9.md) | ⚪ later | 注册/登录链路也走模板画像（sentinel/client.go） | ⬜ todo | P2-2 | 让 internal/sentinel/client.go 与 internal/so/s… |
 | [`P2-10`](tasks/P2-10.md) | ⚪ later | turnstile 的 window/document mock 补齐真实浏览器成员值 | ⬜ todo | P2-2 | 让 internal/turnstile 的 window/document mock 对… |
 | [`P3-12`](tasks/P3-12.md) | ⚪ later | 身份模板渲染失败时，错误文本不带邮箱 | ⬜ todo | — | renderIdentity 报错时不把渲染结果（可能含原始邮箱）拼进错误文本。 |
+| [`P5-4`](tasks/P5-4.md) | ⚪ later | 远程管理面（多节点下谁能建令牌 / 管理密钥的下发与轮换） | ⬜ todo | P5-1 | 拍板并实现远程的令牌管理面：多节点下谁能建/吊销令牌，管理密钥怎么下发与轮换。 |
 | [`X-2`](tasks/X-2.md) | ⚪ later | 可观测性（日志 / 指标） | ⬜ todo | P4-1 | 网关与账号池的运行状态可观测：错误率、取号等待时长、账号可用率。 |
 | [`X-3`](tasks/X-3.md) | ⚪ later | 多 VPS 部署编排 | ⬜ todo | P4-4, P5-1 | 支持多 VPS 部署，配置与白名单统一下发。 |
 | [`P1-2`](tasks/P1-2.md) | 🔵 other | IPv6 段代理服务实现 | ⬜ todo | P1-1 | 实现从 IPv6 段里为每个身份分配并绑定一个 IPv6 的代理服务。 |
