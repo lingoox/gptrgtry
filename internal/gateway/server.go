@@ -74,6 +74,8 @@ type Server struct {
 	rateLimitKey RateLimitKeyFunc
 	// whitelist 是白名单;nil ⇒ **不启用白名单**(放行一切)。
 	whitelist *Whitelist
+	// authenticator 是访问令牌鉴权;nil ⇒ **不要求令牌**(P4-5 之前的行为)。
+	authenticator *TokenAuthenticator
 }
 
 // ServerOptions 是网关的可调项;零值即可用。
@@ -97,6 +99,11 @@ type ServerOptions struct {
 	// ⚠️ **判定主体在白名单自己身上**(WhitelistOptions.Key)——
 	// P4-5 造一个按 token id 判定的白名单塞进来即可。
 	Whitelist *Whitelist
+	// Authenticator 是访问令牌鉴权;nil ⇒ **不要求令牌**。
+	//
+	// ⚠️ **装了就必须带令牌** —— 鉴权在最前面,令牌不对的请求连白名单都进不去。
+	// ⚠️ **不装就是老行为** —— P4-1~P4-4 的既有调用方不受影响。
+	Authenticator *TokenAuthenticator
 }
 
 // NewServer 构造网关。
@@ -116,14 +123,15 @@ func NewServer(p AccountPool, c ClientFactory, opts ServerOptions) (*Server, err
 		key = defaultRateLimitKey
 	}
 	return &Server{
-		pool:         p,
-		client:       c,
-		now:          now,
-		logger:       opts.Logger,
-		maxAttempts:  opts.MaxAttempts,
-		limiter:      opts.Limiter,
-		rateLimitKey: key,
-		whitelist:    opts.Whitelist,
+		pool:          p,
+		client:        c,
+		now:           now,
+		logger:        opts.Logger,
+		maxAttempts:   opts.MaxAttempts,
+		limiter:       opts.Limiter,
+		rateLimitKey:  key,
+		whitelist:     opts.Whitelist,
+		authenticator: opts.Authenticator,
 	}, nil
 }
 
@@ -143,6 +151,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // handleImages 处理一次生图请求。
 func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+
+	// ⚠️ **鉴权在最前面** —— 令牌不对的请求连白名单都不该进(L12:两道门独立,
+	// 但**先后是有讲究的**:先认「你是谁」,再判「你能不能来」)。
+	// ⚠️ **令牌一旦装上就是强制的** —— 少了它就没有身份,后面两道门都无从谈起。
+	if s.authenticator != nil {
+		tok, err := s.authenticator.Authenticate(r)
+		if err != nil {
+			writeInvalidAPIKey(w)
+			return
+		}
+		// ⚠️ **把令牌放进 context** —— 白名单与限流都从 context 里取它(L8)。
+		r = WithToken(r, tok)
+	}
 
 	// ⚠️ **白名单在最前面** —— 不在名单里的请求连请求体都不读(L4):
 	// 不消耗限流令牌、不领号、不解析参数。
