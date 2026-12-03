@@ -1,16 +1,17 @@
 {
-  "generated_at": "2026-12-04 04:10:28",
+  "generated_at": "2026-12-04 04:11:26",
   "counts": {
     "done": 37,
-    "doing": 1,
-    "todo": 14,
+    "doing": 2,
+    "todo": 13,
     "blocked": 0,
     "human": 4
   },
   "next": "P5-3",
-  "next_todo": "X-4a",
+  "next_todo": null,
   "in_flight": [
-    "P5-3"
+    "P5-3",
+    "X-4a"
   ],
   "tasks": [
     {
@@ -764,16 +765,16 @@
       "title": "遗留 Minor 的合并前分诊（前半 M1~M340）",
       "phase": "X",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P4-8"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "把 deferred-minors.md 里前一半（M1~M340）的每一条 Minor 都归类成 fixed / accepted / todo 之一，并写明理由。",
       "result": "M1~M340 每一条都有明确状态与一句理由；核对脚本对这一段全绿。",
       "human_only": false,
-      "agent": "",
+      "agent": "exec1=subagent(ab8359de9bd7b7a95)",
       "updated": "2026-12-04",
       "commit": "",
       "file": "docs/orchestration/tasks/X-4a.md"

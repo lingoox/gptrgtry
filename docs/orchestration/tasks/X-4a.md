@@ -3,15 +3,15 @@ id: X-4a
 title: 遗留 Minor 的合并前分诊（前半 M1~M340）
 phase: X
 tier: next
-status: todo
-stage: ""
+status: doing
+stage: "impl"
 deps: [P4-8]
 goal: "把 deferred-minors.md 里前一半（M1~M340）的每一条 Minor 都归类成 fixed / accepted / todo 之一，并写明理由。"
 result: "M1~M340 每一条都有明确状态与一句理由；核对脚本对这一段全绿。"
 human_only: false
 estimate: "3h"
-agent: ""
-started: ""
+agent: "exec1=subagent(ab8359de9bd7b7a95)"
+started: "2026-12-04"
 updated: "2026-12-04"
 commit: ""
 plan: ""
@@ -151,3 +151,4 @@ git diff --stat -- docs/orchestration/deferred-minors.md
 | 时间 | 动作 | 执行者 | commit | 结果 |
 |---|---|---|---|---|
 | 2026-12-04 | 建卡（从 X-4 拆出；分诊只针对已交付的 P0~P4，不等 P5-3） | 协调方 | — | 已登记 |
+| 2026-12-04 | **派发分诊（前半 M1~M340）** | 协调方 | — | `status: doing` · `stage: impl` · `agent: exec1=subagent(ab8359de9bd7b7a95)`；基线 669 条 / 已分诊 574 / 本段待判 **161** 条；核对脚本已就位 |
