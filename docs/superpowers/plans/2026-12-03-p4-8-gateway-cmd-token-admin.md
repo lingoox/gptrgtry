@@ -383,6 +383,11 @@ func configFileArgs(path string) ([]string, error) {
 
 ### 3.3 新建 `cmd/gateway/main.go`（全文）
 
+> ⚠️ **本块分三次落地** —— Task 2 先落「**除 `run()` 的 `token` / `import` 两个分支之外**」的全部；
+> Task 3 与 Task 4 各往 `run()` 的 switch 里**加一行**（见 §八 的 Task 3 / Task 4）。
+> **每个 Task 单独交付时都必须编译得过** —— 否则 Task 2 会引用还不存在的
+> `runToken` / `runImport` ⇒ `go build` 直接失败。
+
 ```go
 // Command gateway 是 gptrgtry 的网关进程入口。
 //
@@ -643,14 +648,17 @@ func registerFlags(fs *flag.FlagSet, o *options) {
 }
 
 // run 按子命令分发。
+//
+// ⚠️ **Task 2 只装 `serve` 分支** —— `token` / `import` 的分支分别由
+// **Task 3** / **Task 4** 往这个 switch 里**各加一行**:
+// Task 3 加 `case cmdToken: return runToken(ctx, cmd, stdout, stderr)`;
+// Task 4 加 `case cmdImport: return runImport(ctx, cmd, stdout, stderr)`。
+// ⚠️ **这样每个 Task 单独交付时都编译得过** ——
+// 三个分支一次写齐的话,Task 2 会引用还不存在的 `runToken` / `runImport` ⇒ 编译不过。
 func run(ctx context.Context, cmd *command, stdout, stderr io.Writer) error {
 	switch cmd.name {
 	case cmdServe:
 		return runServe(ctx, cmd.opts, stdout, stderr)
-	case cmdToken:
-		return runToken(ctx, cmd, stdout, stderr)
-	case cmdImport:
-		return runImport(ctx, cmd, stdout, stderr)
 	default:
 		return fmt.Errorf("未知子命令 %q", cmd.name)
 	}
@@ -1280,7 +1288,7 @@ stderr: 空
 
 | 编号 | 用例 | 断言 |
 |---|---|---|
-| T48.7 | 子命令分发 | `serve` / `token` / `import` 三个名字都认；**没给子命令 ⇒ 打印用法、退出码 2**；未知子命令 ⇒ 退出码 1 |
+| T48.7 | 子命令分发 | `serve` / `token` / `import` 三个名字**用 `parseCommand` 认**（`run()` 的分发分支是 Task 3 / Task 4 的事）；**没给子命令 ⇒ 打印用法、退出码 2**；未知子命令 ⇒ 退出码 1 |
 | T48.8 | `dsnWithPath` | 默认 DSN 里的**查询参数原样保留**、只换库文件名；路径为空 ⇒ 原样返回；路径含 `?` 或 `#` ⇒ 报错 |
 | T48.9 | `-require-token` 默认值 | **默认 true**（fail-closed）；`-require-token=false` 才关掉 |
 | T48.10 | `-whitelist-by` | `auto` + `require-token=true` ⇒ 按令牌 id；`auto` + `require-token=false` ⇒ 按 IP；`-whitelist-by=token` + `-require-token=false` ⇒ **启动即报错**；给了别的值 ⇒ 报错 |
@@ -1418,7 +1426,8 @@ stderr: 空
 
 **Steps:**
 - [ ] **Step 0: 基线** —— 同上。
-- [ ] **Step 1**: 写 `cmd/gateway/main.go` —— 照抄 §三·3.3 全文（两段）。
+- [ ] **Step 1**: 写 `cmd/gateway/main.go` —— 照抄 §三·3.3 全文（两段），
+  ⚠️ **但 `run()` 只留 `serve` 分支**（`token` / `import` 两个分支是 Task 3 / Task 4 加的 —— 见 §3.3 开头的说明）。
 - [ ] **Step 2**: 写 `cmd/gateway/main_test.go` —— T48.7~T48.17。
   - ⚠️ **测试必须替换 `clientFactory`** 成假实现（返回一张固定图片）—— 否则会真去 `chatgpt.com`。
   - ⚠️ 账号库用**临时文件**的 SQLite（`internal/pool/sqlite` 的测试里 `file:<t.TempDir()>/t.db?…` 那种 DSN）—— `internal/pool` **没有内存实现**。
@@ -1441,7 +1450,8 @@ stderr: 空
 **Files:**
 - Create: `cmd/gateway/token.go`
 - Create: `cmd/gateway/token_test.go`
-- Modify: `cmd/gateway/main.go`（**只许加 `runToken` 的分发**——Task 2 已经把 `run` 写好；本 Task 主要是新增文件）
+- Modify: `cmd/gateway/main.go`（**只许往 `run()` 的 switch 里加一行**：
+  `case cmdToken:` → `return runToken(ctx, cmd, stdout, stderr)`；**其余一个字都不许改**）
 
 **Interfaces:**
 - Consumes: `internal/token`（`NewService` / `Service.Create` / `Service.List` / `Service.Revoke` / `Service.Resolve` / `ErrRevoked`）。
@@ -1450,6 +1460,12 @@ stderr: 空
 **Steps:**
 - [ ] **Step 0: 基线** —— 同上。
 - [ ] **Step 1**: 写 `cmd/gateway/token.go` —— 照抄 §三·3.4 全文。
+- [ ] **Step 1b**: 改 `cmd/gateway/main.go` 的 `run()` —— **只加两行**：
+  ```go
+	case cmdToken:
+		return runToken(ctx, cmd, stdout, stderr)
+  ```
+  （加在 `case cmdServe:` 之后、`default:` 之前；**其余一个字都不许改**。）
 - [ ] **Step 2**: 写 `cmd/gateway/token_test.go` —— T48.18~T48.22。
   - ⚠️ 断言「stdout 里**不含哈希**」要用**逐字节查**（`strings.Contains(stdout, tok.SecretHash)`），别用「出现了 `***` 就算过」那种恒真断言。
 - [ ] **Step 3**: 跑测试确认绿 —— `go test ./cmd/gateway/ -count=1`（剥掉 `OPENAI_*`）。
@@ -1468,6 +1484,8 @@ stderr: 空
 **Files:**
 - Create: `cmd/gateway/import.go`
 - Create: `cmd/gateway/import_test.go`
+- Modify: `cmd/gateway/main.go`（**只许往 `run()` 的 switch 里加一行**：
+  `case cmdImport:` → `return runImport(ctx, cmd, stdout, stderr)`；**其余一个字都不许改**）
 
 **Interfaces:**
 - Consumes: `internal/pool`（`NewImporter` / `ImportOptions` / `ProxyAllocator`）、`internal/proxy`（`NewEmailAllocator` / `StickyConfig` / `AccountForEmail`）。
@@ -1476,6 +1494,12 @@ stderr: 空
 **Steps:**
 - [ ] **Step 0: 基线** —— 同上。
 - [ ] **Step 1**: 写 `cmd/gateway/import.go` —— 照抄 §三·3.5 全文。
+- [ ] **Step 1b**: 改 `cmd/gateway/main.go` 的 `run()` —— **只加两行**：
+  ```go
+	case cmdImport:
+		return runImport(ctx, cmd, stdout, stderr)
+  ```
+  （加在 `case cmdToken:` 之后、`default:` 之前；**其余一个字都不许改**。）
 - [ ] **Step 2**: 写 `cmd/gateway/import_test.go` —— T48.23~T48.28。
   - ⚠️ 导入文件写在 `t.TempDir()` 里，**用完删**（`t.TempDir()` 自己会删）—— **绝不入库**。
   - ⚠️ 断言「错误文本里没有邮箱」要**逐字节查**：错误文本里**不许**出现那条记录的邮箱。
@@ -1542,3 +1566,18 @@ stderr: 空
   违反 loop-prompt 硬约束 #13）。
 - **复验**：改后的 §3.1 参考代码在**仓库外副本**上重新落盘 ⇒ `gofmt -l` **无输出**、
   `go build ./...` **通过**、`go vet` **通过**、`go test ./internal/cliconf/ ./cmd/regtest/ -count=1` **全绿**。
+
+### 第三轮（2026-12-03 16:3x）：**派发 Task 2 之前**抓到方案 §3.3 与 §八 的矛盾 ⇒ 订正
+
+- ⚠️ **Task 2 照抄 §3.3 会编译不过** —— §3.3 的 `run()` 里**已经**派发
+  `runToken` / `runImport`，而那两个函数是 **Task 3 / Task 4** 才新建的文件
+  ⇒ Task 2 单独交付时 `go build` 直接失败（`undefined: runToken`）。
+- 而 §八 的 **Task 3** 明明写着「Modify: `cmd/gateway/main.go`（**只许加 `runToken` 的分发**）」、
+  **Task 4** 写着新建 `import.go` ⇒ **§八 的任务划分本来就是「分三次落地」的设计，
+  只是 §3.3 的参考代码没跟上**（它写成了最终形态）。
+- **订正**：把 §3.3 的 `run()` 改成**只留 `serve` 分支**，并写清 Task 3 / Task 4 各自加哪一行；
+  §3.3 开头加一条「本块分三次落地」的说明；§八 的 Task 2 / 3 / 4 的 Steps 与 Files 同步写明增量补丁；
+  §五 的 **T48.7** 澄清「三个子命令名字用 `parseCommand` 认」（`run()` 的分发是 Task 3 / Task 4 的事）。
+- ⚠️ **这条不改语义**（`parseCommand` 本来就认三个名字），只是把「落地顺序」写对。
+- **复验**：改后的 §3.3 两段 + §3.4 + §3.5 在**仓库外副本**上拼成三个文件落盘
+  ⇒ `gofmt -l` **无输出**、`go build ./...` **通过**、`go vet` **通过**。
