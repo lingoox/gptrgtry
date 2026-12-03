@@ -1210,7 +1210,8 @@ func runImport(ctx context.Context, cmd *command, stdout, stderr io.Writer) erro
 | `internal/imgapi/**`、`internal/auth/**` 等 | 与本卡无关 |
 | `cmd/regtest/main.go` | L6：只允许改 `cmd/regtest/config.go` |
 | `cmd/regtest/config_test.go` | L6：**一个字都不许改** |
-| `config/regtest.example.conf`、`config/proxies.example.txt`、`config/README.md` | 与本卡无关 |
+| `config/regtest.example.conf`、`config/proxies.example.txt` | 与本卡无关 |
+| `config/README.md` | ⚠️ **只许在模板文件表里加一行**（登记本卡新建的 `gateway.example.conf`）；**其余一个字都不许改** |
 | `go.mod` / `go.sum` | 本卡**不引入新依赖**（`modernc.org/sqlite` 已在 go.mod 里） |
 | `outlook.txt` / `gptfree.txt` / `config/local.conf` | 真实凭据，永不入库 |
 
@@ -1289,6 +1290,8 @@ stderr: 空
 
 ### 5.3 `cmd/gateway/main_test.go`（Task 2 新建）
 
+> ⚠️ **T48.29 是后补的**（编号沿用全局连续号，所以落在本表最后）—— 它补的是**硬约束**「文件参数在前 ⇒ 命令行覆盖文件」的用例。
+
 | 编号 | 用例 | 断言 |
 |---|---|---|
 | T48.7 | 子命令分发 | `serve` / `token` / `import` 三个名字**用 `parseCommand` 认**（`run()` 的分发分支是 Task 3 / Task 4 的事）；**没给子命令 ⇒ 打印用法、退出码 2**；未知子命令 ⇒ 退出码 1 |
@@ -1302,6 +1305,7 @@ stderr: 空
 | T48.15 | 用量落库 | 一次 200 之后，用量库里有一条该主体的记录（主体 = **令牌 id**） |
 | T48.16 | 池里没号 | 账号库是空的 ⇒ 请求 ⇒ **503**，且响应体里**没有邮箱、没有 token** |
 | T48.17 | 优雅退出 | `ctx` 取消 ⇒ `srv.Shutdown` 走完、监听端口释放、三个库都关掉 |
+| T48.29 | **配置文件 vs 命令行的覆盖方向** | 同一份配置文件给 `-addr`，命令行**再给一次** `-addr` ⇒ **命令行的那个生效**（文件参数在前、命令行在后 ⇒ 命令行覆盖文件）；只给文件不给命令行 ⇒ 用文件里的值 |
 
 ### 5.4 `cmd/gateway/token_test.go`（Task 3 新建）
 
@@ -1334,7 +1338,7 @@ stderr: 空
 |---|---|---|---|
 | P48-M1 | **环境变量没设置时静默换成空串** | `internal/cliconf/cliconf.go`：`ExpandEnv` 里 `missing` 的收集**整块删掉** | T48.4 |
 | P48-M2 | **行号从 0 开始** | `internal/cliconf/cliconf.go`：`ConfigFileArgs` 里 `lineNo := i + 1` ⇒ `lineNo := i` | T48.2 |
-| P48-M3 | **DSN 的查询参数被丢掉** | `cmd/gateway/main.go`：`dsnWithPath` 里 `return "file:" + path + query` ⇒ `return "file:" + path` | T48.8 |
+| P48-M3 | **DSN 的查询参数被丢掉** | `cmd/gateway/main.go`：`dsnWithPath` 里 `return "file:" + path + query, nil` ⇒ 改成 `_ = query` + `return "file:" + path, nil` ⚠️ **只把 `+ query` 删掉会编译失败**（`query` 变成「declared and not used」）⇒ 那是**假红**，必须带上 `_ = query` | T48.8 |
 | P48-M4 | **默认不要求令牌** | `cmd/gateway/main.go`：`registerFlags` 里 `fs.BoolVar(&o.requireToken, "require-token", true, …)` ⇒ `false` | T48.9 / T48.11 |
 | P48-M5 | **白名单永远按 IP 判** | `cmd/gateway/main.go`：`buildServer` 里 `wopts.Key = gateway.TokenWhitelistKey` ⇒ 删掉（改成按 IP 判） | T48.12 |
 | P48-M6 | **限流器没装** | `cmd/gateway/main.go`：`buildServer` 里 `if o.rate > 0 || o.globalRate > 0 {` ⇒ `if false {` | T48.14 |
@@ -1422,6 +1426,7 @@ stderr: 空
 - Create: `cmd/gateway/main.go`
 - Create: `cmd/gateway/main_test.go`
 - Create: `config/gateway.example.conf`
+- Modify: `config/README.md`（**只许在模板文件表里加一行**登记 `gateway.example.conf`；其余一个字都不许改）
 
 **Interfaces:**
 - Consumes: `internal/cliconf`（Task 1）、`internal/gateway`（`NewServer` / `NewScheduler` / `NewLimiter` / `NewWhitelist` / `NewTokenAuthenticator` / `TokenWhitelistKey` / `TokenRateLimitKey`）、`internal/pool`（`NewLoader` / `ForbiddenPolicy` / `DefaultForbiddenThreshold` / `DefaultSuspectWindow`）、`internal/pool/sqlite`（`Open` / `DefaultDSN`）、`internal/token`（`OpenSQLite` / `DefaultDSN` / `NewService`）、`internal/usage`（`OpenSQLite` / `DefaultDSN`）。
@@ -1437,7 +1442,9 @@ stderr: 空
   - ⚠️ 插号要带**存在的指纹模板 id**（`browserfp.Templates()[0].ID`）—— 否则 `Account.Identity()` 报错 ⇒ 取号那一步就失败。
 - [ ] **Step 3**: 写 `config/gateway.example.conf` —— 照抄 §三·3.6 全文。
 - [ ] **Step 4**: 跑测试确认绿 —— `go test ./cmd/gateway/ -count=1`（剥掉 `OPENAI_*`）。
-- [ ] **Step 5**: 索引版 gofmt —— `git show :cmd/gateway/main.go | gofmt -d`（空 = 干净），另两个文件同样。
+- [ ] **Step 5**: 索引版 gofmt —— `git show :cmd/gateway/main.go | gofmt -d`（空 = 干净），
+  `cmd/gateway/main_test.go` 同样。
+  ⚠️ **`config/gateway.example.conf` 不是 Go 文件 —— `gofmt` 报 `illegal character '#'`** ⇒ 改查「UTF-8 + 无行尾空格」。
 - [ ] **Step 6**: 变异自证 —— P48-M3、P48-M4、P48-M5、P48-M6、P48-M11、P48-M12。
 - [ ] **Step 7**: 提交（显式 pathspec）：
   ```bash
@@ -1598,3 +1605,31 @@ stderr: 空
   外加把「命令行覆盖」写成「文件参数排在前面,命令行参数排在后面」。
 - ⚠️ **同一措辞在 `config/regtest.example.conf:5` 也有**，但该文件在本卡的 §3.7 **不许改清单**里
   ⇒ **本卡不动**，记为 `docs/orchestration/deferred-minors.md` 的 **M547**，留给整分支评审。
+
+### 第五轮（2026-12-03 17:4x）：Task 2 交回 ⇒ 订正方案的四处
+
+Task 2 的实现者交回了 `cmd/gateway` 的 `serve` 装配。协调方独立验收（不信报告，信命令）：
+改动范围 = **恰好 3 个交付文件 + 1 个报告**；`internal/`、`cmd/regtest/`、`go.mod`、`config/README.md` **一个都没动**；
+`main.go` 与 `config/gateway.example.conf` 与 §3.3 / §3.6 **逐字一致**；索引版 gofmt 两个 Go 文件**全空**；
+`go build ./... && go vet ./... && go test ./... -count=1` **全绿**（27 个包，`cmd/gateway` 18 个用例全过）。
+
+⚠️ **本轮抓到的是方案/任务书的四处缺陷**：
+
+1. **§6.1 的 P48-M3 是**假红**（编译失败）** —— 实现者实测发现：把 `return "file:" + path + query, nil`
+   直接改成 `return "file:" + path, nil` ⇒ `query` 变成 **「declared and not used」** ⇒ **编译失败**，
+   与 §6.2 的硬约束「不能是编译失败」**直接冲突**。
+   ⚠️ **协调方独立复现确认**（仓库外副本，锚点命中 1）：`cmd\gateway\main.go:332:8: declared and not used: query`
+   ⇒ **确属方案的错**。
+   **订正**：P48-M3 的锚点改成**可编译的等价写法**（`_ = query` + 丢掉 `+ query`），
+   并在表里写明「只删 `+ query` 会编译失败 ⇒ 那是假红」。
+   ⚠️ 实现者用的正是这个可编译写法，**实测红在 `TestDsnWithPathKeepsQuery`、无编译失败、无 panic**；
+   **协调方已独立复现**（rc=1、锚点命中 1、纯断言失败）⇒ **变异证据成立**。
+2. **Task 2 的 Step 5 让 `gofmt` 查 `config/gateway.example.conf`** —— 那**不是 Go 文件**，
+   `gofmt` 报 `illegal character '#'` ⇒ 这一格**不成立**。**订正**：改成查「UTF-8 + 无行尾空格」。
+3. **`config/README.md` 的模板文件表没登记 `gateway.example.conf`** —— 该文件在 §3.7 的**不许改清单**里
+   ⇒ 实现者**照清单没动它**（不是它越界）。**订正**：§3.7 改成「**只许在模板文件表里加一行**」，
+   §八 的 Task 2 Files 也加上这个文件。
+4. **「文件参数在前 ⇒ 命令行覆盖文件」这条硬约束没有用例钉它** —— brief §六 把它列成了硬约束，
+   但 §五 的用例表里**没有对应的一格**（实现者也提了这条顾虑）。
+   ⚠️ 顺序写反 ⇒ **覆盖方向反过来**（文件里写的会盖掉命令行）⇒ 是个**运维级的静默错误**。
+   **订正**：§5.3 补 **T48.29**（编号沿用全局连续号，所以落在本表最后）。
