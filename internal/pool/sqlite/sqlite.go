@@ -248,7 +248,8 @@ func (s *Store) runInTx(ctx context.Context, fn func(q querier) error) error {
 // 连接池上限是 1,唯一那条连接正被这个事务占着,外层 Store 的 SQL 会一直等下去。
 //
 // ✅ fn 给的那个 Store 是**绑定在事务上的**:它在事务里调
-// AcquireLease / RenewLease / ReleaseLease / IncrementForbidden / IncrementUsed /
+// AcquireLease / RenewLease / ReleaseLease / ClaimForMaintenance / ReleaseMaintenance /
+// IncrementForbidden / IncrementUsed /
 // SetStatus / SetQuota / UpdateAccount 全部可用 —— 这些方法在事务内会**复用外层事务**,
 // 不会再去开一个(所以不会嵌套、不会死等)。
 // 唯独 fn 里**再调 WithTx** 会报错(不能在事务里再开事务)。
@@ -665,6 +666,47 @@ func candidateIDs(ctx context.Context, q querier, candidates []int64) ([]int64, 
 	return ids, nil
 }
 
+// maintenanceCandidateIDs 列出「可以被认领做维护」的候选账号 id。
+//
+// ⚠️ **条件与 claimMaintenance 的守卫一致** —— 少一个条件就会白跑一趟。
+// ⚠️ **排序按 id 升序** —— 先来的先服务,免得一个节点一直抢不到。
+// ⚠️ **LIMIT 用占位符** —— 不拼整数字面量(那要额外 import strconv);
+// Postgres 侧也支持 `LIMIT $n` ⇒ 两套实现同一个写法。
+func maintenanceCandidateIDs(ctx context.Context, q querier, statuses []pool.Status, now time.Time, limit int) ([]int64, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+	query := `SELECT id FROM accounts WHERE status IN (` + placeholders(len(statuses)) +
+		`) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
+	args := make([]any, 0, len(statuses)+2)
+	for _, st := range statuses {
+		args = append(args, string(st))
+	}
+	args = append(args, toDBTime(now))
+	query += ` ORDER BY id`
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("查维护候选账号: %w", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("扫描维护候选 id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历维护候选 id: %w", err)
+	}
+	return ids, nil
+}
+
 // placeholders 生成 n 个 ?,?,… 的占位串。
 func placeholders(n int) string {
 	if n <= 0 {
@@ -785,6 +827,126 @@ WHERE status = 'in_use' AND lease_expires_at IS NOT NULL AND lease_expires_at <=
 		return 0, fmt.Errorf("看回收影响行数: %w", err)
 	}
 	return n, nil
+}
+
+// ClaimForMaintenance 认领一批账号(盖上维护租约)。
+//
+// ⚠️ **形状照抄 acquireLease** —— 先 SELECT 候选,再对每个候选跑一条
+// 带守卫的 UPDATE,影响 1 行才算领到。
+// ⚠️ **守卫是「状态对得上 且 租约空着或已过期」** —— 原子性就靠它。
+//
+// ⚠️ **事务里也要能用** —— 与 AcquireLease / RenewLease / ReleaseLease 同一个口径:
+// inTx 时**复用外层事务**,不去开新事务(连接池上限 1,开新事务会死等)。
+func (s *Store) ClaimForMaintenance(ctx context.Context, statuses []pool.Status, limit int, ttl time.Duration) ([]pool.Lease, error) {
+	// ⚠️ 已经在事务里 ⇒ 复用外层事务,不要再开一个(连接池上限 1,会死等)。
+	if s.inTx {
+		return s.claimForMaintenance(ctx, statuses, limit, ttl, s.q)
+	}
+	var claims []pool.Lease
+	err := s.runInTx(ctx, func(q querier) error {
+		cs, err := s.claimForMaintenance(ctx, statuses, limit, ttl, q)
+		if err != nil {
+			return err
+		}
+		claims = cs
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return claims, nil
+}
+
+// claimForMaintenance 是真正干活的版本,接受 querier ——
+// 顶层方法开事务后调它,事务内的 Store 也直接调它(同一个 q),**同一条路径**。
+//
+// ⚠️ 与 acquireLease 的拆法一样:**领号逻辑只有一份**,
+// 顶层与事务内跑的是同一段代码,不存在「事务内的 Store 走另一套语义」的问题。
+func (s *Store) claimForMaintenance(ctx context.Context, statuses []pool.Status, limit int, ttl time.Duration, q querier) ([]pool.Lease, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+	if ttl <= 0 {
+		ttl = pool.DefaultLeaseTTL
+	}
+	now := s.nowSec()
+	expires := now.Add(ttl).Truncate(time.Second)
+
+	ids, err := maintenanceCandidateIDs(ctx, q, statuses, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	claims := make([]pool.Lease, 0, len(ids))
+	for _, id := range ids {
+		token := util.NewUUID()
+		ok, err := claimMaintenance(ctx, q, id, statuses, token, expires, now)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			// 候选已经过时(被别人认领了)⇒ 试下一个候选。
+			continue
+		}
+		a, err := getAccountBy(ctx, q, id)
+		if err != nil {
+			return nil, err
+		}
+		claims = append(claims, pool.Lease{Account: a, Token: token, ExpiresAt: expires})
+	}
+	return claims, nil
+}
+
+// claimMaintenance 尝试把某个账号领下来做维护。
+//
+// ⚠️ **守卫有两段** —— 状态对得上 **且** 租约空着或已过期。
+// ⚠️ **只更新租约两列,不动 status** —— 状态机只归 SetStatus 管。
+// ⚠️ **「已过期」用 `<=`** —— 与 ReclaimExpiredLeases 的口径一致。
+func claimMaintenance(ctx context.Context, q querier, id int64, statuses []pool.Status, token string, expires, now time.Time) (bool, error) {
+	if len(statuses) == 0 {
+		return false, nil
+	}
+	query := `UPDATE accounts SET lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND status IN (` +
+		placeholders(len(statuses)) + `) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
+	args := make([]any, 0, len(statuses)+4)
+	args = append(args, token, toDBTime(expires), toDBTime(now), id)
+	for _, st := range statuses {
+		args = append(args, string(st))
+	}
+	args = append(args, toDBTime(now))
+	res, err := q.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, fmt.Errorf("认领维护账号 id=%d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("看认领影响行数: %w", err)
+	}
+	return n == 1, nil
+}
+
+// ReleaseMaintenance 归还维护租约。
+//
+// ⚠️ **令牌对不上 ⇒ pool.ErrLeaseLost** —— 与 RenewLease / ReleaseLease 同一个口径。
+// ⚠️ **不改 status** —— 维护租约不是请求租约。
+//
+// ⚠️ **用 s.q 而不是新开事务** —— 与 ReleaseLease 同一个口径:
+// s.q 在事务里就是那条事务的 querier ⇒ 事务内调用也安全。
+func (s *Store) ReleaseMaintenance(ctx context.Context, token string) error {
+	now := s.nowSec()
+	res, err := s.q.ExecContext(ctx, `
+UPDATE accounts SET lease_token = NULL, lease_expires_at = NULL, updated_at = ?
+WHERE lease_token = ?`, toDBTime(now), token)
+	if err != nil {
+		return fmt.Errorf("归还维护租约: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("看归还影响行数: %w", err)
+	}
+	if n != 1 {
+		return pool.ErrLeaseLost
+	}
+	return nil
 }
 
 // ---- 状态与计数 ----

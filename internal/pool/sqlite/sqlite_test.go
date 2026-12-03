@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gptrgtry/internal/pool"
+	"gptrgtry/internal/pool/pooltest"
 )
 
 // baseTime 是测试里固定「现在」的基准时刻。
@@ -71,6 +72,22 @@ func insertWithStatus(t *testing.T, st *Store, email string, status pool.Status)
 		t.Fatalf("插入账号: %v", err)
 	}
 	return id
+}
+
+// TestStoreSuite —— pool.Store 的契约套件跑在 SQLite 实现上。
+//
+// ⚠️ **时钟可变** —— T53.9 要证明「维护租约过期后能再认领」,
+// 那就得让时间真的往前走 ⇒ 用注入的时钟推,不用 time.Sleep。
+func TestStoreSuite(t *testing.T) {
+	pooltest.RunStoreSuite(t, func(t *testing.T) (pool.Store, func(time.Duration)) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		st, err := Open(testDSN(t), WithClock(func() time.Time { return now }))
+		if err != nil {
+			t.Fatalf("开库: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		return st, func(d time.Duration) { now = now.Add(d) }
+	})
 }
 
 // Open 必须把 schema 建好 —— 库文件是**新建**的,

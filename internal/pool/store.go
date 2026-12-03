@@ -256,6 +256,43 @@ type Store interface {
 	// 返回改了几条。
 	// ⚠️ 这是**机械动作**,不判断「该不该回收」—— 什么时候回收由上层(P3-4)决定。
 	ReclaimExpiredLeases(ctx context.Context, now time.Time) (int64, error)
+	// ClaimForMaintenance 原子地「认领」一批处于给定状态的账号,
+	// 给它们盖上**维护租约**,供巡检类 worker(续期/额度/到期)在**动手之前**独占它们。
+	//
+	// ⚠️ **为什么需要它** —— 共享存储(多节点)下,两个节点的 worker 会**同时**挑到同一个号:
+	//   续期会**轮换 refresh_token** ⇒ 后到的那个必然拿到 400 invalid_grant;
+	//   ⚠️ **更糟的是**:若后到的那个在对方提交之前就把号判死
+	//   (「事务里重读状态」那个守卫挡不住那个窗口)⇒ **一个好好的号被打成 dead**,
+	//   而 dead 只能人工重新导入 ⇒ **不可逆**。
+	// ⇒ **动手之前先认领**,认领带 TTL ⇒ 崩了的节点留下的租约会自动过期。
+	//
+	// ⚠️ **认领不改变 status** —— 状态机只归 SetStatus 管。
+	//   维护租约与请求租约**共用同一对列**(lease_token / lease_expires_at):
+	//   两者不会撞,因为请求路径只领 fresh 的号,
+	//   而维护只认领 need_refresh / quota_exhausted / cooldown 这类**非 fresh** 的号。
+	//
+	// ⚠️ **到期依据是 lease_expires_at** —— 与请求租约同一个口径
+	//   (见方案的 D3:租约回收只认租约自己的到期时间,不看节点存活)。
+	//
+	// ⚠️ **limit <= 0 表示不限**;limit > 0 时**上限必须在存储侧生效**
+	//   (不许把整表读进内存再截)。
+	//
+	// ⚠️ **返回值是 []Lease** —— 复用已有的 Lease 结构(Account + Token + ExpiresAt),
+	//   不新造结构体。**Token 是维护租约的令牌**,归还与判死都要拿它核对。
+	//
+	// ⚠️ **认领到的号带上了维护租约** —— 调用方**必须**在干完活之后调
+	//   ReleaseMaintenance 把它还回去;否则要等 TTL 到了才能再被认领。
+	//
+	// ⚠️ **事务内可调用** —— 与 AcquireLease / RenewLease / ReleaseLease 同一个口径:
+	//   在事务里调用时**复用外层事务**,不去开新事务。
+	ClaimForMaintenance(ctx context.Context, statuses []Status, limit int, ttl time.Duration) ([]Lease, error)
+	// ReleaseMaintenance 归还维护租约:清掉租约两列,**不改 status**。
+	//
+	// ⚠️ **令牌对不上(已被别人接管 / 已过期)⇒ 返回 pool.ErrLeaseLost**
+	//   —— 与 RenewLease / ReleaseLease 同一个口径。
+	// ⚠️ **不改 status** —— 维护租约不是请求租约,归还不意味着「号回到池子」。
+	// ⚠️ **事务内可调用** —— 同一个口径。
+	ReleaseMaintenance(ctx context.Context, token string) error
 
 	// ListExpired 列出「状态自带到期时间且已经到期」的账号,最多 limit 条。
 	//
