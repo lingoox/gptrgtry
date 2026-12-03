@@ -244,3 +244,215 @@ ok  	gptrgtry/internal/util	0.534s
   索引版 gofmt 五个文件全空；**五条变异 P47-M5~M9 全部真红**（锚点命中数全 1、无编译失败、无 panic、红在指定用例上），还原后全绿。
 - **顾虑**：见第五节 1~7 条，最要紧的是**顾虑 1**（`retryable` 判据从「池 trigger」换成「对外类别」⇒ 裸 sentinel 的策略拒绝由「重试」变「不重试」，生产无影响，但口径变了）；
   其余是判断题不是阻塞项。
+
+---
+
+# 修复轮 1
+
+- **来源**：Task 2 的评审结论 **Approved**，提了 **2 条 Important + 5 条 Minor**：
+  **I-1 驳回不改**、**I-2 采纳**、**M-1 / M-2 并入本轮修**、M-3/M-4/M-5 记录不改。
+- **brief**：`.superpowers/sdd/2026-12-03-p4-7-error-codes/task-2-fix1-brief.md`
+- **代码提交**：`43836de06ea443df6ce689b5258ec0ed640d30c8`
+  （`refactor(gateway): 池空判定改用内部失败类别,收紧 T47.25/T47.27 的断言`，
+  **只含** `internal/gateway/images.go` / `images_test.go` / `usage_test.go` 三个文件）
+- **状态**：**DONE**
+
+## 一、三处实现改动（I-2）
+
+| # | 位置 | 改了什么 |
+|---|---|---|
+| ① | `internal/gateway/images.go:59`（`gatewayError` 结构体，**在 `cause` 之前**） | 新增字段 `cat failureCategory` —— **与对外的 `kind` 分开**。注释写清为什么：**内部判定不许拿对外的 kind 字符串比**（kind 是线上协议的一部分，拿它做内部控制会跟表里那一行隐式耦合：表改了、这里没改，就静默失效） |
+| ② | `internal/gateway/images.go:154`（`generateOnce` 的 `errors.Is(err, pool.ErrNoAvailableAccount)` 分支） | 多一行 `cat: catNoAccount,` |
+| ③ | `internal/gateway/images.go:117`（`generateWithRetry` 的判定） | `if last != nil && ge.kind == kindNoAccount {` ⇒ `if last != nil && ge.cat == catNoAccount {` |
+
+⚠️ **行为完全不变** —— 池空那处（②）已经把 `cat: catNoAccount` 标上了；
+其余构造点**不用**加 `cat`（零值 `catUnknown` ≠ `catNoAccount` ⇒ 判定照样成立）。
+
+⚠️ **I-1（驳回）这一轮一个字没动 `retryable`** —— 协调方验证过评审建议的
+`cat != catPolicyRejected && trigger != pool.TriggerContentPolicy` 与现行写法**恒等**
+（`trigger == TriggerContentPolicy` ⟹ `errors.Is(err, imgapi.ErrContentPolicy)` ⟹ `classifyUpstream` 必得 `catPolicyRejected` ⟹ 第一项已是 `false`）。
+`images.go` 里 `retryable: cat != catPolicyRejected,` **逐字保持原样**。
+
+## 二、两条用例收紧（M-1 / M-2）
+
+| 编号 | 用例 | 改了什么 | 为什么 |
+|---|---|---|---|
+| **M-1** | **T47.25**（`images_test.go:469`，`TestServerRetriesOnQuotaExhausted`） | 在遍历 `p.triggers` 的循环**之前**补一条断言：`len(p.triggers) != DefaultMaxAttempts` ⇒ 失败 | 原来的 `for i, tr := range p.triggers` **只遍历、不数条数** ⇒ 归还路径整个不发生（`p.triggers` 为空）时那个循环**白过**，而 `p.calls == 3` 仍然成立 ⇒ 空转 |
+| **M-2** | **T47.27**（`usage_test.go:160`，`TestUsageRecordsFailure`） | fixture 从**裸 sentinel** `imgapi.ErrQuotaExhausted` 换成**生产形态** `&imgapi.Error{Kind: imgapi.ErrQuotaExhausted}` | 裸 sentinel ⇒ `errmap.From` 认不出来（它要 `*imgapi.Error`）⇒ 池的 trigger 落成 `Transient` ⇒ 「对外映射」那一半验了、**「池那一半」没验**。`internal/imgapi` 的 `classifyText` 返回的就是 `&Error{Kind: …}` ⇒ 这才是生产形态 |
+
+（M-2 顺带把上一轮报告里的**顾虑 3** 关掉了：那条顾虑说的正是「裸 sentinel 让池的 trigger 落成 Transient」，
+现在 fixture 换成生产形态 ⇒ 对外 429 / `ErrorKind = rate_limit_error` 与池的 `TriggerQuotaExhausted` **一致**。）
+
+## 三、变异自证（P47-M16）
+
+**做法**：仓库外副本 `D:/tmp/p47t2f1`（基线，**不含 `.git`**）⇒ **重新拷一份** `D:/tmp/p47t2f1-mut`
+⇒ 改坏 ⇒ 跑 `go test ./internal/gateway/ -count=1` ⇒ 打印证据 ⇒ **删掉副本重新拷一份还原**
+（**全程没用 `git checkout --`**）⇒ 还原后再跑 build / vet / test / 全量 test。
+**工作区全程没有放改坏的代码**（每轮前后 `git diff` 都是空的：三个文件先 `git add` 再验的）。
+
+| 编号 | 变异名 | 锚点 | 锚点命中数 | `go test` rc | 红在哪个用例 | 编译失败 | panic | 还原后全绿 |
+|---|---|---|---|---|---|---|---|---|
+| **P47-M16** | **池空判定改成别的类别** | `internal/gateway/images.go`：`if last != nil && ge.cat == catNoAccount {` ⇒ `if last != nil && ge.cat == catUpstreamFailure {` | **1** | **1** | **T47.26**（`TestServerKeepsUpstreamFailureWhenPoolRunsDryDuringRetry`）；**连带** `TestServerEndToEndWithRealPool` | 无 | 无 | **是** |
+
+### 原始输出
+
+```
+[P47-M16] 池空判定改成别的类别
+  文件: internal/gateway/images.go
+  锚点: 'if last != nil && ge.cat == catNoAccount {'
+  锚点命中数 = 1
+  go test rc = 1
+  编译失败 = False ; panic = False
+  红的用例 = ['TestServerKeepsUpstreamFailureWhenPoolRunsDryDuringRetry', 'TestServerEndToEndWithRealPool']
+  期望红的用例命中 = ['TestServerKeepsUpstreamFailureWhenPoolRunsDryDuringRetry']
+  ---- 失败输出 ----
+   --- FAIL: TestServerKeepsUpstreamFailureWhenPoolRunsDryDuringRetry (0.00s)
+       images_test.go:549: 状态码 = 503,想要 502(不是 503);正文: {"error":{"message":"当前没有可用的账号","type":"no_account_available","param":null,"code":null}}
+   --- FAIL: TestServerEndToEndWithRealPool (0.08s)
+       server_test.go:673: 状态码 = 503,想要 502
+  判定: rc!=0=True 非编译失败=True 非panic=True 命中期望用例=True
+```
+
+**两条都贴出来了**（brief 要求）：主红点是 **T47.26**，**连带**红在端到端那条
+（`TestServerEndToEndWithRealPool`）—— **连带红是正常的**（同一个判定被两条用例走到，
+端到端那条的「重试期间池空 ⇒ 保留上一次上游失败 ⇒ 502」这一步也走这里）。
+
+⇒ 与协调方的预判**一致**：真红、锚点命中数 = 1、**不是编译失败**、**不是 panic**。
+
+### 还原后
+
+```
+还原后 go build rc = 0
+还原后 go vet rc = 0
+还原后 go test ./internal/gateway/ rc = 0
+ok  	gptrgtry/internal/gateway	0.404s
+还原后 go test ./... rc = 0
+ok  	gptrgtry/cmd/regtest	1.712s
+ok  	gptrgtry/internal/auth	0.261s
+ok  	gptrgtry/internal/browserfp	0.885s
+ok  	gptrgtry/internal/fingerprint	0.832s
+ok  	gptrgtry/internal/gateway	0.322s
+ok  	gptrgtry/internal/httpclient	1.011s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	1.814s
+ok  	gptrgtry/internal/mailbox	2.251s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.901s
+ok  	gptrgtry/internal/pool	5.647s
+ok  	gptrgtry/internal/pool/authrefresh	0.532s
+ok  	gptrgtry/internal/pool/errmap	1.559s
+ok  	gptrgtry/internal/pool/imgquota	0.417s
+ok  	gptrgtry/internal/pool/sqlite	3.670s
+ok  	gptrgtry/internal/prooftoken	1.264s
+ok  	gptrgtry/internal/proxy	0.482s
+ok  	gptrgtry/internal/register	0.985s
+ok  	gptrgtry/internal/sentinel	0.592s
+ok  	gptrgtry/internal/so	0.766s
+ok  	gptrgtry/internal/token	1.554s
+ok  	gptrgtry/internal/totp	0.429s
+ok  	gptrgtry/internal/turnstile	0.991s
+ok  	gptrgtry/internal/usage	1.513s
+ok  	gptrgtry/internal/util	0.546s
+```
+
+## 四、验收命令的真实输出
+
+### 1. 索引版 gofmt（**五个文件全部为空**）
+
+```
+=== gofmt index ===
+OK(empty): internal/gateway/images.go
+OK(empty): internal/gateway/server.go
+OK(empty): internal/gateway/images_test.go
+OK(empty): internal/gateway/server_test.go
+OK(empty): internal/gateway/usage_test.go
+```
+
+### 2. `go build ./...` / `go vet ./...`
+
+```
+build rc=0
+vet rc=0
+```
+
+### 3. `go test ./... -count=1`（**剥掉 `OPENAI_*` 环境变量**）
+
+```
+ok  	gptrgtry/cmd/regtest	0.864s
+ok  	gptrgtry/internal/auth	0.518s
+ok  	gptrgtry/internal/browserfp	0.785s
+ok  	gptrgtry/internal/fingerprint	0.774s
+ok  	gptrgtry/internal/gateway	0.475s
+ok  	gptrgtry/internal/httpclient	0.972s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.826s
+ok  	gptrgtry/internal/mailbox	1.553s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.716s
+ok  	gptrgtry/internal/pool	5.005s
+ok  	gptrgtry/internal/pool/authrefresh	0.214s
+ok  	gptrgtry/internal/pool/errmap	0.609s
+ok  	gptrgtry/internal/pool/imgquota	0.271s
+ok  	gptrgtry/internal/pool/sqlite	2.716s
+ok  	gptrgtry/internal/prooftoken	0.739s
+ok  	gptrgtry/internal/proxy	0.196s
+ok  	gptrgtry/internal/register	0.307s
+ok  	gptrgtry/internal/sentinel	0.365s
+ok  	gptrgtry/internal/so	0.528s
+ok  	gptrgtry/internal/token	1.117s
+ok  	gptrgtry/internal/totp	0.502s
+ok  	gptrgtry/internal/turnstile	0.735s
+ok  	gptrgtry/internal/usage	1.527s
+ok  	gptrgtry/internal/util	0.531s
+```
+
+**24 个包全 PASS**（含 `internal/gateway`）。测试全部离线（`httptest`），只有占位值。
+
+### 4. 改动量
+
+```
+ internal/gateway/images.go      | 7 +++++++-
+ internal/gateway/images_test.go | 5 +++++
+ internal/gateway/usage_test.go  | 3 +-
+```
+
+（`server.go` 与 `server_test.go` **本轮未动** —— brief §八 要求五个文件都走显式 pathspec 提交，
+未改动的两个文件在 `git commit -- <paths>` 里不会产生任何内容差异。）
+
+## 五、顾虑
+
+1. **本轮没有新的顾虑。** 上一轮报告里的**顾虑 3**（M-2 修的正是它）**已关闭**：
+   T47.27 的 fixture 现在是生产形态 ⇒ 对外 429 / `ErrorKind = rate_limit_error`
+   与池的 `TriggerQuotaExhausted` **一致**（此前是裸 sentinel ⇒ 池那一半落成 `Transient`）。
+2. **上一轮的顾虑 1（`retryable` 判据从「池 trigger」换成「对外类别」）依然成立、且本轮按协调方裁决**
+   **不改**（I-1 驳回：评审建议的写法与现行写法恒等）。
+   ⇒ 裸 sentinel 形态的策略拒绝**仍**是「不重试」。生产形态（`&imgapi.Error{Kind: …}`）不受影响。
+   **仅记录，留给后续卡片。**
+3. **M-2 只把 fixture 换成了生产形态，没有给 T47.27 加「池的 trigger」断言** ——
+   `newUsageServer` 内部造 `fakePool`，测试拿不到它的 `lastTrigger`（要拿到就得改 helper 的签名，
+   超出本轮范围）。
+   ⇒ **池那一半的断言在 `server_test.go` 的 `TestServerMapsUpstreamQuotaExhausted` 里**
+   （`p.lastTrigger == pool.TriggerQuotaExhausted`）—— **已覆盖**。
+   **仅记录，不阻塞。**
+4. **`gatewayError.cat` 只有池空那一处被标上**，其余构造点留零值 `catUnknown`。
+   ⇒ 这是**刻意的**（brief §二·③ 明写）：零值 ≠ `catNoAccount` ⇒ 判定照样成立。
+   但要留意：**将来若给别的类别加内部控制判据，得先给对应构造点标 `cat`**，否则会静默走不到。
+   已在字段注释里写清「这是内部判据，与对外 kind 分开」；**未额外加注释逐处标注**，避免噪音。
+5. **工作区里 `images.go` / `images_test.go` / `usage_test.go` 的行尾现在是 LF**（不是仓库惯用的 CRLF）——
+   与上一轮同样的原因（编辑器改的）。**索引里是 LF**，`gofmt -d` 干净、diff 干净；
+   Git 提示过 `LF will be replaced by CRLF the next time Git touches it` ⇒ 下次谁动这三个文件会有一次行尾噪音。
+   **不影响提交内容。**
+
+## 六、临时物的清理
+
+- 变异脚本 `D:/tmp/mut_p47t2f1.py` 与基线副本 `D:/tmp/p47t2f1/`（含 `D:/tmp/p47t2f1-mut/`）—— **跑完即删**。
+- **仓库里没有多出任何文件**（`git status` 只有那三个文件 + 本报告文件）。
+
+## 七、回传
+
+- **状态**：**DONE**
+- **commit SHA**：`43836de06ea443df6ce689b5258ec0ed640d30c8`（代码）/ 本报告另计一次提交
+- **一行测试摘要**：`go build` / `go vet` / `go test ./... -count=1` 全绿（**24 个包全 PASS**）；
+  索引版 gofmt 五个文件全空；**P47-M16 真红**（锚点命中数 = 1、无编译失败、无 panic，红在 T47.26 并连带红在端到端那条），
+  还原后 build / vet / test 全绿。
+- **顾虑**：本轮**没有新的顾虑**；上一轮的顾虑 3 已被 M-2 关闭；顾虑 1 按协调方裁决**不改**（I-1 驳回），仍记录在案。
