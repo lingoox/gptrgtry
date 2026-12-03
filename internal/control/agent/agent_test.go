@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -44,6 +45,14 @@ type fakeMaster struct {
 	intervalSeconds int
 	// echoBody 是错误响应体里塞进去的文本(用来验证 agent 不回显响应体)。
 	echoBody string
+	// registerConfig 决定第 n 次注册(1 起)响应里带的配置快照;nil ⇒ 不带。
+	registerConfig func(n int) *control.ConfigSnapshot
+	// heartbeatConfig 决定第 n 次心跳(1 起)响应里带的配置快照;nil ⇒ 不带。
+	heartbeatConfig func(n int) *control.ConfigSnapshot
+	// onEvent 是「按发生顺序记一笔」的钩子;nil ⇒ 不记。
+	//
+	// ⚠️ **用来断言顺序** —— 例如「版本归零发生在重新注册**之前**」。
+	onEvent func(string)
 }
 
 // registrations 返回收到的注册次数。
@@ -81,16 +90,24 @@ func (f *fakeMaster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case control.PathRegister:
 		f.mu.Lock()
 		f.regs++
+		n := f.regs
 		code := f.registerStatus
 		f.mu.Unlock()
 		if code == 0 {
 			code = http.StatusOK
 		}
-		f.reply(w, code, control.RegisterResponse{
+		if f.onEvent != nil {
+			f.onEvent(fmt.Sprintf("register#%d", n))
+		}
+		resp := control.RegisterResponse{
 			NodeID:                   "node-a",
 			HeartbeatIntervalSeconds: f.intervalSeconds,
 			TTLSeconds:               30,
-		})
+		}
+		if f.registerConfig != nil {
+			resp.Config = f.registerConfig(n)
+		}
+		f.reply(w, code, resp)
 	case control.PathHeartbeat:
 		f.mu.Lock()
 		f.hbs++
@@ -100,10 +117,17 @@ func (f *fakeMaster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.heartbeatStatus != nil {
 			code = f.heartbeatStatus(n)
 		}
-		f.reply(w, code, control.HeartbeatResponse{
+		if f.onEvent != nil {
+			f.onEvent(fmt.Sprintf("heartbeat#%d", n))
+		}
+		resp := control.HeartbeatResponse{
 			OK:                       true,
 			HeartbeatIntervalSeconds: f.intervalSeconds,
-		})
+		}
+		if f.heartbeatConfig != nil {
+			resp.Config = f.heartbeatConfig(n)
+		}
+		f.reply(w, code, resp)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -854,5 +878,518 @@ func TestAgentNewRejectsSlashOnlyMasterURL(t *testing.T) {
 		if strings.Contains(err.Error(), testSecret) {
 			t.Fatalf("MasterURL=%q 的错误里出现了密钥: %v", u, err)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// P5-2 Task 2 · 节点侧接收主控下发的配置快照(T52.10 ~ T52.16)。
+// ---------------------------------------------------------------------------
+
+// configRecorder 记录 ApplyConfig 被调了几次、每次拿到的是什么配置。
+//
+// ⚠️ **它就是「回调有没有被调用」的牙齿** —— 计数为 0 就说明配置压根没交出去。
+type configRecorder struct {
+	mu    sync.Mutex
+	calls []control.NodeConfig
+	// err 是 ApplyConfig 一律返回的错误;nil ⇒ 成功。
+	err error
+	// onCall 是每次调用时触发的钩子(用来记事件顺序);nil ⇒ 不记。
+	onCall func()
+}
+
+// apply 是喂给 Config.ApplyConfig 的回调。
+func (r *configRecorder) apply(c control.NodeConfig) error {
+	r.mu.Lock()
+	r.calls = append(r.calls, c)
+	r.mu.Unlock()
+	if r.onCall != nil {
+		r.onCall()
+	}
+	return r.err
+}
+
+// count 返回 ApplyConfig 被调用的次数。
+func (r *configRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.calls)
+}
+
+// last 返回最后一次拿到的配置。
+func (r *configRecorder) last() (control.NodeConfig, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.calls) == 0 {
+		return control.NodeConfig{}, false
+	}
+	return r.calls[len(r.calls)-1], true
+}
+
+// eventLog 是「按发生顺序记事件」的辅助。
+//
+// ⚠️ **用来断言顺序** —— 例如「404 之后的版本归零发生在**重新注册之前**」。
+type eventLog struct {
+	mu     sync.Mutex
+	events []string
+}
+
+// add 记一笔事件。
+func (l *eventLog) add(s string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, s)
+}
+
+// all 返回事件序列的副本。
+func (l *eventLog) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.events...)
+}
+
+// indexOf 返回某事件第一次出现的位置;找不到 ⇒ -1。
+func (l *eventLog) indexOf(s string) int {
+	for i, e := range l.all() {
+		if e == s {
+			return i
+		}
+	}
+	return -1
+}
+
+// lastIndexOf 返回某事件**最后一次**出现的位置;找不到 ⇒ -1。
+func (l *eventLog) lastIndexOf(s string) int {
+	idx := -1
+	for i, e := range l.all() {
+		if e == s {
+			idx = i
+		}
+	}
+	return idx
+}
+
+// T52.10 · 版本号**更大** ⇒ 应用它(并且本地版本变成收到的版本)。
+//
+// ⚠️ **断言了三件事**:回调被调了、拿到的是**整份**配置、本地版本被记下来了。
+// 去掉实现里的版本比较 ⇒ 本用例立刻红(回调次数变成 0)。
+func TestAgentAppliesNewerConfigSnapshot(t *testing.T) {
+	want := control.NodeConfig{Concurrency: 4, Rate: 2.5, Burst: 8, GlobalRate: 10, GlobalBurst: 20}
+	f := &fakeMaster{
+		heartbeatConfig: func(n int) *control.ConfigSnapshot {
+			return &control.ConfigSnapshot{Version: 3, Config: want}
+		},
+	}
+	srv := newFakeMaster(t, f)
+
+	rec := &configRecorder{}
+	a := mustNew(t, Config{
+		MasterURL:   srv.URL,
+		NodeID:      "node-a",
+		Secret:      testSecret,
+		ApplyConfig: rec.apply,
+	})
+
+	if err := a.Heartbeat(context.Background()); err != nil {
+		t.Fatalf("心跳失败: %v", err)
+	}
+	if got := rec.count(); got != 1 {
+		t.Fatalf("ApplyConfig 被调用 %d 次, 期望 1 次", got)
+	}
+	got, ok := rec.last()
+	if !ok {
+		t.Fatalf("ApplyConfig 一次都没被调用")
+	}
+	// ⚠️ **要交出的是整份快照** —— 节点不许自己合并(合并是 Task 3 的事)。
+	if got != want {
+		t.Fatalf("ApplyConfig 收到的配置 = %+v, 期望 %+v(要把整份交出去)", got, want)
+	}
+	if v := a.currentConfigVersion(); v != 3 {
+		t.Fatalf("本地配置版本 = %d, 期望 3(应用成功就要记下版本)", v)
+	}
+}
+
+// T52.11 · 版本号**更小**(乱序到达的旧配置)⇒ 丢掉,不许应用。
+//
+// ⚠️ **牙齿**:去掉实现里的版本比较(收到就应用)⇒ 本用例立刻红。
+func TestAgentIgnoresOlderConfigSnapshot(t *testing.T) {
+	f := &fakeMaster{
+		heartbeatConfig: func(n int) *control.ConfigSnapshot {
+			if n == 1 {
+				return &control.ConfigSnapshot{Version: 5, Config: control.NodeConfig{Concurrency: 5}}
+			}
+			// ⚠️ **乱序到达的旧配置** —— 比本地版本小。
+			return &control.ConfigSnapshot{Version: 3, Config: control.NodeConfig{Concurrency: 3}}
+		},
+	}
+	srv := newFakeMaster(t, f)
+
+	rec := &configRecorder{}
+	a := mustNew(t, Config{
+		MasterURL:   srv.URL,
+		NodeID:      "node-a",
+		Secret:      testSecret,
+		ApplyConfig: rec.apply,
+	})
+
+	for i := 0; i < 2; i++ {
+		if err := a.Heartbeat(context.Background()); err != nil {
+			t.Fatalf("第 %d 次心跳失败: %v", i+1, err)
+		}
+	}
+	// ⚠️ **只应用了第 1 份** —— 旧的那份必须被丢掉。
+	if got := rec.count(); got != 1 {
+		t.Fatalf("ApplyConfig 被调用 %d 次, 期望 1 次(版本更小的必须丢掉)", got)
+	}
+	got, _ := rec.last()
+	if got.Concurrency != 5 {
+		t.Fatalf("ApplyConfig 最后拿到的并发数 = %d, 期望 5(不该应用旧配置)", got.Concurrency)
+	}
+	if v := a.currentConfigVersion(); v != 5 {
+		t.Fatalf("本地配置版本 = %d, 期望 5(旧配置不许改版本)", v)
+	}
+}
+
+// T52.12 · 版本号**相同**(重复到达)⇒ 幂等,不重复应用。
+//
+// ⚠️ **牙齿**:`control.Newer` 里的 `>` 改成 `>=` ⇒ 本用例立刻红。
+func TestAgentIgnoresDuplicateConfigSnapshot(t *testing.T) {
+	f := &fakeMaster{
+		heartbeatConfig: func(n int) *control.ConfigSnapshot {
+			return &control.ConfigSnapshot{Version: 5, Config: control.NodeConfig{Concurrency: 7}}
+		},
+	}
+	srv := newFakeMaster(t, f)
+
+	rec := &configRecorder{}
+	a := mustNew(t, Config{
+		MasterURL:   srv.URL,
+		NodeID:      "node-a",
+		Secret:      testSecret,
+		ApplyConfig: rec.apply,
+	})
+
+	for i := 0; i < 3; i++ {
+		if err := a.Heartbeat(context.Background()); err != nil {
+			t.Fatalf("第 %d 次心跳失败: %v", i+1, err)
+		}
+	}
+	// ⚠️ **同一份配置重复到达只应用一次** —— 幂等。
+	if got := rec.count(); got != 1 {
+		t.Fatalf("ApplyConfig 被调用 %d 次, 期望 1 次(相同版本必须幂等)", got)
+	}
+	if v := a.currentConfigVersion(); v != 5 {
+		t.Fatalf("本地配置版本 = %d, 期望 5", v)
+	}
+}
+
+// T52.13 · **version=0** ⇒ 不应用(那表示「主控手上没有配置」)。
+//
+// ⚠️ **必须真的挡住** —— 主控清空配置时下发的是 version=0 的快照,
+// 节点要是把它当成「一份新配置」应用,就会把正在用的参数清掉。
+func TestAgentIgnoresZeroVersionSnapshot(t *testing.T) {
+	t.Run("本地还没有版本时收到 version=0", func(t *testing.T) {
+		f := &fakeMaster{
+			heartbeatConfig: func(n int) *control.ConfigSnapshot {
+				// ⚠️ **载荷不为空** —— 「内容看着像配置」也不许应用。
+				return &control.ConfigSnapshot{Version: 0, Config: control.NodeConfig{Concurrency: 99}}
+			},
+		}
+		srv := newFakeMaster(t, f)
+
+		rec := &configRecorder{}
+		a := mustNew(t, Config{
+			MasterURL:   srv.URL,
+			NodeID:      "node-a",
+			Secret:      testSecret,
+			ApplyConfig: rec.apply,
+		})
+
+		if err := a.Heartbeat(context.Background()); err != nil {
+			t.Fatalf("心跳失败: %v", err)
+		}
+		if got := rec.count(); got != 0 {
+			t.Fatalf("ApplyConfig 被调用 %d 次, 期望 0 次(version=0 表示主控没有配置)", got)
+		}
+		if v := a.currentConfigVersion(); v != 0 {
+			t.Fatalf("本地配置版本 = %d, 期望 0", v)
+		}
+	})
+
+	t.Run("已经有版本后收到 version=0", func(t *testing.T) {
+		f := &fakeMaster{
+			heartbeatConfig: func(n int) *control.ConfigSnapshot {
+				if n == 1 {
+					return &control.ConfigSnapshot{Version: 5, Config: control.NodeConfig{Concurrency: 5}}
+				}
+				return &control.ConfigSnapshot{Version: 0, Config: control.NodeConfig{Concurrency: 99}}
+			},
+		}
+		srv := newFakeMaster(t, f)
+
+		rec := &configRecorder{}
+		a := mustNew(t, Config{
+			MasterURL:   srv.URL,
+			NodeID:      "node-a",
+			Secret:      testSecret,
+			ApplyConfig: rec.apply,
+		})
+
+		for i := 0; i < 2; i++ {
+			if err := a.Heartbeat(context.Background()); err != nil {
+				t.Fatalf("第 %d 次心跳失败: %v", i+1, err)
+			}
+		}
+		// ⚠️ **已有配置不许被 version=0 清掉**。
+		if got := rec.count(); got != 1 {
+			t.Fatalf("ApplyConfig 被调用 %d 次, 期望 1 次(version=0 不许覆盖已生效的配置)", got)
+		}
+		got, _ := rec.last()
+		if got.Concurrency != 5 {
+			t.Fatalf("ApplyConfig 最后拿到的并发数 = %d, 期望 5", got.Concurrency)
+		}
+		if v := a.currentConfigVersion(); v != 5 {
+			t.Fatalf("本地配置版本 = %d, 期望 5", v)
+		}
+	})
+}
+
+// T52.14 · **应用失败** ⇒ 走 OnError、**本地版本不更新**(下次心跳会重试)。
+//
+// ⚠️ **牙齿**:实现里「应用失败也更新版本号」⇒ 本用例立刻红。
+func TestAgentConfigApplyFailureKeepsVersion(t *testing.T) {
+	f := &fakeMaster{
+		heartbeatConfig: func(n int) *control.ConfigSnapshot {
+			return &control.ConfigSnapshot{Version: 5, Config: control.NodeConfig{Concurrency: 3}}
+		},
+	}
+	srv := newFakeMaster(t, f)
+
+	rec := &configRecorder{err: errors.New("测试: 桶容量小于 MaxImages")}
+	var reported []error
+	a := mustNew(t, Config{
+		MasterURL:   srv.URL,
+		NodeID:      "node-a",
+		Secret:      testSecret,
+		ApplyConfig: rec.apply,
+		OnError:     func(err error) { reported = append(reported, err) },
+	})
+
+	if err := a.Heartbeat(context.Background()); err != nil {
+		t.Fatalf("心跳失败: %v", err)
+	}
+	// ⚠️ **失败必须走 OnError** —— 否则运维完全看不到「配置没生效」。
+	if len(reported) != 1 {
+		t.Fatalf("OnError 被调用 %d 次, 期望 1 次(应用失败必须通知调用方)(实际=%v)", len(reported), reported)
+	}
+	if reported[0] == nil {
+		t.Fatalf("OnError 收到的是 nil")
+	}
+	// ⚠️ **本地版本不许更新** —— 没生效就不是「已经生效」。
+	if v := a.currentConfigVersion(); v != 0 {
+		t.Fatalf("本地配置版本 = %d, 期望 0(应用失败不许记版本)", v)
+	}
+	// ⚠️ **错误文本里不许回显凭据**。
+	if strings.Contains(reported[0].Error(), testSecret) {
+		t.Fatalf("OnError 的错误文本里出现了密钥 %q: %v", testSecret, reported[0])
+	}
+	t.Logf("应用失败的错误文本 = %q", reported[0].Error())
+
+	// ⚠️ **下次心跳会重试** —— 版本没记 ⇒ 主控再发一次,节点还会再试。
+	if err := a.Heartbeat(context.Background()); err != nil {
+		t.Fatalf("第 2 次心跳失败: %v", err)
+	}
+	if got := rec.count(); got != 2 {
+		t.Fatalf("ApplyConfig 被调用 %d 次, 期望 2 次(版本没记 ⇒ 下次心跳要重试)", got)
+	}
+	if len(reported) != 2 {
+		t.Fatalf("OnError 被调用 %d 次, 期望 2 次", len(reported))
+	}
+}
+
+// T52.14b · **没有 ApplyConfig 回调** ⇒ 不许记版本(记了等于骗主控)。
+//
+// ⚠️ **主控要靠 config_version 看出「这个节点根本没在用配置」** ——
+// 记了版本,主控就以为下发成功了 ⇒ 静默故障。
+func TestAgentWithoutApplyConfigKeepsVersionZero(t *testing.T) {
+	f := &fakeMaster{
+		heartbeatConfig: func(n int) *control.ConfigSnapshot {
+			return &control.ConfigSnapshot{Version: 5, Config: control.NodeConfig{Concurrency: 3}}
+		},
+	}
+	srv := newFakeMaster(t, f)
+
+	a := mustNew(t, Config{MasterURL: srv.URL, NodeID: "node-a", Secret: testSecret})
+
+	if err := a.Heartbeat(context.Background()); err != nil {
+		t.Fatalf("心跳失败: %v", err)
+	}
+	if v := a.currentConfigVersion(); v != 0 {
+		t.Fatalf("本地配置版本 = %d, 期望 0(没有回调就不许记版本)", v)
+	}
+	m := a.metrics()
+	if got := m["config_version"]; got != 0 {
+		t.Fatalf("metrics 里的 config_version = %d, 期望 0(没有回调就不许记版本)", got)
+	}
+}
+
+// T52.15 · **主控重启(404)⇒ 本地版本归零** ⇒ 之后能接受**更小**的新版本。
+//
+// ⚠️ **这是整张卡片最要命的一条** —— 主控重启后它的版本号从 1 重新开始,
+// 节点本地版本更大 ⇒ 节点会永远拒绝新版本 ⇒ **配置再也不生效**,
+// 而节点看着一切正常、主控以为下发成功了 ⇒ **静默故障**。
+// ⚠️ **必须真的从「收到 404」一路走到「接受一个更小的版本」** ——
+// 断言「本地版本归零」不够,还得断言「之后的小版本真的被应用了」。
+func TestAgentResetsConfigVersionOn404(t *testing.T) {
+	log := &eventLog{}
+	newCfg := control.NodeConfig{Concurrency: 1, Rate: 1}
+
+	f := &fakeMaster{
+		intervalSeconds: 5,
+		onEvent:         log.add,
+		// ⚠️ **第 1 次心跳回 404** ⇒ 模拟「主控重启了,不认识我们了」。
+		heartbeatStatus: func(n int) int {
+			if n == 1 {
+				return http.StatusNotFound
+			}
+			return http.StatusOK
+		},
+		// ⚠️ **主控重启后版本从 1 重新开始** —— 比节点原来的版本小。
+		registerConfig: func(n int) *control.ConfigSnapshot {
+			if n == 1 {
+				return &control.ConfigSnapshot{Version: 5, Config: control.NodeConfig{Concurrency: 5}}
+			}
+			return &control.ConfigSnapshot{Version: 1, Config: newCfg}
+		},
+	}
+	srv := newFakeMaster(t, f)
+
+	rec := &configRecorder{onCall: func() { log.add("apply") }}
+	var waits []time.Duration
+	a := mustNew(t, Config{
+		MasterURL:   srv.URL,
+		NodeID:      "node-a",
+		Secret:      testSecret,
+		ApplyConfig: rec.apply,
+		Wait: func(ctx context.Context, d time.Duration) error {
+			waits = append(waits, d)
+			if len(waits) >= 3 {
+				return errStop
+			}
+			return nil
+		},
+	})
+
+	err := a.Run(context.Background())
+	if !errors.Is(err, errStop) {
+		t.Fatalf("Run 的错误 = %v, 期望 %v", err, errStop)
+	}
+	events := log.all()
+	t.Logf("事件序列 = %v", events)
+
+	// ⚠️ **确实走到了「404 ⇒ 重新注册」** —— 否则这条用例什么也没证明。
+	if got := f.registrations(); got != 2 {
+		t.Fatalf("注册次数 = %d, 期望 2(404 之后必须重新注册)(事件序列=%v)", got, events)
+	}
+	// ⚠️ **归零必须发生在重新注册之前** —— 否则重新注册时版本还没清零,
+	// 主控那个「更小」的新版本会被当场拒掉(节点就永远卡在旧版本)。
+	iReg2 := log.indexOf("register#2")
+	// ⚠️ **看的是第二次 apply** —— 第一次 apply 是「404 之前」的那份。
+	iApply := log.lastIndexOf("apply")
+	if iReg2 < 0 || iApply < 0 {
+		t.Fatalf("事件序列里缺关键事件(register#2=%d, apply=%d): %v", iReg2, iApply, events)
+	}
+	if iApply < iReg2 {
+		t.Fatalf("事件序列 = %v, 期望第二次 apply 发生在 register#2 之后", events)
+	}
+	// ⚠️ **第二次 apply 拿到的必须是「主控重启后的版本 1 那份配置」**。
+	if got := rec.count(); got != 2 {
+		t.Fatalf("ApplyConfig 被调用 %d 次, 期望 2 次(重启后的小版本必须被接受)(事件序列=%v)", got, events)
+	}
+	got, _ := rec.last()
+	if got != newCfg {
+		t.Fatalf("ApplyConfig 最后拿到的配置 = %+v, 期望 %+v", got, newCfg)
+	}
+	// ⚠️ **本地版本 = 主控重启后的版本** —— 不再是旧的 5。
+	if v := a.currentConfigVersion(); v != 1 {
+		t.Fatalf("本地配置版本 = %d, 期望 1(404 之后归零,再接受主控的新版本)(事件序列=%v)", v, events)
+	}
+}
+
+// T52.16 · 指标里有 **config_version**、值等于本地已生效的版本。
+//
+// ⚠️ **主控看得见「这个节点到底用上没」** —— 全靠这个键。
+// ⚠️ **不许污染调用方的 map** —— 调用方可能复用同一张 map。
+func TestAgentMetricsCarryConfigVersion(t *testing.T) {
+	f := &fakeMaster{
+		heartbeatConfig: func(n int) *control.ConfigSnapshot {
+			return &control.ConfigSnapshot{Version: 7, Config: control.NodeConfig{Concurrency: 2}}
+		},
+	}
+	srv := newFakeMaster(t, f)
+
+	shared := map[string]int64{"busy": 3}
+	rec := &configRecorder{}
+	a := mustNew(t, Config{
+		MasterURL: srv.URL,
+		NodeID:    "node-a",
+		Secret:    testSecret,
+		// ⚠️ **返回的是同一张 map** —— 用来证明 agent 没污染它。
+		Metrics:     func() map[string]int64 { return shared },
+		ApplyConfig: rec.apply,
+	})
+
+	if err := a.Heartbeat(context.Background()); err != nil {
+		t.Fatalf("心跳失败: %v", err)
+	}
+	m := a.metrics()
+	if got := m["config_version"]; got != 7 {
+		t.Fatalf("metrics 里的 config_version = %d, 期望 7", got)
+	}
+	if got := m["busy"]; got != 3 {
+		t.Fatalf("metrics 里的 busy = %d, 期望 3(业务指标要原样带上)", got)
+	}
+	// ⚠️ **调用方的 map 里不许多出 config_version**。
+	if _, ok := shared["config_version"]; ok {
+		t.Fatalf("调用方的 map 被污染了(多了 config_version): %v", shared)
+	}
+	// ⚠️ **返回的必须是新 map** —— 改它不许改到调用方那张。
+	m["busy"] = 99
+	if shared["busy"] != 3 {
+		t.Fatalf("调用方的 map 被改动了: %v(期望 busy=3)", shared)
+	}
+
+	// ⚠️ **主控真的看得见** —— 心跳请求体里带着 config_version。
+	if err := a.Heartbeat(context.Background()); err != nil {
+		t.Fatalf("第 2 次心跳失败: %v", err)
+	}
+	_, _, bodies := f.snapshot()
+	if len(bodies) != 2 {
+		t.Fatalf("请求次数 = %d, 期望 2", len(bodies))
+	}
+	var req control.HeartbeatRequest
+	if err := json.Unmarshal([]byte(bodies[1]), &req); err != nil {
+		t.Fatalf("解析第 2 次心跳请求体失败: %v", err)
+	}
+	if got := req.Metrics["config_version"]; got != 7 {
+		t.Fatalf("第 2 次心跳上报的 config_version = %d, 期望 7(主控要靠它看节点用上没)", got)
+	}
+}
+
+// T52.16b · **没有业务指标来源** ⇒ 也要带 config_version(不能是 nil)。
+//
+// ⚠️ **行为变化是有意的** —— 主控要靠这个键看见节点用上没,
+// 没有业务指标就返回 nil 的话,主控就完全看不见。
+func TestAgentMetricsWithoutSourceStillCarryConfigVersion(t *testing.T) {
+	a := mustNew(t, Config{MasterURL: "http://127.0.0.1:1", NodeID: "node-a", Secret: testSecret})
+
+	m := a.metrics()
+	if m == nil {
+		t.Fatalf("metrics 为 nil(主控就看不见 config_version 了)")
+	}
+	if got := m["config_version"]; got != 0 {
+		t.Fatalf("metrics 里的 config_version = %d, 期望 0(还没应用过任何配置)", got)
+	}
+	if len(m) != 1 {
+		t.Fatalf("metrics = %v, 期望只有 config_version 一个键", m)
 	}
 }

@@ -53,6 +53,12 @@ type Config struct {
 	HeartbeatInterval time.Duration
 	// Metrics 是业务指标的来源;nil ⇒ 不上报。
 	Metrics func() map[string]int64
+	// ApplyConfig 是「把主控下发的运行参数用上」的回调;nil ⇒ 不用。
+	//
+	// ⚠️ **agent 不认识限流器、也不认识账号池** —— 它只管把配置交出去,
+	// 怎么用由调用方决定(见 cmd/gateway 的接线)。
+	// ⚠️ **返回错误 ⇒ 这次没生效** —— 本地版本号不更新,下次心跳会再试。
+	ApplyConfig func(control.NodeConfig) error
 	// HTTPClient 是发请求用的客户端;nil ⇒ 默认(带 10 秒超时)。
 	HTTPClient *http.Client
 	// Wait 是「等一会儿」的注入点;nil ⇒ 按 ctx 定时等待。
@@ -87,6 +93,10 @@ type Agent struct {
 
 	mu       sync.Mutex
 	interval time.Duration
+	// configVersion 是「已经用上的配置版本号」—— 0 ⇒ 还没用过任何配置。
+	//
+	// ⚠️ **由 mu 保护** —— 心跳与注册可能来自不同的 goroutine。
+	configVersion uint64
 }
 
 // New 造一个 agent。
@@ -165,6 +175,8 @@ func (a *Agent) Register(ctx context.Context) error {
 		a.interval = time.Duration(resp.HeartbeatIntervalSeconds) * time.Second
 		a.mu.Unlock()
 	}
+	// ⚠️ **注册响应也带配置** —— 节点刚起来就该用主控的配置。
+	a.applySnapshot(resp.Config)
 	return nil
 }
 
@@ -176,7 +188,12 @@ func (a *Agent) Heartbeat(ctx context.Context) error {
 		Metrics:   a.metrics(),
 	}
 	var resp control.HeartbeatResponse
-	return a.post(ctx, control.PathHeartbeat, body, &resp)
+	if err := a.post(ctx, control.PathHeartbeat, body, &resp); err != nil {
+		return err
+	}
+	// ⚠️ **心跳响应是配置的主通道** —— 每次心跳比一次版本,大的才应用。
+	a.applySnapshot(resp.Config)
+	return nil
 }
 
 // Run 注册 + 周期心跳,直到 ctx 被取消。
@@ -211,6 +228,9 @@ func (a *Agent) Run(ctx context.Context) error {
 			err := a.Heartbeat(ctx)
 			if errors.Is(err, ErrUnknownNode) {
 				// ⚠️ **主控重启了(或我们换了节点名)** —— 下一轮重新注册。
+				// ⚠️ **版本号一并清零** —— 主控重启后它的版本从 1 重新开始,
+				// 不清零的话节点会永远拒绝新版本(见方案的 D3)。
+				a.resetConfigVersion()
 				registered = false
 				continue
 			}
@@ -250,11 +270,72 @@ func (a *Agent) currentInterval() time.Duration {
 }
 
 // metrics 取业务指标;没有来源就返回 nil。
+//
+// ⚠️ **例外:config_version 一定会带上** —— 即使没有业务指标来源,
+// 返回的也是一张**只含 config_version** 的 map(不是 nil)——
+// 主控要靠这个键看见节点到底用上没。
 func (a *Agent) metrics() map[string]int64 {
-	if a.cfg.Metrics == nil {
-		return nil
+	var m map[string]int64
+	if a.cfg.Metrics != nil {
+		m = a.cfg.Metrics()
 	}
-	return a.cfg.Metrics()
+	// ⚠️ **自己加的键不能污染调用方的 map** —— 调用方可能复用同一张 map。
+	out := make(map[string]int64, len(m)+1)
+	for k, v := range m {
+		out[k] = v
+	}
+	// ⚠️ **config_version 让主控看得见「这个节点到底用上没」** ——
+	// 节点没应用(没有回调 / 应用失败)时它就停在旧版本甚至 0。
+	out["config_version"] = int64(a.currentConfigVersion())
+	return out
+}
+
+// applySnapshot 处理一份来自主控的配置快照。
+//
+// ⚠️ **只接受版本号更大的** —— 乱序到达的旧配置必须丢掉(见 control.Newer)。
+// ⚠️ **version=0 不应用** —— 那表示「主控没有配置」。
+// ⚠️ **应用失败 ⇒ 版本号不更新** ⇒ 下次心跳会再试;失败要走 OnError。
+func (a *Agent) applySnapshot(s *control.ConfigSnapshot) {
+	if s == nil || s.Version == 0 {
+		return
+	}
+	if !control.Newer(s.Version, a.currentConfigVersion()) {
+		return
+	}
+	if a.cfg.ApplyConfig == nil {
+		// ⚠️ **没有回调就不记版本** —— 记了等于骗主控「已经生效了」,
+		// 主控从节点的 config_version 就看不出来这个节点根本没在用配置。
+		return
+	}
+	if err := a.cfg.ApplyConfig(s.Config); err != nil {
+		a.reportError(fmt.Errorf("agent: 应用主控下发的配置失败: %w", err))
+		return
+	}
+	a.setConfigVersion(s.Version)
+}
+
+// currentConfigVersion 读当前已生效的配置版本号。
+func (a *Agent) currentConfigVersion() uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.configVersion
+}
+
+// setConfigVersion 记下已生效的配置版本号。
+func (a *Agent) setConfigVersion(v uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.configVersion = v
+}
+
+// resetConfigVersion 把已生效的配置版本号清零。
+//
+// ⚠️ **只在「主控不认识我们」时调用** —— 那意味着主控重启过,
+// 它的版本号从 1 重新开始 ⇒ 不清零的话节点会永远拒绝新版本(见方案的 D3)。
+func (a *Agent) resetConfigVersion() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.configVersion = 0
 }
 
 // post 发一次请求。
