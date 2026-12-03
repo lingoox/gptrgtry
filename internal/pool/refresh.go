@@ -21,6 +21,18 @@ const (
 	//
 	// ⚠️ 它同时是**对上游的速率上限**(每分钟最多 DefaultRefreshBatch 次续期请求)。
 	DefaultRefreshBatch = 20
+
+	// RefreshMaintenanceTTL 是续期 worker 的**维护租约**时长。
+	//
+	// ⚠️ **1200 秒 = 上游 HTTP 超时(600 秒)× 2** ——
+	//   上游超时见 internal/httpclient/bogdanfinn/tls_client.go 的 WithTimeoutSeconds(600);
+	//   而 internal/auth.Refresh **不接 ctx** ⇒ 调用方**无法取消**它
+	//   ⇒ 租约必须比**最坏调用**长 ⇒ 宁可慢，不可判死。
+	// ⚠️ **为什么不能更短** —— 续期会**轮换 refresh_token**:
+	//   租约一过期,第二个 worker 就能认领同一个号 ⇒ 两个 worker 同时续期
+	//   ⇒ 后到的那个必然 invalid_grant ⇒ **把好号判死** ⇒ 不可逆。
+	// ⚠️ **代价** —— worker 崩了 ⇒ 该号在 need_refresh 里**最多滞留 20 分钟** ⇒ **故意的取舍**。
+	RefreshMaintenanceTTL = 1200 * time.Second
 )
 
 // RefreshOutcome 是一次续期的结果。
@@ -75,14 +87,22 @@ type RefreshFailure struct {
 
 // RefreshSweepReport 是一轮续期的结果。
 type RefreshSweepReport struct {
-	// Candidates 是候选账号数(存储层返回的条数)。
+	// Candidates 是**真正认领到**的账号数(不是候选列表的长度)。
+	//
+	// ⚠️ **语义变了** —— 共享存储(多节点)下,候选可能被别的节点先认领走
+	//   ⇒ 候选数 ≠ 实际动手数 ⇒ 这个字段现在报的是**我们真的动了几个号**。
 	Candidates int
 	// Refreshed 是续期成功、重新回到池子里的账号数。
 	Refreshed int
 	// Dead 是续期失败被判死、退池的账号数。
 	Dead int
 	// Skipped 是「状态已经不是 need_refresh」的账号数
-	// (别的 worker 刚处理过 / 人工动过)。
+	// (别的 worker 刚处理过 / 人工动过),
+	// **以及「维护租约已被别人接管」的账号数**。
+	//
+	// ⚠️ **租约被抢走归入 Skipped,不算 Failed** ——
+	//   那是**正常的并发现象**(别的节点正在处理同一个号),不是系统故障
+	//   ⇒ 不该污染失败计数与失败明细。
 	Skipped int
 	// Failed 是**系统级失败**的账号数(网络错 / 落库失败)——
 	// 这类账号**状态不变**,下一轮还会再来。
@@ -154,6 +174,10 @@ type refreshOutcome struct {
 // Sweep 续期一轮。
 //
 // ⚠️ **一个账号失败不会中断整轮** —— 一个坏号不该毁掉整轮续期。
+//
+// ⚠️ **先认领、后动手** —— 一轮开头先**认领**一批 need_refresh 的号
+// (盖上带 TTL 的维护租约),再逐个动手 ⇒ 别的节点碰不到我们正在动的号。
+// ⇒ 认领**不动 status** ⇒ need_refresh 的号还在原地,下一轮还能被认领。
 func (w *RefreshWorker) Sweep(ctx context.Context) (RefreshSweepReport, error) {
 	var rep RefreshSweepReport
 	if w.store == nil {
@@ -162,19 +186,20 @@ func (w *RefreshWorker) Sweep(ctx context.Context) (RefreshSweepReport, error) {
 	if w.refresher == nil {
 		return rep, errors.New("续期工作者没有续期器")
 	}
-	accs, err := w.store.ListByStatus(ctx, []Status{StatusNeedRefresh}, w.limit)
+	claims, err := w.store.ClaimForMaintenance(ctx, []Status{StatusNeedRefresh}, w.limit, RefreshMaintenanceTTL)
 	if err != nil {
 		return rep, err
 	}
-	rep.Candidates = len(accs)
-	for _, acc := range accs {
+	// ⚠️ **Candidates = 真正认领到的条数** —— 候选被别的节点抢走的那些不在里面。
+	rep.Candidates = len(claims)
+	for _, claim := range claims {
 		if err := ctx.Err(); err != nil {
 			return rep, err
 		}
-		outcome, err := w.refreshOne(ctx, acc)
+		outcome, err := w.refreshOne(ctx, claim)
 		if err != nil {
 			rep.Failed++
-			rep.Failures = append(rep.Failures, RefreshFailure{ID: acc.ID, Reason: err.Error()})
+			rep.Failures = append(rep.Failures, RefreshFailure{ID: claim.Account.ID, Reason: err.Error()})
 			continue
 		}
 		switch {
@@ -182,7 +207,7 @@ func (w *RefreshWorker) Sweep(ctx context.Context) (RefreshSweepReport, error) {
 			rep.Skipped++
 		case outcome.dead:
 			rep.Dead++
-			rep.Deaths = append(rep.Deaths, RefreshFailure{ID: acc.ID, Reason: outcome.reason})
+			rep.Deaths = append(rep.Deaths, RefreshFailure{ID: claim.Account.ID, Reason: outcome.reason})
 		default:
 			rep.Refreshed++
 		}
@@ -202,6 +227,12 @@ func (w *RefreshWorker) Sweep(ctx context.Context) (RefreshSweepReport, error) {
 // 返回该号当前的状态。这与 Sweep 的语义一致。
 //
 // ⚠️ 判死时返回 false —— 账号退池了,不在池子里。
+//
+// ⚠️ **内部走的是同一套「认领 → 落状态 → 收尾」** —— 不许复制第二份逻辑。
+//
+//	认领用 ClaimForMaintenanceIDs(按 id)⇒ **维护认领永不领 fresh**
+//	⇒ 点名一个不是 need_refresh 的号 ⇒ **认领不到** ⇒ 什么都不做
+//	⇒ 返回值按它现在的状态算(与今天一致)。
 func (w *RefreshWorker) RefreshOne(ctx context.Context, id int64) (bool, error) {
 	if w.store == nil {
 		return false, errors.New("续期工作者没有存储层")
@@ -209,11 +240,24 @@ func (w *RefreshWorker) RefreshOne(ctx context.Context, id int64) (bool, error) 
 	if w.refresher == nil {
 		return false, errors.New("续期工作者没有续期器")
 	}
-	acc, err := w.store.GetAccount(ctx, id)
+	// ⚠️ 先读一次 —— 账号不存在时**要报错**(不是静默跳过)。
+	if _, err := w.store.GetAccount(ctx, id); err != nil {
+		return false, err
+	}
+	claims, err := w.store.ClaimForMaintenanceIDs(ctx, []int64{id}, RefreshMaintenanceTTL)
 	if err != nil {
 		return false, err
 	}
-	if _, err := w.refreshOne(ctx, acc); err != nil {
+	if len(claims) == 0 {
+		// ⚠️ **认领不到** —— 号是 fresh(维护认领永不碰它)、
+		//   或者已经被别的节点认领走了 ⇒ 什么都不做,只按它现在的状态算返回值。
+		cur, err := w.store.GetAccount(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		return cur.Status == StatusFresh, nil
+	}
+	if _, err := w.refreshOne(ctx, claims[0]); err != nil {
 		return false, err
 	}
 	// ⚠️ **重读一次状态** —— 续期的结果(成功 / 判死 / 跳过)都会改状态,
@@ -230,26 +274,36 @@ func (w *RefreshWorker) RefreshOne(ctx context.Context, id int64) (bool, error) 
 
 // refreshOne 给一个账号续期,并把结果落库。
 //
+// ⚠️ **认领在前、动手在后** —— claim 是「我们独占这个号」的凭证,
+//
+//	后面每一次写库都要拿 claim.Token 做守卫。
+//
 // ⚠️ **网络调用在事务外** —— sqlite 的事务一开就持写锁(账本 M91:
 // `_txlock=immediate` + 连接池上限 1)⇒ 事务里发网络请求会把整个库锁住。
-func (w *RefreshWorker) refreshOne(ctx context.Context, acc Account) (refreshOutcome, error) {
+func (w *RefreshWorker) refreshOne(ctx context.Context, claim Lease) (refreshOutcome, error) {
+	acc := claim.Account
 	// ⚠️ **不是 need_refresh 的号一律不续** —— 续期会**轮换** refresh_token,
 	// 对一个还在池子里干活的号续期,等于白白作废它现在这份凭据。
+	//
+	// ⚠️ **跳过 ⇒ 归还租约** —— 一次认领 ⇒ **恰好一次**收尾。
 	if acc.Status != StatusNeedRefresh {
+		w.releaseClaim(ctx, claim)
 		return refreshOutcome{skipped: true}, nil
 	}
 	// ⚠️ **没有 refresh_token 的号续不了期** —— 它不是「凭据被作废」,
 	// 是「压根没带」⇒ 判死是准确的(它救不回来,只能人工重新导入)。
 	if acc.RefreshToken == "" {
-		return w.markDead(ctx, acc.ID, "no_refresh_token")
+		return w.markDead(ctx, claim, "no_refresh_token")
 	}
 	outcome, err := w.refresher.RefreshTokens(ctx, acc)
 	if err != nil {
 		// ⚠️ **系统级失败** —— 状态一律不动,下一轮再来。
+		//    ⇒ 归还租约(恰好一次收尾)。
+		w.releaseClaim(ctx, claim)
 		return refreshOutcome{}, err
 	}
 	if outcome.Dead {
-		return w.markDead(ctx, acc.ID, outcome.Reason)
+		return w.markDead(ctx, claim, outcome.Reason)
 	}
 	// ⚠️ **新 token 为空 ⇒ 当作系统级失败**,状态与凭据都不动。
 	//
@@ -265,9 +319,25 @@ func (w *RefreshWorker) refreshOne(ctx context.Context, acc Account) (refreshOut
 	// (存储层那道挡不住时,红因只差在错误文案上)
 	// ⇒ **改文案要同步改那两条用例**,别为了让测试变绿去改断言。
 	if outcome.AccessToken == "" || outcome.RefreshToken == "" {
+		w.releaseClaim(ctx, claim)
 		return refreshOutcome{}, errors.New("续期结果里没有新 token")
 	}
-	return w.applyTokens(ctx, acc.ID, outcome)
+	return w.applyTokens(ctx, claim, outcome)
+}
+
+// releaseClaim 归还维护租约(**恰好一次收尾**里「归还」的那一支)。
+//
+// ⚠️ **只在这三种情形下调用** —— 跳过 / 系统级失败 / 上游回了空 token。
+//
+//	(SetStatusGuarded 成功 ⇒ 租约已被消费;ErrLeaseLost ⇒ 租约已经不是我们的了。)
+//
+// ⚠️ **归还失败不影响本轮结果** ——
+//
+//	ErrLeaseLost = 租约已经被别人接管了 ⇒ 正常的并发现象,忽略;
+//	其它错误(写库失败)也一样忽略:租约最迟在 TTL 到期时自动释放
+//	⇒ **不会**让号永远卡住 ⇒ 不该因此把一轮巡检染成失败。
+func (w *RefreshWorker) releaseClaim(ctx context.Context, claim Lease) {
+	_ = w.store.ReleaseMaintenance(ctx, claim.Token)
 }
 
 // applyTokens 把新 token 落库,并把账号放回池子。
@@ -279,12 +349,17 @@ func (w *RefreshWorker) refreshOne(ctx context.Context, acc Account) (refreshOut
 // ⚠️ **事务里必须重读账号** —— 候选列表是事务外读的,可能已经过时
 // (别的进程可能刚把它改成了别的状态)⇒ 只有「现在还是 need_refresh」才动它。
 //
+// ⚠️ **落状态必须带维护租约守卫**(SetStatusGuarded)——
+//
+//	租约令牌对不上 ⇒ ErrLeaseLost ⇒ **整个事务回滚**(新 token 也不落库)
+//	⇒ 另一个节点抢走了这个号 ⇒ 我们一个字都不许写。
+//
 // ⚠️ **事务里只准用事务绑定的那份 Store** —— 用外层那份会死等
 // (连接池上限 1,唯一那条连接正被这个事务占着)。
-func (w *RefreshWorker) applyTokens(ctx context.Context, id int64, outcome RefreshOutcome) (refreshOutcome, error) {
+func (w *RefreshWorker) applyTokens(ctx context.Context, claim Lease, outcome RefreshOutcome) (refreshOutcome, error) {
 	var res refreshOutcome
 	err := w.store.WithTx(ctx, func(tx Store) error {
-		cur, err := tx.GetAccount(ctx, id)
+		cur, err := tx.GetAccount(ctx, claim.Account.ID)
 		if err != nil {
 			return err
 		}
@@ -292,20 +367,32 @@ func (w *RefreshWorker) applyTokens(ctx context.Context, id int64, outcome Refre
 			res.skipped = true
 			return nil
 		}
-		if err := tx.SetTokens(ctx, id, outcome.AccessToken, outcome.RefreshToken); err != nil {
+		if err := tx.SetTokens(ctx, claim.Account.ID, outcome.AccessToken, outcome.RefreshToken); err != nil {
 			return err
 		}
 		tr, err := cur.Step(TriggerRefreshSucceeded, Params{Now: w.now()})
 		if err != nil {
 			return err
 		}
-		if err := tx.SetStatus(ctx, id, tr.Next, tr.Until, tr.Reason); err != nil {
+		if err := tx.SetStatusGuarded(ctx, claim.Account.ID, tr.Next, tr.Until, tr.Reason, claim.Token); err != nil {
 			return err
 		}
 		return nil
 	})
 	if err != nil {
+		// ⚠️ **租约已经不是我们的了** ⇒ 什么都不做(**不许**再归还 ——
+		//   归还会打到别人的租约上)⇒ 归入 Skipped(并发的正常现象,不是失败)。
+		if errors.Is(err, ErrLeaseLost) {
+			return refreshOutcome{skipped: true}, nil
+		}
+		// ⚠️ **系统级失败** ⇒ 归还租约(恰好一次收尾),状态与凭据都不动。
+		w.releaseClaim(ctx, claim)
 		return refreshOutcome{}, err
+	}
+	if res.skipped {
+		// ⚠️ 事务里重读发现状态已经不是 need_refresh ⇒ 什么都没写
+		//   ⇒ 租约还在我们手上 ⇒ **归还**(恰好一次收尾)。
+		w.releaseClaim(ctx, claim)
 	}
 	return res, nil
 }
@@ -316,10 +403,14 @@ func (w *RefreshWorker) applyTokens(ctx context.Context, id int64, outcome Refre
 // refresh_token 会轮换 ⇒ 两个 worker 同时续期同一个号时,后到的那个必然拿到
 // 400 invalid_grant(因为前一个已经把 token 轮换走了)。
 // 若不重读,后到的那个会把**刚被另一个 worker 续期成功的号**打死。
-func (w *RefreshWorker) markDead(ctx context.Context, id int64, reason string) (refreshOutcome, error) {
+//
+// ⚠️ **判死必须带维护租约守卫**(SetStatusGuarded)——
+//
+//	租约被别的节点抢走 ⇒ 令牌对不上 ⇒ ErrLeaseLost ⇒ **不许打死别人的号**。
+func (w *RefreshWorker) markDead(ctx context.Context, claim Lease, reason string) (refreshOutcome, error) {
 	var res refreshOutcome
 	err := w.store.WithTx(ctx, func(tx Store) error {
-		cur, err := tx.GetAccount(ctx, id)
+		cur, err := tx.GetAccount(ctx, claim.Account.ID)
 		if err != nil {
 			return err
 		}
@@ -331,14 +422,22 @@ func (w *RefreshWorker) markDead(ctx context.Context, id int64, reason string) (
 		if err != nil {
 			return err
 		}
-		if err := tx.SetStatus(ctx, id, tr.Next, tr.Until, tr.Reason); err != nil {
+		if err := tx.SetStatusGuarded(ctx, claim.Account.ID, tr.Next, tr.Until, tr.Reason, claim.Token); err != nil {
 			return err
 		}
 		res.dead = true
 		return nil
 	})
 	if err != nil {
+		// ⚠️ **租约已经不是我们的了** ⇒ 什么都不做(不判死、不归还)⇒ 归入 Skipped。
+		if errors.Is(err, ErrLeaseLost) {
+			return refreshOutcome{skipped: true}, nil
+		}
+		w.releaseClaim(ctx, claim)
 		return refreshOutcome{}, err
+	}
+	if res.skipped {
+		w.releaseClaim(ctx, claim)
 	}
 	res.reason = reason
 	return res, nil

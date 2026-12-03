@@ -900,6 +900,80 @@ func (s *Store) claimForMaintenance(ctx context.Context, statuses []pool.Status,
 	return claims, nil
 }
 
+// ClaimForMaintenanceIDs 认领**指定的几个**账号(盖上维护租约)。
+//
+// ⚠️ **形状照抄 claimForMaintenance** —— 逐个 id 跑一条带守卫的 UPDATE,影响 1 行才算领到。
+// ⚠️ **守卫是「不是 fresh 且 租约空着或已过期」** —— 原子性就靠它。
+// ⚠️ **事务里也要能用** —— inTx 时复用外层事务,不去开新事务(连接池上限 1,开新事务会死等)。
+func (s *Store) ClaimForMaintenanceIDs(ctx context.Context, ids []int64, ttl time.Duration) ([]pool.Lease, error) {
+	if s.inTx {
+		return s.claimForMaintenanceIDs(ctx, ids, ttl, s.q)
+	}
+	var claims []pool.Lease
+	err := s.runInTx(ctx, func(q querier) error {
+		cs, err := s.claimForMaintenanceIDs(ctx, ids, ttl, q)
+		if err != nil {
+			return err
+		}
+		claims = cs
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return claims, nil
+}
+
+// claimForMaintenanceIDs 是真正干活的版本,接受 querier ——
+// 顶层方法开事务后调它,事务内的 Store 也直接调它(同一个 q),**同一条路径**。
+func (s *Store) claimForMaintenanceIDs(ctx context.Context, ids []int64, ttl time.Duration, q querier) ([]pool.Lease, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if ttl <= 0 {
+		ttl = pool.DefaultLeaseTTL
+	}
+	now := s.nowSec()
+	expires := now.Add(ttl).Truncate(time.Second)
+	claims := make([]pool.Lease, 0, len(ids))
+	for _, id := range ids {
+		token := util.NewUUID()
+		ok, err := claimMaintenanceByID(ctx, q, id, token, expires, now)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			// 候选已经过时(被别人认领了 / 已经变成 fresh 了)⇒ 跳过。
+			continue
+		}
+		a, err := getAccountBy(ctx, q, id)
+		if err != nil {
+			return nil, err
+		}
+		claims = append(claims, pool.Lease{Account: a, Token: token, ExpiresAt: expires})
+	}
+	return claims, nil
+}
+
+// claimMaintenanceByID 尝试把某个账号领下来做维护(**按 id 认领**)。
+//
+// ⚠️ **守卫是「不是 fresh 且 租约空着或已过期」** —— 与 claimMaintenance 同口径。
+// ⚠️ **只更新租约两列,不动 status** —— 状态机只归 SetStatus / SetStatusGuarded 管。
+// ⚠️ **「已过期」用 `<=`** —— 与 ReclaimExpiredLeases 的口径一致。
+func claimMaintenanceByID(ctx context.Context, q querier, id int64, token string, expires, now time.Time) (bool, error) {
+	query := `UPDATE accounts SET lease_token = ?, lease_expires_at = ?, updated_at = ?
+WHERE id = ? AND status <> ? AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
+	res, err := q.ExecContext(ctx, query, token, toDBTime(expires), toDBTime(now), id, string(pool.StatusFresh), toDBTime(now))
+	if err != nil {
+		return false, fmt.Errorf("按 id 认领维护账号 id=%d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("看按 id 认领影响行数: %w", err)
+	}
+	return n == 1, nil
+}
+
 // withoutFresh 把「fresh」从状态列表里去掉。
 //
 // ⚠️ **维护认领永远不碰 fresh 的号** —— 请求路径(AcquireLease)只领 fresh 的号;

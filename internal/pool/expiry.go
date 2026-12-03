@@ -27,6 +27,14 @@ const (
 	//
 	// ⚠️ 有界 ⇒ 一轮里进内存的候选数与账号总数无关。
 	DefaultExpiryBatch = 100
+
+	// ExpiryMaintenanceTTL 是到期扫描器的**维护租约**时长。
+	//
+	// ⚠️ **120 秒 = 扫描周期(60 秒)× 2** ——
+	//   到期扫描**只做本地读写**,没有上游调用 ⇒ 可以短;
+	//   但**不许比扫描周期短**:认领到落状态之间至少跨过一次扫描周期
+	//   ⇒ TTL < 周期 ⇒ 租约在手里就过期了 ⇒ **守卫失效**。
+	ExpiryMaintenanceTTL = 120 * time.Second
 )
 
 // ExpiryFailure 是一次失败的恢复。
@@ -42,11 +50,18 @@ type ExpiryFailure struct {
 
 // ExpirySweepReport 是一轮扫描的结果。
 type ExpirySweepReport struct {
-	// Candidates 是候选到期账号数(存储层返回的条数)。
+	// Candidates 是**真正认领到**的账号数(不是候选列表的长度)。
+	//
+	// ⚠️ **语义变了** —— 候选可能被别的节点先认领走
+	//   ⇒ 这个字段现在报的是**我们真的动了几个号**。
 	Candidates int
 	// Recovered 是成功放回池子的账号数。
 	Recovered int
-	// Skipped 是「状态机说还没到期 / 状态已经变了」的账号数。
+	// Skipped 是「状态机说还没到期 / 状态已经变了」的账号数,
+	// **以及「维护租约已被别人接管」的账号数**。
+	//
+	// ⚠️ **租约被抢走归入 Skipped,不算 Failed** ——
+	//   那是**正常的并发现象**,不是系统故障。
 	Skipped int
 	// Failed 是写库失败的账号数。
 	Failed int
@@ -96,6 +111,13 @@ func NewExpiryScanner(store Store, opts ExpiryScannerOptions) *ExpiryScanner {
 // Sweep 扫描一轮:把到期的账号放回池子。
 //
 // ⚠️ **一个账号失败不会中断整轮** —— 一个坏号不该毁掉整轮扫描。
+//
+// ⚠️ **先认领、后动手** —— 候选来自 ListExpired(「状态自带到期时间**且已经到期**」)
+//
+//	⇒ 认领必须**按具体的 id**(ClaimForMaintenanceIDs),
+//	**不能按状态**(ClaimForMaintenance):按状态会领到「同状态但还没到期」的号
+//	⇒ 候选按 id 升序 ⇒ **没到期的那批号一直占着名额**
+//	⇒ **真到期的号永远轮不到**(饥饿)⇒ 到期的号一直下架。
 func (s *ExpiryScanner) Sweep(ctx context.Context) (ExpirySweepReport, error) {
 	var rep ExpirySweepReport
 	if s.store == nil {
@@ -108,15 +130,24 @@ func (s *ExpiryScanner) Sweep(ctx context.Context) (ExpirySweepReport, error) {
 	if err != nil {
 		return rep, err
 	}
-	rep.Candidates = len(accs)
+	ids := make([]int64, 0, len(accs))
 	for _, acc := range accs {
+		ids = append(ids, acc.ID)
+	}
+	claims, err := s.store.ClaimForMaintenanceIDs(ctx, ids, ExpiryMaintenanceTTL)
+	if err != nil {
+		return rep, err
+	}
+	// ⚠️ **Candidates = 真正认领到的条数** —— 候选被别的节点抢走的那些不在里面。
+	rep.Candidates = len(claims)
+	for _, claim := range claims {
 		if err := ctx.Err(); err != nil {
 			return rep, err
 		}
-		ok, err := s.recover(ctx, acc.ID, now)
+		ok, err := s.recover(ctx, claim, now)
 		if err != nil {
 			rep.Failed++
-			rep.Failures = append(rep.Failures, ExpiryFailure{ID: acc.ID, Reason: err.Error()})
+			rep.Failures = append(rep.Failures, ExpiryFailure{ID: claim.Account.ID, Reason: err.Error()})
 			continue
 		}
 		if ok {
@@ -133,12 +164,19 @@ func (s *ExpiryScanner) Sweep(ctx context.Context) (ExpirySweepReport, error) {
 // ⚠️ **整个「读-判-写」在一个事务里**:候选列表是事务外读的,可能已经过时
 // (别的节点可能刚把它改成了别的状态)⇒ 事务里必须**重读**再判。
 //
+// ⚠️ **落状态必须带维护租约守卫**(SetStatusGuarded)——
+// 到期回池把号放回 `fresh`(**可被领用**)
+// ⇒ 若用普通 SetStatus(M82:新状态不是 in_use ⇒ **清掉租约两列**)
+// ⇒ **租约当场消失** ⇒ 另一个节点立刻能领走这个号,而第一个节点可能还在动它
+// ⇒ **正是本卡要防的那个窗口**。
+// ⇒ 租约令牌对不上 ⇒ ErrLeaseLost ⇒ **一个字都不写**(算「跳过」,不算失败)。
+//
 // ⚠️ 事务里**只准用事务绑定的那份 Store** —— 用外层那份会死等
 // (连接池上限 1,唯一那条连接正被这个事务占着)。
-func (s *ExpiryScanner) recover(ctx context.Context, id int64, now time.Time) (bool, error) {
+func (s *ExpiryScanner) recover(ctx context.Context, claim Lease, now time.Time) (bool, error) {
 	var recovered bool
 	err := s.store.WithTx(ctx, func(tx Store) error {
-		acc, err := tx.GetAccount(ctx, id)
+		acc, err := tx.GetAccount(ctx, claim.Account.ID)
 		if err != nil {
 			return err
 		}
@@ -156,18 +194,48 @@ func (s *ExpiryScanner) recover(ctx context.Context, id int64, now time.Time) (b
 			//    suspect_not_expired)⇒ 跳过。
 			return nil
 		}
-		// ⚠️ **SetStatus 不碰 forbidden_count** ⇒ 到期回池不会清 403 次数(方案 L9)。
+		// ⚠️ **SetStatusGuarded 不碰 forbidden_count** ⇒ 到期回池不会清 403 次数(方案 L9)。
 		//    tr.Until 是零值 ⇒ status_until 落成 NULL ⇒ 号不再带到期时间。
-		if err := tx.SetStatus(ctx, id, tr.Next, tr.Until, tr.Reason); err != nil {
+		//
+		// ⚠️ **带租约守卫** ⇒ 租约被别的节点抢走时,这一步影响 0 行
+		//    ⇒ ErrLeaseLost ⇒ 事务回滚 ⇒ **状态一个字都没变**(号不会被放回池子)。
+		if err := tx.SetStatusGuarded(ctx, claim.Account.ID, tr.Next, tr.Until, tr.Reason, claim.Token); err != nil {
 			return err
 		}
 		recovered = true
 		return nil
 	})
 	if err != nil {
+		// ⚠️ **租约已经不是我们的了** ⇒ 什么都不做(**不许**再归还 ——
+		//   归还会打到别人的租约上)⇒ 算「跳过」(并发的正常现象,不是失败)。
+		if errors.Is(err, ErrLeaseLost) {
+			return false, nil
+		}
+		// ⚠️ **系统级失败** ⇒ 归还租约(恰好一次收尾),状态不动。
+		s.releaseClaim(ctx, claim)
 		return false, err
 	}
+	if !recovered {
+		// ⚠️ 跳过(状态机说还没到期 / 状态已经变了)⇒ 租约还在我们手上
+		//   ⇒ **归还**(恰好一次收尾)。
+		s.releaseClaim(ctx, claim)
+	}
 	return recovered, nil
+}
+
+// releaseClaim 归还维护租约(**恰好一次收尾**里「归还」的那一支)。
+//
+// ⚠️ **只在这两种情形下调用** —— 跳过 / 系统级失败。
+//
+//	(SetStatusGuarded 成功 ⇒ 租约已被消费;ErrLeaseLost ⇒ 租约已经不是我们的了。)
+//
+// ⚠️ **归还失败不影响本轮结果** ——
+//
+//	ErrLeaseLost = 租约已经被别人接管了 ⇒ 正常的并发现象,忽略;
+//	其它错误(写库失败)也一样忽略:租约最迟在 TTL 到期时自动释放
+//	⇒ **不会**让号永远卡住。
+func (s *ExpiryScanner) releaseClaim(ctx context.Context, claim Lease) {
+	_ = s.store.ReleaseMaintenance(ctx, claim.Token)
 }
 
 // Run 周期性地扫描,直到 ctx 结束。

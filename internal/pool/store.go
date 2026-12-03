@@ -292,6 +292,25 @@ type Store interface {
 	// ⚠️ **事务内可调用** —— 与 AcquireLease / RenewLease / ReleaseLease 同一个口径:
 	//   在事务里调用时**复用外层事务**,不去开新事务。
 	ClaimForMaintenance(ctx context.Context, statuses []Status, limit int, ttl time.Duration) ([]Lease, error)
+	// ClaimForMaintenanceIDs 原子地「认领」**指定的几个**账号,给它们盖上维护租约。
+	//
+	// ⚠️ **为什么需要它** —— ClaimForMaintenance 按**状态**挑候选;
+	//   而到期扫描器(ExpiryScanner)的候选来自 ListExpired
+	//   (「状态自带到期时间**且已经到期**」)⇒ 它要认领的是**具体的几个 id**,不是一个状态集合。
+	//   ⇒ 若硬用「按状态认领」,会领到**同状态但还没到期**的号
+	//   ⇒ 而候选按 id 升序取前 N 个 ⇒ **没到期的那批号一直占着名额**
+	//   ⇒ **真到期的号永远轮不到**(饥饿)⇒ 到期的号一直下架。
+	//
+	// ⚠️ **守卫与 ClaimForMaintenance 同一套** ——
+	//   「租约空着或已过期」⇒ 不抢别人已经认领走的号;
+	//   「**永不碰 fresh**」⇒ 与 ClaimForMaintenance 同一个口径
+	//   (请求路径只领 fresh 的号 ⇒ 两者共用同一对租约列 ⇒ 撞上就是两个 worker 同时动一个号)。
+	// ⚠️ **认领不改变 status** —— 状态机只归 SetStatus / SetStatusGuarded 管。
+	// ⚠️ **领不到的(id 不存在 / 已被别人认领 / 已经是 fresh)不返回、不报错** ——
+	//   候选集是调用方在事务外读的,随时可能过时 ⇒ 过时是**正常**的。
+	// ⚠️ **没有 limit 参数** —— ids 本身就是上界(调用方给的候选就是有界的)。
+	// ⚠️ **事务内可调用** —— 与其它原语同一个口径:事务里调用时复用外层事务。
+	ClaimForMaintenanceIDs(ctx context.Context, ids []int64, ttl time.Duration) ([]Lease, error)
 	// ReleaseMaintenance 归还维护租约:清掉租约两列,**不改 status**。
 	//
 	// ⚠️ **令牌对不上 ⇒ 返回 pool.ErrLeaseLost** —— 与 RenewLease / ReleaseLease 同一个口径。
