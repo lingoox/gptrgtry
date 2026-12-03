@@ -8937,3 +8937,45 @@
 - **为什么重要**：滚动升级期间，一半节点收不到配置 ⇒ 排查时容易**误判成「主控没下发」**，
   而真实原因是「那台节点还是老版本」。
 - **状态**：todo（Minor / 整分支评审处置；建议在 `config_version` 指标里能看出来 —— **T52.16** 已有这条）
+
+## M639 · 实现者报告把「启动时先读一次」误写成「与参考实现的偏离」
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 1 评审（Minor m1）
+- **位置**：`docs/orchestration/reports/P5-2-task1-report.md` §3.2 / §3.3
+- **事实**：brief §3.7 的参考实现里**本来就有** `if configs.Path() != "" { reportReload(configs, stdout) }`
+  ⇒ 实现是**逐字照抄**，**不是偏离**；报告写错了。
+- **影响**：报告的「偏离清单」失真 ⇒ 评审要多花一遍核对工夫，也会误导后续任务。
+- **状态**：todo（Minor / 修复轮 1/5 一并订正报告；整分支评审处置）
+
+## M640 · `reloadRules` 的 `interval <= 0` 分支与 `reportReload(nil, …)` 零覆盖
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 1 评审（Minor m2）
+- **位置**：`cmd/control/main.go` 的 `reloadRules`（`interval <= 0 ⇒ defaultRulesInterval`）与 `reportReload` 的 nil 路径
+- **事实**：这两条分支没有测试。人工核对是安全的（`nil.Reload()` 返回 `(false, nil)` ⇒ 不解引用 nil 快照）。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M641 · 「控制面已启动」提示与「启动预读」之间存在窗口（**已在方案第四次订正中修掉**）
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 1 评审（Minor m3）
+- **位置**：`cmd/control/main.go` 的 `runMaster`（提示行 vs 预读的顺序）
+- **事实**：`控制面已启动` 原先打在预读**之前** ⇒ 它同时是**测试的同步点** ⇒
+  「看到已启动」与「主控已有配置」之间有一段**不确定的窗口** ⇒ 测试可能拿到「无配置」的注册响应
+  ⇒ **偶发失败**（flaky），而且测的是假场景。
+- **处置**：**已在方案 §3.7 第四次订正中把提示行挪到预读之后** ⇒ 走修复轮 1/5。
+  ⇒ **留档是为了说明「为什么改」**，不是待办。
+- **状态**：fixed（随修复轮 1/5 落地）
+
+## M642 · `ConfigStore.Snapshot()` 每次心跳都 new 一个结构体
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 1 评审（Minor m4）
+- **位置**：`internal/control/master/config.go` 的 `Snapshot()`
+- **事实**：每次心跳都 new 一个 `ConfigSnapshot`。量级「节点数 × 每 10 秒」确实可忽略。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M643 · `runMaster` 因 `Serve` 出错返回时 `reloadRules` 的 goroutine 不会被取消
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 1 评审（Minor m5）
+- **位置**：`cmd/control/main.go` 的 `runMaster`
+- **事实**：`ctx` 不是 `runMaster` 取消的（`signal.NotifyContext` 的 `stop()` 在 `run()` 返回后才执行）
+  ⇒ 短暂 goroutine 泄漏 + 可能再写一行 stdout。CLI 进程随即 `os.Exit`，影响极小。
+- **状态**：todo（Minor / 整分支评审处置）
