@@ -41,8 +41,21 @@
 gateway [-config path] <子命令> [开关]
 ```
 
-- `-config` **必须排在子命令前面** —— 它由 `internal/cliconf` 单独摘出来,
-  摘出来之后才知道文件里的参数排在哪。
+(这是常用写法;`-config` 写在子命令后面也一样 —— 见下面的两条。)
+
+- **`-config` 放哪都行** —— 子命令前面、后面都可以:
+  `gateway -config local.conf serve` 与 `gateway serve -config local.conf` 等价。
+  它由 `internal/cliconf` 单独摘出来(遍历整条 argv 找 `-config`),摘出来之后
+  才知道文件里的参数排在哪。
+- ⚠️ **但除 `-config` 以外的开关必须写在子命令之后。**
+  `parseCommand` 把第一个参数当**子命令名** ⇒ 开关写在前面会被当成子命令:
+
+  ```bash
+  gateway -addr=1.2.3.4 serve
+  # error: 未知子命令 "-addr=1.2.3.4"(可用:serve / token / import / usage)   ← 退出码 1
+  ```
+
+  正确写法:`gateway serve -addr=1.2.3.4`。
 - **所有子命令共用同一张开关表** —— 配置文件也是一份。
   跑 `usage` 时配置里那些 `serve` 的开关不生效(那不是错误)。
 - 子命令:`serve` / `token` / `import` / `usage`;
@@ -683,6 +696,7 @@ drain 上限,日志里还会打出「后台 worker 没在 30s 内收尾…」那
 | `error: 用法不对:要给子命令 serve / token / import / usage` | 没给子命令 | 补子命令;退出码 `2` |
 | `error: 用法不对:token 子命令要给动作 create / list / revoke` | `token` 少了动作 | 补动作;退出码 `2` |
 | `error: 未知子命令 "xxx"(可用:serve / token / import / usage)` | 子命令名错 | 对照附录 B;退出码 `1` |
+| `error: 未知子命令 "-addr=1.2.3.4"(可用:serve / token / import / usage)` | **开关写在了子命令前面** —— 第一个参数被当成了子命令名 | 改成 `gateway serve -addr=1.2.3.4`;退出码 `1`(§1.1) |
 | `flag provided but not defined: -xxx` | **开关名错**(flag 包会把整份用法也打一遍) | 对照附录 A;退出码 `1` |
 | `flag provided but not defined: -addr 127.0.0.1:8080` | 配置文件里写成了 **`-开关 值`**(空格分隔) | 配置文件只认 `-开关=值`;整行会被当成一个开关名 |
 | `error: -config 后面要跟配置文件路径` | `-config` 缺值 | 补路径 |
@@ -720,11 +734,27 @@ drain 上限,日志里还会打出「后台 worker 没在 30s 内收尾…」那
 | `429` | `rate_limit_error` | `rate_limit_exceeded` | `请求过于频繁,请稍后再试` | **网关自己限流**了(不是上游)。带 `Retry-After` 头。调 `-rate` / `-burst` / `-global-*` |
 | `429` | `rate_limit_error` | `upstream_quota_exhausted` | `上游账号额度已用尽` | **账号的生图额度用完了**。该号进 `quota_exhausted`,到期扫描会放回。上游给了重置时刻才有 `Retry-After`(上限 1 小时) |
 | `400` | `invalid_request_error` | `content_policy_rejected` | `请求被内容策略拒绝` | **提示词本身被拒** —— 调用方的锅,不是号的锅。网关**不换号重试**(重试只是白烧额度) |
-| `400` | `invalid_request_error` | `unsupported_n` | `n=11 超出上限(最多 10 张)` | `n` 超上限 |
-| `400` | `invalid_request_error` | — | `prompt 不能为空` / `请求体不是合法的 JSON` / `不支持的 model: "xxx"` | 请求本身不合法 |
+| `400` | `invalid_request_error` | `null` | `n=11 超出上限(最多 10 张)` | `n` 超上限(最多 10 张)。⚠️ **`code` 实际是 `null`** —— `BadRequest.Code`(`unsupported_n`)在这条路径上**没被写出去**:`server.go` 走 `writeError`,它只填 `Message` 与 `Type` ⇒ 写匹配逻辑时**不能**指望这个 code |
+| `400` | `invalid_request_error` | `null` | `prompt 不能为空` / `请求体不是合法的 JSON` / `不支持的 model: "xxx"` / `不支持的 response_format: "url"(只支持 b64_json)` | 请求本身不合法。同上,走 `writeError` ⇒ **`code` 是 `null`**(`BadRequest.Code` 没被写出去) |
 | `502` | `upstream_error` | `null` | 上游的脱敏正文(或 `上游请求失败` / `上游没有返回图片`) | **上游故障**:上游的 401 / 403 / 429 / 5xx / 网络错**都走这条**。看网关日志里的 `生图失败: id=N unauthorized/401` 那一行定位到具体是哪类 |
 | `503` | `no_account_available` | `null` | `当前没有可用的账号` | **池里没有可领的号** —— 全在冷却 / 待续期 / 额度用尽 / 被封。等一会儿再来;查 `续期巡检` / `额度巡检` 日志 |
 | `500` | `internal_error` | `null` | `网关内部错误` / `生图客户端构造失败` | 网关自己的问题(取号失败、建客户端失败) |
+
+> ⚠️ **`code` 列有两种来源,别混。**
+>
+> - **走 `writeError` 的**(请求参数类 `400`)**一律是 `null`** ——
+>   `BadRequest.Code`(`unsupported_n` / `unsupported_response_format`)
+>   在这条路径上**没被写出去**(`server.go` 走 `writeError`,它只填 `Message` 与 `Type`),
+>   `Code` 是 `any` 的零值 `nil` ⇒ 序列化成 `"code":null`。
+> - **走 `writeOutward` / `writeJSON` 的**才可能带**真实的 code**:
+>   401 / 403 / 429(网关自己限流)走 `writeJSON` ⇒ code 是真的;
+>   429(额度用尽)走 `writeOutward` ⇒ code 是 `upstream_quota_exhausted`;
+>   而 502 / 503 / 500 也走 `writeOutward`,但那三行的 code 本来就是空串
+>   ⇒ 同样序列化成 `null`。
+>
+> ⇒ **写客户端的匹配逻辑时:只认 `type` + 状态码最稳**;`code` 只有
+> `invalid_api_key` / `ip_not_allowed` / `rate_limit_exceeded` /
+> `upstream_quota_exhausted` / `content_policy_rejected` 这五个是真会出现的。
 
 > ⚠️ **`502` 不代表「上游账号的锅」,也不代表「调用方的锅」。**
 > 网关**故意**把上游的 401/403/429 统一成 502 ——
@@ -788,7 +818,8 @@ drain 上限,日志里还会打出「后台 worker 没在 30s 内收尾…」那
 | 31 | `-proxy-token` | `""` | 粘性网关的口令(代理密码)—— **必须走 `${NAME}`** | §2.2 / §6.4 |
 
 > `-config` **不在** `registerFlags` 里 —— 它由 `internal/cliconf` 单独摘出来处理
-> (必须排在子命令前面)。用法见 §1.1 / §2.1。
+> (遍历整条 argv 找 `-config` ⇒ **放在子命令前 / 后都可以**)。
+> 但**别的开关必须写在子命令之后**(§1.1)。用法见 §1.1 / §2.1。
 
 ---
 
