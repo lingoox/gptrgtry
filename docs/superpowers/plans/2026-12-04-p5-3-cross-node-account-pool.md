@@ -263,10 +263,21 @@ P5-1（节点注册与健康）已经把共享存储的选型拍板了（**D1 = 
 	//   ⇒ 而候选按 id 升序取前 N 个 ⇒ **没到期的那批号一直占着名额**
 	//   ⇒ **真到期的号永远轮不到**(饥饿)⇒ 到期的号一直下架。
 	//
-	// ⚠️ **守卫与 ClaimForMaintenance 同一套** ——
-	//   「租约空着或已过期」⇒ 不抢别人已经认领走的号;
-	//   「**永不碰 fresh**」⇒ 与 ClaimForMaintenance 同一个口径
-	//   (请求路径只领 fresh 的号 ⇒ 两者共用同一对租约列 ⇒ 撞上就是两个 worker 同时动一个号)。
+	// ⚠️ **守卫 =「租约空着或已过期」+「永不碰 fresh、永不碰 in_use」** ——
+	//   「租约空着或已过期」⇒ 不抢别人已经认领走的号(与 ClaimForMaintenance 同一套);
+	//   「**永不碰 fresh**」⇒ 请求路径只领 fresh 的号 ⇒ 两者共用同一对租约列
+	//     ⇒ 撞上就是两个 worker 同时动一个号;
+	//   「**永不碰 in_use**」⇒ 在途请求的号归请求路径管 ——
+	//     ⚠️ **这一条是第八轮补的**(任务评审发现,见 §十):
+	//     「**租约已过期但还没被回收**」的 in_use 号 ⇒ 它的 lease_expires_at <= now
+	//     ⇒ 「租约已过期」那一半**成立** ⇒ 若不挡 in_use,
+	//     维护认领会**覆盖**它的 lease_token ⇒ 随后的归还(ReleaseMaintenance 不看 status)
+	//     把租约两列清空 ⇒ 该号停在 `in_use` + `lease_expires_at IS NULL`
+	//     ⇒ ReclaimExpiredLeases 要求 `lease_expires_at IS NOT NULL` ⇒ **永远收不回来**
+	//     ⇒ **号永久退出池子**。
+	//   ⇒ ⚠️ **状态那半与 ClaimForMaintenance 不同** ——
+	//     它是 `status IN (给定集合)`,本原语是「不是 fresh 也不是 in_use」
+	//     ⇒ **Postgres 实现必须照抄这一段的措辞**,否则两套实现的语义会漂。
 	// ⚠️ **认领不改变 status** —— 状态机只归 SetStatus / SetStatusGuarded 管。
 	// ⚠️ **领不到的(id 不存在 / 已被别人认领 / 已经是 fresh)不返回、不报错** ——
 	//   候选集是调用方在事务外读的,随时可能过时 ⇒ 过时是**正常**的。
@@ -460,13 +471,14 @@ func (s *Store) claimForMaintenanceIDs(ctx context.Context, ids []int64, ttl tim
 
 // claimMaintenanceByID 尝试把某个账号领下来做维护(**按 id 认领**)。
 //
-// ⚠️ **守卫是「不是 fresh 且 租约空着或已过期」** —— 与 claimMaintenance 同口径。
+// ⚠️ **守卫是「不是 fresh、不是 in_use 且 租约空着或已过期」** —— 与 claimMaintenance 同口径。
+// ⚠️ **「永不碰 in_use」是第八轮补的**(任务评审发现)—— 理由见 §3.1 的接口注释。
 // ⚠️ **只更新租约两列,不动 status** —— 状态机只归 SetStatus / SetStatusGuarded 管。
 // ⚠️ **「已过期」用 `<=`** —— 与 ReclaimExpiredLeases 的口径一致。
 func claimMaintenanceByID(ctx context.Context, q querier, id int64, token string, expires, now time.Time) (bool, error) {
 	query := `UPDATE accounts SET lease_token = ?, lease_expires_at = ?, updated_at = ?
-WHERE id = ? AND status <> ? AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
-	res, err := q.ExecContext(ctx, query, token, toDBTime(expires), toDBTime(now), id, string(pool.StatusFresh), toDBTime(now))
+WHERE id = ? AND status NOT IN (?, ?) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
+	res, err := q.ExecContext(ctx, query, token, toDBTime(expires), toDBTime(now), id, string(pool.StatusFresh), string(pool.StatusInUse), toDBTime(now))
 	if err != nil {
 		return false, fmt.Errorf("按 id 认领维护账号 id=%d: %w", id, err)
 	}
@@ -944,6 +956,10 @@ func runCases(t *testing.T, open func(t *testing.T) (pool.Store, Clock)) {
 | **T53.23** | 接线 · DSN 非空 | 给了 DSN ⇒ 走 Postgres；⚠️ **没有 DSN 的机器上这条要 `t.Skip`** |
 | **T53.24** | 凭据卫生 | **DSN 不许进**日志、错误文本、metrics；⚠️ **DSN 的口令一个字都不许出现** |
 | **T53.25** | 端到端 · 两节点 | 两个调度器共用一个 Postgres ⇒ **同一个号不会被两个节点同时领走**（⚠️ 没有 Postgres 时 `t.Skip`） |
+| **T53.26** | 契约 · 按 id 认领**绝不领 `in_use`** | 「**`in_use` 且租约已过期但还没被回收**」的号 ⇒ `ClaimForMaintenanceIDs` **领不到**（⚠️ 旧守卫 `status <> 'fresh'` 会领到它 ⇒ 归还时清空租约两列 ⇒ `ReclaimExpiredLeases` 永远收不回来 ⇒ **号永久退出池子**）—— **第八轮补** |
+| **T53.27** | worker · `ctx` 取消时归还未处理的租约 | 一批认领里**中途 `ctx` 被取消** ⇒ **本批还没处理的那几个 claim 全部被归还**（⇒ 立刻就能被再次认领）⇒ **一次认领 ⇒ 恰好一次收尾**（⚠️ 归还要用**不被取消的 ctx**，否则归还自己就失败了）—— **第八轮补** |
+| **T53.28** | worker · `RefreshOne` 对非 `need_refresh` 的号**不续期** | 点名一个**不是 `need_refresh`** 的号 ⇒ **不认领、不调上游**（假续期器调用次数 = 0）⇒ 状态与 token 一个字都不许动 —— **第八轮补** |
+| **T53.29** | worker · **归还失败**不被静默吞掉 | `ReleaseMaintenance` 返回**非 `ErrLeaseLost`** 的错误 ⇒ 报告里 **`Failed` 递增 + 失败明细里有这个号的 id**（⚠️ `ErrLeaseLost` 仍然只算 `Skipped`）—— **第八轮补** |
 
 ⚠️ **每条用例都要有牙** —— 「断言了但恒真」= 没写。写完自己看一遍：
 把实现里的关键判断去掉，用例**必须变红**。
@@ -970,6 +986,10 @@ func runCases(t *testing.T, open func(t *testing.T) (pool.Store, Clock)) {
 | **P53-M14** | `claimMaintenanceByID` 里**去掉「租约空着或已过期」那段守卫**（⚠️ 这一处只有一段，只去掉这一段） | T53.15 |
 | **P53-M17** | `ExpiryScanner.Sweep` 里**用按状态认领代替按 id 认领**（把 `ClaimForMaintenanceIDs` 换成 `ClaimForMaintenance(ExpiringStatuses…)`）⇒ 会领到**没到期**的号 ⇒ 真到期的号**饿死** | T53.18 |
 | **P53-M18** | `ExpiryScanner.recover` 里**用普通 `SetStatus` 代替 `SetStatusGuarded`** ⇒ 租约被接管也照样落状态 | T53.19 |
+| **P53-M19** | `Sweep` 里 **`ctx` 取消时不归还本批未处理的 claim**（把「提前返回前的归还」那段去掉）⇒ 租约挂到 TTL | T53.27 |
+| **P53-M20** | `claimMaintenanceByID` 里**去掉「永不碰 `in_use`」**（守卫退回 `status <> 'fresh'`）⇒ 会领到「租约已过期但未回收」的 in_use 号 | T53.26 |
+| **P53-M21** | `RefreshOne` 里**去掉「只有 need_refresh 才认领」的前置判断** ⇒ 对不是 need_refresh 的号也会认领 | T53.28 |
+| **P53-M22** | `releaseClaim` 里**重新吞掉所有归还错误**（忽略非 `ErrLeaseLost` 的错误）⇒ 归还失败不可观测 | T53.29 |
 
 ### 6.1 硬约束
 
@@ -1390,3 +1410,61 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go internal/pool/p
   ⇒ 高 id 的号**永远轮不到** ⇒ **饥饿**。
   ⚠️ 这是**既有行为**（今天 `ListByStatus` 就是按 id 升序）⇒ **Task 2 不改**
   ⇒ 记在这里，**将来另开卡**（改排序会改变既有行为 ⇒ 要单独拍板）。
+
+### 第八轮（2026-12-04 · Task 2 的**任务评审**回来 ⇒ 修方案 + 开修复轮 1/5）
+
+**触发**：Task 2 的实现（`aac7f2f`）与报告（`a437987`）已交回 ⇒ 协调方独立验收通过 ⇒ 派**任务评审**
+（评审包 `review-dbd2f49..aac7f2f.diff`）⇒ 评审结论：**任务质量 = 需要修改**，**0 Critical / 3 Important / 5 Minor**。
+
+**协调方自己复做的验收**（不信报告，信命令）：
+`go build ./... && go vet ./... && go test ./... -count=1` ⇒ **全绿**；
+契约套件 **T53.1~T53.15 十五条逐条 PASS**；新用例 T53.16~T53.19 四条 PASS；
+**五条变异 P53-M14~P53-M18 全部由协调方在仓库外的干净拷贝上独立复做**
+（锚点命中数 = 1、编译通过、红在指定用例、还原后 sha1 一致、临时目录已删）
+⇒ **变异证据成立**。
+
+**三条 Important 的裁决**（**没有一条是「方案要求的」** ⇒ 全部进修复循环，**不必问人**）：
+
+| # | 评审说的 | 协调方裁决 |
+|---|---|---|
+| **I-1** | `ctx` 取消时 `Sweep` 直接 `return`，**本批已认领但未处理的 claim 既不归还也不消费** ⇒ 租约挂到 TTL（续期 20 分钟 / 到期 2 分钟） | **成立**。简报 §4.0 明文「**不许两条都不做**」⇒ 实现的偏差，不是方案的要求 ⇒ **进修复轮** |
+| **I-2** | `RefreshOne` 的认领面过宽（守卫只挡 `fresh`）⇒ `in_use` 且租约已过期的号会被认领 ⇒ 归还时 `ReleaseMaintenance`（不看 status）把租约两列清空 ⇒ 号停在 `in_use` + `lease_expires_at IS NULL` ⇒ `ReclaimExpiredLeases`（要求 `IS NOT NULL`）**永远收不回来** ⇒ **号永久退出池子** | **成立，且比评审说的更值得修**：今天 `RefreshOne` 无生产调用点（只有定义），但**Task 5 一接线就爆**。⚠️ **根因在方案自己的参考实现里**（§3.2 的 `claimMaintenanceByID` 只挡 `fresh`）⇒ 走「**先订正方案，再修代码**」的老规矩 ⇒ **第八轮已订正 §3.1 / §3.2**（见下） |
+| **I-3** | `releaseClaim` 把**所有**归还错误吞掉（含写库失败）⇒ 报告里看不到任何痕迹（`Failed=0`）⇒ 运维看不出「号为什么没被续」 | **成立**。简报只授权忽略 `ErrLeaseLost` ⇒ 吞掉写库失败是**偏差** ⇒ **进修复轮** |
+
+**⇒ 第八轮的方案订正（两处，都在「参考实现」里）**：
+
+1. **§3.1 的 `ClaimForMaintenanceIDs` 接口注释** ——
+   原话「**守卫与 `ClaimForMaintenance` 同一套**」是**不准确**的
+   （只有「租约空着或已过期」那一半相同；状态那半是 `status IN (给定集合)` vs 「不是 fresh」）
+   ⇒ 改成**逐条写清**：状态那半是「**永不碰 fresh、永不碰 in_use**」。
+2. **§3.2 的 `claimMaintenanceByID` 参考实现** ——
+   守卫从 `status <> 'fresh'` 改成 **`status NOT IN ('fresh','in_use')`**（参数多一个），
+   并把「为什么必须挡 `in_use`」的完整链条写进注释
+   （租约已过期但未回收的 in_use 号 ⇒ 覆盖 lease_token ⇒ 归还清空租约两列 ⇒ 回收路径永远收不回来 ⇒ **号永久退出池子**）。
+
+⇒ ⚠️ **Task 3（Postgres）必须照抄订正后的这一段** —— 否则两套实现的语义会漂
+⇒ **Task 3 的 brief 必须把 §3.1/§3.2 订正后的原文逐字贴进去**（协调方写 brief 时办）。
+
+**评审的 ⚠️ 项与 Minor 的处置**：
+
+- ⚠️ **Task 3 的 Postgres 实现要照抄接口注释** —— 已由上面的方案订正解决（**Task 3 brief 必须贴逐字原文**）。
+- ⚠️ **`cmd/gateway/worker.go:280`、`:309` 的日志文案还写「候选 %d」** —— `Candidates` 现在是**认领数**
+  ⇒ **本卡不许改 `cmd/**`** ⇒ **记进 Task 5 的义务**（Task 5 是接线卡，本来就要动 `cmd/gateway`）。
+- Minor 1（TTL 只覆盖**单次调用**，批量 20 个 × 600 秒 ≫ 1200 秒 ⇒ 后面的号会漏保护）⇒ **顺带把注释补上**（不改行为）。
+- Minor 2（`cmd/gateway` 文案）⇒ 同上，归 Task 5。
+- Minor 3（**没有用例覆盖「归还」这条分支**，也没有覆盖 `ctx` 取消路径）⇒ **进修复轮**
+  （I-1 / I-3 的修复本来就要新用例，顺带钉住）。
+- Minor 4（报告里 `go test ./...` 只给了散文、没给真实输出行；提交清单没写自己的提交号）⇒ **进修复轮**
+  （新报告必须给**真实输出行** + 自己的提交号）。
+- Minor 5（`leaseIDs` 与 `claimIDs` 跨包重复）⇒ **不改**，记档（跨包无法复用）。
+
+**⇒ 本轮（Task 2 修复轮 1/5）要做的事**：
+① I-1：`ctx` 取消时**归还本批未处理的 claim**（⚠️ 归还要用**不被取消的 ctx**，否则归还本身必失败）；
+② I-2：`RefreshOne` 只在**当前状态就是 `need_refresh`** 时才认领（这正是简报 §4.1 写的
+「点名续期一个不是 need_refresh 的号 ⇒ 认领不到 ⇒ 什么都不做」）**+** 按第八轮订正后的守卫挡 `in_use`；
+③ I-3：`releaseClaim` **不再吞掉非 `ErrLeaseLost` 的错误** ⇒ 计入 `Failed` + 进失败明细；
+④ 新用例（每条修复都要有用例钉住）+ 新变异（每条修复都要交出变异证据）。
+
+⚠️ **编号**：**T53.20~T53.25 仍归 Task 4 / Task 5**（令牌库 / 用量库 / 接线 / 端到端）⇒
+修复轮 1/5 的四条新用例**从 T53.26 起编**（T53.26 / T53.27 / T53.28 / T53.29），
+变异同理从 **P53-M19 起编**（P53-M19~P53-M22）⇒ **不与后面几个 Task 的编号撞车**。

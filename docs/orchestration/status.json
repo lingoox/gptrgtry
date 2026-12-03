@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04 05:16:43",
+  "generated_at": "2026-12-04 06:09:41",
   "counts": {
     "done": 39,
     "doing": 1,
@@ -790,14 +790,14 @@
         "P3-4",
         "P5-1"
       ],
-      "stage": "review",
-      "fix_round": "",
+      "stage": "impl",
+      "fix_round": "1/5",
       "goal": "账号池跨节点共享，保证同一账号不被两个节点同时使用。",
       "result": "跨节点场景下账号不被重复借出。",
       "human_only": false,
-      "agent": "coord=review-pending",
+      "agent": "fix1=subagent(ab9fb3403dda1f68c)",
       "updated": "2026-12-04",
-      "commit": "932296b,fc646a6,a4d21bd,753ba05,7a294ee",
+      "commit": "932296b,fc646a6,a4d21bd,753ba05,7a294ee,aac7f2f,a437987",
       "file": "docs/orchestration/tasks/P5-3.md"
     },
     {
