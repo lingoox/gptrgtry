@@ -474,3 +474,203 @@ i/lf    w/lf    attr/                 	internal/gateway/token_test.go
   ⇒ 本轮沿用方案给的文案，不自行改动。
 
 **无其它顾虑。**
+
+---
+
+# 修复轮 1（Task 2）
+
+- **需求来源**：`.superpowers/sdd/2026-12-03-p4-5-access-token/task-2-fix1-brief.md`
+- **背景**：Task 2 的任务评审给出 **规格 ✅ / 质量 ✅、Critical 0 / Important 1 / Minor 3**。
+  那 1 条 Important（F-1）住在**方案自己的参考实现**里 ⇒ 按本项目先例**先订正方案、再改代码**
+  （方案已订正并在仓库外副本上复验完毕）⇒ 本轮把实现改成与订正后的方案**逐字一致**，
+  并用一条新用例把这条行为**钉住**。
+- **代码提交**：`707ee9a`
+- **报告提交**：（见本节提交后的 SHA）
+
+## 一、改了哪三处（`internal/gateway/server.go`）
+
+### ④-a　删掉函数第一行的 `ctx := r.Context()` **和它后面那个空行**
+
+```diff
+ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
+-	ctx := r.Context()
+-
+ 	// ⚠️ **鉴权在最前面** —— 令牌不对的请求连白名单都不该进(L12:两道门独立,
+```
+
+### ④-b　鉴权块**原样保留**，一个字未改
+
+```go
+	// ⚠️ **鉴权在最前面** —— 令牌不对的请求连白名单都不该进(L12:两道门独立,
+	// 但**先后是有讲究的**:先认「你是谁」,再判「你能不能来」)。
+	// ⚠️ **令牌一旦装上就是强制的** —— 少了它就没有身份,后面两道门都无从谈起。
+	if s.authenticator != nil {
+		tok, err := s.authenticator.Authenticate(r)
+		if err != nil {
+			writeInvalidAPIKey(w)
+			return
+		}
+		// ⚠️ **把令牌放进 context** —— 白名单与限流都从 context 里取它(L8)。
+		r = WithToken(r, tok)
+	}
+```
+
+### ④-c　在鉴权块的结束大括号之后（白名单块之前）**插入**
+
+```go
+	// ⚠️ **ctx 在鉴权之后捕获** —— 令牌在 `r.Context()` 里
+	// (L10/L17:P4-6 的取数口子就是 `gateway.TokenFromContext(ctx)`)
+	// ⇒ 早 capture 会拿不到令牌,用量会静默归不到 token id。
+	ctx := r.Context()
+```
+
+> ⚠️ ④-c 里的那个**空行**（插在鉴权块之后、`ctx := r.Context()` 之前）**留着** ——
+> 方案 §三·3.5 ④-c 的参考实现里有它，本轮**逐字一致**是硬要求。
+> ⚠️ **三处缺一不可**：只删不插 ⇒ `ctx` 未定义 ⇒ 编译失败；只插不删 ⇒ `ctx` 重复声明 ⇒ 编译失败。
+> 本次三处**同时**做了，编译通过。
+
+### 为什么必须挪（F-1 的机制）
+
+`WithToken` 返回的是**带新 context 的新 request** ⇒ 令牌在 **`r.Context()`** 里，
+而**早捕获的 `ctx` 变量里没有令牌** ⇒ 下游走 `s.generateAll(ctx, req)` ⇒ 传下去的是那个**旧的 `ctx`**
+⇒ 方案 §七 指定的取数口子 **`gateway.TokenFromContext(ctx)` 恒为空**
+⇒ **用量会静默归不到 token id**（不报错，只是记不上）。
+
+## 二、`internal/gateway/token_test.go` 的新增
+
+| 改动 | 内容 |
+|---|---|
+| `import` 块 | 加 `"context"`（**排在 `"encoding/json"` 前面** —— gofmt 的排序要求） |
+| 新增类型 | `ctxClient`（会**记住 context** 的假生图客户端） |
+| 新增用例 | `TestTokenReachesDownstreamContext`（T45.32）—— **插在 T45.23 之前** |
+
+两处代码块均用脚本从 fix1 brief **原样抽出**后落盘（与方案逐字一致），未手改任何字符。
+
+`TestTokenReachesDownstreamContext` 钉住的正是 F-1：
+`ctxClient` 记住 `Generate` 收到的 ctx ⇒ 断言**下游拿到的 context 里有令牌、且 id 对得上**。
+
+## 三、测试结果（真实输出）
+
+### `go build ./...` && `go vet ./...`
+
+```
+BUILD OK
+VET OK
+```
+
+### `go test ./internal/gateway/ -count=1`
+
+```
+ok  	gptrgtry/internal/gateway	0.336s
+```
+
+### 新用例 + 相关用例的 `-v` 输出
+
+```
+=== RUN   TestAuthSchemeIsCaseInsensitive
+--- PASS: TestAuthSchemeIsCaseInsensitive (0.00s)
+=== RUN   TestAuthRejects
+--- PASS: TestAuthRejects (0.00s)
+    --- PASS: TestAuthRejects/没有_Authorization_头 (0.00s)
+    --- PASS: TestAuthRejects/不是_bearer (0.00s)
+    --- PASS: TestAuthRejects/bearer_后面是空的 (0.00s)
+    --- PASS: TestAuthRejects/只有_bearer_这个词 (0.00s)
+    --- PASS: TestAuthRejects/未知_secret (0.00s)
+    --- PASS: TestAuthRejects/已吊销的令牌 (0.00s)
+=== RUN   TestAuthErrorBodyLeaksNothing
+--- PASS: TestAuthErrorBodyLeaksNothing (0.00s)
+=== RUN   TestAuthOptional
+--- PASS: TestAuthOptional (0.00s)
+=== RUN   TestAuthBeforeWhitelist
+--- PASS: TestAuthBeforeWhitelist (0.00s)
+=== RUN   TestAuthFailureDoesNotConsumeLimiter
+--- PASS: TestAuthFailureDoesNotConsumeLimiter (0.00s)
+=== RUN   TestTokenReachesDownstreamContext
+--- PASS: TestTokenReachesDownstreamContext (0.00s)
+=== RUN   TestTokenFromContext
+--- PASS: TestTokenFromContext (0.00s)
+PASS
+ok  	gptrgtry/internal/gateway	0.228s
+```
+
+⚠️ 测试全部**剥掉 `OPENAI_*` 环境变量**后跑的
+（`env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN -u OPENAI_REFRESH_TOKEN`）。
+
+## 四、变异自证（真实输出）
+
+**做法**：仓库**外**的副本（`D:/tmp/p45t2fix1/`）+ 一份 pristine 快照（`D:/tmp/p45t2fix1_pristine/`）。
+变异 = **把 `ctx := r.Context()` 挪回鉴权块之前**（删掉 ④-c 那块 + 在函数第一行插回 `ctx := r.Context()`）。
+⚠️ **只删不插会让 `ctx` 未定义 ⇒ 编译失败 ⇒ 那是假红** ⇒ 本次**删与插同时做**。
+
+```
+==============================================================================
+变异: 把 `ctx := r.Context()` 挪回鉴权块之前
+  锚点命中(④-c 的 ctx 块): 1  (要求 = 1)
+  锚点命中(handleImages 首行): 1  (要求 = 1)
+  变异后 md5: f1a800a8a38d02f9b313a61eb0f2e482
+  go test rc: 1
+  关键输出  :
+      --- FAIL: TestTokenReachesDownstreamContext (0.00s)
+      FAIL
+      FAIL	gptrgtry/internal/gateway	0.426s
+      FAIL
+  红的形态  : 断言失败
+  还原后 md5: 130bfe7128d17f79d4673ecb912ac4c2  (变异前 130bfe7128d17f79d4673ecb912ac4c2) => 一致
+  还原后测试: 全绿
+==============================================================================
+判定: 断言失败
+```
+
+| 验收项 | 结果 |
+|---|---|
+| 锚点命中次数 | **1**（④-c 的 ctx 块）与 **1**（`handleImages` 首行） |
+| 红了没有 | **红了**（`go test rc: 1`） |
+| 红在什么上 | **断言失败**（`--- FAIL: TestTokenReachesDownstreamContext`）—— **不是**编译失败、**不是** panic |
+| 命中预期用例 | ✅ `TestTokenReachesDownstreamContext`（且**只**红这一条） |
+| md5 还原 | ✅ 还原后 `130bfe7128d17f79d4673ecb912ac4c2` = 变异前同值 ⇒ **一致** |
+| 还原后测试 | ✅ **全绿** |
+| 还原方式 | **pristine 副本 `cp` 回去 + md5 比对**；全程**零 `git checkout --`** |
+| 脚本与副本 | 跑完即 `rm -rf` 删除，**绝不入库** |
+
+> 📌 一个顺带的交叉验证：变异后的 md5 `f1a800a8a38d02f9b313a61eb0f2e482`
+> **正是修复前那个 `server.go` 的 md5**（见上文 Task 2 的变异表）
+> ⇒ 说明这次变异**精确地**把文件还原成了「ctx 在鉴权之前捕获」的原状态，没有引入别的改动。
+
+## 五、有没有越权改别的文件
+
+**没有。** 本轮的全部改动只有三个文件：
+
+| 文件 | 改动 |
+|---|---|
+| `internal/gateway/server.go` | **只改 `handleImages` 里的三处**（④-a / ④-b / ④-c），见 §一 |
+| `internal/gateway/token_test.go` | **只加** `context` import + `ctxClient` 类型 + `TestTokenReachesDownstreamContext` |
+| `docs/orchestration/reports/P4-5-task2-report.md` | **追加**本节 |
+
+```bash
+$ git diff --stat HEAD~1
+ internal/gateway/server.go     |  7 ++++--
+ internal/gateway/token_test.go | 52 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 57 insertions(+), 2 deletions(-)
+```
+
+明确**不许改**的 `internal/gateway/token.go`、`whitelist.go`、`limiter.go`、`internal/gateway/` 下其它文件、
+`internal/token/**`、`internal/pool/**`、`docs/superpowers/plans/**`、`docs/orchestration/tasks/**`
+—— 本轮**一个字节都没动**。
+
+## 六、gofmt
+
+```bash
+$ gofmt -l internal/gateway/
+(输出为空)
+$ git show :internal/gateway/server.go     | gofmt -d   # 空
+$ git show :internal/gateway/token_test.go | gofmt -d   # 空
+```
+
+索引版与工作区**都**干净。
+
+## 七、顾虑
+
+**无。**
+
+（上一轮那条 `NewServer` 空白对齐的顾虑**依然有效且未被本轮改动触及** —— 本轮 `server.go` 的 diff
+不含 `NewServer` 那一段，那 8 行空白对齐保持原样。）
