@@ -8859,3 +8859,58 @@
 - **建议做法**：用 `url.Parse` 解析并校验 scheme/host（`http`/`https`），
   非法就在构造期报错。
 - **状态**：todo（Minor / 整分支评审处置）
+
+## M631 · 「退出码 0」这条契约没被任何断言钉住
+
+- **来源卡**：[P5-1](P5-1.md) · Task 3 评审（Minor 1）
+- **位置**：`cmd/control/main.go:91`、`cmd/control/main_test.go:455`
+- **事实**：把 `return 0` 改成 `return 1`，**整包仍然全绿** —— 测试只验证了前提（`run` 返回 nil），
+  没验证结论（`exitCode` 真的返回 0）。
+- **成因**：`exitCode` 自己的 ctx 来自信号、**无法注入**，所以测试绕过了它直接调 `run(ctx, …)`。
+- **影响**：回归防护缺口，**不是功能缺陷**。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M632 · `OnError` 同步写 stderr ⇒ stderr 卡住会把心跳循环整个卡死
+
+- **来源卡**：[P5-1](P5-1.md) · Task 3 评审（Minor 2）
+- **位置**：`cmd/control/main.go:226-228`
+- **事实**：`agent.Config.OnError` 是**同步**回调、在 agent 主循环里被调用；
+  `agent` 的文档明写「回调必须快速返回、不要阻塞」⇒ **stderr 写阻塞 = 心跳循环卡死**。
+- **判定**：当前实现与 §3.5 的逐字参考实现**一致** ⇒ **可接受**。
+- **建议**：P5-2 / P5-4 改成走带缓冲的 channel，别在 agent 的回调里直接做阻塞写。
+- **状态**：todo（Minor / 归属 P5-2、P5-4）
+
+## M633 · `-node-id` 留空时，出错行里的节点名是空的
+
+- **来源卡**：[P5-1](P5-1.md) · Task 3 评审（Minor 3）
+- **位置**：`cmd/control/main.go:227`、`cmd/control/main.go:233`
+- **事实**：`agent.New` 在 `-node-id` 留空时**自己取主机名**，而 `agent.Agent` **没暴露 `NodeID()`**
+  ⇒ 那行出错日志里的节点名是**空的** —— 恰恰是排障最需要节点身份的那一行没有身份。
+- **修它要动 `internal/control/agent`**（本卡禁改）⇒ **上游遗留**。
+- **状态**：todo（Minor / 归属 P5-2 或 P5-4：给 `agent.Agent` 补一个 `NodeID()`）
+
+## M634 · `http.Server` 只有 `ReadHeaderTimeout`，没有 `IdleTimeout` / `WriteTimeout`
+
+- **来源卡**：[P5-1](P5-1.md) · Task 3 评审（Minor 4）
+- **位置**：`cmd/control/main.go:186-189`
+- **事实**：慢速 body 的连接可以长期占着。
+- **影响**：低 —— 默认只监听回环，风险可控；多节点部署要写 `0.0.0.0` 时才需要看这条。
+- **状态**：todo（Minor / 整分支评审处置；与 **P5-4** 的暴露面相关）
+
+## M635 · 上游错误的「透传 ⇒ 退出码 1」没断言
+
+- **来源卡**：[P5-1](P5-1.md) · Task 3 评审（Minor 5 之一）
+- **位置**：`cmd/control/main.go:88`
+- **事实**：`run` 返回的**非 usage 类**错误 ⇒ `exitCode` 回 **1**（这条路径**没有断言**）。
+- **影响**：低。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M636 · `control` 的运维手册还没写（模板不在 `config/README.md` 索引里）
+
+- **来源卡**：[P5-1](P5-1.md) · Task 3 评审（Minor 5 之三）
+- **事实**：`config/control.example.conf` 已落盘，但**没有手册**说明怎么起 master/agent。
+  ⚠️ `config/README.md` 是**代理**配置模板的索引（标题「代理配置模板」）⇒ **不该**把 control 塞进去；
+  且本卡 brief 明令**不许**改那个文件 ⇒ **不是本卡的缺陷**。
+- **归属**：方案 §七 已把它列为**下游义务** ⇒ **P5-2 或另开卡**写 `docs/control-ops.md`
+  （⚠️ **不许**写进 `docs/gateway-ops.md` —— 那份手册的验收写死「每条命令都能在 `cmd/gateway` 的子命令表里找到」）。
+- **状态**：todo（Minor / 归属 P5-2 或另开卡）

@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-03 23:55:38",
+  "generated_at": "2026-12-04 00:24:54",
   "counts": {
-    "done": 35,
-    "doing": 1,
+    "done": 36,
+    "doing": 0,
     "todo": 14,
     "blocked": 0,
     "human": 4
   },
-  "next": "P5-1",
-  "next_todo": "X-4",
-  "in_flight": [
-    "P5-1"
-  ],
+  "next": "P5-2",
+  "next_todo": "P5-2",
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -706,18 +704,18 @@
       "title": "节点注册与健康检查",
       "phase": "P5",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P4-1"
       ],
-      "stage": "review",
+      "stage": "archive",
       "fix_round": "3/5",
       "goal": "多节点部署时，节点向主控注册并上报健康。",
       "result": "主控能看到所有节点及其健康状态。",
       "human_only": false,
-      "agent": "rereview2=subagent(a8cea0a8c7769ebb4,resumed)",
-      "updated": "2026-12-03",
-      "commit": "",
+      "agent": "impl1=subagent(ade507f8d693cd01b); review1=subagent(a5653bb205f124c67); fix1=impl1(resumed); re-review1=subagent(a5653bb205f124c67); impl2=subagent(a30c3129c8497af35,api-429-中断,协调方接管收尾); review2=subagent(a8cea0a8c7769ebb4); fix1b=impl2(resumed); re-review2=subagent(a8cea0a8c7769ebb4); fix2=协调方(接管); re-review3=subagent(a8cea0a8c7769ebb4); impl3=subagent(a754deef32176c4c2); review3=subagent(a9c63a0d62a86d974)",
+      "updated": "2026-12-04",
+      "commit": "61d9c07,98eaafa,14214ee,77e43be,2165ca2,05e9217,d40f10e,c3b96da,660a548,48460f9,69ed325,51409e0,8000a52,1e507ea,87daad7",
       "file": "docs/orchestration/tasks/P5-1.md"
     },
     {
