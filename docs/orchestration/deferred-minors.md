@@ -7875,3 +7875,30 @@
 - **为什么不是缺陷**：**行尾噪音**，不是逻辑问题；diff 与 `gofmt` 都干净。
 - **建议**：不必处理；下次谁动这些文件时 Git 会按 `autocrlf` 还原成 CRLF。
 - **状态**：accepted（Minor / 行尾噪音）
+
+---
+
+## M536 · 用「表里 `message` 为空」当「这一行允许回显上游正文」的**信号**
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 2 的评审（Minor 3）
+- **位置**：`internal/gateway/images.go` 的 `if oc.message == "" { oc.message = upstreamMessage(err) }`
+- **事实**：今天 `classifyUpstream` 只产出三类 ⇒ 该条件等价于 `cat == catUpstreamFailure`；
+  但将来若新增一行**空文案**的类别，**上游正文（可能含提示词片段）会被回显给调用方**。
+- **为什么不是缺陷**：**方案钦定的通用规则**（表给默认文案、调用点可覆盖；L8/L9/L17）——
+  「表里没给文案 ⇒ 用上游的脱敏正文」本身是自洽的规则，不是漏洞。
+- **建议**：**不改**。若将来新增类别，**给那一行填上固定文案**即可（不必改判定逻辑）。
+- **状态**：accepted（Minor / 规则自洽）
+
+---
+
+## M537 · 对外的 `error.type` 直接复用成 `usage.Event.ErrorKind` ⇒ 占用了 `invalid_request_error` / `rate_limit_error` 两个语义
+
+- **来源卡**：[P4-7](tasks/P4-7.md) · Task 2 的评审（Minor 4）+ 实现者顾虑 2
+- **位置**：`internal/gateway/server.go` 的 `s.recordUsage(ctx, r, 0, false, ge.kind)`
+- **事实**：「策略拒绝」记成 `invalid_request_error`（在 OpenAI 语义里是「参数不合法」）、
+  「额度耗尽」记成 `rate_limit_error`（在 OpenAI 语义里是「网关限流」）。
+  库内**不会歧义**（网关自己限流那条路**根本不记用量**）⇒ 这两个值不会同时出现在库里。
+- **为什么不是缺陷**：**方案钦定**（L6/L7：`ErrorKind` = 对外的 `error.type`；
+  P4-6 已对齐过口径），且库内不歧义。
+- **建议**：**P4-8 的管理面**若按 `ErrorKind` 分组统计，确认一次这两个值的含义即可。
+- **状态**：todo（P4-8 前瞻确认）
