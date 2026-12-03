@@ -7,6 +7,7 @@
 //	gateway [-config path] token list
 //	gateway [-config path] token revoke -id tok_xxx
 //	gateway [-config path] import -file accounts.jsonl
+//	gateway [-config path] usage -apikey <明文 apikey>
 //
 // 配置文件用 P0-5 那套「一行一个开关」的格式(见 config/gateway.example.conf):
 // 值里可以写 ${NAME},解析时换成环境变量的值 ⇒ 口令/token 不落盘。
@@ -44,6 +45,7 @@ const (
 	cmdServe  = "serve"
 	cmdToken  = "token"
 	cmdImport = "import"
+	cmdUsage  = "usage"
 )
 
 // token 子命令的二级动作。
@@ -118,6 +120,11 @@ type options struct {
 	tokenName string
 	tokenID   string
 
+	// apiKey 是对外访问令牌的**明文** apikey(usage 子命令用)。
+	//
+	// ⚠️ **只在这里出现一次** —— 用完就丢,不许落日志、不许落配置文件。
+	apiKey string
+
 	// ---- import ----
 	importFile    string
 	proxySticky   string
@@ -184,6 +191,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  gateway [-config path] token list")
 	fmt.Fprintln(w, "  gateway [-config path] token revoke -id <令牌 id>")
 	fmt.Fprintln(w, "  gateway [-config path] import -file <JSONL 文件>")
+	fmt.Fprintln(w, "  gateway [-config path] usage -apikey <明文 apikey>")
 }
 
 // parseCommand 解析命令行。
@@ -197,7 +205,8 @@ func parseCommand(args []string, out io.Writer) (*command, error) {
 		return nil, err
 	}
 	if len(rest) == 0 {
-		return nil, fmt.Errorf("%w:要给子命令 %s / %s / %s", errUsage, cmdServe, cmdToken, cmdImport)
+		return nil, fmt.Errorf("%w:要给子命令 %s / %s / %s / %s",
+			errUsage, cmdServe, cmdToken, cmdImport, cmdUsage)
 	}
 	cmd := &command{name: rest[0]}
 	rest = rest[1:]
@@ -227,8 +236,9 @@ func parseCommand(args []string, out io.Writer) (*command, error) {
 	if err := fs.Parse(parseArgs); err != nil {
 		return nil, err
 	}
-	if cmd.name != cmdServe && cmd.name != cmdToken && cmd.name != cmdImport {
-		return nil, fmt.Errorf("未知子命令 %q(可用:%s / %s / %s)", cmd.name, cmdServe, cmdToken, cmdImport)
+	if cmd.name != cmdServe && cmd.name != cmdToken && cmd.name != cmdImport && cmd.name != cmdUsage {
+		return nil, fmt.Errorf("未知子命令 %q(可用:%s / %s / %s / %s)",
+			cmd.name, cmdServe, cmdToken, cmdImport, cmdUsage)
 	}
 	return cmd, nil
 }
@@ -276,6 +286,8 @@ func registerFlags(fs *flag.FlagSet, o *options) {
 
 	fs.StringVar(&o.tokenName, "name", "", "令牌的名字(token create 用)")
 	fs.StringVar(&o.tokenID, "id", "", "令牌 id(token revoke 用)")
+	fs.StringVar(&o.apiKey, "apikey", "",
+		"对外访问令牌的明文 apikey(usage 子命令用);建议写 -apikey=${NAME} 走配置文件,别直接敲在命令行上(ps 看得见)")
 
 	fs.StringVar(&o.importFile, "file", "", "账号导入文件(JSONL)")
 	fs.StringVar(&o.proxySticky, "proxy-sticky", "", "粘性会话网关地址(import 用):http://host:port 或 socks5://host:port")
@@ -297,6 +309,8 @@ func run(ctx context.Context, cmd *command, stdout, stderr io.Writer) error {
 		return runToken(ctx, cmd, stdout, stderr)
 	case cmdImport:
 		return runImport(ctx, cmd, stdout, stderr)
+	case cmdUsage:
+		return runUsage(ctx, cmd, stdout)
 	default:
 		return fmt.Errorf("未知子命令 %q", cmd.name)
 	}
