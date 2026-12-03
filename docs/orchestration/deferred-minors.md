@@ -7980,3 +7980,58 @@
   `handleImages` 里的两处 400 归不归表管），**再**动手收口 ——
   **不要**直接往 `outwardTable` 里加行（那会绕过决策、把一个尚未定性的类别固化进表）。
 - **状态**：todo（Minor / 收口未闭环，整分支评审处置；注意上面第 ②③ 点 ⇒ 范围比原先记的大）
+
+---
+
+## M543 · 配置文件「不是开关」的错误用 `%q` 回显**整行** ⇒ 行内若含明文口令，口令会进错误文本
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 1 的评审（Minor 3 的后半段）
+- **位置**：`internal/cliconf/cliconf.go` 的 `ConfigFileArgs` ——
+  `fmt.Errorf("配置文件 %s 第 %d 行不是开关(要以 - 开头): %q", path, lineNo, line)`
+- **事实**：用户若把 `-` 漏写成 `proxy-token=明文口令`，这一行**整行**被 `%q` 回显 ⇒
+  **明文口令进了错误文本**，与全局约束「错误信息里不回显凭据」**擦边**。
+- **为什么不是缺陷**：**评审者明确指出「修它会改变行为」**（错误文本变了 ⇒ 可能打断既有调用点）
+  ⇒ 不在本轮 Task 1 的修复范围里。
+- **建议**：整分支评审时决定「错误文本里要不要回显行内容」——
+  稳妥做法是**只回显开关名**（`proxy-token=…` 的 `…` 部分打码）或干脆不回显行内容。
+- **状态**：todo（Minor / 错误文本可能带出凭据，整分支评审处置）
+
+---
+
+## M544 · `cmd/regtest` 同包里 `writeSharedConfig` 与 `writeConfig` 两个近似重复的写文件 helper
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 1 的评审（Minor 5）
+- **位置**：`cmd/regtest/config_cliconf_test.go` 的 `writeSharedConfig`
+  vs `cmd/regtest/config_test.go` 的 `writeConfig`（**只差文件名**）
+- **事实**：同一个包、同一个测试二进制里的两个 helper，只差文件名；
+  原注释的理由「避免耦合」在**同包**里站不住（同包 helper 本来就共享）。
+- **为什么不是缺陷**：纯冗余，**不影响任何断言**；且 `config_test.go` **一个字都不许改**（L6）
+  ⇒ 复用它不违规，但本轮选择了**不加**（评审把它定为 Minor，Minor 不进修复循环）。
+- **建议**：整分支评审时二选一 —— 复用 `writeConfig`，或把它改名成更明确的
+  `writeConfigFile(t, name, content)` 供两处共用。
+- **状态**：todo（Minor / 同包重复 helper，整分支评审处置）
+
+---
+
+## M545 · T48.6 的「开关个数相等」断言用 map 长度 ⇒ **看不见重名开关**
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 1 的评审（Minor 6）
+- **位置**：`cmd/regtest/config_cliconf_test.go` —— `if len(got) != len(want)`
+- **事实**：`got` 是 `map[string]string` ⇒ **重名开关会被 map 吃掉**。
+  配置文件里同一个开关写两遍时，`len(got)` 仍然等于 `len(want)` ⇒ 这条断言**看不见**。
+  当前测试用的配置文件没有重名开关 ⇒ 今天**不构成缺陷**。
+- **建议**：要真的守住「不许多也不许少」，直接比 `len(fileArgs)` 与**期望切片的元素个数**，
+  再逐个比对（而不是比 map 的长度）。
+- **状态**：todo（Minor / 断言偏弱，整分支评审处置）
+
+---
+
+## M546 · T48.1 用 `strings.Contains(r, "config")` 判「剩下的参数里不该还有 config」⇒ 将来加 `-config-dir` 会平白红一次
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 1 的评审（Minor 7）
+- **位置**：`internal/cliconf/cliconf_test.go` 的 `TestSplitConfigArg`
+- **事实**：子串判据对**无关参数**（`-config-dir`、`-list-configs`）会误报
+  ⇒ 将来有人加这类开关，这条测试会**平白红**一次，然后被人「顺手改宽」⇒ 判据就彻底废了。
+- **建议**：改成精确判据 ——
+  `r == "-config" || r == "--config" || strings.HasPrefix(r, "-config=") || strings.HasPrefix(r, "--config=")`。
+- **状态**：todo（Minor / 断言判据偏宽，整分支评审处置）
