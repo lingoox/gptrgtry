@@ -180,15 +180,15 @@ acceptance:
 | P3 | 账号池 | 12 | 0 | 1 | 0 | 0 | 13 |
 | P4 | 网关 | 11 | 0 | 0 | 0 | 0 | 11 |
 | P5 | 分布式控制面 | 2 | 1 | 1 | 0 | 0 | 4 |
-| X | 横切 | 0 | 0 | 3 | 0 | 1 | 4 |
+| X | 横切 | 0 | 0 | 5 | 0 | 1 | 6 |
 
-**合计 54 张卡片**：✅ done 37 · 🔄 doing 1 · ⬜ todo 12 · ⚠️ blocked 0 · 👤 human 4
+**合计 56 张卡片**：✅ done 37 · 🔄 doing 1 · ⬜ todo 14 · ⚠️ blocked 0 · 👤 human 4
 
 **正在做（loop 优先处理）**：`P5-3`
 
 **下一个该干的任务**：`P5-3`
 
-（队列里排在下一个的待办卡：`X-4`）
+（队列里排在下一个的待办卡：`X-4a`）
 
 ## 全量任务表
 
@@ -233,7 +233,9 @@ acceptance:
 | [`P5-1`](tasks/P5-1.md) | 🟡 next | 节点注册与健康检查 | ✅ done | P4-1 | 多节点部署时，节点向主控注册并上报健康。 |
 | [`P5-2`](tasks/P5-2.md) | 🟡 next | 配置下发（并发数、限流规则） | ✅ done | P5-1 | 主控能统一下发并发数与限流规则，各节点热生效。 |
 | [`P5-3`](tasks/P5-3.md) | 🟡 next | 跨节点账号分配 | 🔄 doing | P3-4, P5-1 | 账号池跨节点共享，保证同一账号不被两个节点同时使用。 |
-| [`X-4`](tasks/X-4.md) | 🟡 next | 分支整枝评审 + 遗留 Minor 的合并前 triage | ⬜ todo | P4-8 | 在把这条分支合回主干之前，对全分支的改动做一次整体评审，并把 deferred-minor… |
+| [`X-4a`](tasks/X-4a.md) | 🟡 next | 遗留 Minor 的合并前分诊（前半 M1~M340） | ⬜ todo | P4-8 | 把 deferred-minors.md 里前一半（M1~M340）的每一条 Minor … |
+| [`X-4b`](tasks/X-4b.md) | 🟡 next | 遗留 Minor 的合并前分诊（后半 M341~M669） | ⬜ todo | P4-8, X-4a | 把 deferred-minors.md 里后一半（M341~M669）的每一条 Mino… |
+| [`X-4`](tasks/X-4.md) | 🟡 next | 分支整枝评审 + 遗留 Minor 的合并前 triage | ⬜ todo | P4-8, P5-3, X-4a, X-4b | 在把这条分支合回主干之前，对全分支的改动做一次整体评审，并把 deferred-minor… |
 | [`P0-7`](tasks/P0-7.md) | ⚪ later | 浏览器画像池修正（DeviceMemory 与 Platform/UA 矛盾） | ⬜ todo | P0-6 | 修掉既有画像池里真实 Chrome 不存在的字段，以及 UA 池与 navigator.p… |
 | [`P2-8`](tasks/P2-8.md) | ⚪ later | 改图 / 图生图（参考图上传） | ⬜ todo | P2-4 | 支持上传参考图并做改图/图生图。 |
 | [`P2-9`](tasks/P2-9.md) | ⚪ later | 注册/登录链路也走模板画像（sentinel/client.go） | ⬜ todo | P2-2 | 让 internal/sentinel/client.go 与 internal/so/s… |

@@ -1,14 +1,14 @@
 {
-  "generated_at": "2026-12-04 04:06:17",
+  "generated_at": "2026-12-04 04:10:28",
   "counts": {
     "done": 37,
     "doing": 1,
-    "todo": 12,
+    "todo": 14,
     "blocked": 0,
     "human": 4
   },
   "next": "P5-3",
-  "next_todo": "X-4",
+  "next_todo": "X-4a",
   "in_flight": [
     "P5-3"
   ],
@@ -760,13 +760,55 @@
       "file": "docs/orchestration/tasks/P5-3.md"
     },
     {
+      "id": "X-4a",
+      "title": "遗留 Minor 的合并前分诊（前半 M1~M340）",
+      "phase": "X",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-8"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "把 deferred-minors.md 里前一半（M1~M340）的每一条 Minor 都归类成 fixed / accepted / todo 之一，并写明理由。",
+      "result": "M1~M340 每一条都有明确状态与一句理由；核对脚本对这一段全绿。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-04",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-4a.md"
+    },
+    {
+      "id": "X-4b",
+      "title": "遗留 Minor 的合并前分诊（后半 M341~M669）",
+      "phase": "X",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-8",
+        "X-4a"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "把 deferred-minors.md 里后一半（M341~M669）的每一条 Minor 都归类成 fixed / accepted / todo 之一，并写明理由。",
+      "result": "M341~M669 每一条都有明确状态与一句理由；核对脚本对这一段全绿。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-04",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-4b.md"
+    },
+    {
       "id": "X-4",
       "title": "分支整枝评审 + 遗留 Minor 的合并前 triage",
       "phase": "X",
       "tier": "next",
       "status": "todo",
       "deps": [
-        "P4-8"
+        "P4-8",
+        "P5-3",
+        "X-4a",
+        "X-4b"
       ],
       "stage": "",
       "fix_round": "",
