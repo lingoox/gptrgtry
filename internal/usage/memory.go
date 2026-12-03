@@ -56,6 +56,15 @@ func (m *MemoryStore) Summary(ctx context.Context, subject string) (Summary, err
 func (m *MemoryStore) Events(ctx context.Context, subject string, since, until time.Time) ([]Event, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// ⚠️ **查询边界也要归一到整秒** —— 与写入同一口径(L17),
+	// 也与 SQLite 实现对齐(它对边界先 normalizeTime)。
+	// ⚠️ 不归一 ⇒ 传入带纳秒的 since 时,两个实现会给出**不同结果**(L22)。
+	if !since.IsZero() {
+		since = normalizeTime(since)
+	}
+	if !until.IsZero() {
+		until = normalizeTime(until)
+	}
 	out := []Event{}
 	for _, e := range m.events {
 		if e.Subject != subject {

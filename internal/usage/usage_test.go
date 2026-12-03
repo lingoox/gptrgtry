@@ -154,6 +154,23 @@ func runStoreSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("读回的时刻时区 = %v,想要 UTC", got[0].At.Location())
 		}
 	})
+
+	t.Run("亚秒级边界与另一个实现对齐", func(t *testing.T) {
+		s := newStore(t)
+		if err := s.Record(ctx, Event{At: baseTime, Subject: "tok_a", Images: 1, OK: true}); err != nil {
+			t.Fatalf("落记录: %v", err)
+		}
+		// ⚠️ **边界带纳秒** —— 归一到整秒后,baseTime 这一条**要算进来**。
+		// ⚠️ 这条用例是「两个实现同一语义」的守门人(L16/L22):
+		// 内存实现若拿原始 since 直接比,这里就会少一条 ⇒ 与 SQLite 不一致。
+		got, err := s.Events(ctx, "tok_a", baseTime.Add(500*time.Millisecond), time.Time{})
+		if err != nil {
+			t.Fatalf("列记录: %v", err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("亚秒边界内的记录数 = %d,想要 1(边界要先归一到整秒)", len(got))
+		}
+	})
 }
 
 // TestMemoryStore 跑共享用例套(内存实现)。
