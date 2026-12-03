@@ -661,3 +661,285 @@ func firstRefreshCandidates(logText string) (int, bool) {
 	}
 	return n, true
 }
+
+// ─── T49.12 —— 接线 ───────────────────────────────────────────────
+
+// wireRefresher 是接线用例用的假续期器 —— **数轮次 + 可选「卡住」**。
+//
+// ⚠️ **卡住**是为了造出「在飞的那一轮」——
+// 停机时的 cancel **不会**打断在飞的那一轮(worker.go 的核心不变量)
+// ⇒ 用例能确定性地观察到「worker 还没停 ⇒ 库还没关」。
+//
+// ⚠️ **一律返回失败** —— 系统级失败**不改状态**(号仍是 need_refresh)
+// ⇒ 下一轮还会再来 ⇒ 「轮次计数在涨」这件事才成立。
+type wireRefresher struct {
+	mu sync.Mutex
+	// calls 是被调用的次数(轮次计数)。
+	calls int
+	// block 为真时,后面的轮次会卡住。
+	block bool
+	// blocked 是「卡住过的轮次」数。
+	blocked int
+	// release 放行卡住的轮次。
+	release chan struct{}
+	// once 保证 release 只关一次。
+	once sync.Once
+}
+
+// RefreshTokens 实现 pool.TokenRefresher。
+func (r *wireRefresher) RefreshTokens(ctx context.Context, acc pool.Account) (pool.RefreshOutcome, error) {
+	r.mu.Lock()
+	r.calls++
+	block := r.block
+	if block {
+		r.blocked++
+	}
+	r.mu.Unlock()
+	if block {
+		// ⚠️ **不等 ctx** —— 这一轮就是「在飞的那一轮」:
+		// 停机的 cancel 不该打断它 ⇒ 卡住本身就是要观察的现象。
+		<-r.release
+	}
+	// ⚠️ **一律失败** —— 状态不变(号仍是 need_refresh)⇒ 下一轮还会再来。
+	return pool.RefreshOutcome{}, errors.New("占位续期失败")
+}
+
+// Calls 返回轮次计数。
+func (r *wireRefresher) Calls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+// Blocked 返回「卡住过的轮次」数。
+func (r *wireRefresher) Blocked() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.blocked
+}
+
+// SetBlock 让后面的轮次卡住。
+func (r *wireRefresher) SetBlock(v bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.block = v
+}
+
+// Release 放行卡住的轮次(可重复调用)。
+func (r *wireRefresher) Release() {
+	r.once.Do(func() { close(r.release) })
+}
+
+// wireCapture 记下接线点拿到的账号库。
+//
+// ⚠️ **带锁** —— 它是在网关那个 goroutine 里写的,测试线程同时在读。
+type wireCapture struct {
+	mu    sync.Mutex
+	store pool.Store
+}
+
+// set 记下拿到的库。
+func (c *wireCapture) set(s pool.Store) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.store = s
+}
+
+// get 取回记下的库。
+func (c *wireCapture) get() pool.Store {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.store
+}
+
+// storeClosed 探这个库是不是已经关了。
+//
+// ⚠️ **只认「closed」那一种错** —— 关了的库一查就报 "sql: database is closed";
+// 别的错(锁超时之类)说明不了什么 ⇒ 宁可说「没关」。
+func storeClosed(st pool.Store) bool {
+	if st == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := st.ListAccounts(ctx)
+	return err != nil && strings.Contains(err.Error(), "closed")
+}
+
+// seedNeedRefreshAccount 往账号库里放一个 need_refresh 的号。
+//
+// ⚠️ **必须在起网关之前放** —— 网关用自己的连接开同一个库文件,
+// 放进去之后续期那一路才有候选 ⇒ 「轮次计数在涨」才看得出来。
+func seedNeedRefreshAccount(t *testing.T, path string) {
+	t.Helper()
+	dsn, err := dsnWithPath(poolsqlite.DefaultDSN, path)
+	if err != nil {
+		t.Fatalf("拼账号库 DSN: %v", err)
+	}
+	st, err := poolsqlite.Open(dsn)
+	if err != nil {
+		t.Fatalf("打开账号库: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	_, err = st.InsertAccount(context.Background(), pool.Account{
+		Email:        "ops@example.invalid",
+		Status:       pool.StatusNeedRefresh,
+		AccessToken:  "placeholder-access-token",
+		RefreshToken: "placeholder-refresh-token",
+		DeviceID:     "placeholder-device-seed",
+	})
+	if err != nil {
+		t.Fatalf("插入账号: %v", err)
+	}
+}
+
+// T49.12:接线 —— buildServer 交出账号库、serve 起 worker、停机先停 worker 再关库。
+//
+// ⚠️ **三段断言** ——
+// ① buildServer 交出的 pool.Store **非 nil**,且往它写的账号
+// **用另一个连接读得到**(⇒ 它是网关真在用的那个库,不是另开的第二个);
+// ② 把 workerDepsFactory 换成假的(记下它拿到的库)再起 runServe
+// ⇒ 假的**拿到非 nil 的库**、且**轮次计数在涨**(worker 真在跑);
+// ③ 停机之后**轮次计数不再涨**(worker 停了)、**库才关**
+// (在飞的那一轮还在的时候库必须还开着 ⇒ 停了 worker 才关库)。
+func TestGatewayWiresBackgroundWorkers(t *testing.T) {
+	// ① buildServer 交出账号库。
+	t.Run("buildServer 交出账号库", func(t *testing.T) {
+		ts := newTestStores(t)
+		o := testOptions(ts)
+
+		_, store, closeAll, err := buildServer(o, log.New(io.Discard, "", 0))
+		if err != nil {
+			t.Fatalf("装配网关: %v", err)
+		}
+		defer closeAll()
+		if store == nil {
+			t.Fatal("buildServer 没有交出账号库")
+		}
+
+		const email = "ops@example.invalid"
+		id, err := store.InsertAccount(context.Background(), pool.Account{
+			Email:        email,
+			Status:       pool.StatusNeedRefresh,
+			AccessToken:  "placeholder-access-token",
+			RefreshToken: "placeholder-refresh-token",
+			DeviceID:     "placeholder-device-1",
+		})
+		if err != nil {
+			t.Fatalf("往交出来的库里插账号: %v", err)
+		}
+
+		// ⚠️ **另一个连接** —— 读得到 ⇒ 它就是网关真在用的那个库文件。
+		dsn, err := dsnWithPath(poolsqlite.DefaultDSN, ts.accounts)
+		if err != nil {
+			t.Fatalf("拼账号库 DSN: %v", err)
+		}
+		other, err := poolsqlite.Open(dsn)
+		if err != nil {
+			t.Fatalf("另开一个连接: %v", err)
+		}
+		defer func() { _ = other.Close() }()
+		acc, err := other.GetAccountByEmail(context.Background(), email)
+		if err != nil {
+			t.Fatalf("用另一个连接读账号: %v", err)
+		}
+		if acc.ID != id {
+			t.Fatalf("另一个连接读到的账号 id = %d,想要 %d", acc.ID, id)
+		}
+	})
+
+	// ② + ③ serve 起 worker、停机先停 worker 再关库。
+	t.Run("serve 起 worker 且停机先停 worker 再关库", func(t *testing.T) {
+		ts := newTestStores(t)
+		seedNeedRefreshAccount(t, ts.accounts)
+
+		o := testOptions(ts)
+		o.requireToken = false
+		// ⚠️ **端口 0** —— 让系统挑一个空闲端口,免得撞上别的进程。
+		o.addr = "127.0.0.1:0"
+		// ⚠️ **周期给得很短** ⇒ 几轮就够断言「轮次计数在涨」。
+		o.refreshInterval = 20 * time.Millisecond
+		o.quotaInterval = 20 * time.Millisecond
+		o.expiryInterval = 20 * time.Millisecond
+		o.quotaDelay = time.Millisecond
+		// ⚠️ **超时给得很大** ⇒ 「在飞的那一轮」不会自己超时结束(它等用例放行)。
+		o.workerTimeout = 60 * time.Second
+		// ⚠️ **drain 给得够大** ⇒ 停机时会等那一轮跑完(而不是把它截断)。
+		o.workerDrain = 30 * time.Second
+
+		ref := &wireRefresher{release: make(chan struct{})}
+		// ⚠️ **用例失败也要放行** —— 否则那一轮永远卡着,worker 永远收不了尾。
+		t.Cleanup(ref.Release)
+		capture := &wireCapture{}
+		old := workerDepsFactory
+		workerDepsFactory = func(store pool.Store) workerDeps {
+			capture.set(store)
+			return workerDeps{
+				store:     store,
+				refresher: ref,
+				// ⚠️ **额度那一路一律失败** ⇒ 不写库、不改状态
+				// (断言只盯续期这一路)。
+				prober: &fakeProber{err: errors.New("占位额度探测失败")},
+			}
+		}
+		t.Cleanup(func() { workerDepsFactory = old })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var out syncBuffer
+		done := make(chan error, 1)
+		go func() { done <- runServe(ctx, o, io.Discard, &out) }()
+		waitForAddr(t, &out)
+
+		// ② 假的拿到了非 nil 的库。
+		waitFor(t, 5*time.Second, "worker 拿到账号库", func() bool {
+			return capture.get() != nil
+		})
+
+		// ② 轮次计数在涨 ⇒ worker 真在跑。
+		waitFor(t, 5*time.Second, "轮次计数涨到 2", func() bool { return ref.Calls() >= 2 })
+
+		// ③ 让下一轮卡住 ⇒ 造出「在飞的那一轮」。
+		ref.SetBlock(true)
+		waitFor(t, 5*time.Second, "有一轮卡住", func() bool { return ref.Blocked() >= 1 })
+
+		// ③ 停机。
+		cancel()
+
+		// ⚠️ **在飞的那一轮还在的时候,库必须还开着** ——
+		// 这就是「先停 worker、再关库」:库先关,那一轮就写到了一个关掉的库上。
+		for i := 0; i < 20; i++ {
+			if storeClosed(capture.get()) {
+				t.Fatal("库在 worker 停之前就关了(停机必须先停 worker、再关库)")
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		// 放行那一轮 ⇒ 它跑完 ⇒ worker 收尾 ⇒ 库才关。
+		ref.Release()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("退出出错: %v;stderr: %s", err, out.String())
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("没在超时内退出;stderr: %s", out.String())
+		}
+
+		// ③ 轮次计数不再涨(worker 停了)。
+		before := ref.Calls()
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if ref.Calls() != before {
+				t.Fatalf("停机后还在跑:轮次计数从 %d 涨到 %d", before, ref.Calls())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// ③ 库最终关了(worker 停了之后才关的)。
+		if !storeClosed(capture.get()) {
+			t.Fatal("退出后账号库还开着")
+		}
+	})
+}

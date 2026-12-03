@@ -124,6 +124,16 @@ type options struct {
 	proxyIdentity string
 	proxyPlatform string
 	proxyToken    string
+
+	// ---- 后台 worker(P4-9)----
+	refreshInterval time.Duration
+	refreshBatch    int
+	quotaInterval   time.Duration
+	quotaDelay      time.Duration
+	expiryInterval  time.Duration
+	expiryBatch     int
+	workerTimeout   time.Duration
+	workerDrain     time.Duration
 }
 
 // command 是一次调用的解析结果。
@@ -245,6 +255,24 @@ func registerFlags(fs *flag.FlagSet, o *options) {
 	fs.IntVar(&o.forbiddenThreshold, "forbidden-threshold", pool.DefaultForbiddenThreshold,
 		"403 次数阈值;0 = 只累计不封号")
 	fs.DurationVar(&o.suspectWindow, "suspect-window", pool.DefaultSuspectWindow, "403 嫌疑窗口")
+
+	// ⚠️ **后台 worker 的间隔 / 批量 / 超时 / 收尾** —— 走的是同一张开关表(L6)。
+	fs.DurationVar(&o.refreshInterval, "refresh-interval", pool.DefaultRefreshInterval, "续期巡检周期")
+	fs.IntVar(&o.refreshBatch, "refresh-batch", pool.DefaultRefreshBatch, "一轮最多续期多少个账号")
+	fs.DurationVar(&o.quotaInterval, "quota-interval", pool.DefaultQuotaInterval, "额度巡检周期(也是同一个账号两次巡检的最小间隔)")
+	fs.DurationVar(&o.quotaDelay, "quota-delay", pool.DefaultQuotaDelay, "一轮里两个额度探测之间的间隔")
+	fs.DurationVar(&o.expiryInterval, "expiry-interval", pool.DefaultExpiryInterval, "到期扫描周期")
+	fs.IntVar(&o.expiryBatch, "expiry-batch", pool.DefaultExpiryBatch, "一轮最多恢复多少个账号")
+	fs.DurationVar(&o.workerTimeout, "worker-timeout", defaultWorkerTimeout, "一轮巡检的最长时长")
+	// ⚠️ **-worker-drain 必须 >= 一轮续期的最长时间** ——
+	// 停机时 cancel **不会**打断在飞的那一轮(那轮操作跑在 context.WithoutCancel 上)
+	// ⇒ drain 等不到它 ⇒ 那一轮被截断 ⇒ 若那一轮是续期:
+	// **上游已经轮换了 refresh_token,新 token 落不了库**
+	// ⇒ 库里那份已作废 ⇒ 下一轮 invalid_grant ⇒ **号被判死、不可逆**(要人工重新导入)。
+	// ⚠️ **默认的 drain(30 秒)小于默认的 timeout(10 分钟)** ⇒ 默认配置下就有这个风险
+	// ⇒ 一轮续期的最长时间 = -refresh-batch 个号 × 单号续期耗时 ⇒ 按这个数调 drain。
+	fs.DurationVar(&o.workerDrain, "worker-drain", defaultWorkerDrain,
+		"停机时最多等后台 worker 收尾多久;必须 >= 一轮续期的最长时间(否则在飞的那一轮被截断,已轮换的 token 落不了库,号会被判死)")
 
 	fs.StringVar(&o.tokenName, "name", "", "令牌的名字(token create 用)")
 	fs.StringVar(&o.tokenID, "id", "", "令牌 id(token revoke 用)")
@@ -374,11 +402,30 @@ func resolveWhitelistBy(by string, requireToken bool) (string, error) {
 func runServe(ctx context.Context, o options, stdout, stderr io.Writer) error {
 	logger := log.New(stderr, "gateway ", log.LstdFlags|log.LUTC)
 
-	handler, closeAll, err := buildServer(o, logger)
+	handler, poolStore, closeAll, err := buildServer(o, logger)
 	if err != nil {
 		return err
 	}
 	defer closeAll()
+
+	// ⚠️ **worker 在 Serve 之前起** —— 网关对外服务的同时,
+	// 账号池自己在续期 / 巡检额度 / 回收租约。
+	// ⚠️ **起不来就整个进程起不来**(fail-fast)—— 悄悄不续期的网关更危险。
+	workers, err := startWorkers(ctx, workerParams{
+		RefreshInterval: o.refreshInterval,
+		RefreshBatch:    o.refreshBatch,
+		QuotaInterval:   o.quotaInterval,
+		QuotaDelay:      o.quotaDelay,
+		ExpiryInterval:  o.expiryInterval,
+		ExpiryBatch:     o.expiryBatch,
+		Timeout:         o.workerTimeout,
+		Drain:           o.workerDrain,
+	}, workerDepsFactory(poolStore), logger)
+	if err != nil {
+		return err
+	}
+	// ⚠️ **defer 的顺序**:后注册的先执行 ⇒ worker 先停,再关库。
+	defer workers.Stop()
 
 	srv := &http.Server{
 		Addr:              o.addr,
@@ -413,7 +460,10 @@ func runServe(ctx context.Context, o options, stdout, stderr io.Writer) error {
 //
 // ⚠️ **单独拆出来是为了能测** —— 测试用 httptest.NewServer(handler),
 // 而 runServe 只负责「监听 + 退出信号」。
-func buildServer(o options, logger *log.Logger) (http.Handler, func(), error) {
+//
+// ⚠️ **它还要把账号库交出去** —— 三个后台 worker 用的就是这个库
+// ⇒ **必须是网关自己开的这一个** ⇒ 另开一个连接就是两个写者。
+func buildServer(o options, logger *log.Logger) (http.Handler, pool.Store, func(), error) {
 	var closers []func() error
 	closeAll := func() {
 		for i := len(closers) - 1; i >= 0; i-- {
@@ -425,7 +475,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, func(), error) {
 	poolStore, err := openPoolStore(o.accountsDB)
 	if err != nil {
 		closeAll()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	closers = append(closers, poolStore.Close)
 
@@ -437,20 +487,20 @@ func buildServer(o options, logger *log.Logger) (http.Handler, func(), error) {
 	}, policy)
 	if err != nil {
 		closeAll()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// ③ 令牌存储与服务
 	tokenStore, err := openTokenStore(o.tokensDB)
 	if err != nil {
 		closeAll()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	closers = append(closers, tokenStore.Close)
 	tokenSvc, err := token.NewService(tokenStore, time.Now)
 	if err != nil {
 		closeAll()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// ④ 鉴权器:要令牌才装(L8 默认开)。
@@ -459,7 +509,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, func(), error) {
 		auth, err = gateway.NewTokenAuthenticator(tokenSvc)
 		if err != nil {
 			closeAll()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
@@ -474,7 +524,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, func(), error) {
 		}, time.Now)
 		if err != nil {
 			closeAll()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
@@ -484,7 +534,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, func(), error) {
 		by, err := resolveWhitelistBy(o.whitelistBy, o.requireToken)
 		if err != nil {
 			closeAll()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		wopts := gateway.WhitelistOptions{Logger: logger}
 		switch by {
@@ -493,7 +543,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, func(), error) {
 			//   否则 context 里没有令牌,白名单 fail-closed ⇒ 全员 403。
 			if !o.requireToken {
 				closeAll()
-				return nil, nil, errors.New("-whitelist-by=token 需要 -require-token=true")
+				return nil, nil, nil, errors.New("-whitelist-by=token 需要 -require-token=true")
 			}
 			wopts.Key = gateway.TokenWhitelistKey
 		case whitelistByIP:
@@ -502,7 +552,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, func(), error) {
 		wl, err = gateway.NewWhitelist(items, wopts)
 		if err != nil {
 			closeAll()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
@@ -510,7 +560,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, func(), error) {
 	usageStore, err := openUsageStore(o.usageDB)
 	if err != nil {
 		closeAll()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	closers = append(closers, usageStore.Close)
 
@@ -526,7 +576,7 @@ func buildServer(o options, logger *log.Logger) (http.Handler, func(), error) {
 	})
 	if err != nil {
 		closeAll()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return gw, closeAll, nil
+	return gw, poolStore, closeAll, nil
 }

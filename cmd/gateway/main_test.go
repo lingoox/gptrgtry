@@ -219,7 +219,7 @@ func revokeToken(t *testing.T, path, id string) {
 // buildTestServer 装配一个网关,返回 handler 与「关掉三个库」的函数。
 func buildTestServer(t *testing.T, o options) (http.Handler, func()) {
 	t.Helper()
-	h, closeAll, err := buildServer(o, log.New(io.Discard, "", 0))
+	h, _, closeAll, err := buildServer(o, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("装配网关: %v", err)
 	}
@@ -430,7 +430,7 @@ func TestBuildServerRejectsTokenWhitelistWithoutAuth(t *testing.T) {
 	ts := newTestStores(t)
 	o := parseOptions(t, ts, "-require-token=false", "-whitelist=tok_0123456789abcdef", "-whitelist-by=token")
 
-	if _, _, err := buildServer(o, log.New(io.Discard, "", 0)); err == nil {
+	if _, _, _, err := buildServer(o, log.New(io.Discard, "", 0)); err == nil {
 		t.Fatal("按令牌判白名单但没开令牌鉴权时应当报错")
 	}
 }
@@ -440,7 +440,7 @@ func TestBuildServerRejectsUnknownWhitelistBy(t *testing.T) {
 	ts := newTestStores(t)
 	o := parseOptions(t, ts, "-whitelist=tok_0123456789abcdef", "-whitelist-by=by_vibes")
 
-	if _, _, err := buildServer(o, log.New(io.Discard, "", 0)); err == nil {
+	if _, _, _, err := buildServer(o, log.New(io.Discard, "", 0)); err == nil {
 		t.Fatal("不认识的白名单判定主体应当报错")
 	}
 }
