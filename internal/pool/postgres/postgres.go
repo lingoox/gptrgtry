@@ -21,6 +21,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -106,8 +107,11 @@ func Open(dsn string, opts ...Option) (*Store, error) {
 	//   ⚠️ 但**事务仍然绑定单条连接**(*sql.Tx 天生如此)——
 	//   「事务内再开事务」那条守卫(inTx)与连接数无关,继续保留。
 	//
-	// ⚠️ **DDL 一条一条执行** —— pgx 的默认执行模式会先 Prepare,
-	//   而 Postgres 的「准备语句」**不允许一次带多条命令** ⇒ 整段 Exec 会报错。
+	// ⚠️ **DDL 一条一条执行** —— 不是因为「整段 Exec 会失败」
+	//   (pgx 在**没有参数**时走简单协议,一次能跑多条命令),
+	//   而是为了**不依赖 pgx 的执行模式细节**:
+	//   ① 每条 DDL 的错误能定位到**是哪一条**;
+	//   ② 将来执行模式或驱动变了,行为不变。
 	if err := applySchema(db, dsn); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -132,7 +136,8 @@ func (s *Store) Close() error {
 // applySchema 把 schema.sql 里的建表/建索引语句执行掉。
 //
 // ⚠️ **一条一条 Exec** —— 见 Open 里的注释:
-// Postgres 的准备语句不接受多条命令 ⇒ 整段 Exec 必然失败。
+// 为了**不依赖 pgx 的执行模式细节**(0 参数时 pgx 走简单协议、一次能跑多条,
+// 但那是实现细节),而且拆开后错误能定位到**是哪一条 DDL**。
 func applySchema(db *sql.DB, dsn string) error {
 	for _, stmt := range schemaStatements() {
 		if _, err := db.Exec(stmt); err != nil {
@@ -144,9 +149,12 @@ func applySchema(db *sql.DB, dsn string) error {
 
 // schemaStatements 把 schema.sql 拆成一条条单独的语句。
 //
-// ⚠️ **为什么要拆** —— pgx 默认会 Prepare 查询串,而 Postgres 的准备语句
-// **一次只能带一条命令** ⇒ 整段 Exec(schema.sql)会报
-// "cannot insert multiple commands into a prepared statement"。
+// ⚠️ **为什么要拆** —— 不是因为「整段 Exec 会失败」
+// (pgx 在**没有参数**时走简单协议,一次能跑多条命令 —— 那是 pgx 的实现细节,
+//
+//	不该被当成契约),而是为了**不依赖驱动细节**:
+//
+// 每条 DDL 单独执行 ⇒ 错误能定位到**是哪一条**,且将来执行模式变了也不受影响。
 //
 // ⚠️ **拆法是「去掉行注释,再按分号拆」** ——
 // schema.sql 是本包自己的文件(没有字符串字面量里带分号或 -- 的情况),
@@ -183,13 +191,21 @@ func scrubDSN(dsn string, err error) error {
 	}
 	msg := err.Error()
 	changed := false
+	// ⚠️ **DSN 原文的整体替换不受长度门槛限制** ——
+	//   它是一整段,不会误伤 ⇒ 短口令的 DSN 也照样不进错误文本。
 	if dsn != "" && strings.Contains(msg, dsn) {
 		msg = strings.ReplaceAll(msg, dsn, "[DSN 已隐藏]")
 		changed = true
 	}
-	if pw := dsnPassword(dsn); pw != "" && strings.Contains(msg, pw) {
-		msg = strings.ReplaceAll(msg, pw, "[口令已隐藏]")
-		changed = true
+	// ⚠️ **口令逐字替换要过长度门槛** —— 见 minScrubPasswordLen。
+	for _, secret := range dsnSecrets(dsn) {
+		if len(secret) < minScrubPasswordLen {
+			continue
+		}
+		if strings.Contains(msg, secret) {
+			msg = strings.ReplaceAll(msg, secret, "[口令已隐藏]")
+			changed = true
+		}
 	}
 	if !changed {
 		return err
@@ -198,26 +214,100 @@ func scrubDSN(dsn string, err error) error {
 	return errors.New(msg)
 }
 
+// minScrubPasswordLen 是「口令太短 ⇒ 不做逐字替换」的门槛。
+//
+// ⚠️ **为什么要有门槛** —— 口令短到一两个字符时,`strings.ReplaceAll` 会把
+// 整条消息打成碎片(例如 "syntax error" 里的 "a" 被替换掉 ⇒ 错误信息全毁,
+// 没法排查)。⇒ 短口令**不参与逐字替换**;
+// ⚠️ 但**DSN 原文的整体替换照旧** ⇒ DSN 仍然一个字都不许进错误文本。
+const minScrubPasswordLen = 4
+
+// dsnSecrets 返回**所有**要脱敏的口令形态:DSN 里的原样形态 + percent 解码形态。
+//
+// ⚠️ **percent 编码的口令两种形态都要脱敏** ——
+// 解码形态(`p@ss`)才是真正的口令;编码形态(`p%40ss`)是它在 DSN 里的样子,
+// 同样可能出现在错误文本里(驱动回显原始 DSN 时)。
+func dsnSecrets(dsn string) []string {
+	pw := dsnPassword(dsn)
+	if pw == "" {
+		return nil
+	}
+	out := []string{pw}
+	if dec, err := url.QueryUnescape(pw); err == nil && dec != pw {
+		out = append(out, dec)
+	}
+	return out
+}
+
 // dsnPassword 从 DSN 里抠出口令部分(没有就返回空串)。
 //
-// ⚠️ 只认 `scheme://user:password@host` 这一种形状 ——
-// 我们自己的 DefaultDSN 与运维给的 DSN 都是这个形状。
+// ⚠️ **认两种形态** ——
+//   - URL 形态:`postgres://user:password@host/db`
+//   - keyword/value 形态:`host=h user=u password=xxx dbname=db`
+//     (PG 的另一种连接串写法;运维给的 DSN 可能是这种)
+//
+// ⚠️ 返回的是**原样**的口令(percent 编码的不解码)——
+// 解码形态由 dsnSecrets 负责。
 func dsnPassword(dsn string) string {
-	i := strings.Index(dsn, "://")
-	if i < 0 {
-		return ""
+	// 形态一:URL —— postgres://user:password@host/db
+	if i := strings.Index(dsn, "://"); i >= 0 {
+		rest := dsn[i+3:]
+		if at := strings.Index(rest, "@"); at >= 0 {
+			userinfo := rest[:at]
+			if colon := strings.Index(userinfo, ":"); colon >= 0 {
+				return userinfo[colon+1:]
+			}
+		}
 	}
-	rest := dsn[i+3:]
-	at := strings.Index(rest, "@")
-	if at < 0 {
-		return ""
+	// 形态二:keyword/value —— host=h user=u password=xxx dbname=db
+	return keywordValuePassword(dsn)
+}
+
+// keywordValuePassword 从 keyword/value 形态的 DSN 里抠出 `password=` 的值。
+//
+// ⚠️ **为什么不能只靠 URL 形态** —— keyword/value 是 PG 官方支持的另一种写法
+// (`psql "host=... password=..."`),运维给的 DSN 可能是这种
+// ⇒ 只认 `://` 就会让口令**原样泄漏**进错误文本。
+func keywordValuePassword(dsn string) string {
+	for _, field := range splitDSNFields(dsn) {
+		v, ok := strings.CutPrefix(field, "password=")
+		if !ok {
+			continue
+		}
+		// ⚠️ PG 的 keyword/value 允许单引号包裹的值 ⇒ 去掉外层引号。
+		if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
+			v = v[1 : len(v)-1]
+		}
+		return v
 	}
-	userinfo := rest[:at]
-	colon := strings.Index(userinfo, ":")
-	if colon < 0 {
-		return ""
+	return ""
+}
+
+// splitDSNFields 按空格切开 keyword/value 形态的 DSN。
+//
+// ⚠️ **单引号里的空格不算分隔符** —— PG 允许 `password='a b'`。
+func splitDSNFields(dsn string) []string {
+	var out []string
+	var cur strings.Builder
+	inQuote := false
+	for _, r := range dsn {
+		switch {
+		case r == '\'':
+			inQuote = !inQuote
+			cur.WriteRune(r)
+		case (r == ' ' || r == '\t') && !inQuote:
+			if cur.Len() > 0 {
+				out = append(out, cur.String())
+				cur.Reset()
+			}
+		default:
+			cur.WriteRune(r)
+		}
 	}
-	return userinfo[colon+1:]
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
 }
 
 // ---- 时间与空值的转换 ----
@@ -792,7 +882,7 @@ func maintenanceCandidateIDs(ctx context.Context, q querier, statuses []pool.Sta
 	return ids, nil
 }
 
-// placeholders 生成 n 个 $1,$2,… 的占位串。
+// placeholders 生成从 $1 起编号的 n 个占位串。
 //
 // ⚠️ **这是方言差异第 2 条的唯一落点** ——
 // SQLite 版生成 `?,?,?`,Postgres 版生成 `$1, $2, $3`。
@@ -800,12 +890,29 @@ func maintenanceCandidateIDs(ctx context.Context, q querier, statuses []pool.Sta
 //
 // ⚠️ **编号必须从 1 开始、严格递增** —— Postgres 不允许复用同一个编号。
 func placeholders(n int) string {
+	return placeholdersFrom(1, n)
+}
+
+// placeholdersFrom 生成**从 start 起编号**的 n 个占位串($start, $start+1, …)。
+//
+// ⚠️ **为什么要有「起始编号」** —— Postgres 的占位符编号是**整条语句里连续的**,
+// 不是「每个 IN 列表各自从 1 开始」。
+// ⇒ 一条语句里若前面已经用掉了 $1..$4(比如 SET/WHERE 的固定参数),
+// 后面的 IN 列表**必须从 $5 起编**。
+// ⚠️ **写错的后果极其隐蔽** ——
+//
+//	编号撞车时 Postgres 会把**别的参数**绑上去(比如把租约令牌绑成状态值)
+//	⇒ 语句**跑得通但永远匹配不到行** ⇒ 静默返回 0 条
+//	⇒ 上层以为「没活干」而报告「成功」。
+//
+// ⇒ 所以有**离线的编号审计用例**(T53.31)把每一条 SQL 的编号集合钉死。
+func placeholdersFrom(start, n int) string {
 	if n <= 0 {
 		return ""
 	}
 	parts := make([]string, 0, n)
-	for i := 1; i <= n; i++ {
-		parts = append(parts, "$"+fmt.Sprint(i))
+	for i := 0; i < n; i++ {
+		parts = append(parts, "$"+fmt.Sprint(start+i))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -1089,12 +1196,22 @@ func withoutFresh(statuses []pool.Status) []pool.Status {
 // ⚠️ **守卫有两段** —— 状态对得上 **且** 租约空着或已过期。
 // ⚠️ **只更新租约两列,不动 status** —— 状态机只归 SetStatus 管。
 // ⚠️ **「已过期」用 `<=`** —— 与 ReclaimExpiredLeases 的口径一致。
+//
+// ⚠️⚠️ **IN 列表的编号从 $5 起** —— 这条语句前面已经用掉了
+// $1(lease_token)、$2(lease_expires_at)、$3(updated_at)、$4(id),
+// 状态值在参数表里的位置是 **$5 … $(4+N)** ⇒ IN 列表必须用
+// `placeholdersFrom(5, N)`。
+// ⚠️ **写成 `placeholders(N)`(从 $1 起编)的后果是静默的** ——
+// $1 会被重复引用(状态值那一处绑的是**租约令牌**)
+// ⇒ 语句跑得通但**永远匹配不到行** ⇒ 静默认领 0 条
+// ⇒ 续期 worker 每轮「Candidates=0 且 err==nil」而报告说「成功」。
+// ⇒ 离线的编号审计用例(T53.31)把这条钉死。
 func claimMaintenance(ctx context.Context, q querier, id int64, statuses []pool.Status, token string, expires, now time.Time) (bool, error) {
 	if len(statuses) == 0 {
 		return false, nil
 	}
 	query := `UPDATE accounts SET lease_token = $1, lease_expires_at = $2, updated_at = $3 WHERE id = $4 AND status IN (` +
-		placeholders(len(statuses)) + `) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= $` +
+		placeholdersFrom(5, len(statuses)) + `) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= $` +
 		fmt.Sprint(len(statuses)+5) + `)`
 	args := make([]any, 0, len(statuses)+5)
 	args = append(args, token, toDBTime(expires), toDBTime(now), id)
@@ -1366,21 +1483,78 @@ func nullInt(v *int) any {
 // ⚠️ 会话 id 重复也要**专属文案**(M99):批量导入最容易撞它,
 // 通用兜底只说「违反唯一性约束」,看不出是哪一列撞的。
 //
-// ⚠️ **判据是约束名**(accounts_email_key / accounts_device_id_key / accounts_session_id_key)
-// —— 那三个是 schema.sql 里内联 UNIQUE 约束由 Postgres 自动生成的名字。
+// ⚠️ **判列有两道判据**(见 uniqueViolationColumn)——
+// ① 约束名(全等/前缀匹配);② `pe.Detail` 里的 `Key (列名)=`(兜底)。
 func mapWriteError(err error) error {
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == pgUniqueViolation {
-		name := pe.ConstraintName
-		switch {
-		case strings.Contains(name, "email"):
+		switch uniqueViolationColumn(pe) {
+		case "email":
 			return pool.ErrEmailExists
-		case strings.Contains(name, "device_id"):
+		case "device_id":
 			return errors.New("设备 id 已被占用")
-		case strings.Contains(name, "session_id"):
+		case "session_id":
 			return errors.New("会话 id 已被占用")
 		}
 		return fmt.Errorf("写入账号违反唯一性约束: %w", err)
 	}
 	return err
+}
+
+// uniqueViolationColumn 判断一个 unique_violation 撞的是**哪一列**。
+//
+// ⚠️ **判据一:约束名** —— 内联 UNIQUE 在 PG 里的默认命名是
+// `accounts_email_key` / `accounts_device_id_key` / `accounts_session_id_key`。
+// ⚠️ **判据一是「全等 / 带 schema 前缀的后缀匹配」,不是子串匹配** ——
+//
+//	子串匹配会让将来出现的 `accounts_email_norm_key` **误判**成邮箱冲突
+//	⇒ 邮箱冲突被报成「设备 id 已被占用」,调用方拿不到 `pool.ErrEmailExists`。
+//
+// ⚠️ **判据二(兜底):`pe.Detail`** —— PG 对 unique_violation 会填
+// `Key (email)=(…) already exists.`;⚠️ **`ColumnName` 是不填的** ⇒ 别指望它。
+//
+//	⇒ 判据一失效时(改了约束名 / 加了 schema 前缀 / 换了驱动),
+//	这一半仍能认出撞的是哪一列 ⇒ **不会静默降级**成通用文案。
+func uniqueViolationColumn(pe *pgconn.PgError) string {
+	for _, cand := range []struct{ constraint, column string }{
+		{"accounts_email_key", "email"},
+		{"accounts_device_id_key", "device_id"},
+		{"accounts_session_id_key", "session_id"},
+	} {
+		if constraintMatches(pe.ConstraintName, cand.constraint) {
+			return cand.column
+		}
+	}
+	if col, ok := columnFromDetail(pe.Detail); ok {
+		return col
+	}
+	return ""
+}
+
+// constraintMatches 判断约束名**是不是**某个约定的名字。
+//
+// ⚠️ **只认全等与「带 schema 前缀」的后缀匹配** ——
+// `myschema.accounts_email_key` 算命中;`accounts_email_norm_key` **不算**。
+func constraintMatches(name, want string) bool {
+	if name == "" {
+		return false
+	}
+	return name == want || strings.HasSuffix(name, "."+want)
+}
+
+// columnFromDetail 从 PG 的 Detail 文本里认出撞的列。
+//
+// ⚠️ Detail 的形状是 `Key (email)=(a@b.c) already exists.` ⇒ 取括号里的列名。
+func columnFromDetail(detail string) (string, bool) {
+	const marker = "Key ("
+	i := strings.Index(detail, marker)
+	if i < 0 {
+		return "", false
+	}
+	rest := detail[i+len(marker):]
+	j := strings.Index(rest, ")")
+	if j < 0 {
+		return "", false
+	}
+	return rest[:j], true
 }
