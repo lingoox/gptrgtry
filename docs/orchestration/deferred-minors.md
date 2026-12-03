@@ -9123,7 +9123,8 @@
   承诺了并发安全，但「比版本 → 应用 → 记版本」**不是原子的**。
 - **处置**：修复轮 1/5 会让那句注释**更不准确** ⇒ **建议随那一轮一起改**
   （否则就是在明知它错的地方旁边加代码）。
-- **状态**：todo（Minor / 整分支评审处置）
+- **状态**：✅ **已修**（P5-2 修复轮 1/5，commit `c5b5150`）——
+  复评确认「改动只限于那一句、内容与事实相符、措辞风格没走样」⇒ **本条结清**。
 
 ## M655 · **注册路径**的 404 不清版本（`resetConfigVersion` 只挂在心跳 404 分支）
 
@@ -9137,4 +9138,34 @@
   `Newer(1, 旧的大版本)` 为假 ⇒ **配置静默失效**。
 - **处置建议**：**要么**在 `Register` 的 404 分支也清版本，**要么**在协议注释里写死
   「注册端点永远不返回 404」⇒ 两者取其一，别留隐患。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M656 · `OnError` 现在在 `applyMu` 内被调用 ⇒ 回调里回调进 agent 会**自死锁**
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 2 修复轮 1/5 的**复评**（Minor A）
+- **位置**：`internal/control/agent/agent.go` 的 `applySnapshot` ——
+  `a.reportError(...)`（`ApplyConfig` 失败时）落在 `applyMu` 的 defer 区间内。
+- **事实**：`Config.OnError` 是**用户回调** ⇒ 现在它**可能在持 `applyMu` 时运行**；
+  若它在回调里调 `a.Register` / `a.Heartbeat`（→ `applySnapshot` → `a.applyMu.Lock()`）
+  ⇒ **同一个 goroutine 自死锁**（`sync.Mutex` 不可重入）。
+  ⚠️ **修复前 `OnError` 从不在任何 agent 锁内被调用** ⇒ 这是修复轮**引入的新面**。
+- **为什么重要**：属**实现层面无责**（与 brief §2.2 的参考实现**逐字一致**）
+  ⇒ 是**方案层缺口**，不是实现者偏离。
+- **处置建议**：① 文档侧写死「`OnError` / `ApplyConfig` 回调**不得**回调进
+  `Register` / `Heartbeat`」；② 或把 `reportError` 挪到 `applyMu` 之外
+  （⚠️ **本卡不做** —— 要改就是方案层变更，得先订正方案）。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M657 · `Config.ApplyConfig` 的注释缺「回调必须快速返回、不要阻塞」这句
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 2 修复轮 1/5 的**复评**（Minor B）
+- **位置**：`internal/control/agent/agent.go` 的 `Config.ApplyConfig` 字段注释
+- **事实**：`Config.OnError` 的注释里**有**「回调必须快速返回、不要阻塞」这句，
+  **`Config.ApplyConfig` 的注释里没有** ⇒ 口径不一致。
+- **为什么重要**：修复轮之后 `ApplyConfig` 是在**持 `applyMu`** 的情况下被调用的
+  ⇒ 慢回调会**同时**堵住「并发心跳」与「404 归零」两条路
+  （复评确认：`resetConfigVersion` 阻塞在 `applyMu` 上，
+  **阻塞时长上界 = 回调耗时**，责任边界在调用方）。
+- **处置建议**：把 `OnError` 那句补到 `ApplyConfig` 的注释里；
+  ⚠️ **Task 3 接线时**回调里只许做「改并发 + 改限流规则」这种**内存内、毫秒级**的事。
 - **状态**：todo（Minor / 整分支评审处置）
