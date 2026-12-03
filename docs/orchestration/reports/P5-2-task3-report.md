@@ -173,7 +173,7 @@
   FAIL
   ```
 - **全仓跑的结果**:`--- FAIL: TestControlZeroRateBecomesUnlimited` **仅此一条** ⇒ **只红在 T52.18**。
-- **还原后 sha1**:`a35b76335466e85fbf84f491f86f879230ba6328`(变异前同值 ✓)
+- **还原后 sha1**:`1532711c62e0af53768c5640ea2d3c1afafcb7ac`(变异前同值 ✓)
 
 ### 4.3 P52-M10 —— `cmd/gateway` 的 ApplyConfig 链路里**不调** `SetConcurrency`
 
@@ -206,7 +206,7 @@
   ```
 - **全仓跑的结果**:`--- FAIL: TestControlPlaneAppliesConfigHot` **仅此一条** ⇒ **只红在 T52.19**。
   (T52.22 仍绿:并发数**从来没变过**,「不许变」自然满足。)
-- **还原后 sha1**:`a35b76335466e85fbf84f491f86f879230ba6328`(变异前同值 ✓)
+- **还原后 sha1**:`1532711c62e0af53768c5640ea2d3c1afafcb7ac`(变异前同值 ✓)
 
 ### 4.4 P52-M11 —— `applyControlConfig` 里**先改并发、后设限流**(顺序反了)
 
@@ -242,17 +242,18 @@
   ```
 - **全仓跑的结果**:`--- FAIL: TestRejectedLimitRuleLeavesWholeConfigUnapplied` **仅此一条** ⇒ **只红在 T52.22**。
   (T52.19 仍绿:两份配置都合法 ⇒ 两句都执行 ⇒ 结果一样。)
-- **还原后 sha1**:`a35b76335466e85fbf84f491f86f879230ba6328`(变异前同值 ✓)
+- **还原后 sha1**:`1532711c62e0af53768c5640ea2d3c1afafcb7ac`(变异前同值 ✓)
 
 ### 4.5 四条变异汇总
 
 | # | 变异点 | 锚点命中数 | 红在 | 别的用例红了吗 | 还原后 sha1 |
 |---|---|---|---|---|---|
 | P52-M8 | `Allow` 去掉 `Unlimited` 短路 | 1 | T52.17 | 没有 | `9cdf0233…36d51` ✓ |
-| P52-M9 | `limiterConfigFrom` 不翻译 `Unlimited` | 1 | T52.18 | 没有 | `a35b7633…6328` ✓ |
-| P52-M10 | ApplyConfig 链路不调 `SetConcurrency` | 1 | T52.19 | 没有 | `a35b7633…6328` ✓ |
-| P52-M11 | `applyControlConfig` 顺序反了 | 1 | T52.22 | 没有 | `a35b7633…6328` ✓ |
+| P52-M9 | `limiterConfigFrom` 不翻译 `Unlimited` | 1 | T52.18 | 没有 | `1532711c…cb7ac` ✓ |
+| P52-M10 | ApplyConfig 链路不调 `SetConcurrency` | 1 | T52.19 | 没有 | `1532711c…cb7ac` ✓ |
+| P52-M11 | `applyControlConfig` 顺序反了 | 1 | T52.22 | 没有 | `1532711c…cb7ac` ✓ |
 
+> ⚠️ **勘误(修复轮 1/5 补记,M-4)**:上面 M9 / M10 / M11 那三处 `cmd/gateway/main.go` 的 sha1 **写错了**(原写 `a35b7633…6328`);**交付文件的正确值是 `1532711c62e0af53768c5640ea2d3c1afafcb7ac`**(2026-12-04 由修复轮 1/5 核对工作区与索引的 sha1 后更正)。
 ⚠️ 四条变异**没有一次编译失败、也没有一次 panic** —— 全是「用例断言失败」的**真红**。
 
 ---

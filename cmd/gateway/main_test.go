@@ -1246,3 +1246,76 @@ func TestRejectedLimitRuleLeavesWholeConfigUnapplied(t *testing.T) {
 	// ④ 限流规则也还是上一份(桶容量 10 ⇒ 第 11 次被拒)。
 	assertBurst(t, parts.Limiter, "k", 10)
 }
+
+// T52.26 —— **生产接线**真的改了并发数**和**限流规则。
+//
+// ⚠️ **必须用 controlAgentConfig 造出来的那个 agent.Config** ——
+// 那才是生产接线真正会用的回调(回调体不许在 runServe 里另写一份)。
+//
+// ⚠️ **上一轮的 T52.19 测的是自建 agent** ⇒ 把生产回调体改成 `return nil`
+// (网关再也不应用下发的配置)它照样全绿 ⇒ **这个洞由本条堵上**。
+func TestControlAgentConfigAppliesConcurrencyAndLimits(t *testing.T) {
+	ts := newTestStores(t)
+	o := testOptions(ts)
+	logger := log.New(io.Discard, "", 0)
+
+	parts, err := buildServer(o, logger)
+	if err != nil {
+		t.Fatalf("装配网关: %v", err)
+	}
+	defer parts.Close()
+	// ⚠️ **倍数不是导出常量** ⇒ 只用**比例**断言,不要写死倍数。
+	baseTarget := parts.Loader.Target()
+
+	cfg := controlAgentConfig(parts, logger, o)
+	if cfg.ApplyConfig == nil {
+		t.Fatal("生产接线必须带 ApplyConfig 回调")
+	}
+	// ⚠️ **GlobalBurst 必须 >= gateway.MaxImages(10)** —— 否则 SetConfig 会被拒
+	// (validate() 的要求)⇒ 用例会红在错误的地方。
+	if err := cfg.ApplyConfig(control.NodeConfig{
+		Concurrency: 4, Rate: 2, Burst: 10, GlobalRate: 5, GlobalBurst: 50,
+	}); err != nil {
+		t.Fatalf("应用配置: %v", err)
+	}
+
+	// ① **并发数真的变了** —— 并发 8 → 4 ⇒ Target() 减半。
+	if got := parts.Loader.Target(); got*2 != baseTarget {
+		t.Fatalf("并发数没变: Target() = %d,想要 %d(基准 %d 的一半)", got, baseTarget/2, baseTarget)
+	}
+	// ② **限流规则真的变了** —— 现在会限流了:桶容量 10 ⇒ 抽干之后第 11 次被拒。
+	assertBurst(t, parts.Limiter, "k", 10)
+}
+
+// T52.27 —— 启动时(不给任何速率)**不限流**。
+//
+// ⚠️ **这条钉的是 buildServer 里那一行** ——
+// `Unlimited: o.rate <= 0 && o.globalRate <= 0` 是「没给速率 ⇒ 行为与从前完全一致」
+// 这条承诺的**唯一实现点** ⇒ 判定写反 ⇒ 启动时装一个有限流限流器(每调用方 1.0 张/秒)
+// ⇒ 产品行为从「不限流」变成「默默限速」。
+//
+// ⚠️ **为什么是 11 次**:每调用方的桶容量是 `DefaultPerKeyBurst` = `gateway.MaxImages` = 10
+// ⇒ 有限流时第 11 次必被拒 ⇒ 「Unlimited 判定恒 false」这个变异必定打红本条。
+func TestGatewayStartsUnlimited(t *testing.T) {
+	ts := newTestStores(t)
+	// ⚠️ **testOptions 不给任何速率**(rate=0、global_rate=0)⇒ 装的是 Unlimited 的限流器。
+	o := testOptions(ts)
+
+	parts, err := buildServer(o, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("装配网关: %v", err)
+	}
+	defer parts.Close()
+	// ⚠️ **限流器必须「已装」** —— 「已装、但不限流」才谈得上「主控后来下发一条也能热装上」。
+	if parts.Limiter == nil {
+		t.Fatal("buildServer 必须装限流器")
+	}
+
+	// ⚠️ **同一个 key 连发 11 次** —— 全都该放行。
+	// (这里要的是「全部放行」,**不是** assertBurst 那种「第 N+1 次被拒」。)
+	for i := 0; i < 11; i++ {
+		if ok, _ := parts.Limiter.Allow("k", 1); !ok {
+			t.Fatalf("启动时不限流 ⇒ 第 %d 次应当放行", i+1)
+		}
+	}
+}

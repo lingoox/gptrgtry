@@ -465,40 +465,20 @@ func runServe(ctx context.Context, o options, stdout, stderr io.Writer) error {
 	// ⚠️ **控制面是可选的** —— 没给 -control-master 就不接主控,
 	// 行为与 P4-8~P4-11 完全一致。
 	if o.controlMaster != "" {
-		a, err := agent.New(agent.Config{
-			MasterURL:         o.controlMaster,
-			NodeID:            o.controlNodeID,
-			Secret:            o.controlSecret,
-			Addr:              o.addr,
-			Version:           "gateway/1",
-			HeartbeatInterval: o.controlInterval,
-			OnError: func(err error) {
-				logger.Printf("控制面: %v", err)
-			},
-			// ⚠️ **这就是「热生效」的那一刀** —— 并发数与限流规则一起改。
-			//
-			// ⚠️ **回调里不许回调进 agent 的 Register / Heartbeat** ——
-			// Task 2 之后 ApplyConfig 是**持 applyMu** 被调用的,
-			// 回调里再调 Register/Heartbeat ⇒ **同一个 goroutine 自死锁**
-			// (sync.Mutex 不可重入)。
-			//
-			// ⚠️ **回调必须快速返回、不要阻塞** —— 慢回调会**同时**堵住
-			// 「并发心跳」与「404 归零」两条路。
-			// ⇒ 这里只做「改并发 + 改限流规则」这种**内存内、毫秒级**的事。
-			ApplyConfig: func(c control.NodeConfig) error {
-				if err := applyControlConfig(parts, c); err != nil {
-					return err
-				}
-				logger.Printf("控制面: 已应用配置(并发=%d 每调用方速率=%g 全局速率=%g)", c.Concurrency, c.Rate, c.GlobalRate)
-				return nil
-			},
-		})
+		a, err := agent.New(controlAgentConfig(parts, logger, o))
 		if err != nil {
 			return err
 		}
+		// ⚠️ **必须先把 ctx 取成值再进协程** —— 闭包捕获的是**变量**,
+		// 而下面 `ctx, stop := signal.NotifyContext(ctx, …)` 会**重新赋值同一个 ctx 变量**
+		// ⇒ 主协程写、agent 协程读 ⇒ **数据竞争**;
+		// 而且「agent 到底拿到原始 ctx 还是信号派生的 ctx」变成**不确定**。
+		// ⚠️ **这个写法与 worker 那边的 `workerCtx, cancel := context.WithCancel(ctx)` 一致**
+		// —— 都是**进协程之前把 ctx 取成值 / 派生一份**。
+		agentCtx := ctx
 		go func() {
 			// ⚠️ **Run 在 ctx 取消时返回** —— 停机时它自己会退出。
-			if err := a.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			if err := a.Run(agentCtx); err != nil && !errors.Is(err, context.Canceled) {
 				logger.Printf("控制面: agent 退出: %v", err)
 			}
 		}()
@@ -677,6 +657,43 @@ func buildServer(o options, logger *log.Logger) (*serverParts, error) {
 		return nil, err
 	}
 	return &serverParts{Handler: gw, Pool: poolStore, Loader: loader, Limiter: lim, Close: closeAll}, nil
+}
+
+// controlAgentConfig 构造内嵌 agent 的配置。
+//
+// ⚠️ **单独抽出来是为了能被测试直接驱动** —— 这里返回的 `ApplyConfig`
+// 就是生产接线里 agent 真正会调的那个回调 ⇒ 测它等于测生产接线。
+// ⇒ **回调体不许在 runServe 里另写一份** —— 那会让测试测不到真正在跑的那份。
+// ⚠️ **回调里的两条硬约束仍然有效** —— 见下面 `ApplyConfig` 的注释。
+func controlAgentConfig(parts *serverParts, logger *log.Logger, o options) agent.Config {
+	return agent.Config{
+		MasterURL:         o.controlMaster,
+		NodeID:            o.controlNodeID,
+		Secret:            o.controlSecret,
+		Addr:              o.addr,
+		Version:           "gateway/1",
+		HeartbeatInterval: o.controlInterval,
+		OnError: func(err error) {
+			logger.Printf("控制面: %v", err)
+		},
+		// ⚠️ **这就是「热生效」的那一刀** —— 并发数与限流规则一起改。
+		//
+		// ⚠️ **回调里不许回调进 agent 的 Register / Heartbeat** ——
+		// Task 2 之后 ApplyConfig 是**持 applyMu** 被调用的,
+		// 回调里再调 Register/Heartbeat ⇒ **同一个 goroutine 自死锁**
+		// (sync.Mutex 不可重入)。
+		//
+		// ⚠️ **回调必须快速返回、不要阻塞** —— 慢回调会**同时**堵住
+		// 「并发心跳」与「404 归零」两条路。
+		// ⇒ 这里只做「改并发 + 改限流规则」这种**内存内、毫秒级**的事。
+		ApplyConfig: func(c control.NodeConfig) error {
+			if err := applyControlConfig(parts, c); err != nil {
+				return err
+			}
+			logger.Printf("控制面: 已应用配置(并发=%d 每调用方速率=%g 全局速率=%g)", c.Concurrency, c.Rate, c.GlobalRate)
+			return nil
+		},
+	}
 }
 
 // applyControlConfig 把主控下发的配置应用到**正在跑的**网关上。
