@@ -407,7 +407,7 @@ func NewServer(reg *Registry, secrets map[string]string, opts ...ServerOption) *
 ```go
 	// ApplyConfig 是「把主控下发的运行参数用上」的回调;nil ⇒ 不用。
 	//
-	// ⚠️ **agent 不认识限流器、也不认识账号池** —— 它只管把配置交出来,
+	// ⚠️ **agent 不认识限流器、也不认识账号池** —— 它只管把配置交出去,
 	// 怎么用由调用方决定(见 cmd/gateway 的接线)。
 	// ⚠️ **返回错误 ⇒ 这次没生效** —— 本地版本号不更新,下次心跳会再试。
 	ApplyConfig func(control.NodeConfig) error
@@ -517,6 +517,10 @@ func (a *Agent) Heartbeat(ctx context.Context) error {
 
 ```go
 // metrics 取业务指标;没有来源就返回 nil。
+//
+// ⚠️ **例外:config_version 一定会带上** —— 即使没有业务指标来源,
+// 返回的也是一张**只含 config_version** 的 map(不是 nil)——
+// 主控要靠这个键看见节点到底用上没。
 func (a *Agent) metrics() map[string]int64 {
 	var m map[string]int64
 	if a.cfg.Metrics != nil {
@@ -951,6 +955,7 @@ agent 报错走 OnError ⇒ cmd/gateway 打到日志里
 | **T52.21** | 凭据卫生 | 节点注册密钥**一个字都不许**进错误文本、日志、metrics |
 | **T52.22** | 不许半改半留 | 下发的限流规则被拒(桶容量 < MaxImages)⇒ **整份配置不生效** ⇒ **并发数也不许变** |
 | **T52.23** | 字段名拼错必须报错 | 规则文件里写 `globalRate`(tag 是 `global_rate`)⇒ **必须报错并沿用旧配置** ⇒ **不许静默忽略**(静默忽略 = 全局限流被悄悄关掉) |
+| **T52.24** | 没有 `ApplyConfig` 回调 | 节点**不记版本**（本地版本仍是 0）⇒ **不许记成「已生效」** —— 记了等于骗主控「这个节点在用配置」，主控从 `config_version` 就看不出来它根本没在用 |
 
 ---
 
@@ -964,7 +969,7 @@ agent 报错走 OnError ⇒ cmd/gateway 打到日志里
 | **P52-M2** | `ConfigStore.Reload` 里读文件失败时把 `has` 置成 `false`（把配置清零） | T52.1 |
 | **P52-M3** | `Server.handleHeartbeat` 的响应里**不带** `Config` | T52.8 |
 | **P52-M4** | `control.Newer` 里把 `>` 改成 `>=` | T52.12 |
-| **P52-M5** | `Agent.applySnapshot` 里**去掉版本比较**（收到就应用） | T52.11 |
+| **P52-M5** | `Agent.applySnapshot` 里**去掉版本比较** ⇒ ⚠️ **必须写成「只挡相同版本」**（把 `if !control.Newer(s.Version, a.currentConfigVersion())` 改成 `if s.Version == a.currentConfigVersion()`）—— ⚠️ **直接删掉整段是不精准的**：那样会**连带打红 T52.12 / T52.13** ⇒ 指不出是哪条坏了 | T52.11 |
 | **P52-M6** | `Agent.applySnapshot` 里**应用失败也更新版本号** | T52.14 |
 | **P52-M7** | `Agent.Run` 的 404 分支里**不** `resetConfigVersion()` | T52.15 |
 | **P52-M8** | `Limiter.Allow` 里**去掉** `Unlimited` 的短路 | T52.17 |
@@ -972,6 +977,7 @@ agent 报错走 OnError ⇒ cmd/gateway 打到日志里
 | **P52-M10** | `cmd/gateway` 的 `ApplyConfig` 里**不调** `SetConcurrency` | T52.19 |
 | **P52-M11** | `applyControlConfig` 里**先改并发、后设限流**(顺序反了 ⇒ 半改半留) | T52.22 |
 | **P52-M12** | `ConfigStore.Reload` 里**去掉** `DisallowUnknownFields()` | T52.23 |
+| **P52-M13** | `Agent.applySnapshot` 里**没有 `ApplyConfig` 回调时也记版本**（在「没有回调就不记版本」那个分支里补一句 `a.setConfigVersion(s.Version)`） | T52.24 |
 
 ### 6.2 硬约束（**与前几卡同款**）
 
@@ -1256,3 +1262,37 @@ git add -- internal/gateway/limiter.go internal/gateway/limiter_test.go \
     ⚠️ **这次是同一个坑的另一个变体**：手写时**字符串里的 `\n` 会被当成真换行**。
   - ⇒ **新增一条硬约束**：**方案落盘后必须扫一遍「代码块内引号不成对的行」**，
     且**每个代码块都要能在仓库外编译过**（片段也要把 `\n` 这类转义补齐再验）。
+
+### 第六轮（Task 2 交回后的**协调方独立验收** ⇒ 方案再订正一次：**注释与「变异自证」的精度**）
+
+- ✅ **协调方独立验收**（**不信报告**，全部自己重跑）：
+  - 改动范围**没越界**：`b476976` 只动 **3 个文件**（`agent.go` + `agent_test.go` + 报告）
+    —— **正好是 Task 2 brief 的允许清单**；
+  - `build`/`vet` rc=0、**全仓 30 个包全绿、FAIL 数 = 0**（另有 2 个包无测试文件）；
+  - **索引版 `gofmt -d`** 对两个改动的 Go 文件**全空**；
+  - **凭据扫描零命中**（只有占位值 `test-control-secret` 与 git 作者邮箱 —— P0-8 已知项）；
+  - **协调方自己重跑 5 条变异**（P52-M4 / P52-M5 / P52-M6 / P52-M7 + **P52-M13**）
+    —— 锚点命中数**都是 1**、**全是真红**（**无编译失败、无 panic**）、
+    **各自只红在指定的那一条用例上**、**还原后 sha1 与变异前一致**
+    （还原一律用**仓库外 pristine 副本 `cp`**，**没用 `git checkout --`**）。
+- ⚠️ **本轮抓到方案与交付的三处不一致 ⇒ 第六次订正方案**（**只改方案，不动交付代码**）：
+  1. **§3.5 的 `ApplyConfig` 注释**：交付写的是「它只管把配置**交出去**」，
+     方案写的是「**交出来**」⇒ **纯措辞**，方案改成交付的。
+  2. **§3.5 的 `metrics()` 注释**：交付**多了一段「例外」注释**
+     （因为首行「没有来源就返回 nil」在改完之后**已经失真** —— 现在永远返回一张
+     **只含 `config_version`** 的 map）⇒ **实现者保留原文 + 补「例外」把话说圆**，
+     是**对的** ⇒ 方案补上**逐字**的同一段。
+  3. **§六 的 P52-M5 不够精准**：直接删掉整段版本比较会**连带打红 T52.12 / T52.13**
+     ⇒ 已把写法钉死成「**只挡相同版本**」⇒ **只红 T52.11**。
+     ⇒ **另补 P52-M13**（没有 `ApplyConfig` 回调时也记版本 ⇒ T52.24）
+     —— 原来的变异表**漏了这条分支** ⇒ §五 补 **T52.24**。
+- ⚠️ **实现者自报 5 条顾虑，本轮的处置**：
+  - **「本机无 gcc ⇒ `-race` 跑不了」** —— 属实（`go test -race` 需要 cgo）⇒
+    记进 `deferred-minors.md`（**M651**），**要在有 gcc 的机器上补跑**。
+    ⚠️ 本卡**改了并发结构**（`configVersion` 由 `mu` 保护）⇒ 这一条**不是小事**。
+  - **「`metrics()` 首行注释失真」** —— 已按上面第 2 点**订正方案**（方案 ≡ 交付），**不用改代码**。
+  - **「`metrics()` 永远非 nil ⇒ `Metrics` 不再被 `omitempty` 省略」** —— 属实，
+    但**这正是 `config_version` 要被主控看见**的前提 ⇒ 记 **M652**（行为变化备案）。
+  - **「P52-M5 按字面写会连带打红三条」** —— 已按上面第 3 点**订正方案**。
+  - **「T52.15 用端到端事件序列断言『归零在重新注册之前』」** —— 合理
+    （直接观测归零瞬间需要内部探针）⇒ 记 **M653**。

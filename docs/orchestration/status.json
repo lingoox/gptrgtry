@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04 01:47:00",
+  "generated_at": "2026-12-04 01:51:03",
   "counts": {
     "done": 36,
     "doing": 1,
@@ -729,14 +729,14 @@
       "deps": [
         "P5-1"
       ],
-      "stage": "impl",
+      "stage": "review",
       "fix_round": "",
       "goal": "主控能统一下发并发数与限流规则，各节点热生效。",
       "result": "改配置后各节点在约定时间内生效，无需重启。",
       "human_only": false,
-      "agent": "subagent(aae752bb79e40f760)",
+      "agent": "subagent(ae5352d02aad11231)",
       "updated": "2026-12-04",
-      "commit": "1641b61,c09b0e9,d5a7000",
+      "commit": "1641b61,c09b0e9,d5a7000,b476976",
       "file": "docs/orchestration/tasks/P5-2.md"
     },
     {

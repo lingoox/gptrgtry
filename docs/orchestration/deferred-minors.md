@@ -9072,3 +9072,41 @@
   **原有护栏完好**；丢断言的只是**实现者自己新增的** `startMaster` 辅助函数
   （被三条新用例使用）⇒ **影响面极小**，且不违反 brief（不许改既有断言）。
 - **状态**：todo（Minor / 整分支评审处置）
+
+## M651 · 本机无 gcc ⇒ `go test -race` 跑不了（并发改动只过了代码审查）
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 2（实现者顾虑 1）
+- **位置**：`internal/control/agent/agent.go` 的 `configVersion`（由 `mu` 保护）
+- **事实**：本机没有 gcc ⇒ `go test -race` **跑不了**（race 检测器需要 cgo）
+  ⇒ 「`configVersion` 由 `mu` 保护」这条**只过了代码审查，没过 race 检测器**。
+- **为什么重要**：**本卡改了并发结构**（新增了受 `mu` 保护的共享字段）⇒
+  这是**整个项目**的环境缺口，不只 P5-2。
+- **处置建议**：**在有 gcc 的机器上补跑** `go test -race ./internal/control/... -count=1`。
+  ⚠️ **不许因为「跑不了」就当它不存在** —— `Register` / `Heartbeat` 是**并发安全**的导出方法。
+- **状态**：todo（Minor / 整分支评审处置 —— 但**建议在合入前**补跑）
+
+## M652 · `metrics()` 永远非 nil ⇒ 请求里的 `metrics` 不再被 `omitempty` 省略
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 2（实现者顾虑 3）
+- **位置**：`internal/control/agent/agent.go` 的 `metrics()`；
+  协议侧 `control.{Register,Heartbeat}Request.Metrics` 的 tag 是 `json:"metrics,omitempty"`
+- **事实**：`metrics()` 现在**永远**返回一张至少含 `config_version` 的 map
+  ⇒ `omitempty` 对它**不再生效** ⇒ 每次注册/心跳的请求体里**都有** `metrics` 字段。
+- **影响**：主控侧 `registry.go` 的 `if req.Metrics != nil { info.Metrics = req.Metrics }`
+  ⇒ 节点目录里的 `Metrics` 从此**不再为 nil**。
+  ⚠️ **这是好事**（`config_version` 本来就要被主控看见）⇒ **行为变化备案，不是缺陷**。
+  全仓 30 包测试仍全绿（没有用例断言 `Metrics == nil`）。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M653 · T52.15 用「端到端事件序列」断言「归零发生在重新注册之前」，不直接观测归零瞬间
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 2（实现者顾虑 5）
+- **位置**：`internal/control/agent/agent_test.go` 的 `TestAgentResetsConfigVersionOn404`
+- **事实**：用例断言的是「**收到 404 之后**能被主控接受一个**更小的版本**」
+  —— 也就是**从结果反推**归零发生过、且发生在重新注册之前；
+  **没有直接观测**「版本号归零」这个瞬间。
+- **为什么这样写**：直接观测归零瞬间需要往 `Agent` 里加内部探针
+  （导出测试钩子）⇒ 为一条断言给生产代码开口子，**不划算**。
+- **有效性**：**已独立复核** —— 变异 **P52-M7**（404 分支不 `resetConfigVersion()`）
+  ⇒ 该用例**真红** ⇒ 说明它**确实咬住了**这个行为，不是恒真断言。
+- **状态**：todo（Minor / 整分支评审处置）
