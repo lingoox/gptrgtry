@@ -858,3 +858,33 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- \
 - **不做远程管理 / 多节点** —— P5-2 / P5-4。
 - **不做指标与面板** —— X-2。
 - **不在 `config/gateway.example.conf` 里登记新开关** —— P4-11 的活（先跟协调方说）。
+
+---
+
+## 十、协调方订正与验证记录
+
+### 第一轮（落盘前的自查 + 仓库外副本实测）
+
+方案在落盘过程中被自查出**四处缺陷**，全部**先订正方案**再继续（**不动任何已交付的代码**）：
+
+| # | 缺陷 | 订正 |
+|---|---|---|
+| 1 | `failureKind` 里有一行**永远走不到**的死代码 —— `errmap.From` 对任何非 nil 的错都返回 ok=true ⇒ `pool.FailureUnknown` 那行是死的 | 删掉那一行，改成 `f, _ := errmap.From(err); return f.Kind.String()` |
+| 2 | §3.2.4 写「共 7 处 return」是**错的** | 实际是 **11 处错误 return + 1 处成功 return**（`grep -c "return nil, nil, " cmd/gateway/main.go` = **11**）⇒ 改对，并写明「改完再数一遍」 |
+| 3 | ⚠️ **P49-M1 / M2 / M3 是假红** —— 把 `refresh.Sweep` 换成空函数 ⇒ `refresh` 变成 *declared and not used* ⇒ **编译失败**（**P48-M10 那个坑的翻版**） | 改法补上 `_ = refresh.Sweep`（M2 / M3 同理） |
+| 4 | ⚠️ **P49-M5 的锚点不唯一** —— `context.WithoutCancel(ctx)` 在 `worker.go` 里**命中 3 次**（代码 1 次 + **注释里 2 次**） | 锚点加长成 `context.WithTimeout(context.WithoutCancel(ctx), timeout)` |
+
+另两处**加固**：
+
+- §6.2 增两条硬约束：**短片段在注释里也会命中**（锚点要带足上下文）；**变异不许留下未使用变量**（否则是编译失败 ⇒ 假红）。
+- **三个日志回调提成具名函数**（`refreshReport` / `quotaReport` / `expiryReport`）——
+  否则 **P49-M7 抓不到**：`%v` 只出现在「整轮出错」那条路上，回调写成闭包就没法单独喂一个带秘密串的 error。
+
+**仓库外副本实测**（`D:/tmp/p49`，**用完即删**、**没用 `git checkout --`**）：
+
+- 从方案**逐字抽取**的 §3.1 参考实现 + §3.2 的 main.go 改动 ⇒
+  `go build ./...` **rc=0**、`go vet ./...` **rc=0**、`go test ./cmd/gateway/` **全绿**;
+- **十条变异逐条验**：**锚点命中数全部 == 1**、变异后 **build rc=0 + vet rc=0**
+  （**无编译失败、无 panic** ⇒ 不是假红）、还原后全绿。
+
+⚠️ **本方案尚未派发** —— 下一轮才派 Task 1。
