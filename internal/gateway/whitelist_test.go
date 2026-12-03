@@ -279,6 +279,47 @@ func TestWhitelistStripsZoneFromExactEntry(t *testing.T) {
 	}
 }
 
+// T44.23 —— **迟到的**空名单告警(快照已过期)⇒ **不误报、也不置位**。
+//
+// ⚠️ **置位比误报更危险** —— 误报把「已经告警过空」置上,
+// 下一次**真变空**就不告警了 ⇒ **静默 fail-open** 复现。
+//
+// ⚠️ **白盒用例**:同包测试**直接驱动内部状态**,把那个窄窗口**确定性地**复现出来
+// (压测式的并发用例会 flaky ⇒ 钉不住)。
+func TestWhitelistDoesNotWarnOnStaleEmptySnapshot(t *testing.T) {
+	var buf bytes.Buffer
+	logger := log.New(&buf, "", 0)
+	wl, err := NewWhitelist(nil, WhitelistOptions{Logger: logger})
+	if err != nil {
+		t.Fatalf("造白名单: %v", err)
+	}
+	// ⚠️ **模拟**「Allowed 取到空快照 ⇒ 然后名单被推成非空 ⇒ 才轮到 warnEmpty 取锁」。
+	entries, err := parseWhitelistEntries([]string{"192.0.2.1"})
+	if err != nil {
+		t.Fatalf("造条目: %v", err)
+	}
+	wl.mu.Lock()
+	wl.entries = entries
+	wl.mu.Unlock()
+	// 这次 warnEmpty 看到的名单**非空** ⇒ 不该告警、也不该置位。
+	wl.warnEmpty()
+	if strings.Contains(buf.String(), "白名单为空") {
+		t.Fatalf("名单其实非空却告警了,日志 = %q", buf.String())
+	}
+	// ⚠️ **关键**:因为没有置位,下一次**真变空**必须**再**告警。
+	if err := wl.SetWhitelist(nil); err != nil {
+		t.Fatalf("热更新: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, ImagesPath, strings.NewReader(`{"prompt":"一只猫"}`))
+	req.RemoteAddr = "198.51.100.9:1234"
+	if !wl.Allowed(req) {
+		t.Fatalf("空名单时不该拒绝")
+	}
+	if n := strings.Count(buf.String(), "白名单为空"); n != 1 {
+		t.Fatalf("真变空后告警了 %d 次,想要 1 次", n)
+	}
+}
+
 // T44.22 —— 名单「空 → 有 → 空」⇒ **第二次变空要再告警一次**。
 //
 // ⚠️ **白名单静默 fail-open 必须看得见** —— 只告警「一辈子一次」的话,

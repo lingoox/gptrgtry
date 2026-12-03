@@ -171,6 +171,14 @@ func (w *Whitelist) identity(r *http.Request) (netip.Addr, string, error) {
 // 但「空 → 有 → 空」的**第二次变空**要**再**告警一次(L6)。
 func (w *Whitelist) warnEmpty() {
 	w.mu.Lock()
+	// ⚠️ **在写锁内复查名单是不是真的空** —— 调用方拿的是**快照**,
+	// 这中间名单可能已经被推成非空 ⇒ 那时的告警是**误报**,
+	// 而误报会把「已经告警过空」置上 ⇒ **下一次真变空就不再告警**
+	// ⇒ 正是 L6 要消灭的**静默 fail-open**。
+	if len(w.entries) != 0 {
+		w.mu.Unlock()
+		return
+	}
 	already := w.emptyWarned
 	w.emptyWarned = true
 	w.mu.Unlock()
