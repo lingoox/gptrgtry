@@ -104,7 +104,12 @@
   「0 次可用」与「上游没给这个数」变成同一个值。调度侧无法区分「额度真的用完了」
   与「上游没报数」。
 - **待定**：是否需要在 `Quota` 上加一个显式的「未知」标志，取决于 P3 账号池的额度巡检怎么用。
-- **状态**：todo（**必须修**：上游 `remaining` 为 null 与「0 次可用」在 `internal/imgapi` 的 `Quota.Remaining int` 里仍混成同一个值 —— P3-6 的桥包 `internal/pool/imgquota` 会把它直接当成「额度用完了」落库，破坏 pool 侧 L3「nil 必须落成 NULL」的保证 ⇒ **健康号可能被标成额度耗尽**；**为什么可以留**：触发条件是上游给出 `feature_name=image_gen` 但 `remaining` 为 null，与 P2-7 的实测一起定口径）
+- **状态**：**fixed**（X-5，commit `62f34ba`）——
+  `internal/imgapi.Quota` 加了 `RemainingKnown bool` 单独表达「上游有没有报 `remaining` 这个数」
+  （`HasLimit` 的语义不变：它说的是「上游给了 `image_gen` 这一项」）；
+  桥包 `internal/pool/imgquota.ProbeQuota` 改成 `if q.HasLimit && q.RemainingKnown` 才落 `&remaining`
+  ⇒ 上游 `remaining` 为 `null` 时池侧额度字段落 NULL（未知），`applyQuota` 的「nil ⇒ 不下架」守卫得以生效，
+  **健康号不会再被当成额度耗尽下架**；上游真报 `0` 时照旧落 0 ⇒ fresh 账号仍被下架成 `quota_exhausted`。
 
 ---
 
