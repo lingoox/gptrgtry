@@ -5,6 +5,7 @@
 - **提交**：
   - 代码与测试：`62f34ba` — `fix(imgapi,imgquota): 额度 remaining 的 null 与 0 必须分开`
   - 账本（M7 状态行）：`ef95371` — `docs(orchestration): deferred-minors 的 M7 标记为 fixed(X-5)`
+  - 本报告：`555e769` — `docs(orchestration): X-5 报告补记(...)`
 - **范围**：只碰了 4 个代码/测试文件 + `docs/orchestration/deferred-minors.md` 的 M7 一节。
   **没碰** `internal/pool/quota.go`（P5-3 的活）、存储层 `internal/pool/sqlite`、卡片 frontmatter（状态由协调方改写）。
 
@@ -387,6 +388,15 @@ ok  	gptrgtry/internal/pool/imgquota	0.150s
 ?   	gptrgtry/internal/pool/pooltest	[no test files]
 ok  	gptrgtry/internal/pool/sqlite	3.649s
 ```
+
+### ⚠️ 另一个执行者（P5-3）在本卡提交期间动过 HEAD —— 我的**代码与账本提交没受影响**
+
+- reflog 里出现 `reset: moving to ef95371`（P5-3 执行者把自己 amend 过的提交撤下来时顺手做的），
+  那次 reset **把我最早那一次「报告文件」的提交（`eee8fc9`）从分支上摘掉了**；
+- **内容没丢**：报告文件的工作区副本还在，被后续提交重新提交为 `555e769`（445 行，内容完整，已核对章节齐全）；
+- **我的两个实质性提交 `62f34ba`（代码与测试）与 `ef95371`（M7 账本）始终在分支上**，没被任何 reset 摘掉；
+- 本卡全程用 `git commit --only -- <显式路径>` ⇒ **任何别人的暂存内容都不可能被我带进提交**
+  （三个提交 `git show --stat` 分别只含 4 / 1 / 1 个文件，无 `internal/pool/**`）。
 
 ---
 
