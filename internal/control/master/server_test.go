@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -355,4 +356,98 @@ func TestServerBadJSON(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("状态码 = %d, 期望 400", resp.StatusCode)
 	}
+}
+
+// TestProtocolJSONContract —— 协议字段名是**线上契约**。
+//
+// ⚠️ agent(Task 3)与运维脚本都按这些 JSON 字段名说话 ⇒ 字段名一漂,两边就悄悄对不上。
+// 这里把每个报文的字段名逐个钉死。
+func TestProtocolJSONContract(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body any
+		want []string
+	}{
+		{
+			name: "NodeInfo",
+			body: control.NodeInfo{},
+			want: []string{"node_id", "session_id", "addr", "version", "started_at",
+				"state", "last_heartbeat", "registered_at"},
+		},
+		{
+			name: "RegisterRequest",
+			body: control.RegisterRequest{},
+			want: []string{"node_id", "session_id", "addr", "version", "started_at"},
+		},
+		{
+			name: "RegisterResponse",
+			body: control.RegisterResponse{},
+			want: []string{"node_id", "heartbeat_interval_seconds", "ttl_seconds"},
+		},
+		{
+			name: "HeartbeatRequest",
+			body: control.HeartbeatRequest{},
+			want: []string{"node_id", "session_id"},
+		},
+		{
+			name: "HeartbeatRequest(draining)",
+			body: control.HeartbeatRequest{Draining: true},
+			want: []string{"node_id", "session_id", "draining"},
+		},
+		{
+			name: "HeartbeatResponse",
+			body: control.HeartbeatResponse{},
+			want: []string{"ok", "heartbeat_interval_seconds"},
+		},
+		{
+			name: "NodeListResponse",
+			body: control.NodeListResponse{},
+			want: []string{"nodes"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.body)
+			if err != nil {
+				t.Fatalf("json.Marshal 失败: %v", err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				t.Fatalf("json.Unmarshal 失败: %v", err)
+			}
+			for _, name := range tc.want {
+				if _, ok := fields[name]; !ok {
+					t.Fatalf("%s 的 JSON 里没有字段 %q(实际字段=%v)", tc.name, name, fieldNames(fields))
+				}
+			}
+			// ⚠️ **字段集不许多出别的** —— 多一个字段同样会让两边漂。
+			if len(fields) != len(tc.want) {
+				t.Fatalf("%s 的 JSON 字段数 = %d, 期望 %d(实际=%v)",
+					tc.name, len(fields), len(tc.want), fieldNames(fields))
+			}
+		})
+	}
+}
+
+// TestProtocolPaths —— 路径常量不许与网关自己的 /v1/... 撞。
+func TestProtocolPaths(t *testing.T) {
+	for name, got := range map[string]string{
+		"PathRegister":  control.PathRegister,
+		"PathHeartbeat": control.PathHeartbeat,
+		"PathNodes":     control.PathNodes,
+		"PathHealth":    control.PathHealth,
+	} {
+		if !strings.HasPrefix(got, "/control/v1/") {
+			t.Fatalf("%s = %q, 必须以 /control/v1/ 开头(不许与网关的 /v1/... 撞)", name, got)
+		}
+	}
+}
+
+// fieldNames 把 JSON 字段名取出来(报错信息用)。
+func fieldNames(fields map[string]json.RawMessage) []string {
+	out := make([]string, 0, len(fields))
+	for k := range fields {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
