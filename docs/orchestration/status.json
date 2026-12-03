@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-04 00:24:54",
+  "generated_at": "2026-12-04 00:45:47",
   "counts": {
     "done": 36,
-    "doing": 0,
-    "todo": 14,
+    "doing": 1,
+    "todo": 13,
     "blocked": 0,
     "human": 4
   },
   "next": "P5-2",
-  "next_todo": "P5-2",
-  "in_flight": [],
+  "next_todo": "P5-3",
+  "in_flight": [
+    "P5-2"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -723,17 +725,17 @@
       "title": "配置下发（并发数、限流规则）",
       "phase": "P5",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P5-1"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "主控能统一下发并发数与限流规则，各节点热生效。",
       "result": "改配置后各节点在约定时间内生效，无需重启。",
       "human_only": false,
-      "agent": "",
-      "updated": "2026-12-01",
+      "agent": "subagent(a2d45035e26e4e88f)",
+      "updated": "2026-12-04",
       "commit": "",
       "file": "docs/orchestration/tasks/P5-2.md"
     },
