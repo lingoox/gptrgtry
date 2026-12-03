@@ -1457,3 +1457,36 @@ git add -- internal/gateway/limiter.go internal/gateway/limiter_test.go \
   被原样传下去 ⇒ `withDefaults` 填成硬编码的 `DefaultPerKeyBurst`(=10) ⇒
   节点的**本地 `-burst` 值被主控的一条「0」悄悄顶掉** ⇒ 一并记入待裁决。
 
+
+### 第九轮（Task 3 修复轮 1/5 复评：**规格 ✅ / 质量 Approved**，0 Critical / **0 Important** / 3 Minor ⇒ 收口）
+
+- **复评交回**：复评者 `ac6728c09d20bee57`（resume），提交 `6ddc331`（**只新增报告文件，范围干净**）。
+- **三条 Important 逐条 ADDRESSED**：
+  - **I-1**：`ctx` **全量审计**（`runServe` 内 12 处命中逐个归类）⇒
+    `:449` 按值传参、`:478` 按值拷贝、`:499` 是**唯一写点**、`:509` 主协程读
+    ⇒ **`runServe` 内再无 goroutine 捕获 `ctx` 变量** ⇒ 竞争**彻底消除**（不是概率降低）。
+    附带的语义收益：agent 拿到的 ctx 从「随机」变「**确定 = 原始 ctx**」⇒ 恢复了 brief §4④ 的本意。
+  - **I-2**：根因修掉（生产唯一调用点 `main.go:468`）⇒ **T52.26** 调的是
+    **该函数返回的** `ApplyConfig` ⇒ 并发（**比例断言**）与限流（`assertBurst`）**两条断言都在**；
+    `GlobalBurst:50` ≥ `MaxImages` ⇒ 不会红在错误的地方。
+  - **I-3**：**T52.27** ⇒ 不限流时同一 key 连发 11 次全放行 + `Limiter != nil`；上一轮的 M-6 一并补上。
+- ⚠️ **复评的三条特别表态（协调方已按此处置）**：
+  ① **P52-M17「如实记录」成立，且不应补源码级断言** —— grep 式断言「钉文本不钉行为，脆且零价值」；
+     正确闭合是**在有 gcc 的机器补跑 `-race`** ⇒ **M651 的处置范围已补上 `./cmd/gateway/...`**
+     （**I-1 的工具背书就靠这一条闭合**）。
+  ② 残余缺口（`agent.New(controlAgentConfig(...))` 那行**只有编译保障**）**成立但可接受**：
+     爆炸半径小且**吵闹**（网关不再应用配置 ⇒ `config_version` 不动 ⇒ 运维立刻发现）⇒
+     **登记 deferred minor（M666），不必为此再开一轮**。
+  ③ T52.27 依赖 `MaxImages == 10` 的担心成立，**有一行解法**
+     （`gateway.DefaultPerKeyBurst+1`；该常量是**导出**的，`main_test.go` 已 import 该包）⇒ **M664**。
+  ④ T52.26 的 `Rate: 2` 留了一个 0.5s 的理论 flaky 窗口 ⇒ 改 `0.001` 即可 ⇒ **M665**。
+- ⚠️ **审计链缺口已补**：Task 3 的评审者**只交了结论、没写报告文件** ⇒
+  **协调方代为落盘** `docs/orchestration/reports/P5-2-task3-review.md`（**原样记录，不添不加、不改判**）。
+- ⇒ **Task 3 complete ✅** ⇒ **P5-2 整卡收口 ✅**（`status: done` / `stage: archive`）。
+- ⚠️ **本卡遗留的下游义务**（**未做，另开卡**）：
+  ① `config/gateway.example.conf` 里**不写**本卡的新开关（`docs/gateway-ops.md` 同款）——
+     那份手册的验收写死「手册里出现的每条命令都能在 `cmd/gateway` 的子命令表里找到」；
+  ② **配置的持久化 / 多主控**（本卡的规则文件是**单机**的）；
+  ③ **谁能改配置（远程管理面）** ⇒ **P5-4**。
+- ⚠️ **仍挂用户裁决的一条**：**C-1**（协议注释「0 ⇒ 不限流」在**混合情况**下不成立）——
+  协调方建议 **(a) 改注释对齐现状**（最小最安全），**(b)** 若产品语义本应是「单维不限流」则**设计变更、另开卡**。

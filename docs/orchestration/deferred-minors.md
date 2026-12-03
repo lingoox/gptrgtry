@@ -9081,8 +9081,13 @@
   ⇒ 「`configVersion` 由 `mu` 保护」这条**只过了代码审查，没过 race 检测器**。
 - **为什么重要**：**本卡改了并发结构**（新增了受 `mu` 保护的共享字段）⇒
   这是**整个项目**的环境缺口，不只 P5-2。
-- **处置建议**：**在有 gcc 的机器上补跑** `go test -race ./internal/control/... -count=1`。
+- **处置建议**：**在有 gcc 的机器上补跑**
+  `go test -race ./internal/control/... ./cmd/gateway/... -count=1`。
   ⚠️ **不许因为「跑不了」就当它不存在** —— `Register` / `Heartbeat` 是**并发安全**的导出方法。
+- ⚠️ **2026-12-04 补充**（Task 3 修复轮复评提的）：**`./cmd/gateway/...` 这一段是后来加的**
+  —— Task 3 的 **I-1**（`runServe` 里内嵌 agent 捕获 `ctx` 变量 ⇒ data race）
+  **也只过了代码审查**（方案 §6.4 的 **P52-M17** 明确写了「本条自证不了」）
+  ⇒ **这条 `-race` 补跑就是 I-1 的工具背书** ⇒ **必须把 `cmd/gateway` 一起跑上**。
 - **状态**：todo（Minor / 整分支评审处置 —— 但**建议在合入前**补跑）
 
 ## M652 · `metrics()` 永远非 nil ⇒ 请求里的 `metrics` 不再被 `omitempty` 省略
@@ -9239,3 +9244,41 @@
 - **处置建议**：⚠️ **已在 Task 3 修复轮 1/5 里由 T52.27 补上**
   （不给任何速率 ⇒ 连发 11 次都放行）⇒ **本条结清**。
 - **状态**：done（已在 `P5-2` Task 3 修复轮 1/5 补上 T52.27）
+
+## M664 · T52.27 的「11 次」写死了 ⇒ 默认桶容量一改，这条用例会**静默失去牙**
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 3 修复轮 1/5 的**范围复评**（F-1）
+- **位置**：`cmd/gateway/main_test.go` 的 `TestGatewayStartsUnlimited`
+- **事实**：用例断言「连发 11 次都放行」，**11** 是按
+  `gateway.DefaultPerKeyBurst == gateway.MaxImages == 10` 算的。
+  ⚠️ 而 `gateway.DefaultPerKeyBurst` 是**导出常量**（`internal/gateway/limiter.go:21`）
+  ⇒ 将来默认值一改，这条用例**不会红**，只会**悄悄不再验证任何东西**。
+- **为什么重要**：这正是「断言恒真 / 恒绿」那一类退化 ⇒ 与 M658 同一个病根。
+- **处置建议**：把 `for i := 0; i < 11; i++` 改成 `i < gateway.DefaultPerKeyBurst+1`
+  （`main_test.go` **已经 import** 了 `internal/gateway`）⇒ **今天 11 仍然是对的**，但以后不会静默失去牙。
+- **状态**：todo（Minor / 整分支评审处置 —— **一行改动**）
+
+## M665 · T52.26 的 `Rate: 2` 留了一个理论上的 flaky 窗口
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 3 修复轮 1/5 的**范围复评**（F-2）
+- **位置**：`cmd/gateway/main_test.go` 的 `TestControlAgentConfigAppliesConcurrencyAndLimits`
+- **事实**：下发的是 `Rate: 2`（每调用方每秒 2 个令牌）⇒ 桶抽干后**补一个令牌只要 0.5 秒**
+  ⇒ 极端停顿（GC / CI 抖动）会让「第 11 次被拒」变成「第 11 次被放行」⇒ 用例**误绿**。
+- **为什么重要**：窗口很小，但 `assertBurst` 的最后一步是**「必须被拒」**的断言 ⇒ 误绿就等于没断言。
+- **处置建议**：把 `Rate: 2` 改成 `Rate: 0.001`（与 T52.19 的写法一致）⇒ 补一个令牌要 1000 秒 ⇒ 窗口消失。
+- **状态**：todo（Minor / 整分支评审处置 —— **一行改动**）
+
+## M666 · `runServe` 里 `agent.New(controlAgentConfig(...))` 那一行仍只有「编译过」的保障
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 3 修复轮 1/5 的**范围复评**（实现者顾虑 #2 / 复评 F-3）
+- **位置**：`cmd/gateway/main.go` 的 `runServe` —— `a, err := agent.New(controlAgentConfig(parts, logger, o))`
+- **事实**：**T52.26 覆盖的是「生产接线的回调体」**（`controlAgentConfig` 返回的那个 `ApplyConfig`），
+  而**这一行调用点本身**仍只有「能编译」的保障
+  ⇒ 把这一行改成 `agent.New(agent.Config{})`（不带回调）⇒ **没有任何用例会红**。
+- **为什么重要**：**爆炸半径小且吵闹** —— 网关不再应用下发的配置 ⇒
+  `config_version` 不动 ⇒ 运维立刻能从指标看出来 ⇒ **不是静默故障**。
+  ⚠️ `controlAgentConfig` 的注释里已经写了红线「**回调体不许在 `runServe` 里另写一份**」。
+- **处置建议**：抽一个具名入口（如 `startControlAgent(parts, logger, o, ctx)`）让**生产与被测入口合一**
+  ⇒ 调用点也就被覆盖了。
+  ⚠️ **复评者的意见：不必为此再开一轮修复轮**（一行调用点 + 已有红线注释 + 故障吵闹）。
+- **状态**：todo（Minor / 整分支评审处置）

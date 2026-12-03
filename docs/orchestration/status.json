@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-04 03:02:17",
+  "generated_at": "2026-12-04 03:07:13",
   "counts": {
-    "done": 36,
-    "doing": 1,
+    "done": 37,
+    "doing": 0,
     "todo": 13,
     "blocked": 0,
     "human": 4
   },
-  "next": "P5-2",
+  "next": "P5-3",
   "next_todo": "P5-3",
-  "in_flight": [
-    "P5-2"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -725,18 +723,18 @@
       "title": "配置下发（并发数、限流规则）",
       "phase": "P5",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P5-1"
       ],
-      "stage": "review",
+      "stage": "archive",
       "fix_round": "1/5",
       "goal": "主控能统一下发并发数与限流规则，各节点热生效。",
       "result": "改配置后各节点在约定时间内生效，无需重启。",
       "human_only": false,
-      "agent": "subagent(ac6728c09d20bee57)",
+      "agent": "impl1=subagent(a2d45035e26e4e88f); review1=subagent(ae5352d02aad11231); fix1=impl1(resumed); re-review1=subagent(ae5352d02aad11231); impl2=subagent(aae752bb79e40f760); review2=subagent(ae5352d02aad11231,resumed); fix2=impl2(resumed); re-review2=subagent(acfd680ba5a5aba32); impl3=subagent(a25fa3a9863f537f5); review3=subagent(ac6728c09d20bee57); fix3=impl3(resumed); re-review3=subagent(ac6728c09d20bee57,resumed)",
       "updated": "2026-12-04",
-      "commit": "1641b61,c09b0e9,d5a7000,b476976,ff23021,c5b5150,f82541e,62fccef,d0ddc60",
+      "commit": "0cbacce,1641b61,bb13ed1,99b188c,2b63ba9,c09b0e9,a24b1c4,d5a7000,b476976,6cf5555,ff23021,137f8ae,c5b5150,0e9d572,f82541e,62fccef,d0ddc60,6ddc331",
       "file": "docs/orchestration/tasks/P5-2.md"
     },
     {
