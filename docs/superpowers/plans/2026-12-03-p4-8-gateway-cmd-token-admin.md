@@ -1345,7 +1345,7 @@ stderr: 空
 | P48-M7 | **令牌创建绕过 `token.Service`** | `cmd/gateway/token.go`：`tokenCreate` 里 `svc.Create(ctx, o.tokenName)` ⇒ 改成手搓 `store.Create(...)` + 自己造 secret ⚠️ 改完**不要把 `svc` 留成未使用**（`declared and not used` ⇒ 编译失败 ⇒ 假红）—— 要么继续用 `svc` 取别的信息，要么把那个形参删掉 ⚠️ **「绕过得对」是黑盒不可区分的**（自己算同样的哈希、用同样的库 ⇒ 行为与 `Service.Create` **完全一样** ⇒ 用例不会红 ⇒ 假红）⇒ **要取「绕过得有缺陷」那一种**：让**明文直接进 `SecretHash`** ⇒ 存储层的 `isSecretHash` 守卫会挡下来 ⇒ T48.18 真红 | T48.18 |
 | P48-M8 | **整体打印 `token.Token`** | `cmd/gateway/token.go`：`tokenList` 循环体里**那三行** —— `state := "有效"` / `if t.Revoked() {` / `state = "已吊销 " + t.RevokedAt.UTC().Format(time.RFC3339)` / `}` / `fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n",` / `t.ID, t.Name, t.CreatedAt.UTC().Format(time.RFC3339), state)` —— **整块**换成 `fmt.Fprintf(stdout, "%+v\n", t)` ⚠️ **只换 `Fprintf` 那两行会编译失败**（下一行的参数留在那儿 ⇒ `too many arguments`）；**只换成两行、不删 `state := "有效"` 那几行也会编译失败**（`state` 变成 `declared and not used`）⇒ **两个坑都会踩到** ⇒ 必须是**整块替换** | T48.20 |
 | P48-M9 | **明文也打到 stderr** | `cmd/gateway/token.go`：`tokenCreate` 里 `fmt.Fprintf(stdout, "secret: %s\n", secret)` ⇒ 改成 `fmt.Fprintf(stderr, "secret: %s\n", secret)`（**只把 `stdout` 换成 `stderr`**，格式串与参数一个字都不许动） ⚠️ **参考实现里 `tokenCreate` 没有 `stderr` 形参** ⇒ 光换 `stdout` **编译不过** ⇒ 变异时要**额外**给 `tokenCreate` 加上 `stderr io.Writer` 形参，并从 `runToken` 里把 `stderr` 传下来（**锚点那一行本身**格式串与参数一个字都不许动） | T48.18 |
-| P48-M10 | **导入不是一个事务** | `cmd/gateway/import.go`：`runImport` 里 `imp := pool.NewImporter(store, alloc, pool.ImportOptions{})` ⇒ **推荐做法（协调方第十一轮实测通过）**：把 store 包一层**空壳 `WithTx`** —— 新增 `type noTxStore struct{ pool.Store }` 与 `func (s noTxStore) WithTx(ctx context.Context, fn func(pool.Store) error) error { return fn(s.Store) }`，再把 `openPoolStore` 的返回值套进去（`var store pool.Store = noTxStore{st}`）⇒ 导入器照旧跑，但**整批不再是事务**（每条各自自动提交 ⇒ 第 2 条失败时第 1 条留在库里） ⚠️ **另一条路（逐条自己写）有两个坑**：① 删掉 `imp := …` 之后 **`alloc` 也变成 `declared and not used`**（它只被那一行用到）⇒ 编译失败 ⇒ **假红** ⇒ `alloc` 要么在逐条路径里**用上**（`alloc.Allocate(ctx, email)`），要么把分配器块一起删掉 —— 但删掉会让 `-proxy-sticky` 的行为消失 ⇒ **T48.26 连带红** ⇒ **不许选那条**；② 逐条路径**必须自己复刻**导入器的报错文案（行号 + 「没有代理绑定」）⇒ 否则 **T48.24 / T48.27 连带红** | T48.28 |
+| P48-M10 | **导入不是一个事务** | `cmd/gateway/import.go`：`runImport` 里 `imp := pool.NewImporter(store, alloc, pool.ImportOptions{})` ⇒ **推荐做法（协调方第十一轮实测通过）**：把 store 包一层**空壳 `WithTx`** —— 新增 `type noTxStore struct{ pool.Store }` 与 `func (s noTxStore) WithTx(ctx context.Context, fn func(pool.Store) error) error { return fn(s.Store) }`，再把 `openPoolStore` 再把 `openPoolStore` 的返回值**改名成 `st`**（`st, err := openPoolStore(cmd.opts.accountsDB)` ⇒ `defer st.Close()`，⚠️ **原变量名就叫 `store`**，不改名直接写 `noTxStore{st}` 会**编译不过**），然后 `var store pool.Store = noTxStore{st}`⇒ 导入器照旧跑，但**整批不再是事务**（每条各自自动提交 ⇒ 第 2 条失败时第 1 条留在库里） ⚠️ **这条路线真正的锚点是 `store, err := openPoolStore(cmd.opts.accountsDB)`（命中 1）**，而 **`imp := …` 那行一个字都不许动** ⇒ 变异前后**两个锚点都命中 1**；若照字面去改 `imp` 那行 ⇒ 命中 0 ⇒ 那是**另一条路**（见下） ⚠️ **另一条路（逐条自己写）有两个坑**：① 删掉 `imp := …` 之后 **`alloc` 也变成 `declared and not used`**（它只被那一行用到）⇒ 编译失败 ⇒ **假红** ⇒ `alloc` 要么在逐条路径里**用上**（`alloc.Allocate(ctx, email)`），要么把分配器块一起删掉 —— 但删掉会让 `-proxy-sticky` 的行为消失 ⇒ **T48.26 连带红** ⇒ **不许选那条**；② 逐条路径**必须自己复刻**导入器的报错文案（行号 + 「没有代理绑定」）⇒ 否则 **T48.24 / T48.27 连带红** | T48.28 |
 | P48-M11 | **用量 sink 没装** | `cmd/gateway/main.go`：`buildServer` 里 `UsageSink: usageStore` ⇒ `UsageSink: nil` | T48.15 |
 | P48-M12 | **`-whitelist-by=token` 不检查前提** | `cmd/gateway/main.go`：`buildServer` 里 `if !o.requireToken {`（**紧跟的三行**是 `closeAll()` / `return nil, nil, errors.New("-whitelist-by=token 需要 -require-token=true")` / `}`）⇒ **整块删掉** | T48.10 |
 | P48-M13 | **参数顺序反了（命令行不再覆盖文件）** | `cmd/gateway/main.go` 的 `parseCommand` 里 `parseArgs = append(fileArgs, rest...)` ⇒ 改成 `parseArgs = append(rest, fileArgs...)` ⚠️ **这是第六轮补的 T48.29 的配套变异** —— 在 T48.29 落地之前，本卡**没有任何用例钉住**这条硬约束（§6.1 原先的十二条里**没有一条**动的是这个顺序）⇒ 顺序写反了也没人红 | T48.29 |
@@ -1776,5 +1776,24 @@ Task 2 的实现者交回了 `cmd/gateway` 的 `serve` 装配。协调方独立�
   锚点命中 **1 / 1**；变异后 `go build ./... && go vet ./...` **rc=0**；`go test ./cmd/gateway/ -count=1` **rc=1**；
   **只红 `TestImportRollsBackWholeBatchOnDuplicateEmail`（T48.28）一条**；**全仓只红 `cmd/gateway`**；
   **无编译失败、无 panic** ⇒ **真红**。
+
+⚠️ **本轮只改方案文字，不改任何实现** ⇒ **不要求变异自证**。
+
+### 第十二轮（2026-12-03 17:3x）：Task 4 评审 Approved ⇒ **第十一轮那段话本身还有两个缺陷** ⇒ 再订正
+
+- Task 4 评审交回：评审者 `ae24b4cd7ee141e00` ⇒ **spec ✅ / quality Approved**
+  （**零 Critical、零 Important**、7 条 Minor）。评审者**自己核了订正后的 P48-M10**：
+  查 `internal/pool/store.go` 确认 `Store` 接口确有 `WithTx(ctx, fn func(Store) error) error` 与 `Close() error`
+  ⇒ 方案里写的 `noTxStore` **与接口逐字同形**、`defer store.Close()` 仍成立 ⇒ **无编译失败**；
+  又核了「另一条路」的两个坑**属实**（`alloc` 只在 `import.go:48` 被读一次；删掉分配器块确实会让 T48.26 连带红）。
+- ⚠️ **评审者的 Minor 7 指出：第十一轮我写的那段话本身有两个缺陷** ⇒ **第十二轮再订正**：
+  1. **变量名写错了** —— 第十一轮写的是「把 `openPoolStore` 的返回值套上去（`var store pool.Store = noTxStore{st}`）」，
+     但 **`import.go` 里的变量名本来就叫 `store`**（`store, err := openPoolStore(...)`）⇒ 照抄 `noTxStore{st}`
+     **编译不过**（`st` 未定义）⇒ **已订正**：明确要求**先把返回值改名成 `st`**，再写 `var store pool.Store = noTxStore{st}`。
+  2. **锚点没说清** —— 推荐路线**根本不动** `imp := …` 那行 ⇒ 照第十一轮的字面「改 `imp` 那行」会**命中 0**
+     （看着像锚点失效）⇒ **已订正**：写明这条路线真正的锚点是 `store, err := openPoolStore(cmd.opts.accountsDB)`，
+     且 **`imp := …` 那行一个字都不许动** ⇒ 变异前后两个锚点都命中 1。
+- ⚠️ **协调方第十一轮的实测脚本正是先改名成 `st` 才做的**（所以实测通过、评审者照字面抄却编译不过）
+  ⇒ 这条缺陷**只存在于方案文字** ⇒ **改方案即可，不动实现**。
 
 ⚠️ **本轮只改方案文字，不改任何实现** ⇒ **不要求变异自证**。

@@ -8262,3 +8262,56 @@
 - **建议**：路径不进错误文本，或只保留**文件名**、或对路径做脱敏。
   ⚠️ 本条**要改 `cmd/gateway/import.go`**（逐字照抄方案 §3.5 的文件）⇒ 要改得**先改方案**。
 - **状态**：todo（Minor / 凭据纪律的边角，整分支评审处置）
+
+---
+
+## M565 · `import.go` 的「import 需要 -file」守卫分支**零覆盖** + 测试注释引用了一条不存在的用例
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 4 的评审（Minor 2）
+- **位置**：`cmd/gateway/import.go:21-23` 的
+  `if strings.TrimSpace(cmd.opts.importFile) == "" { return errors.New("import 需要 -file") }`
+  ；`cmd/gateway/import_test.go:74-82` 的注释
+- **事实**：方案 §5.5 **没有要求**这条用例 ⇒ 实现者照做的 ⇒ **那条守卫分支一次都没被执行过**。
+  连带：`import_test.go` 的注释写着「「-file 没给」那条用例就绕过了 `registerFlags`」——
+  而**文件里根本没有**那条用例 ⇒ **注释指向一个不存在的东西**。
+- **建议**：补一条用例（`-file` 为空 ⇒ 断言错误含「import 需要 -file」），
+  并把那条注释改成指向真实存在的用例。
+  ⚠️ 补用例 = 改 `cmd/gateway/import_test.go` ⇒ **进整枝评审的修复窗口**（不是本卡的 Minor 修复循环）。
+- **状态**：todo（Minor / 覆盖缺口 + 注释失真，整分支评审处置）
+
+---
+
+## M566 · 没覆盖「给了 `-proxy-sticky` 但记录**自带** `proxy_url`」时的优先级
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 4 的评审（Minor 3）
+- **位置**：`cmd/gateway/import_test.go` 的 T48.25 / T48.26
+- **事实**：`internal/pool/import.go` 的 `prepare` 里是
+  「记录自带 `proxy_url` ⇒ **直接用它**；没有才向分配器要」⇒
+  **记录自带优先于分配器**这条规则**没有任何用例钉它** ⇒
+  将来有人把顺序改反（改成「有分配器就用分配器」）⇒ 不会红。
+- **建议**：补一条用例：给了 `-proxy-sticky` **且**记录自带 `proxy_url` ⇒ 断言库里落的是**记录自带的那条**。
+- **状态**：todo（Minor / 覆盖缺口，整分支评审处置）
+
+---
+
+## M567 · T48.28 的错误文本**没有查邮箱泄漏**
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 4 的评审（Minor 4；**评审者已核实实际不泄漏**）
+- **位置**：`cmd/gateway/import_test.go:372-393`（T48.28）
+- **事实**：T48.28 只断言了错误文本含「第 2 条」，**没做逐字节的邮箱排查**。
+  评审者已核实 `pool.ErrEmailExists` 的文案是「邮箱已存在」、
+  `internal/pool/import.go:138` 是「第 %d 条记录写入失败: %w」⇒ **实际不会泄漏**；
+  但**约束本身没有钉子** ⇒ 将来存储层的错误文案一改就可能漏。
+- **建议**：在 T48.28 里补一条逐字节断言：错误文本**不含**那条记录的邮箱。
+- **状态**：todo（Minor / 约束无钉子，整分支评审处置）
+
+---
+
+## M568 · `main.go` 的注释说「各分支的实现在**各自的文件**里」，但 `runServe` 就在 `main.go`
+
+- **来源卡**：[P4-8](tasks/P4-8.md) · Task 4 的评审（Minor 5）
+- **位置**：`cmd/gateway/main.go:261-263`（Task 4 获准改写的那段注释）
+- **事实**：注释写着「各分支的实现在各自的文件里 —— runServe / runToken / runImport」，
+  而 **`runServe` 就在 `main.go:374`** ⇒ 注释**与事实不符**。
+- **建议**：改成「runServe 在本文件，runToken 在 `token.go`，runImport 在 `import.go`」。
+- **状态**：todo（Minor / 注释与事实不符，整分支评审处置）
