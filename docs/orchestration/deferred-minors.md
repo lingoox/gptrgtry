@@ -8728,3 +8728,75 @@
   ⇒ **要封死得在协议层限 `metrics` 的条目数**（而不只是字节数）。
 - **影响**：**超出本卡边界**（协议层改动）⇒ 评审者建议留给 **P5-2 / P5-4**。
 - **状态**：todo（Minor / 整分支评审处置；与 P5-2 / P5-4 的义务相关）
+
+## M616 · 心跳响应里的心跳间隔被解析后丢弃
+
+- **来源卡**：[P5-1](P5-1.md) · Task 2 评审（Minor 1）
+- **位置**：`internal/control/agent/agent.go:158-159`（`Heartbeat` 解析了 `HeartbeatIntervalSeconds` 却不用）
+- **事实**：生效间隔只来自**注册**响应（`agent.go:143-146`）；心跳响应里的间隔被丢掉。
+  今天无害（主控的间隔在构造期固定，`registry.go:147`），但协议对称性上应认。
+- **影响**：将来主控若按节点下发不同间隔，心跳响应里的那个会被忽略。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M617 · 注册响应回显的 `NodeID` 从没被自检
+
+- **来源卡**：[P5-1](P5-1.md) · Task 2 评审（Minor 2）
+- **位置**：`internal/control/protocol.go:96-97`（注释明写「便于 agent 自检」）vs `internal/control/agent/agent.go:143-146`（只用了 `HeartbeatIntervalSeconds`）
+- **事实**：agent 从不核对注册响应里回显的 `NodeID` 是不是自己。
+- **影响**：多主控 / 代理误路由 ⇒ 注册与心跳落到不同主控 ⇒ 无限 404 重注册循环且**没有自检信号**。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M618 · `post` 既不排空响应体、也不给解码设上限
+
+- **来源卡**：[P5-1](P5-1.md) · Task 2 评审（Minor 4）
+- **位置**：`internal/control/agent/agent.go:241-258`
+- **事实**：错误分支没有 drain 响应体 ⇒ 连接不能复用；成功分支 `json.NewDecoder(...).Decode(out)` **无上限**。
+  ⚠️ 主控侧已加 1 MiB 上限（见 M614），但 agent 侧读的是主控的响应。
+- **影响**：高频心跳下连接复用率低；恶意/异常主控可让 agent 读大响应。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M619 · `Config.Metrics` 与 `Config.HTTPClient` 零覆盖
+
+- **来源卡**：[P5-1](P5-1.md) · Task 2 评审（Minor 5）
+- **位置**：`internal/control/agent/agent.go`（`Config.Metrics` / `Config.HTTPClient` 两个字段）
+- **事实**：全文没有用到这两个字段的测试。
+  ⚠️ `Metrics` 会被原样上报并**存进节点目录**（`protocol.go:74-75` 提醒「不许放凭据」）⇒ 这条路径值得有用例。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M620 · Task 2 报告里的两条「顾虑」站不住（**不是代码缺陷，是报告表述问题**）
+
+- **来源卡**：[P5-1](P5-1.md) · Task 2 评审（Minor 6）
+- **位置**：`docs/orchestration/reports/P5-1-task2-report.md` §11
+- **事实**：① 「主控重启 ⇒ 重新注册风暴」被夸大 —— 每节点每次重启只多注册一次，
+  注册还是按 `node_id` upsert（`registry.go:90-93`），`registry.go:4` 描述的正是**预期行为**；
+  ② 「`Register` 回 404 ⇒ 退避而非重注册」不是缺陷（注册分支本来就在重试注册），
+  且 `handleRegister` 只会回 200/400/401/403/405，**永远回不了 404**（`master/server.go:71-99`）。
+  ⇒ **把不存在的问题写成了顾虑**，而真正会咬人的（I-2 零诊断）反倒没在报告里提。
+- **影响**：报告读者会被误导去查两个不存在的问题。
+- **状态**：todo（Minor / 整分支评审处置；**代码无需改动**）
+
+## M621 · `agent_test.go` 里两处断言偏弱：主机名没断言、构造期用例的「不含密钥」恒真
+
+- **来源卡**：[P5-1](P5-1.md) · Task 2 评审（Minor 7）
+- **位置**：`internal/control/agent/agent_test.go:492`（只断言 `NodeID != ""`，没断言等于主机名）、
+  `:477-486`（构造期校验传**空** `Secret` ⇒「不含密钥」这条**恒真**、vacuous）
+- **影响**：这两条断言目前证明力不足；空 `Secret` 时错误信息里本来就不可能有密钥。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M622 · `Draining` 从没上报 ⇒ 优雅下线不会标 draining
+
+- **来源卡**：[P5-1](P5-1.md) · Task 2 评审（Minor 9）
+- **位置**：`internal/control/protocol.go:112`（`HeartbeatRequest` 支持 `Draining`）、
+  `internal/control/master/registry.go:135`（主控认这个字段）、
+  `internal/control/agent/agent.go:153-157`（agent **不带**它）
+- **事实**：节点说「我要下线」这条语义**没有任何一方会发** ⇒ 主控只能等 TTL+Grace 才判死。
+- **影响**：**Task 3 接 SIGTERM 时要知道** —— 优雅下线在目录里看不出来。
+- **状态**：todo（Minor / 整分支评审处置；与 **P5-2**「把 agent 挂进 `cmd/gateway serve`」相关）
+
+## M623 · `agent_test.go` 依赖「已关闭的本地端口必然连接被拒」
+
+- **来源卡**：[P5-1](P5-1.md) · Task 2 评审（Minor 10）
+- **位置**：`internal/control/agent/agent_test.go:260-262`
+- **事实**：用「关掉一个监听端口」来制造连接失败 ⇒ **极小概率**该端口被别的进程抢占 ⇒ 失败形态会变。
+- **影响**：极低概率的 flaky。
+- **状态**：todo（Minor / 整分支评审处置）
