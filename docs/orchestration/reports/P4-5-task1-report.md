@@ -1006,3 +1006,443 @@ token_test.go  973ebed615b72fbd328a93d7fc99c29d
 - **提交**：
   - 代码：`f0ae6c56cbe1e298e87f2a1b818f0ffc45be11f2`（4 个 `internal/token/` 文件）
   - 报告：本节（追加进 `docs/orchestration/reports/P4-5-task1-report.md`，独立提交）
+
+---
+
+# 修复轮 2（Task 1）—— 把「唯一性冲突的扩展码判定」与「存储层的写入前归一」钉进用例
+
+> **执行者**：Claude Code（Task 1 实施者，修复轮 2）
+> **日期**：2026-12-03
+> **工作树**：`D:/lingoox_workspace/gptrgtry/.claude/worktrees/feature+p2-imgapi-fingerprint-templates`
+> **分支**：`worktree-feature+p2-imgapi-fingerprint-templates`
+> **开工 HEAD**：`c0d44e1`（协调方「修复轮 2 的执行者换成新实施者」那次提交）
+> **代码提交**：`6200db3`（`test(token): 钉住「唯一性冲突的扩展码判定」与「存储层写入前的时间归一」`）
+> **状态**：**DONE_WITH_CONCERNS**（两条 Important 已按 brief 钉住；但另有**两处存储层归一仍未被任何用例钉住**，
+> 详见 §八·C1 —— **实现本身是对的**，是**范围**问题，交协调方拍板）
+>
+> ⚠️ 本节是**追加**，上文的实施报告原样保留。
+> ⚠️ 本轮**只补测试**：实现文件（`token.go` / `memory.go` / `sqlite.go` / `schema.sql`）**一个字都没动**
+> （§六 的索引版 md5 可证：`token.go` / `memory.go` / `sqlite.go` 与修复轮 1 声称的值**完全相同**）。
+
+## 一、改了什么
+
+**只动了一个文件**：`internal/token/token_test.go`（+81 行，0 行删除）。
+本轮**没有**碰 `internal/token/token.go` / `memory.go` / `sqlite.go` / `schema.sql`，
+**没有**碰 `internal/gateway/**`，**没有**碰 `go.mod` / `go.sum` / 卡片 / `status.json` / `logs/`。
+
+| 位置 | 加了什么 | 钉住哪条 |
+|---|---|---|
+| `runStoreSuite` **末尾**（`readBack.CreatedAt` 那两句断言之后、函数收尾 `}` 之前） | **T45.30** —— 绕开 Service 直连 Store，写一张带纳秒且非 UTC 的令牌 | 复评 **B-2 / I-2**（存储层「写入前归一时间」） |
+| `TestServiceCreateIsUnique` **之前**（顶层新测试） | **T45.29** —— 直接制造 NOT NULL / PRIMARYKEY / UNIQUE 三种约束冲突 | 复评 **B-1 / I-1**（唯一性冲突必须精确到扩展码） |
+
+两段代码**逐字照抄** brief §四 的参考实现（未改变量名、注释、断言顺序、缩进）。
+
+## 二、T45.29 / T45.30 逐条
+
+### 2.1 T45.29 —— 唯一性冲突的判定必须**精确到扩展码**（`TestSQLiteUniqueViolationIsPrecise`）
+
+- **钉住什么**：复评 B-1 / I-1。
+  主码 `SQLITE_CONSTRAINT(19)` 是**所有约束共用**的（实测 `NOT NULL`=1299、`CHECK`=275、
+  `UNIQUE`=2067、`PRIMARYKEY`=1555，`code & 0xff` **全都是 19**）
+  ⇒ 只比主码的话，一个 `NOT NULL` 冲突会被误报成「令牌已存在」（`ErrDuplicate`），
+  调用方会以为撞号而重试/换号，**实际是数据问题**。
+- **怎么做**：同包（不越权）直接用 `SQLiteStore` 的包内非导出字段 `s.db` 绕开 Go 侧，
+  用裸 `INSERT` 制造三种冲突：
+  1. `name` 塞 `NULL` ⇒ `NOT NULL` 冲突（1299）⇒ **必须不是**唯一性冲突；
+  2. 撞 `id` ⇒ `PRIMARYKEY` 冲突（1555）⇒ **必须被认出来**；
+  3. 撞 `secret_hash` ⇒ `UNIQUE` 冲突（2067）⇒ **必须被认出来**。
+- **为什么是顶层测试**：它测的是 `isUniqueViolation` 这个**包内私有函数**的判定精度，
+  与「两个存储实现」无关 ⇒ 不放进 `runStoreSuite`（那里跑的是两个实现共用的契约）。
+- ⚠️ `OpenSQLite` 的签名是 `OpenSQLite(dsn string)`（**只有一个参数**）—— 按 brief 用法调用。
+
+### 2.2 T45.30 —— 存储层**自己**也要在写入前归一时间（`runStoreSuite` 末尾）
+
+- **钉住什么**：复评 B-2 / I-2。F-4 拍板的是「**服务层与两个存储实现都在写入前**把时刻归一到 UTC 整秒」，
+  而 T45.28 造时刻走的是 `svc.Create` —— **服务层自己已经归一过** ⇒ 存储层那半截**从未被独立观测到**。
+- **怎么绕过 Service**：`runStoreSuite` 里**单独留着 `store` 句柄**（第 112 行），
+  T45.30 用 `store.Create(ctx, raw)` / `store.GetByHash(ctx, raw.SecretHash)`
+  —— **完全不走 `Service`** ⇒ 归一只可能发生在存储层。
+- **断言三条**：读回来的 `CreatedAt` 纳秒必须为 0、时区必须**是 `time.UTC`**、
+  且必须 `Equal(time.Unix(1700000000, 0).UTC())`。
+- **因为放在 `runStoreSuite` 里** ⇒ **内存实现与 SQLite 实现各跑一遍**（表驱动，同一套用例）。
+
+## 三、四条变异的真实输出
+
+### 3.0 做法（符合 brief §六 的全部要求）
+
+- 副本在**仓库外**：`D:/tmp/p45-fix2/repo`（**不在 `%TEMP%` 底下**、不在仓库里）。
+  用 `git archive --format=tar HEAD` 从**已提交的 HEAD** 整份导出（含 `go.mod` / `go.sum`，模块缓存共用）
+  ⇒ 副本与提交出去的那份代码**同源**。
+- **全程没用 `git checkout --`**：还原一律 `cp` 自 `D:/tmp/p45-fix2/pristine/`，
+  再用 `md5sum` **双向比对**（pristine vs 副本）。
+- 每条都**先打印锚点命中次数**（≠ 1 立即中止）—— 四条全是 **1**。
+- 跑 `go test ./internal/token/ -count=1`；每次都剥掉 `OPENAI_*`
+  （`env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN -u OPENAI_REFRESH_TOKEN -u OPENAI_ACCOUNT_ID`）。
+- **跑完即删副本**（§九），未提交任何副本文件。
+
+### 3.1 P45-M19 —— 唯一性冲突**只比主码**（新增，钉 I-1）
+
+锚点（`internal/token/sqlite.go` 的 `isUniqueViolation` 尾部）：
+`code := se.Code()` / `if code&0xff != sqliteConstraint {` / `return false` / `}`
+/ `return code == sqliteConstraintPrimaryKey || code == sqliteConstraintUnique`
+⇒ 换成 `code := se.Code()` / `return code&0xff == sqliteConstraint`
+
+```
+ANCHOR_HITS[M19] sqlite.go = 1
+MUTATION_APPLIED[M19] sqlite.go
+--- go test ./internal/token/ -count=1 (mutated M19):
+exit code = 1
+--- FAIL: TestSQLiteUniqueViolationIsPrecise (0.00s)
+    token_test.go:333: NOT NULL 冲突被误判成唯一性冲突: constraint failed: NOT NULL constraint failed: access_token.name (1299)
+FAIL
+FAIL	gptrgtry/internal/token	1.513s
+FAIL
+--- md5 after restore:
+a767cc8500fdc60f87747da2a9080e13 */d/tmp/p45-fix2/pristine/sqlite.go
+a767cc8500fdc60f87747da2a9080e13 */d/tmp/p45-fix2/repo/internal/token/sqlite.go
+RESTORE_IDENTICAL[M19] OK
+--- go test ./internal/token/ -count=1 (restored M19):
+exit code = 0
+ok  	gptrgtry/internal/token	1.582s
+```
+
+- **锚点命中次数**：1 ✅ ｜ **红了**：是 ✅ ｜ **红的原因**：**断言失败**（`t.Fatalf`）✅ —— 不是编译失败、不是 panic
+- **命中了预期的那条用例**：**T45.29**（`TestSQLiteUniqueViolationIsPrecise`）✅
+- **还原后 md5**：`a767cc85…` 双向一致 ✅ ｜ **还原后全绿**：是（rc=0）✅
+- ⚠️ **不会编译失败**：`sqliteConstraintPrimaryKey` / `sqliteConstraintUnique` 两个常量留着不用
+  —— Go 允许**未使用的常量**（只有未使用的局部变量与 import 才编译不过）。（实测确实编译通过。）
+
+### 3.2 P45-M20 —— **内存实现**写入前不归一时间（新增，钉 I-2）
+
+锚点（`internal/token/memory.go` 的 `MemoryStore.Create`）：
+`// ⚠️ **写入前归一时间** —— 与 SQLite 实现(整数秒)保持同一口径。` / `t = normalizeToken(t)` **整块**删掉
+
+```
+ANCHOR_HITS[M20] memory.go = 1
+MUTATION_APPLIED[M20] memory.go
+--- go test ./internal/token/ -count=1 (mutated M20):
+exit code = 1
+--- FAIL: TestStoreSuite (0.00s)
+    --- FAIL: TestStoreSuite/内存实现 (0.00s)
+        token_test.go:88: 存储层没把纳秒截掉 = 2023-11-15 06:13:20.123456789 +0800 东八区
+FAIL
+FAIL	gptrgtry/internal/token	1.493s
+FAIL
+--- md5 after restore:
+0da667840fd1c69ab72dd25693b9c788 */d/tmp/p45-fix2/pristine/memory.go
+0da667840fd1c69ab72dd25693b9c788 */d/tmp/p45-fix2/repo/internal/token/memory.go
+RESTORE_IDENTICAL[M20] OK
+--- go test ./internal/token/ -count=1 (restored M20):
+exit code = 0
+ok  	gptrgtry/internal/token	1.731s
+```
+
+- **锚点命中次数**：1 ✅ ｜ **红了**：是 ✅ ｜ **红的原因**：**断言失败** ✅ —— 不是编译失败、不是 panic
+- **命中了预期的那条用例**：**T45.30**（「存储层没把纳秒截掉」）✅
+- **还原后 md5**：`0da66784…` 双向一致 ✅ ｜ **还原后全绿**：是（rc=0）✅
+- ⚠️ **不会编译失败**：`normalizeToken` 在 `token.go` 里定义、`sqlite.go` 里也在用
+  ⇒ 删掉内存实现这一处调用**不会**造成「未使用」。（实测确实编译通过。）
+- （只有**内存实现**子测试红 —— SQLite 实现那半截没动；**SQLite 侧存储层归一仍未被钉住**，见 §四·N-D 与 §八·C1。）
+
+### 3.3 P45-M18 —— 唯一性冲突不映射成 `ErrDuplicate`（**重跑上一轮**）
+
+锚点（`internal/token/sqlite.go` 的 `SQLiteStore.Create`）：
+`if isUniqueViolation(err) {` / `return fmt.Errorf("%w: %w", ErrDuplicate, err)` / `}` **整块**删掉
+
+```
+ANCHOR_HITS[M18] sqlite.go = 1
+MUTATION_APPLIED[M18] sqlite.go
+--- go test ./internal/token/ -count=1 (mutated M18):
+exit code = 1
+--- FAIL: TestStoreSuite (0.00s)
+    --- FAIL: TestStoreSuite/SQLite_实现 (0.00s)
+        token_test.go:91: 撞 id 的错误 = 落令牌: constraint failed: UNIQUE constraint failed: access_token.id (1555),想要 ErrDuplicate
+FAIL
+FAIL	gptrgtry/internal/token	1.496s
+FAIL
+--- md5 after restore:
+a767cc8500fdc60f87747da2a9080e13 */d/tmp/p45-fix2/pristine/sqlite.go
+a767cc8500fdc60f87747da2a9080e13 */d/tmp/p45-fix2/repo/internal/token/sqlite.go
+RESTORE_IDENTICAL[M18] OK
+--- go test ./internal/token/ -count=1 (restored M18):
+exit code = 0
+ok  	gptrgtry/internal/token	1.483s
+```
+
+- **锚点命中次数**：1 ✅ ｜ **红了**：是 ✅ ｜ **红的原因**：**断言失败**（T45.24 错误类型断言）✅
+- **命中了预期的那条用例**：**T45.24** ✅ ｜ **还原后 md5**：`a767cc85…` 一致 ✅ ｜ **还原后全绿**：rc=0 ✅
+- ⇒ **本轮新加的 T45.29 没有把 M18 的红点弄丢**（T45.29 调的是 `isUniqueViolation` **本身**，
+  删掉的是**映射**那段 ⇒ T45.29 仍绿，红点仍落在 T45.24）。
+
+### 3.4 P45-M16 —— 时间不归一到 UTC 整秒（**重跑上一轮**）
+
+锚点（`internal/token/token.go` 的 `normalizeTime`）：
+`return t.UTC().Truncate(time.Second)` ⇒ 换成 `return t`
+
+```
+ANCHOR_HITS[M16] token.go = 1
+MUTATION_APPLIED[M16] token.go
+--- go test ./internal/token/ -count=1 (mutated M16):
+exit code = 1
+--- FAIL: TestStoreSuite (0.00s)
+    --- FAIL: TestStoreSuite/内存实现 (0.00s)
+        token_test.go:88: 创建时刻带纳秒 = 2023-11-15 06:13:20.123456789 +0800 东八区
+    --- FAIL: TestStoreSuite/SQLite_实现 (0.00s)
+        token_test.go:91: 创建时刻带纳秒 = 2023-11-15 06:13:20.123456789 +0800 东八区
+FAIL
+FAIL	gptrgtry/internal/token	1.497s
+FAIL
+--- md5 after restore:
+4375c96e873cdc943c8b6271b0b70db7 */d/tmp/p45-fix2/pristine/token.go
+4375c96e873cdc943c8b6271b0b70db7 */d/tmp/p45-fix2/repo/internal/token/token.go
+RESTORE_IDENTICAL[M16] OK
+--- go test ./internal/token/ -count=1 (restored M16):
+exit code = 0
+ok  	gptrgtry/internal/token	1.667s
+```
+
+- **锚点命中次数**：1 ✅ ｜ **红了**：是 ✅ ｜ **红的原因**：**断言失败**（T45.28 口径断言）✅
+- **命中了预期的那条用例**：**T45.28** ✅ ｜ **还原后 md5**：`4375c96e…` 一致 ✅ ｜ **还原后全绿**：rc=0 ✅
+- ⇒ **本轮新加的 T45.30 没有把 M16 的红点弄丢**（`normalizeTime` 是唯一归一入口 ⇒ 服务层与两个存储实现**同时**失准
+  ⇒ 两个子测试都红，与上一轮现象一致）。
+
+### 3.5 四条小结
+
+| 编号 | 锚点命中 | 红了？ | 红的原因 | 假红？ | 命中预期用例？ | 还原 md5 一致？ | 还原后全绿？ |
+|---|---|---|---|---|---|---|---|
+| P45-M19 | 1 | 是 | 断言失败（T45.29） | 否 | 是 ✅ | 是（`a767cc85…`） | 是（rc=0） |
+| P45-M20 | 1 | 是 | 断言失败（T45.30） | 否 | 是 ✅ | 是（`0da66784…`） | 是（rc=0） |
+| P45-M18 | 1 | 是 | 断言失败（T45.24） | 否 | 是 ✅ | 是（`a767cc85…`） | 是（rc=0） |
+| P45-M16 | 1 | 是 | 断言失败（T45.28） | 否 | 是 ✅ | 是（`4375c96e…`） | 是（rc=0） |
+
+⇒ **4/4 真红**，**0 条编译失败、0 条 panic**，**4/4 还原后 md5 一致且全绿**。
+
+## 四、额外的两条探针（**不属 brief 要求的四条**，用来如实回答「存储层归一还剩哪些没被钉住」）
+
+⚠️ 这两条**不在** brief §六 的要求里，是我**主动多跑**的，用来给 §八·C1 提供**证据**而不是猜测。
+做法与 §三 相同（仓库外副本、锚点命中计数、`cp` + md5 还原）。
+
+| 编号 | 破坏 | 期望 | 实测 | 结论 |
+|---|---|---|---|---|
+| **N-D** | 删掉 `SQLiteStore.Create` 的 `t = normalizeToken(t)` | 应当红 | 🟢 **绿（rc=0）** | **SQLite 侧的存储层归一仍没被钉住** |
+| **N-H** | 删掉 `MemoryStore.Revoke` 的 `at = normalizeTime(at)` | 应当红 | 🟢 **绿（rc=0）** | **存储层 Revoke 路径的归一仍没被钉住** |
+
+```
+ANCHOR_HITS[N-D] sqlite.go = 1
+MUTATION_APPLIED[N-D] sqlite.go
+--- go test ./internal/token/ -count=1 (mutated N-D):
+exit code = 0
+ok  	gptrgtry/internal/token	1.588s
+RESTORE_IDENTICAL[N-D] OK
+--- go test ./internal/token/ -count=1 (restored N-D): exit code = 0
+
+ANCHOR_HITS[N-H] memory.go = 1
+MUTATION_APPLIED[N-H] memory.go
+--- go test ./internal/token/ -count=1 (mutated N-H):
+exit code = 0
+ok  	gptrgtry/internal/token	1.546s
+RESTORE_IDENTICAL[N-H] OK
+--- go test ./internal/token/ -count=1 (restored N-H): exit code = 0
+```
+
+- **N-D 为什么还是绿的**：SQLite 的 `created_at` / `revoked_at` 是**整数秒**列
+  ⇒ `t.CreatedAt.Unix()` **本来就**把纳秒截掉、读回时又 `time.Unix(sec, 0).UTC()`
+  ⇒ SQLite 的 `normalizeToken` 对 `Create` 路径而言**是冗余的、观测不到**。
+- **N-H 为什么还是绿的**：T45.27 走的是 `store.Revoke(ctx, id, time.Time{})`（**零值** ⇒ 被守卫挡在归一之前），
+  T45.9 走的是 `svc.Revoke`（**服务层**归一好了才传给存储层）⇒ 存储层 Revoke 的归一**从未被观测**。
+
+⇒ 这两条**不是本轮引入的问题**，而是复评 B-2 建议里的**第 1 条（Create·SQLite 侧）**与**第 2 条（Revoke）**
+**在 brief 规定的范围内无法被钉住**。详见 §八·C1。
+
+## 五、build · vet · test（真实输出，提交 `6200db3` 之后）
+
+命令（剥掉 `OPENAI_*`）：
+
+```bash
+go build ./... && go vet ./... && env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN -u OPENAI_REFRESH_TOKEN -u OPENAI_ACCOUNT_ID go test ./... -count=1
+```
+
+真实输出：
+
+```
+BUILD OK rc=0
+VET OK rc=0
+ok  	gptrgtry/cmd/regtest	0.596s
+ok  	gptrgtry/internal/auth	0.343s
+ok  	gptrgtry/internal/browserfp	0.680s
+ok  	gptrgtry/internal/fingerprint	0.676s
+ok  	gptrgtry/internal/gateway	0.427s
+ok  	gptrgtry/internal/httpclient	0.965s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.552s
+ok  	gptrgtry/internal/mailbox	1.875s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.657s
+ok  	gptrgtry/internal/pool	4.822s
+ok  	gptrgtry/internal/pool/authrefresh	0.263s
+ok  	gptrgtry/internal/pool/errmap	0.588s
+ok  	gptrgtry/internal/pool/imgquota	0.242s
+ok  	gptrgtry/internal/pool/sqlite	2.832s
+ok  	gptrgtry/internal/prooftoken	0.713s
+ok  	gptrgtry/internal/proxy	0.253s
+ok  	gptrgtry/internal/register	0.296s
+ok  	gptrgtry/internal/sentinel	0.345s
+ok  	gptrgtry/internal/so	0.518s
+ok  	gptrgtry/internal/token	1.089s
+ok  	gptrgtry/internal/totp	0.501s
+ok  	gptrgtry/internal/turnstile	0.695s
+ok  	gptrgtry/internal/util	0.603s
+```
+
+⇒ **build / vet / test 全绿**（**25 个包**）；P4-1~P4-4 的既有用例一个没破（`internal/gateway` 0.427s 通过）。
+
+### 5.1 `internal/token` 的逐条用例（`go test ./internal/token/ -count=1 -v`）
+
+```
+=== RUN   TestIDFormat
+--- PASS: TestIDFormat (0.00s)
+=== RUN   TestSecretFormat
+--- PASS: TestSecretFormat (0.00s)
+=== RUN   TestHashSecret
+--- PASS: TestHashSecret (0.00s)
+=== RUN   TestStoreSuite
+=== RUN   TestStoreSuite/内存实现
+=== RUN   TestStoreSuite/SQLite_实现
+--- PASS: TestStoreSuite (0.00s)
+    --- PASS: TestStoreSuite/内存实现 (0.00s)
+    --- PASS: TestStoreSuite/SQLite_实现 (0.00s)
+=== RUN   TestSQLiteUniqueViolationIsPrecise
+--- PASS: TestSQLiteUniqueViolationIsPrecise (0.00s)
+=== RUN   TestServiceCreateIsUnique
+--- PASS: TestServiceCreateIsUnique (0.00s)
+=== RUN   TestServiceNeedsStore
+--- PASS: TestServiceNeedsStore (0.00s)
+PASS
+ok  	gptrgtry/internal/token	1.564s
+```
+
+## 六、索引版 gofmt 与 md5（真实输出）
+
+命令：
+
+```bash
+for f in token.go memory.go sqlite.go token_test.go; do
+  printf "internal/token/%s: " $f
+  out=$(git show :internal/token/$f | gofmt -d)
+  if [ -z "$out" ]; then echo "clean (gofmt -d 无输出)"; else echo "$out"; fi
+done
+```
+
+真实输出：
+
+```
+internal/token/token.go: clean (gofmt -d 无输出)
+internal/token/memory.go: clean (gofmt -d 无输出)
+internal/token/sqlite.go: clean (gofmt -d 无输出)
+internal/token/token_test.go: clean (gofmt -d 无输出)
+```
+
+⚠️ `core.autocrlf=true` ⇒ 工作区是 CRLF、**索引是 LF** ⇒ 工作区跑 `gofmt -l` 会把 CRLF 文件全列出来，**那不是问题**；
+上面验的是**索引版**（`git show :…`）⇒ **四个文件全部干净**。
+**没有对任何文件跑 `gofmt -w`**（brief 给的两段代码本身就是 gofmt 干净的，照抄即可）。
+
+索引版 md5（`git show :internal/token/<f> | md5sum`）：
+
+```
+token.go       bc6ebea7ae4f2ba77c8e909f2db08357
+memory.go      47188f59cf270ce0e08b31365c6be064
+sqlite.go      f57abd4921d3cce637a09cf01dbcc4d5
+token_test.go  1484e69c92a05238f6f356537fadacc7
+```
+
+- ⚠️ **`token.go` / `memory.go` / `sqlite.go` 的 md5 与修复轮 1 报告 §二·2.0 声称的值**逐字相同**
+  ⇒ **本轮一个字节都没动实现**（硬约束成立）。
+- `token_test.go` 的 md5 从 `973ebed6…` 变成 `1484e69c…` ⇒ 变的是测试文件（预期内）。
+
+**变异副本与索引版的一致性**（`git archive HEAD` 导出时按 `core.autocrlf` 落成了 CRLF，故做行尾归一后比对）：
+
+```
+token.go       index_md5=bc6ebea7ae4f2ba77c8e909f2db08357  pristine_crlf_md5=4375c96e873cdc943c8b6271b0b70db7  pristine_lf_md5=bc6ebea7ae4f2ba77c8e909f2db08357  => 一致 OK
+memory.go      index_md5=47188f59cf270ce0e08b31365c6be064  pristine_crlf_md5=0da667840fd1c69ab72dd25693b9c788  pristine_lf_md5=47188f59cf270ce0e08b31365c6be064  => 一致 OK
+sqlite.go      index_md5=f57abd4921d3cce637a09cf01dbcc4d5  pristine_crlf_md5=a767cc8500fdc60f87747da2a9080e13  pristine_lf_md5=f57abd4921d3cce637a09cf01dbcc4d5  => 一致 OK
+token_test.go  index_md5=1484e69c92a05238f6f356537fadacc7  pristine_crlf_md5=08f34a4282b0d1edcb46df893216dee2  pristine_lf_md5=1484e69c92a05238f6f356537fadacc7  => 一致 OK
+```
+
+⇒ **变异确实跑在提交出去的那份代码上**。
+
+## 七、约束自查（逐条对照 brief §五）
+
+| 约束 | 自查结果 |
+|---|---|
+| **只许改两个文件**（`internal/token/token_test.go` + 本报告） | ✅ 代码提交 `6200db3` = **1 file changed**（`internal/token/token_test.go`）；报告单独一个提交。 |
+| **实现文件一个字都不许动** | ✅ `token.go` / `memory.go` / `sqlite.go` / `schema.sql` 的索引 md5 与修复轮 1 **完全相同**（§六）。 |
+| **`internal/gateway/**` 一个字都不许碰** | ✅ 提交里没有任何 `internal/gateway/` 路径。 |
+| **卡片 / status.json / README.md / logs / go.mod / go.sum 不许改** | ✅ 均未出现在任何提交里（`git show --stat 6200db3` 可证）。 |
+| **错误信息里不回显凭据** | ✅ 本轮新增的两段用例的失败文案只有**占位值**与时刻：`「NOT NULL 冲突被误判成唯一性冲突: %v」`、`「存储层没把纳秒截掉 = %v」`、`「存储层没归一时区 = %v」`、`「存储层归一后的时刻 = %v,想要 %v」`、`「主键冲突没被认出来: %v」` 等。⚠️ `isUniqueViolation(err)` 的 `%v` 会带出**驱动原文** —— 实测原文是 `constraint failed: NOT NULL constraint failed: access_token.name (1299)`，**只有列名，没有 id 的值**，更没有 secret/哈希（与修复轮 1 的结论一致）。 |
+| **真实凭据只走环境变量 / 命令行参数** | ✅ 代码 / 测试 / 报告 / 提交信息里**零**真实邮箱、密码、token、TOTP 密钥、代理口令。测试只用占位值（`直接写存储` / `先来的` / `塞 NULL 的` / `撞哈希的` / `tok_4444444444444444`）。 |
+| **测试全部离线** | ✅ `internal/token` 的测试**不发起任何网络请求**，不访问 `chatgpt.com` 或任何真实域名。T45.29 用的是 `:memory:` 库。 |
+| **临时辅助工具用完即删、不提交** | ✅ 副本与脚本全在 `D:/tmp/p45-fix2/`，**跑完即删**（§九）；提交里没有任何副本文件。 |
+| **不许 `git checkout --` 还原** | ✅ 还原一律 `cp` 自 `D:/tmp/p45-fix2/pristine/` + `md5sum` 双向比对（§三·3.0）。**全程零次 `git checkout --`。** |
+| **`core.autocrlf=true` ⇒ 验索引版 gofmt** | ✅ `git show :internal/token/token_test.go \| gofmt -d` ⇒ **空**（§六）。**没有对任何文件跑 `gofmt -w`。** |
+| **注释与文档用中文，标识符用英文；注释说「为什么」** | ✅ 两段新代码的注释全是中文，且都说明了「为什么」（为什么必须比扩展码、为什么必须绕过 Service 直连 Store）。 |
+| **完工前 build·vet·test 全绿再提交** | ✅ 见 §五（提交 `6200db3` 之后重跑仍全绿）。 |
+| **测试不许继承 `OPENAI_*`** | ✅ 全程 `env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN -u OPENAI_REFRESH_TOKEN -u OPENAI_ACCOUNT_ID`。 |
+| **提交信息结尾加 `Co-Authored-By`** | ✅ 代码提交与报告提交都带。 |
+| **提交只许显式列文件，不许 `git add -A`** | ✅ `git add internal/token/token_test.go` + `git commit -F <msg> -- internal/token/token_test.go`；报告提交亦为显式路径。**零次 `git add -A` / `git add .`。** |
+
+## 八、顾虑清单（修复轮 2）
+
+### C1（中）：**存储层的归一还剩两处没被任何用例钉住** —— 属**范围**问题，**实现是对的**
+
+- 事实（**实测**，见 §四）：本轮补的 T45.30 钉住了**内存实现 `Create`** 的写入前归一（P45-M20 真红），
+  但下面两处**依然全绿**：
+  - **N-D**：删掉 `SQLiteStore.Create` 的 `t = normalizeToken(t)` ⇒ 测试**全绿**。
+    原因：SQLite 的时间列是**整数秒** ⇒ `t.CreatedAt.Unix()` 本来就把纳秒截掉、读回又 `time.Unix(sec, 0).UTC()`
+    ⇒ SQLite 的 `normalizeToken` 在 `Create` 路径上**是冗余的、观测不到**。
+  - **N-H**：删掉 `MemoryStore.Revoke` 的 `at = normalizeTime(at)` ⇒ 测试**全绿**。
+    原因：T45.27 走 `store.Revoke(ctx, id, time.Time{})`（**零值** ⇒ 被守卫挡在归一之前），
+    T45.9 走 `svc.Revoke`（**服务层**归一好了才传给存储层）⇒ 存储层 Revoke 的归一**从未被观测**。
+- 为什么**没顺手补掉**：brief §四 **逐字给定**了本轮要加的两段代码与插入位置，
+  且 §三 的允许改动面写的是「`internal/token/token_test.go` 加**两段**测试」。
+  ⇒ 本轮按 brief 执行，**没有自行加第三段**。
+  （另：复评 B-2 建议的第 1 条「Create 路径 SQLite 侧」在 brief 规定的范围内**客观上钉不住** ——
+  SQLite 的整数秒列会替它「兜住」。）
+- **交协调方拍板**（三选一）：
+  1. **接受现状**：F-4 的实际风险只剩「两个实现对不齐」这一个方向，而**内存实现**已被 T45.30 钉住
+     ⇒ **最坏情况**是 SQLite 侧多一次 `Truncate`（无害）—— 风险已足够低。
+  2. **再开一个很短的修复轮**：在 `runStoreSuite` 里补一条 `store.Revoke(ctx, id, 带纳秒的时刻)`
+     ⇒ 读回 `RevokedAt` 必须 UTC 整秒（这条能钉住 N-H）；
+     SQLite 的 `Create` 侧则**钉不住**（整数秒列）—— 若要钉它，得让 `CreatedAt` 走**非整数秒**的存储口径，
+     那属于**改实现**，超出本卡范围。
+  3. **把 `normalizeToken` / `normalizeTime` 的冗余讨论并入 P5-1**（共享存储）一起拍板
+     —— 那里本来就要照抄 `Store` 契约。
+
+### C2（低）：T45.29 直接用了包内非导出字段 `s.db`
+
+- `SQLiteStore.db` 是**包内私有**字段，测试与实现**同包** ⇒ **不越权**（brief §四·② 已确认）。
+- 但它把测试与「存储实现的具体形状」耦合在了一起：若将来把 `SQLiteStore` 改成包装另一个驱动、
+  或把 `db` 改名，这条用例需要改写。
+- ⇒ **未改动**（照抄 brief）。**影响很小**（同包测试，改名时顺手改即可）。
+
+### C3（记录）：复评的 5 条 Minor 本轮**未处理**
+
+- B-3（T45.27 的 `live.Revoked()` 恒真）、B-4（`isSecretHash` 的「小写 / 字符集」没钉住）、
+  B-5（`normalizeTime` 零值守卫的注释因果说重了）、B-6（`ErrDuplicate` 的 `==` / 文本两实现不一致）、
+  B-7（零值 `CreatedAt` 在 SQLite 里写成 `-62135596800`）
+  —— **全部不在 brief 规定的本轮范围内**，本轮**一条都没动**。
+- ⇒ B-5 是一条**注释与事实不符**的问题（不修会误导后来者），**建议协调方在下一轮顺手改掉**（改注释，不改行为）。
+  B-6 与 B-7 需要**人工拍板**（已在复评的「需要拍板」清单里，仍未决）。
+
+### C4（记录）：本轮**没有**动 `internal/gateway/**`，也没有动卡片状态
+
+- 按 brief §三，本轮**只**改测试与报告；卡片 `docs/orchestration/tasks/P4-5.md` 的
+  `status` / `stage` / `agent` / `commit` / `fix_round` 字段，以及 `status.json` / `README.md` / `logs/**`
+  ⇒ **全部未改**（由协调方改）。
+
+## 九、清理与交付（修复轮 2）
+
+- **副本已删**：`D:/tmp/p45-fix2/`（含 `repo/`、`pristine/`、`logs/`、`mutate.py`、`probe.py`）**已整目录删除**。
+- **仓库里没有任何临时文件**：`git status --short` 除本报告文件外为空。
+- **提交**：
+  - 代码：`6200db3`（**只含** `internal/token/token_test.go`）
+  - 报告：本节（追加进 `docs/orchestration/reports/P4-5-task1-report.md`，独立提交）
