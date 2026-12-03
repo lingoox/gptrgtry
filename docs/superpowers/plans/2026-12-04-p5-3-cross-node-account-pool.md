@@ -153,6 +153,9 @@ P5-1（节点注册与健康）已经把共享存储的选型拍板了（**D1 = 
 - `internal/token/token_test.go` 已经有这个模式：`TestStoreSuite` → `runStoreSuite(t, open func(t *testing.T) Store)`
   ⇒ **同一个套件跑 memory 与 SQLite 两个实现** ⇒ **本卡沿用它，并推广到 `pool.Store` 与 `usage.Store`**。
 - ⚠️ **`pool.Store` 今天没有契约套件**（`internal/pool/store_test.go` 只有状态词表与错误文本两条）⇒ **Task 1 补上**。
+- ⚠️ **套件放在 `internal/pool/pooltest`（普通包）** —— 因为 **Go 不许 import 别的包的测试文件**，
+  而 Postgres 实现在**另一个目录** ⇒ 套件若留在 `internal/pool/contract_test.go`，Postgres 那边**根本拿不到它**。
+  详见 §3.9。
 - **Postgres 侧的套件怎么跑**：
   - 环境变量 `GOPTRGTRY_TEST_PG_DSN`（**只给测试用**，不进任何配置面、不进日志）；
   - **没设 ⇒ `t.Skip`** ⇒ 仓库的 `go test ./...` 永远离线、全绿；
@@ -219,12 +222,16 @@ P5-1（节点注册与健康）已经把共享存储的选型拍板了（**D1 = 
 	//
 	// ⚠️ **认领到的号带上了维护租约** —— 调用方**必须**在干完活之后调
 	//   ReleaseMaintenance 把它还回去;否则要等 TTL 到了才能再被认领。
+	//
+	// ⚠️ **事务内可调用** —— 与 AcquireLease / RenewLease / ReleaseLease 同一个口径:
+	//   在事务里调用时**复用外层事务**,不去开新事务。
 	ClaimForMaintenance(ctx context.Context, statuses []Status, limit int, ttl time.Duration) ([]Lease, error)
 	// ReleaseMaintenance 归还维护租约:清掉租约两列,**不改 status**。
 	//
 	// ⚠️ **令牌对不上(已被别人接管 / 已过期)⇒ 返回 pool.ErrLeaseLost**
 	//   —— 与 RenewLease / ReleaseLease 同一个口径。
 	// ⚠️ **不改 status** —— 维护租约不是请求租约,归还不意味着「号回到池子」。
+	// ⚠️ **事务内可调用** —— 同一个口径。
 	ReleaseMaintenance(ctx context.Context, token string) error
 ```
 
@@ -234,38 +241,26 @@ P5-1（节点注册与健康）已经把共享存储的选型拍板了（**D1 = 
 **Postgres 实现照抄这段就行**（只换占位符）。
 
 ```go
-// ClaimForMaintenance 认领一批账号(带维护租约)。
+// ClaimForMaintenance 认领一批账号(盖上维护租约)。
 //
 // ⚠️ **形状照抄 acquireLease** —— 先 SELECT 候选,再对每个候选跑一条
 // 带守卫的 UPDATE,影响 1 行才算领到。
 // ⚠️ **守卫是「状态对得上 且 租约空着或已过期」** —— 原子性就靠它。
+//
+// ⚠️ **事务里也要能用** —— 与 AcquireLease / RenewLease / ReleaseLease 同一个口径:
+// inTx 时**复用外层事务**,不去开新事务(连接池上限 1,开新事务会死等)。
 func (s *Store) ClaimForMaintenance(ctx context.Context, statuses []pool.Status, limit int, ttl time.Duration) ([]pool.Lease, error) {
+	// ⚠️ 已经在事务里 ⇒ 复用外层事务,不要再开一个(连接池上限 1,会死等)。
 	if s.inTx {
-		return nil, errNestedTx
+		return s.claimForMaintenance(ctx, statuses, limit, ttl, s.q)
 	}
 	var claims []pool.Lease
 	err := s.runInTx(ctx, func(q querier) error {
-		ids, err := maintenanceCandidateIDs(ctx, q, statuses, limit)
+		cs, err := s.claimForMaintenance(ctx, statuses, limit, ttl, q)
 		if err != nil {
 			return err
 		}
-		now := s.nowSec()
-		expires := now.Add(ttl).Truncate(time.Second)
-		for _, id := range ids {
-			token := util.NewUUID()
-			ok, err := claimMaintenance(ctx, q, id, statuses, token, expires, now)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				continue
-			}
-			a, err := getAccountBy(ctx, q, id)
-			if err != nil {
-				return err
-			}
-			claims = append(claims, pool.Lease{Account: a, Token: token, ExpiresAt: expires})
-		}
+		claims = cs
 		return nil
 	})
 	if err != nil {
@@ -274,16 +269,56 @@ func (s *Store) ClaimForMaintenance(ctx context.Context, statuses []pool.Status,
 	return claims, nil
 }
 
+// claimForMaintenance 是真正干活的版本,接受 querier ——
+// 顶层方法开事务后调它,事务内的 Store 也直接调它(同一个 q),**同一条路径**。
+//
+// ⚠️ 与 acquireLease 的拆法一样:**领号逻辑只有一份**,
+// 顶层与事务内跑的是同一段代码,不存在「事务内的 Store 走另一套语义」的问题。
+func (s *Store) claimForMaintenance(ctx context.Context, statuses []pool.Status, limit int, ttl time.Duration, q querier) ([]pool.Lease, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+	if ttl <= 0 {
+		ttl = pool.DefaultLeaseTTL
+	}
+	now := s.nowSec()
+	expires := now.Add(ttl).Truncate(time.Second)
+
+	ids, err := maintenanceCandidateIDs(ctx, q, statuses, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	claims := make([]pool.Lease, 0, len(ids))
+	for _, id := range ids {
+		token := util.NewUUID()
+		ok, err := claimMaintenance(ctx, q, id, statuses, token, expires, now)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			// 候选已经过时(被别人认领了)⇒ 试下一个候选。
+			continue
+		}
+		a, err := getAccountBy(ctx, q, id)
+		if err != nil {
+			return nil, err
+		}
+		claims = append(claims, pool.Lease{Account: a, Token: token, ExpiresAt: expires})
+	}
+	return claims, nil
+}
+
 // claimMaintenance 尝试把某个账号领下来做维护。
 //
 // ⚠️ **守卫有两段** —— 状态对得上 **且** 租约空着或已过期。
 // ⚠️ **只更新租约两列,不动 status** —— 状态机只归 SetStatus 管。
+// ⚠️ **「已过期」用 `<=`** —— 与 ReclaimExpiredLeases 的口径一致。
 func claimMaintenance(ctx context.Context, q querier, id int64, statuses []pool.Status, token string, expires, now time.Time) (bool, error) {
 	if len(statuses) == 0 {
 		return false, nil
 	}
 	query := `UPDATE accounts SET lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND status IN (` +
-		placeholders(len(statuses)) + `) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at < ?)`
+		placeholders(len(statuses)) + `) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
 	args := make([]any, 0, len(statuses)+4)
 	args = append(args, token, toDBTime(expires), toDBTime(now), id)
 	for _, st := range statuses {
@@ -305,10 +340,14 @@ func claimMaintenance(ctx context.Context, q querier, id int64, statuses []pool.
 //
 // ⚠️ **令牌对不上 ⇒ pool.ErrLeaseLost** —— 与 RenewLease / ReleaseLease 同一个口径。
 // ⚠️ **不改 status** —— 维护租约不是请求租约。
+//
+// ⚠️ **用 s.q 而不是新开事务** —— 与 ReleaseLease 同一个口径:
+// s.q 在事务里就是那条事务的 querier ⇒ 事务内调用也安全。
 func (s *Store) ReleaseMaintenance(ctx context.Context, token string) error {
+	now := s.nowSec()
 	res, err := s.q.ExecContext(ctx, `
 UPDATE accounts SET lease_token = NULL, lease_expires_at = NULL, updated_at = ?
-WHERE lease_token = ?`, toDBTime(s.nowSec()), token)
+WHERE lease_token = ?`, toDBTime(now), token)
 	if err != nil {
 		return fmt.Errorf("归还维护租约: %w", err)
 	}
@@ -317,7 +356,7 @@ WHERE lease_token = ?`, toDBTime(s.nowSec()), token)
 		return fmt.Errorf("看归还影响行数: %w", err)
 	}
 	if n != 1 {
-		return fmt.Errorf("%w: 维护租约已失效", pool.ErrLeaseLost)
+		return pool.ErrLeaseLost
 	}
 	return nil
 }
@@ -330,20 +369,23 @@ WHERE lease_token = ?`, toDBTime(s.nowSec()), token)
 //
 // ⚠️ **条件与 claimMaintenance 的守卫一致** —— 少一个条件就会白跑一趟。
 // ⚠️ **排序按 id 升序** —— 先来的先服务,免得一个节点一直抢不到。
-func maintenanceCandidateIDs(ctx context.Context, q querier, statuses []pool.Status, limit int) ([]int64, error) {
+// ⚠️ **LIMIT 用占位符** —— 不拼整数字面量(那要额外 import strconv);
+// Postgres 侧也支持 `LIMIT $n` ⇒ 两套实现同一个写法。
+func maintenanceCandidateIDs(ctx context.Context, q querier, statuses []pool.Status, now time.Time, limit int) ([]int64, error) {
 	if len(statuses) == 0 {
 		return nil, nil
 	}
 	query := `SELECT id FROM accounts WHERE status IN (` + placeholders(len(statuses)) +
-		`) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at < ?)`
-	args := make([]any, 0, len(statuses)+1)
+		`) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`
+	args := make([]any, 0, len(statuses)+2)
 	for _, st := range statuses {
 		args = append(args, string(st))
 	}
-	args = append(args, toDBTime(s.nowSec()))
+	args = append(args, toDBTime(now))
 	query += ` ORDER BY id`
 	if limit > 0 {
-		query += ` LIMIT ` + strconv.Itoa(limit)
+		query += ` LIMIT ?`
+		args = append(args, limit)
 	}
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -505,6 +547,55 @@ agent 比版本 → ApplyConfig 回调
 （**本卡新增**）节点 A 的续期 worker 认领 need_refresh 的号（维护租约）⇒ 节点 B 的 worker 认领不到 ⇒ **不会同时续期**
 ```
 
+### 3.9 `internal/pool/pooltest` —— 契约套件的**落地位置**（⚠️ Go 的语言限制逼出来的）
+
+⚠️ **本节是第二轮核对时才发现的** —— 原方案把契约套件放在 `internal/pool/contract_test.go`，**那样 Postgres 那边的测试根本拿不到它**。
+
+- **Go 的硬限制**：**测试文件不能被别的包 import**。
+  ⇒ 套件若留在 `internal/pool/contract_test.go`（`package pool`），
+  `internal/pool/postgres/postgres_test.go`（**另一个目录**）**永远看不到它** ⇒ 两边各写一份 ⇒ **契约就废了**。
+- ⇒ 套件必须放在**能被 import 的普通包**里 ⇒ **`internal/pool/pooltest`**（`package pooltest`）。
+  ⚠️ 它是**非测试包却 import `"testing"`** —— 这是 Go 的通行做法（`net/http/httptest` 就是这个套路），
+  且它**只被测试文件 import** ⇒ **不会进任何二进制**。
+- ⚠️ **`internal/token` 与 `internal/usage` 不需要这个包** —— 它们的 Postgres 实现**就放在包里**（§3.6）
+  ⇒ 现有的共享套件（`internal/token/token_test.go:103`、`internal/usage/usage_test.go:16`）
+  **直接在包里加第三种实现**即可 ⇒ **不许**给它们也拆 `tokentest` / `usagetest` 包。
+
+```go
+// Package pooltest 是 pool.Store 的共享契约套件。
+//
+// ⚠️ **为什么单独一个包** —— 测试文件不能被别的包 import;
+// 而 Postgres 实现在 internal/pool/postgres(另一个目录) ⇒ 套件必须能被 import。
+package pooltest
+
+import (
+	"testing"
+
+	"gptrgtry/internal/pool"
+)
+
+// RunStoreSuite 跑 pool.Store 的契约套件(T53.1~T53.9)。
+//
+// ⚠️ **open 是参数** —— 同一套用例要跑 SQLite 与 Postgres 两个实现。
+// ⚠️ **每条用例都要有牙** —— 「断言了但恒真」= 没写(见 §五 的口诀)。
+func RunStoreSuite(t *testing.T, open func(t *testing.T) pool.Store) {
+	t.Helper()
+	runCases(t, open)
+}
+
+// runCases 是全部用例的实现:CRUD 与状态计数(T53.1/T53.2)、
+// 租约(T53.3/T53.4/T53.5)、维护租约(T53.6~T53.9)。
+func runCases(t *testing.T, open func(t *testing.T) pool.Store) {
+	t.Helper()
+	// ⚠️ 九条用例写在这里:逐条的要求见 §五 的用例表。
+}
+```
+
+- **谁调用它**：
+  - `internal/pool/sqlite/sqlite_test.go`（`package sqlite`）⇒ **Task 1** 加一个 `TestStoreSuite`；
+  - `internal/pool/postgres/postgres_test.go`（`package postgres`）⇒ **Task 3** 加一个 `TestStoreSuite`
+    （⚠️ **没设 `GOPTRGTRY_TEST_PG_DSN` ⇒ `t.Skip`**）。
+
 ---
 
 ## 四、端到端链路（验收时的观察点）
@@ -592,26 +683,35 @@ agent 比版本 → ApplyConfig 回调
 **Files:**
 - Modify: `internal/pool/store.go`（加 `ClaimForMaintenance` / `ReleaseMaintenance` 两个方法）
 - Modify: `internal/pool/sqlite/sqlite.go`（两个原语的 SQLite 实现，见 §3.2）
-- Create: `internal/pool/contract_test.go`（**`pool.Store` 的契约套件** —— 今天没有）
-- Modify: `internal/usage/usage_test.go`（把 memory 与 SQLite 两条用例**合成一个套件**，照抄 `internal/token/token_test.go` 的 `runStoreSuite` 形状）
+- Create: `internal/pool/pooltest/suite.go`（**`pool.Store` 的契约套件** —— 今天没有；⚠️ 必须是**普通包**，理由见 §3.9）
+- Modify: `internal/pool/sqlite/sqlite_test.go`（加一个 `TestStoreSuite`，把套件跑在 SQLite 实现上）
+- Modify: `internal/usage/usage_test.go`（⚠️ **共享套件已经在了**（第 16 行的 `runStoreSuite`）⇒ 这一步**只核对**，缺哪条补哪条）
 
 **Interfaces:**
 - Consumes: 现有的 `pool.Store`、`AcquireLease` 的形状（`internal/pool/sqlite/sqlite.go:576` 的 `acquireLease`）。
 - Produces: `pool.Store.ClaimForMaintenance` / `pool.Store.ReleaseMaintenance`；
-  `internal/pool/contract_test.go` 里的 `runPoolStoreSuite(t, open)`。
+  `internal/pool/pooltest/suite.go` 里的 `pooltest.RunStoreSuite(t, open func(t *testing.T) pool.Store)`。
 
 - [ ] **Step 1**: 给 `pool.Store` 加两个方法 —— 照抄 §3.1。
+  ⚠️ **加接口方法会让所有实现 `pool.Store` 的类型失效** —— 全仓只有一个实现
+  （`internal/pool/sqlite/sqlite.go:63` 的 `var _ pool.Store = (*Store)(nil)`）⇒ 补上实现即可。
 - [ ] **Step 2**: 给 SQLite 实现这两个方法 —— 照抄 §3.2（含 `claimMaintenance` 与 `maintenanceCandidateIDs`）。
-- [ ] **Step 3**: 写 `internal/pool/contract_test.go` 的契约套件 —— 覆盖 T53.1~T53.9；
-  ⚠️ **套件的形状照抄 `internal/token/token_test.go:103` 的 `runStoreSuite`**（一个 `open func(t *testing.T) Store` 参数）。
-- [ ] **Step 4**: 把 `internal/usage/usage_test.go` 的两条用例合成一个套件 —— 照抄 token 的形状；覆盖 T53.11。
-- [ ] **Step 5**: 跑 `go test ./internal/pool/... -count=1` 全绿。
-- [ ] **Step 6**: 变异自证 **P53-M2 / P53-M3 / P53-M4 / P53-M5 / P53-M8**。
-- [ ] **Step 7**: 提交（显式 pathspec）。
+- [ ] **Step 3**: 写 `internal/pool/pooltest/suite.go` 的契约套件 —— 覆盖 T53.1~T53.9；
+  ⚠️ **包的形状照抄 `internal/token/token_test.go:103` 的 `runStoreSuite`**（一个 `open func(t *testing.T) Store` 参数），
+  ⚠️ **但它必须是普通包 `pooltest`（§3.9）**，且**导出**（`RunStoreSuite`）——
+  因为 Postgres 那边的测试在**另一个目录**，要 import 它。
+- [ ] **Step 4**: 在 `internal/pool/sqlite/sqlite_test.go` 加 `TestStoreSuite`，把套件跑在 SQLite 实现上
+  （**这是套件的第一次落地** —— 没有它，套件只是一堆没人跑的代码）。
+- [ ] **Step 5**: 核对 `internal/usage/usage_test.go` —— 共享套件**已经在**（第 16 行）⇒
+  只需确认 **Record / Summary / Events 三条契约**都在套件里，缺哪条补哪条；**不许重构成别的形状**。
+- [ ] **Step 6**: 跑 `go build ./... && go vet ./... && go test ./internal/pool/... ./internal/usage/... -count=1` 全绿。
+- [ ] **Step 7**: 变异自证 **P53-M2 / P53-M3 / P53-M4 / P53-M5 / P53-M8**。
+- [ ] **Step 8**: 提交（显式 pathspec）。
 
 ```bash
 git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go \
-          internal/pool/contract_test.go internal/usage/usage_test.go
+          internal/pool/pooltest/suite.go internal/pool/sqlite/sqlite_test.go \
+          internal/usage/usage_test.go
 ```
 
 ### Task 2: 巡检 worker 改成「先认领、后动手」
@@ -655,6 +755,8 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go \
   ⚠️ **`querier` / `toDBTime` / `fromDBTime` / `nullString` / `nullInt` / `accountColumns` / `scanAccount` 逐字照抄**。
   ⚠️ **错误文本里不许带 DSN**（D9）。
 - [ ] **Step 3**: 写 `postgres_test.go` —— 跑契约套件；⚠️ **`GOPTRGTRY_TEST_PG_DSN` 没设就 `t.Skip`**。
+  ⚠️ **套件从 `internal/pool/pooltest` import**（`pooltest.RunStoreSuite`）—— 它在**另一个目录**，
+  所以必须是**能 import 的普通包**（§3.9）。
 - [ ] **Step 4**: 跑 `go test ./internal/pool/... -count=1`（**没 Postgres ⇒ Postgres 那几条跳过，其余全绿**）。
 - [ ] **Step 5**: 变异自证 **P53-M1 / P53-M9 / P53-M10**（⚠️ 后两条**没有 Postgres 就如实写「没做」**）。
 - [ ] **Step 6**: 提交（显式 pathspec）。
@@ -662,10 +764,16 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go \
 ### Task 4: `internal/token/postgres.go` 与 `internal/usage/postgres.go`
 
 **Files:**
-- Create: `internal/token/postgres.go`
-- Create: `internal/usage/postgres.go`
-- Modify: `internal/token/token_test.go` / `internal/usage/usage_test.go`（**把 Postgres 加进套件的第三种实现**）
+- Create: `internal/token/postgres.go`（⚠️ **`package token`** —— 与现有实现同一个包，见下）
+- Create: `internal/usage/postgres.go`（⚠️ **`package usage`** —— 同上）
+- Modify: `internal/token/token_test.go` / `internal/usage/usage_test.go`（**把 Postgres 加进现有的套件**）
 - Modify: `go.mod` / `go.sum`（pgx 已在 Task 3 加过，这里不再动）
+
+⚠️ **为什么这两个 Postgres 实现必须放在包里**（不能建 `internal/token/postgres/` 子包）：
+`token_test.go` 是 `package token` ⇒ 若它 import 一个**子包**，而子包又 import `token`
+⇒ **import cycle** ⇒ **测试编译不过**。
+⇒ 而这两个包的共享套件**本来就在包里**（`token_test.go:103` / `usage_test.go:16`）
+⇒ **套件不用重构**，直接往现有套件里加第三种实现即可。
 
 **Interfaces:**
 - Consumes: Task 1/3 的套件形状与 Postgres 实现。
@@ -673,7 +781,7 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go \
 
 - [ ] **Step 1**: `internal/token/postgres.go` —— 照抄 `internal/token/sqlite.go` + §3.5 的差异（**注意它没有第 4 条**）。
 - [ ] **Step 2**: `internal/usage/postgres.go` —— 照抄 `internal/usage/sqlite.go` + §3.5 的差异。
-- [ ] **Step 3**: 把 Postgres 加进两边的套件；⚠️ **没 DSN 就 `t.Skip`**。
+- [ ] **Step 3**: 把 Postgres 加进两边的**现有**套件（⚠️ **不许重构套件的形状**；没 DSN 就 `t.Skip`）。
 - [ ] **Step 4**: 跑 `go test ./internal/token/... ./internal/usage/... -count=1`。
 - [ ] **Step 5**: 提交（显式 pathspec）。
 
@@ -739,3 +847,45 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go \
   ⇒ **Postgres 侧的真实验收需要一台有 Postgres 的机器**（D8）⇒ **这是本卡的一条人工前置**；
   ⇒ **契约套件 + `t.Skip`** 是本卡能做到的最好兜底（离线可跑的部分全跑，Postgres 的部分在有库时跑）。
 - ⚠️ **卡片的工作量估计（5h）明显偏小** ⇒ 本卡拆成 5 个任务（§八），并注明**可以砍掉 Task 4**（见 §1.4）。
+
+### 第二轮（**派发前的代码核对** —— 2026-12-04）
+
+⚠️ **规则**：**方案里的参考实现必须对着真实代码核过，并在仓库外编译过**，才能派发。
+这一轮把 §3.1/§3.2 的参考实现**拷到仓库外**（`D:\tmp\p53check`，用 `git archive HEAD` 取干净树），
+注入 `internal/pool/store.go` 与 `internal/pool/sqlite/`，加一条探针用例，跑 `go build ./... && go vet ./internal/pool/... && go test`。
+⇒ **核出三处真缺陷**（都是方案自己的错，不是实现的错）：
+
+- ⚠️ **缺陷 1（编译不过）**：`maintenanceCandidateIDs` 原本写成**自由函数**却在里面调 `s.nowSec()`
+  ⇒ 自由函数没有 `s` ⇒ **编译错误**。
+  ⇒ 改成 **`now time.Time` 由调用方传进来**。
+- ⚠️ **缺陷 2（会死等 / 违约）**：`ClaimForMaintenance` 原本在 `s.inTx` 时返回 `errNestedTx`
+  —— 而 `AcquireLease` 的口径是「**在事务里就复用外层事务**」⇒ 返回 `errNestedTx` 与 `WithTx` 的契约**冲突**，
+  且在 `SetMaxOpenConns(1)` 下**会死等**（外层事务占着唯一那条连接）。
+  ⇒ 改成 **`if s.inTx { return s.claimForMaintenance(ctx, statuses, limit, ttl, s.q) }`**，
+  并把干活的部分拆成 `claimForMaintenance(ctx, statuses, limit, ttl, q querier)`（与 `acquireLease` 的拆法同款）。
+- ⚠️ **缺陷 3（缺 import）**：`LIMIT` 原本用 `strconv.Itoa(limit)` 拼进 SQL
+  ⇒ `internal/pool/sqlite/sqlite.go` 的 import 表里**没有 `strconv`** ⇒ **编译错误**。
+  ⇒ 改成 **`LIMIT ?` 占位符**（Postgres 侧同款 `LIMIT $n` ⇒ 两套实现一个写法）。
+- ⚠️ 顺带**收紧**了两处口径：到期比较用 **`<=`**（与 `ReclaimExpiredLeases` 一致）；
+  `ttl <= 0` ⇒ **`pool.DefaultLeaseTTL`**（与 `AcquireLease` 一致）。
+- ⚠️ 顺带**补了接口注释**：两个新方法都加上了「⚠️ **事务内可调用**」那一条（与既有租约原语同口径）。
+- ✅ **仓库外验证通过**：`go build ./...`、`go vet ./internal/pool/...` 全过，
+  探针用例（认领到 1 条 / **status 不变** / 再认领拿到 0 条 / `fresh` 的号不动 /
+  归还后可再认领 / 令牌对不上返回 `pool.ErrLeaseLost` / `limit` 在存储侧生效 / `ttl=0` 用默认 TTL）**全绿**。
+  ⚠️ 验证用的临时目录**用完即删**。
+
+### 第三轮（**契约套件的落地位置** —— 2026-12-04）
+
+⚠️ **本轮核的是「Go 的语言限制」，不是代码** —— 结果**推翻了原方案的一个文件清单**：
+
+- **Go 不许 import 别的包的测试文件**。
+  ⇒ 原方案把契约套件放在 `internal/pool/contract_test.go`（`package pool`），
+  而 Postgres 实现在 **`internal/pool/postgres/`（另一个目录）** ⇒ `postgres_test.go` **根本拿不到那个套件**
+  ⇒ 两边各写一份 ⇒ **「契约」名存实亡**。
+- ⇒ 套件改放**能被 import 的普通包** **`internal/pool/pooltest`**（导出 `RunStoreSuite`），
+  并在 `internal/pool/sqlite/sqlite_test.go` 里加 `TestStoreSuite` **第一次落地**（§3.9）。
+- ⚠️ **核对时发现 `internal/usage/usage_test.go:16` 的共享套件已经在了**
+  ⇒ 原方案 Task 1 的 Step 4「把两条用例合成一个套件」是**过时**的 ⇒ 改成「**只核对**三条契约在不在，缺哪补哪」。
+- ⚠️ **连带澄清 `internal/token` / `internal/usage` 的 Postgres 实现必须放包里**（`package token` / `package usage`）：
+  它们的测试文件是**同一个包**（`package token`）⇒ 若 Postgres 另开子包，测试 import 子包 ⇒ **import cycle** ⇒ **编译不过**。
+  ⇒ 这两个包**不需要** `pooltest` 那种共享包（§八 Task 4）。
