@@ -1,14 +1,14 @@
 {
-  "generated_at": "2026-12-03 20:05:22",
+  "generated_at": "2026-12-03 20:39:41",
   "counts": {
-    "done": 34,
+    "done": 35,
     "doing": 0,
-    "todo": 16,
+    "todo": 15,
     "blocked": 0,
     "human": 4
   },
-  "next": "P4-11",
-  "next_todo": "P4-11",
+  "next": "P5-1",
+  "next_todo": "P5-1",
   "in_flight": [],
   "tasks": [
     {
@@ -685,18 +685,18 @@
       "title": "网关的运维手册",
       "phase": "P4",
       "tier": "next",
-      "status": "todo",
+      "status": "done",
       "deps": [
         "P4-8"
       ],
-      "stage": "",
-      "fix_round": "",
+      "stage": "archive",
+      "fix_round": "1/5",
       "goal": "运维照着一份手册就能把网关跑起来：写配置、建令牌、导账号、调限流与白名单、读懂报错。",
       "result": "docs/gateway-ops.md 落盘 —— 手册里的每个命令与开关都对得上 cmd/gateway 的真实 flag。",
       "human_only": false,
-      "agent": "",
+      "agent": "impl1=subagent(a82af77e3ca8161b7); review1=subagent(ae144b96ca5d7e769); fix1=impl1(resumed); re-review1=subagent(ae144b96ca5d7e769)",
       "updated": "2026-12-03",
-      "commit": "",
+      "commit": "7920ab4,d9321e8",
       "file": "docs/orchestration/tasks/P4-11.md"
     },
     {

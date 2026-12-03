@@ -8607,3 +8607,27 @@
 - **影响**：这是配了 `-proxy-sticky` 的运维最可能撞上的一条导入失败；
   表里没有 ⇒ 会误以为是「代理绑定写错了」，而不是「粘性网关探活失败」。
 - **状态**：todo（Minor / 整分支评审处置）
+
+## M604 · 手册新加的「`code` 列有两种来源」那段，**分路径枚举漏了 `400(内容策略拒绝)`**
+
+- **来源卡**：[P4-11](P4-11.md) · 修复轮 1 的范围复评（新引入 Minor 1）
+- **位置**：`docs/gateway-ops.md` §10.2 表下那段说明
+- **事实**：那段按**写出路径**分组枚举（`writeError` / `writeJSON` / `writeOutward`），
+  **漏了 `400` 内容策略拒绝**那一行 —— 它也走 `writeOutward`、**也带真 code**
+  （`content_policy_rejected`）。
+  ⚠️ **结论句本身是对的**（真实存在的 code 仍是那五个：`invalid_api_key` / `ip_not_allowed` /
+  `rate_limit_exceeded` / `content_policy_rejected` / `upstream_quota_exhausted`）
+  ⇒ **属枚举不全**，不是结论错。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M605 · 手册新写的「除 `-config` 外的开关必须写在子命令之后」对 `token` **不完整**
+
+- **来源卡**：[P4-11](P4-11.md) · 修复轮 1 的范围复评（新引入 Minor 2）
+- **位置**：`docs/gateway-ops.md` §1.1
+- **事实**：`token` 还有**二级动作**，它必须**紧跟 `token` 且排在任何开关之前** ——
+  实测 `gateway token -name ops create` ⇒
+  `error: 未知动作 "-name"(可用:create / list / revoke)`，**退出码 1**。
+  ⇒ 手册那句应改成「写在**子命令（及二级动作）之后**」。
+- **影响**：运维以为「开关写在子命令后就够了」，在 `token` 上踩一次。
+  （与 **M602**「§10.1 漏了『未知动作』这条文案」是同一处痛点的两面。）
+- **状态**：todo（Minor / 整分支评审处置）
