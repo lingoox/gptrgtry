@@ -8979,3 +8979,52 @@
 - **事实**：`ctx` 不是 `runMaster` 取消的（`signal.NotifyContext` 的 `stop()` 在 `run()` 返回后才执行）
   ⇒ 短暂 goroutine 泄漏 + 可能再写一行 stdout。CLI 进程随即 `os.Exit`，影响极小。
 - **状态**：todo（Minor / 整分支评审处置）
+
+## M644 · `DisallowUnknownFields` 抓不住「大小写写错」的字段名（`encoding/json` 的既定语义）
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 1 修复轮 1/5（实现者顾虑 1）
+- **位置**：`internal/control/master/config.go` 的 `ConfigStore.Reload`
+- **事实**：Go 的 JSON 字段匹配**大小写不敏感**（精确匹配优先，否则不区分大小写地匹配）
+  ⇒ `{"globalRate":5}` 会被**抓住**（I-3 的目标，已达成），
+  但 `{"Global_Rate":5}` / `{"GLOBAL_RATE":5}` 仍然**被静默接受**。
+  ⇒ `DisallowUnknownFields` 管不了这一类。
+- **为什么重要**：写错大小写 ⇒ 字段被收下 ⇒ **不会报错、不会沿用旧配置**，
+  运维以为配好了，其实可能配成了另一个语义。
+- **建议处置**：**运维手册里写死「字段名必须全小写 + 下划线」**；
+  若要根治，给规则文件加一层「严格字段名白名单」校验（超出 P5-2 范围）。
+- **附带提醒**：规则文件的字段名现在是一份「**写错就报错**」的契约
+  ⇒ 将来若从 `NodeConfig` 里删掉某个字段，老规则文件里的那个字段会**开始报错**
+  （沿用旧配置 + 日志报错）⇒ **发版说明里要写清楚**。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M645 · D-4 改了 `control master` 的 stdout 行序，运维脚本不能假设行序
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 1 修复轮 1/5（实现者顾虑 2）
+- **位置**：`cmd/control/main.go` 的 `runMaster`
+- **事实**：「控制面已启动」那行提示挪到了**启动预读之后**（D-4）
+  ⇒ 给了 `-rules-file` 时，stdout 的**第一行**变成「控制面: 规则文件已更新(版本 N)」
+  ⇒ 任何「把第一行当成『控制面已启动』来解析」的脚本会受影响。
+- **为什么重要**：`cmd/control` 的 stdout **不是稳定契约**，但 P5-2 的下游要写 `control` 的运维手册
+  ⇒ **手册里不许假设行序**。
+- **连带**：基线那条 `TestRunMaster_起真服务器` 的地址解析写法（整段输出 `TrimPrefix`）
+  **只在「没有 `-rules-file`」时成立** ⇒ 将来若给那条测试加上 `-rules-file`，它会解析失败
+  ⇒ 那时应改用本轮备好的 `masterAddrFrom`。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M646 · `dec.More()` 的错误文案不点名是「哪一段」多余
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 1 修复轮 1/5（实现者顾虑 5）
+- **位置**：`internal/control/master/config.go` 的 `ConfigStore.Reload`
+- **事实**：尾部内容检查的报错是「规则文件 %s 里有多余的内容」——
+  **不点名是哪个字段/哪一段**；真要定位得自己去看文件。够用，但不够友好。
+- **状态**：todo（Minor / 整分支评审处置）
+
+## M647 · I-2 的护栏只覆盖 `master` 子命令的两个新开关
+
+- **来源卡**：[P5-2](tasks/P5-2.md) · Task 1 修复轮 1/5（实现者顾虑 6）
+- **位置**：`cmd/control/main_test.go` 的 `TestT52_9_命令行开关名与值被认出来`
+- **事实**：新加的护栏钉死了 `-rules-file` / `-rules-interval` 两个开关名与值；
+  `agent` 子命令**没有**这两个开关（设计如此，也没必要有）。
+  `master` 的其余开关（`-addr` / `-secrets-file` / `-heartbeat-interval` / `-ttl` / `-grace`）
+  在 P5-2 之前就有既有用例守着 ⇒ 本轮没重复补。
+- **状态**：todo（Minor / 整分支评审处置）
