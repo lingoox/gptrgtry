@@ -238,6 +238,27 @@ func TestUpstreamRetryAfter(t *testing.T) {
 	}
 }
 
+// errorBody 是错误响应体的形状 —— 只取本文件要断言的字段。
+type errorBody struct {
+	Error struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+	} `json:"error"`
+}
+
+// decodeErrorBody 把 recorder 的响应体解成 errorBody。
+//
+// ⚠️ **解不出来就直接 fatal** —— 形状不对时,后面的断言全是噪声。
+func decodeErrorBody(t *testing.T, w *httptest.ResponseRecorder) errorBody {
+	t.Helper()
+	var body errorBody
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v (%s)", err, w.Body.String())
+	}
+	return body
+}
+
 // T47.29 writeOutward 的**响应体形状**。
 //
 // ⚠️ **空 code ⇒ JSON 里是 null,不是空串**(L16)—— 这是**线上真实响应体**的形状。
@@ -251,16 +272,7 @@ func TestWriteOutwardBodyShape(t *testing.T) {
 		if w.Code != 400 {
 			t.Fatalf("status = %d,想要 400", w.Code)
 		}
-		var body struct {
-			Error struct {
-				Message string `json:"message"`
-				Type    string `json:"type"`
-				Code    any    `json:"code"`
-			} `json:"error"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-			t.Fatalf("响应体不是合法 JSON: %v (%s)", err, w.Body.String())
-		}
+		body := decodeErrorBody(t, w)
 		if body.Error.Code != nil {
 			t.Fatalf("code = %#v,想要 null(不是空串)", body.Error.Code)
 		}
@@ -283,16 +295,7 @@ func TestWriteOutwardBodyShape(t *testing.T) {
 		if w.Code != 400 {
 			t.Fatalf("status = %d,想要 400", w.Code)
 		}
-		var body struct {
-			Error struct {
-				Message string `json:"message"`
-				Type    string `json:"type"`
-				Code    any    `json:"code"`
-			} `json:"error"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-			t.Fatalf("响应体不是合法 JSON: %v (%s)", err, w.Body.String())
-		}
+		body := decodeErrorBody(t, w)
 		if body.Error.Code != "content_policy_rejected" {
 			t.Fatalf("code = %#v,想要 %q", body.Error.Code, "content_policy_rejected")
 		}
@@ -306,11 +309,36 @@ func TestWriteOutwardBodyShape(t *testing.T) {
 			t.Fatalf("响应体 = %s,不该含 %q", w.Body.String(), `"code":null`)
 		}
 	})
+
+	// ⚠️ **这一行专门用来钉死 `status` / `type` 是照抄 `oc`,不是写死的常量** ——
+	// 前两个子用例的 `status` 都是 400、`type` 都是 "invalid_request_error",
+	// 恰好等于常量的值 ⇒ 把 writeOutward 改成写死常量时它们照样全绿。
+	// 这一行的 status(429)与 type("rate_limit_error")都跟那两行不同 ⇒ 写死就必红。
+	t.Run("status/type 照抄 oc(不是常量)", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		writeOutward(w, outwardFor(catQuotaExhausted))
+
+		if w.Code != 429 {
+			t.Fatalf("status = %d,想要 429", w.Code)
+		}
+		body := decodeErrorBody(t, w)
+		if body.Error.Type != "rate_limit_error" {
+			t.Fatalf("type = %q,想要 %q", body.Error.Type, "rate_limit_error")
+		}
+		if body.Error.Code != "upstream_quota_exhausted" {
+			t.Fatalf("code = %#v,想要 %q", body.Error.Code, "upstream_quota_exhausted")
+		}
+		if body.Error.Message != "上游账号额度已用尽" {
+			t.Fatalf("message = %q,想要 %q", body.Error.Message, "上游账号额度已用尽")
+		}
+	})
 }
 
 // T47.30 retryAfterSeconds:0 / 负数 / 不足 1 秒 ⇒ **至少 1 秒**;90 秒 ⇒ 90。
 //
 // ⚠️ **0 秒的 Retry-After 等于「现在就来」,没有意义** ⇒ 必须保底到 1。
+//
+// ⚠️ **秒数是截断,不是向上取整** —— 与 P4-3(`limiter.go`)的既有行为逐字一致(L18)。
 func TestRetryAfterSecondsAtLeastOne(t *testing.T) {
 	cases := []struct {
 		name string
@@ -321,6 +349,7 @@ func TestRetryAfterSecondsAtLeastOne(t *testing.T) {
 		{"负数 ⇒ 1", -5 * time.Second, 1},
 		{"不足 1 秒 ⇒ 1", 500 * time.Millisecond, 1},
 		{"90 秒 ⇒ 90", 90 * time.Second, 90},
+		{"1.9 秒 ⇒ 1(截断,不是向上取整)", 1900 * time.Millisecond, 1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
