@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04 02:42:02",
+  "generated_at": "2026-12-04 02:53:49",
   "counts": {
     "done": 36,
     "doing": 1,
@@ -729,14 +729,14 @@
       "deps": [
         "P5-1"
       ],
-      "stage": "review",
-      "fix_round": "",
+      "stage": "impl",
+      "fix_round": "1/5",
       "goal": "主控能统一下发并发数与限流规则，各节点热生效。",
       "result": "改配置后各节点在约定时间内生效，无需重启。",
       "human_only": false,
-      "agent": "subagent(ac6728c09d20bee57)",
+      "agent": "subagent(a25fa3a9863f537f5)",
       "updated": "2026-12-04",
-      "commit": "1641b61,c09b0e9,d5a7000,b476976,ff23021,c5b5150,f82541e",
+      "commit": "1641b61,c09b0e9,d5a7000,b476976,ff23021,c5b5150,f82541e,62fccef",
       "file": "docs/orchestration/tasks/P5-2.md"
     },
     {
@@ -755,7 +755,7 @@
       "result": "跨节点场景下账号不被重复借出。",
       "human_only": false,
       "agent": "",
-      "updated": "2026-12-01",
+      "updated": "2026-12-04",
       "commit": "",
       "file": "docs/orchestration/tasks/P5-3.md"
     },

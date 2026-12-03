@@ -1,0 +1,741 @@
+# P5-3 跨节点账号分配 —— 技术方案
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 把账号池（以及令牌库、用量库）从「单机 SQLite」换成「多节点共享的 PostgreSQL」，并让**跨节点的取号与巡检**都不会把同一个账号同时交给两个节点。
+
+**Architecture:** 存储层契约（`pool.Store` / `token.Store` / `usage.Store`）**一个字节都不改语义**，只加两个「维护租约」原语；新增 `internal/pool/postgres` 与 `internal/token/postgres.go`、`internal/usage/postgres.go` 三份 Postgres 实现，**逐条照抄** SQLite 实现的语义（只换方言）；`cmd/gateway` 加三个 `-*-dsn` 开关，**留空 = 行为与今天一字不差**。
+
+**Tech Stack:** Go 1.25 · PostgreSQL（驱动 `github.com/jackc/pgx/v5`，纯 Go、无 cgo）· `database/sql` 接缝（`pgx/v5/stdlib`）· 现有 `modernc.org/sqlite` 实现保留。
+
+---
+
+## Global Constraints
+
+> **本节对本卡的每一个任务都生效。** 与 `docs/orchestration/tasks/P5-3.md` 的「全局约束」一节同款，另加本卡专有的几条。
+
+- **真实凭据只走环境变量 / 命令行参数。** 代码、测试、文档、提交信息里**不出现**真实邮箱、密码、token、TOTP 密钥、代理口令、**DSN 里的口令**。测试一律用占位值（如 `test-control-secret`、`postgres://u:p@127.0.0.1:5432/db?sslmode=disable` —— **占位，不是真口令**）。
+- **测试全部离线。** 一律用 `net/http/httptest` 起假服务器；**SQLite 侧的用例一律不许访问任何真实数据库**。
+  ⚠️ **Postgres 侧的用例在没有 DSN 时必须 `t.Skip`** ⇒ 仓库的 `go test ./...` 永远全离线、全绿。
+- **不实现手机短信验证码。**
+- **临时辅助工具用完即删、不提交。**
+- **`core.autocrlf=true`**：工作区是 CRLF、索引是 LF，`gofmt -l` 会把所有 CRLF 文件都列出来。**只有当 `gofmt -d` 显示真实差异时才 `gofmt -w`**，不要对全仓库跑 `gofmt -w`。
+- **注释与文档用中文**，代码标识符用英文；注释说「为什么」，不只说「是什么」。
+- **错误信息里不回显凭据。** 上游返回的 token / cookie / 邮箱一律不进错误文本；**DSN 里的口令也不许进**（见 D9）。
+- **完工前必须 `go build ./... && go vet ./... && go test ./... -count=1` 全绿再提交。**
+- ⚠️ **本机没有 gcc ⇒ `go test -race` 跑不了** ⇒ 并发正确性只能靠代码审查 + 用例。
+- ⚠️ **本机没有 PostgreSQL、也没有 docker/podman/psql** ⇒ **Postgres 侧的真实验收需要一台有 Postgres 的机器**（见 D8 与 §十）。
+
+---
+
+## 一、背景与范围
+
+### 1.1 为什么现在做
+
+P5-2 已经把「主控下发并发数与限流规则」做完了（主控 → 节点 → 网关热生效）。
+但**账号池还是单机 SQLite** ⇒ 多节点部署时**每个节点各有一份账号池** ⇒
+同一个 ChatGPT 账号会在两个节点上**同时被领用** ⇒ 上游看到同一个账号并发 ⇒ 触发频率限制 / 封号。
+
+P5-1（节点注册与健康）已经把共享存储的选型拍板了（**D1 = PostgreSQL**），本卡是它的兑现点。
+
+### 1.2 本卡做什么（四件事）
+
+1. **共享存储**：账号池 / 令牌库 / 用量库各有一份 **PostgreSQL** 实现，语义与 SQLite 实现**逐条一致**。
+2. **跨节点原子领号**：两个节点同时取号，**同一个号只能被一个节点领走**。
+3. **跨节点安全的巡检**：续期 / 额度 / 到期三个 worker 在多节点下**不会同时动同一个号**（⚠️ 见 D6，这是本卡真正的坑）。
+4. **接线**：`cmd/gateway` 加三个 DSN 开关，**留空 = 行为与今天一字不差**。
+
+### 1.3 本卡**不**做什么
+
+见 §九「明确不做」：数据迁移工具、远程管理面、主控多实例、Redis/MySQL/etcd、连接池调优、跨机房容灾。
+
+### 1.4 ⚠️ **本卡的工作量比卡片上写的「5h」大**
+
+卡片 `P5-3` 的 `estimate` 写的是 5h。**实测下来**：三份 Postgres 实现 + 两个新原语 + 三个 worker 的改造 + 接线 + 契约套件，**远超 5h**。
+⇒ **本卡拆成 5 个任务**（见 §八），每个任务都有独立的测试周期与评审闸门。
+⚠️ **这是协调方的判断，不是用户拍板** —— 若用户认为范围太大，**可以砍掉 Task 4（令牌/用量的 Postgres 实现）**：
+只做账号池的共享（令牌库/用量库仍单机）⇒ 跨节点不重复借号这个核心目标**仍然达成**，
+代价是「令牌校验与用量统计在跨节点时各说各话」（卡片「坑」里点名的那个）。
+
+---
+
+## 二、决策
+
+### D1 · 共享存储 = **PostgreSQL**；驱动 = **pgx/v5**（纯 Go、无 cgo）
+
+- **沿用 P5-1 方案 D1**（卡片「坑」里已抄）：三个库本来就是关系模型 ⇒ 换 Postgres 是**方言差异**，不是数据模型重做。
+- ⚠️ **接入方式**：经 **`database/sql` + `pgx/v5/stdlib`** ⇒ `*sql.DB` 与 `*sql.Tx` 都满足现有的 `querier` 接缝
+  （`internal/pool/sqlite/sqlite.go:66`）⇒ **Postgres 实现可以逐行照抄 SQLite 实现的结构**。
+  ⚠️ **不要直接用 pgx 的原生 API** —— 它的 `Exec/Query` 签名与 `querier` 不兼容 ⇒ 整个实现要重写一遍。
+- ⚠️ **本卡引入一个第三方依赖**（`github.com/jackc/pgx/v5`）—— 这**覆盖**通用约束「不引第三方依赖」：
+  那条约束的用意是「**不引 cgo 依赖**」（本仓已因 cgo 放弃 `mattn/go-sqlite3`），**本卡遵守**。
+  ⇒ **只有 Postgres 实现引 pgx**；SQLite 实现继续**零新增依赖**。
+
+### D2 · 三个库 = **三个 DSN**（可以指同一个库）；租约的原子性只要求 **accounts 库**共享
+
+- 保持 `cmd/gateway` 现有的「三库」结构（`-accounts-db` / `-tokens-db` / `-usage-db` 三个开关、三个独立的 store）。
+- **租约的原子性只发生在 accounts 库内部**（租约是 accounts 行上的两列）⇒ **令牌库与用量库不必与账号库同库**。
+  ⇒ 三个 DSN **可以都填同一个 Postgres 库**（三张表自然分开），**也可以分三个库** ⇒ **不需要提前拍死**。
+- ⚠️ **不要**把三个库合成一个 Go 对象 / 一个连接池 —— 那会让「令牌库与用量库在别的机器上」这个部署形态变得别扭。
+
+### D3 · 租约模型**不变**：仍是 accounts 行上的两列；领用仍是「UPDATE 带守卫 + 看影响行数」
+
+- **现在的领用长这样**（`internal/pool/sqlite/sqlite.go:617` 的 `claimAccount`）：
+  ```sql
+  UPDATE accounts SET status='in_use', status_until=?, lease_token=?, lease_expires_at=?, updated_at=?
+  WHERE id=? AND status='fresh'
+  ```
+  ⇒ **影响行数 == 1 才算领到**。
+  ⚠️ **这条 SQL 在 Postgres 上语义完全一样**（READ COMMITTED 下，后到的那个 UPDATE 会阻塞在行锁上，
+  拿到锁后**重新求值 WHERE** ⇒ `status` 已是 `in_use` ⇒ 影响 0 行 ⇒ **没领到**）。
+  ⇒ **Postgres 实现不必发明新的领号语句**，照抄即可。
+- ⇒ **不引入 `FOR UPDATE SKIP LOCKED`**（卡片「坑」里提到过它），理由三条：
+  ① 它会**破坏调度器的排序语义** —— `Scheduler.acquireFrom` 辛苦排出来的「被用得最少优先」顺序
+     正是靠「一个一个试候选」实现的（`internal/pool/lease.go:127` 的注释写得很清楚）；
+  ② **SQLite 侧没有等价物** ⇒ 两套实现的语义会漂移 ⇒ 契约套件没法覆盖（见 D8）；
+  ③ 现有的「守卫写在 UPDATE 里」模式**已经是原子的**，而且**已经被测过**。
+- ⚠️ **Postgres 侧唯一的新依赖**：READ COMMITTED 的「UPDATE 阻塞后重新求值 WHERE」语义。
+  这是 Postgres 的**标准行为**，但**本机没有 Postgres 可验** ⇒ 见 D8 与 §十。
+
+### D4 · 时间列**仍是整数秒**；`id` 用 `BIGINT GENERATED ALWAYS AS IDENTITY`
+
+- 两套实现的时间口径**必须一致**（`internal/token/token.go:158` 的 `normalizeTime` 注释已经点明：
+  「内存实现若留着纳秒，两个实现就对不齐 ⇒ 同一套用例跑两个实现会失真」）⇒ **Postgres 侧也用 `BIGINT` 存 UNIX 秒**，**不用 `TIMESTAMPTZ`**。
+  ⇒ `toDBTime` / `fromDBTime` **逐字照抄**。
+- `id`：SQLite 是 `INTEGER PRIMARY KEY AUTOINCREMENT` ⇒ Postgres 是
+  `id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY`。
+  ⚠️ **Postgres 的 `INTEGER` 是 32 位** ⇒ id / 计数 / 时间列一律用 `BIGINT`。
+- ⚠️ **AUTOINCREMENT 与 IDENTITY 的语义差别**：SQLite 的 `AUTOINCREMENT` 保证 id **永不复用**；
+  Postgres 的 IDENTITY 默认**可能复用**（删掉的行的 id 会被重新分配）。
+  ⇒ **本卡的账号 id 永不复用是硬要求吗？** —— 不是（账号只增不删；`used_count` 之类的计数无影响）
+  ⇒ **接受**这个差别，但要在 §3.4 的 DDL 注释里**写明**，别让后人以为是 bug。
+
+### D5 · 占位符用 **`$1`**；SQL 文本**按实现各写一份**；**不引「? → $n 改写器」
+
+- SQLite 侧用 `?`，Postgres 侧用 `$1`。
+- ⚠️ **不写占位符改写器** —— 那是个 bug 农场（SQL 字符串里的字面量 `?`、`??`、注释里的 `?`）。
+  ⇒ **两套实现各写各的 SQL**；差异由**契约套件**（D8）兜住。
+- ⇒ 代价要说清：**Postgres 的 SQL 与 SQLite 的 SQL 是两份文本** ⇒ 改一处语义要改两处
+  ⇒ **契约套件是唯一的防漂移手段** ⇒ 契约套件**必须**覆盖每一个有语义的原语。
+
+### D6 · 巡检 worker 必须**先「认领」再动手** ⇒ 新增两个 Store 原语
+
+⚠️ **这是本卡真正的坑，也是卡片「坑」一节没点到的地方。**
+
+- **现在的样子**：`RefreshWorker.Sweep` 用 `ListByStatus(need_refresh)` 挑号 ⇒ **读-改-写**。
+  单机时只有一个进程在跑 ⇒ 没问题。
+  ⚠️ **共享存储之后，两个节点的 worker 会挑到同一个号** ⇒ **同时续期同一个号**。
+- **后果一（可接受）**：续期会**轮换 refresh_token** ⇒ 后到的那个必然拿到 `400 invalid_grant`。
+- **后果二（不可接受）**：`RefreshWorker.markDead` 的注释（`internal/pool/refresh.go:315`）自己写着
+  「**事务里必须重读，而且状态不是 need_refresh 就不许判死**」——
+  ⚠️ **但那个重读守卫挡不住这个窗口**：
+  - 节点 A 续期成功 ⇒ **还没提交**；
+  - 节点 B 拿到 `invalid_grant` ⇒ 进 `markDead` ⇒ 事务里重读 ⇒ **此刻状态还是 `need_refresh`**（A 没提交）
+    ⇒ **B 把这个好号打成 `dead`**；
+  - A 随后提交 ⇒ 事务里重读 ⇒ 状态已是 `dead` ≠ `need_refresh` ⇒ **A 跳过** ⇒
+    **新 token 没落库、号已经是 dead** ⇒ **这个号只能人工重新导入** ⇒ **不可逆**。
+- ⇒ **解法**：worker **动手之前先「认领」**（拿一把带 TTL 的**维护租约**），
+  **同一个号同一时刻只有一个节点能认领** ⇒ 不会出现「同时续期」⇒ 上面的窗口根本不会发生。
+- ⚠️ **维护租约必须能被「判死」这条路径验证**：即使租约超时被别人接管，
+  原持有者也**不许**再判死 ⇒ `markDead` 的 UPDATE 带上 `lease_token = ?` 守卫 ⇒ 影响 0 行就跳过。
+- ⚠️ **维护租约与请求租约共用同一对列**（`lease_token` / `lease_expires_at`）⇒ **不需要改表**。
+  两者不会撞：请求路径只领 `fresh` 的号；维护路径只认领 `need_refresh` / `quota_exhausted` / `cooldown` 这类**非 fresh** 的号。
+  ⇒ 而 `SetStatus` 离开 `in_use` 时**会清租约字段**（M82）⇒ 一个 `need_refresh` 的号租约列必然是 NULL ✅。
+- ⚠️ **`ReclaimExpiredLeases` 不会误伤维护租约** —— 它只处理 `status='in_use'` 的行 ✅。
+
+### D7 · 主控的注册表**不共享**（它是内存 map，单点控制面）
+
+- `internal/control/master/registry.go:67` 的 `Registry` 是 `map[string]control.NodeInfo` + 互斥锁 ⇒ **本来就是单进程内存态**。
+- ⇒ 本卡**不动 `internal/control/master/**`**（与 P5-2 的 §3.9 不许改清单同款）。
+
+### D8 · 测试策略：**共享契约套件**；Postgres 侧没有 DSN 时**跳过**
+
+- `internal/token/token_test.go` 已经有这个模式：`TestStoreSuite` → `runStoreSuite(t, open func(t *testing.T) Store)`
+  ⇒ **同一个套件跑 memory 与 SQLite 两个实现** ⇒ **本卡沿用它，并推广到 `pool.Store` 与 `usage.Store`**。
+- ⚠️ **`pool.Store` 今天没有契约套件**（`internal/pool/store_test.go` 只有状态词表与错误文本两条）⇒ **Task 1 补上**。
+- **Postgres 侧的套件怎么跑**：
+  - 环境变量 `GOPTRGTRY_TEST_PG_DSN`（**只给测试用**，不进任何配置面、不进日志）；
+  - **没设 ⇒ `t.Skip`** ⇒ 仓库的 `go test ./...` 永远离线、全绿；
+  - 设了 ⇒ 同一个套件对 Postgres 跑一遍 ⇒ **两套实现的语义必须一致**。
+- ⚠️ **「跨节点原子领号」这条并发用例必须写进契约套件**（不是 Postgres 专属）：
+  两个 goroutine 同时 `AcquireLease` 抢同一个号 ⇒ **只有一个拿到** ⇒
+  **SQLite 侧离线可跑**（真并发、真事务）⇒ **Postgres 侧在有 DSN 时跑同一条**。
+- ⚠️ **本机没有 Postgres 也没有 docker** ⇒ **Postgres 侧的真实验收需要一台有 Postgres 的机器**
+  ⇒ **这是本卡的一条人工前置**（见 §十 与汇报）。
+
+### D9 · 配置面：三个 DSN 开关，**留空 = 行为与今天一字不差**
+
+- `cmd/gateway` 加 `-accounts-dsn` / `-tokens-dsn` / `-usage-dsn`。
+  ⚠️ **留空 ⇒ 继续用现有的 SQLite 文件**（`-accounts-db` / `-tokens-db` / `-usage-db`）⇒ **单机默认路径完全不变**。
+- ⚠️ **DSN 里可能带口令**（`postgres://user:password@host/db`）⇒
+  - **不许进日志**、**不许进错误文本**（只许带 host / dbname / 端口）；
+  - ⚠️ **本卡的错误文本里不许出现整个 DSN**。
+- ⚠️ **DSN 也不许进 `metrics`**（`metrics()` 会把键值报给主控）。
+
+### D10 · **不做** SQLite → Postgres 的数据迁移工具（另开卡）
+
+- 本卡交付的是「多节点共享存储的能力」，**不是**「把现有单机数据搬过去」。
+- ⇒ 运维侧怎么迁，写在 §七 的下游义务里（另开卡）：账号可走现有的 JSON 导入（`internal/pool/import.go`），
+  令牌库需要**导出**（今天**没有**导出工具 ⇒ 另开卡），用量库是历史数据，**可以只迁近 N 天**。
+
+### D11 · **只有 Postgres 实现引 pgx**；SQLite 实现零新增依赖
+
+- `internal/pool/sqlite`、`internal/token/sqlite.go`、`internal/usage/sqlite.go` **不许 import pgx**。
+- ⇒ 单机用户（默认路径）**不会**因为本卡多拉一个依赖。
+
+---
+
+## 三、参考实现
+
+> 下面给出**逐字**的参考实现。**只给新增的东西**；
+> 「照抄 SQLite 实现」的活儿在 §3.5 的**差异清单**里逐条列清楚。
+
+### 3.1 `internal/pool/store.go` —— 新增两个原语（**加在 `Store` 接口里**）
+
+```go
+	// ClaimForMaintenance 原子地「认领」一批处于给定状态的账号,
+	// 给它们盖上**维护租约**,供巡检类 worker(续期/额度/到期)在**动手之前**独占它们。
+	//
+	// ⚠️ **为什么需要它** —— 共享存储(多节点)下,两个节点的 worker 会**同时**挑到同一个号:
+	//   续期会**轮换 refresh_token** ⇒ 后到的那个必然拿到 400 invalid_grant;
+	//   ⚠️ **更糟的是**:若后到的那个在对方提交之前就把号判死
+	//   (「事务里重读状态」那个守卫挡不住那个窗口)⇒ **一个好好的号被打成 dead**,
+	//   而 dead 只能人工重新导入 ⇒ **不可逆**。
+	// ⇒ **动手之前先认领**,认领带 TTL ⇒ 崩了的节点留下的租约会自动过期。
+	//
+	// ⚠️ **认领不改变 status** —— 状态机只归 SetStatus 管。
+	//   维护租约与请求租约**共用同一对列**(lease_token / lease_expires_at):
+	//   两者不会撞,因为请求路径只领 fresh 的号,
+	//   而维护只认领 need_refresh / quota_exhausted / cooldown 这类**非 fresh** 的号。
+	//
+	// ⚠️ **到期依据是 lease_expires_at** —— 与请求租约同一个口径
+	//   (见方案的 D3:租约回收只认租约自己的到期时间,不看节点存活)。
+	//
+	// ⚠️ **limit <= 0 表示不限**;limit > 0 时**上限必须在存储侧生效**
+	//   (不许把整表读进内存再截)。
+	//
+	// ⚠️ **返回值是 []Lease** —— 复用已有的 Lease 结构(Account + Token + ExpiresAt),
+	//   不新造结构体。**Token 是维护租约的令牌**,归还与判死都要拿它核对。
+	//
+	// ⚠️ **认领到的号带上了维护租约** —— 调用方**必须**在干完活之后调
+	//   ReleaseMaintenance 把它还回去;否则要等 TTL 到了才能再被认领。
+	ClaimForMaintenance(ctx context.Context, statuses []Status, limit int, ttl time.Duration) ([]Lease, error)
+	// ReleaseMaintenance 归还维护租约:清掉租约两列,**不改 status**。
+	//
+	// ⚠️ **令牌对不上(已被别人接管 / 已过期)⇒ 返回 pool.ErrLeaseLost**
+	//   —— 与 RenewLease / ReleaseLease 同一个口径。
+	// ⚠️ **不改 status** —— 维护租约不是请求租约,归还不意味着「号回到池子」。
+	ReleaseMaintenance(ctx context.Context, token string) error
+```
+
+### 3.2 `internal/pool/sqlite/sqlite.go` —— 两个原语的 SQLite 实现
+
+⚠️ **形状与 `acquireLease` 完全一样**（「先 SELECT 候选、再逐个 UPDATE 带守卫」）⇒
+**Postgres 实现照抄这段就行**（只换占位符）。
+
+```go
+// ClaimForMaintenance 认领一批账号(带维护租约)。
+//
+// ⚠️ **形状照抄 acquireLease** —— 先 SELECT 候选,再对每个候选跑一条
+// 带守卫的 UPDATE,影响 1 行才算领到。
+// ⚠️ **守卫是「状态对得上 且 租约空着或已过期」** —— 原子性就靠它。
+func (s *Store) ClaimForMaintenance(ctx context.Context, statuses []pool.Status, limit int, ttl time.Duration) ([]pool.Lease, error) {
+	if s.inTx {
+		return nil, errNestedTx
+	}
+	var claims []pool.Lease
+	err := s.runInTx(ctx, func(q querier) error {
+		ids, err := maintenanceCandidateIDs(ctx, q, statuses, limit)
+		if err != nil {
+			return err
+		}
+		now := s.nowSec()
+		expires := now.Add(ttl).Truncate(time.Second)
+		for _, id := range ids {
+			token := util.NewUUID()
+			ok, err := claimMaintenance(ctx, q, id, statuses, token, expires, now)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			a, err := getAccountBy(ctx, q, id)
+			if err != nil {
+				return err
+			}
+			claims = append(claims, pool.Lease{Account: a, Token: token, ExpiresAt: expires})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return claims, nil
+}
+
+// claimMaintenance 尝试把某个账号领下来做维护。
+//
+// ⚠️ **守卫有两段** —— 状态对得上 **且** 租约空着或已过期。
+// ⚠️ **只更新租约两列,不动 status** —— 状态机只归 SetStatus 管。
+func claimMaintenance(ctx context.Context, q querier, id int64, statuses []pool.Status, token string, expires, now time.Time) (bool, error) {
+	if len(statuses) == 0 {
+		return false, nil
+	}
+	query := `UPDATE accounts SET lease_token = ?, lease_expires_at = ?, updated_at = ? WHERE id = ? AND status IN (` +
+		placeholders(len(statuses)) + `) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at < ?)`
+	args := make([]any, 0, len(statuses)+4)
+	args = append(args, token, toDBTime(expires), toDBTime(now), id)
+	for _, st := range statuses {
+		args = append(args, string(st))
+	}
+	args = append(args, toDBTime(now))
+	res, err := q.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, fmt.Errorf("认领维护账号 id=%d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("看认领影响行数: %w", err)
+	}
+	return n == 1, nil
+}
+
+// ReleaseMaintenance 归还维护租约。
+//
+// ⚠️ **令牌对不上 ⇒ pool.ErrLeaseLost** —— 与 RenewLease / ReleaseLease 同一个口径。
+// ⚠️ **不改 status** —— 维护租约不是请求租约。
+func (s *Store) ReleaseMaintenance(ctx context.Context, token string) error {
+	res, err := s.q.ExecContext(ctx, `
+UPDATE accounts SET lease_token = NULL, lease_expires_at = NULL, updated_at = ?
+WHERE lease_token = ?`, toDBTime(s.nowSec()), token)
+	if err != nil {
+		return fmt.Errorf("归还维护租约: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("看归还影响行数: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("%w: 维护租约已失效", pool.ErrLeaseLost)
+	}
+	return nil
+}
+```
+
+⚠️ **配套的两个小函数**（形状照抄 `candidateIDs`）：
+
+```go
+// maintenanceCandidateIDs 列出「可以被认领做维护」的候选账号 id。
+//
+// ⚠️ **条件与 claimMaintenance 的守卫一致** —— 少一个条件就会白跑一趟。
+// ⚠️ **排序按 id 升序** —— 先来的先服务,免得一个节点一直抢不到。
+func maintenanceCandidateIDs(ctx context.Context, q querier, statuses []pool.Status, limit int) ([]int64, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+	query := `SELECT id FROM accounts WHERE status IN (` + placeholders(len(statuses)) +
+		`) AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at < ?)`
+	args := make([]any, 0, len(statuses)+1)
+	for _, st := range statuses {
+		args = append(args, string(st))
+	}
+	args = append(args, toDBTime(s.nowSec()))
+	query += ` ORDER BY id`
+	if limit > 0 {
+		query += ` LIMIT ` + strconv.Itoa(limit)
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("查维护候选账号: %w", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("扫描维护候选 id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历维护候选 id: %w", err)
+	}
+	return ids, nil
+}
+```
+
+### 3.3 `internal/pool/refresh.go` —— worker 改成「先认领、后动手」
+
+⚠️ **形状**（不是逐字代码，是必须满足的顺序）：
+
+```
+Sweep:
+  ① claims, err := store.ClaimForMaintenance(ctx, []Status{StatusNeedRefresh}, limit, maintenanceTTL)
+     —— 一次认领一批(认领不动 status,所以 need_refresh 的号还在原地,下一轮还能被认领)
+  ② 对每个 claim:
+       a. **先核对状态**:claim.Account.Status != StatusNeedRefresh ⇒ 跳过(别人刚处理过)
+       b. 调 refresher.RefreshTokens(ctx, claim.Account) —— ⚠️ **网络调用必须在事务之外**
+       c. 落库:事务里**重读账号** + 核对**维护租约仍是自己的**(lease_token = claim.Token)
+          ⇒ 换 token + 改状态(现在还是 need_refresh 才改)⇒ 提交
+       d. ReleaseMaintenance(ctx, claim.Token) —— 归还维护租约
+  ③ markDead 路径**必须**核对维护租约:事务里的 UPDATE 带上 lease_token = claim.Token
+     ⇒ 影响 0 行 ⇒ 租约已被别人接管 ⇒ **跳过判死**(不许打死别人的号)
+```
+
+⚠️ **TTL 的取法**：必须**大于**一次上游调用的最坏耗时（续期是 HTTP，有超时）
+⇒ 用「上游超时 × 2」这种保守值，**不许**拍一个很小的数。
+
+### 3.4 `internal/pool/postgres/schema.sql` —— Postgres 的建表语句
+
+```sql
+-- 账号池的窄账号表(Postgres 版)。
+--
+-- ⚠️ **与 SQLite 版逐列同名同义** —— 两套实现的差别只在方言。
+-- ⚠️ **时间列是 BIGINT(UNIX 秒)** —— 与 SQLite 侧同一个口径,
+--   不用 TIMESTAMPTZ(两套实现的时间口径必须一致,否则同一套用例跑两个实现会失真)。
+-- ⚠️ **id 用 IDENTITY** —— Postgres 的 INTEGER 是 32 位,一律 BIGINT。
+--   ⚠️ IDENTITY 与 SQLite 的 AUTOINCREMENT 有一个差别:
+--      IDENTITY 默认**可能复用**被删掉的行的 id(SQLite 的 AUTOINCREMENT 不复用)。
+--      本卡接受这个差别(账号只增不删),但**写在这里**别让后人当成 bug。
+CREATE TABLE IF NOT EXISTS accounts (
+  id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  email             TEXT    NOT NULL UNIQUE,
+  access_token      TEXT,
+  refresh_token     TEXT,
+  status            TEXT    NOT NULL,
+  status_until      BIGINT,
+  fingerprint_id    INTEGER NOT NULL,
+  device_id         TEXT    NOT NULL UNIQUE,
+  session_id        TEXT    UNIQUE,
+  image_remaining   INTEGER,
+  image_reset_at    BIGINT,
+  quota_checked_at  BIGINT,
+  forbidden_count   INTEGER NOT NULL DEFAULT 0,
+  used_count        INTEGER NOT NULL DEFAULT 0,
+  last_error        TEXT,
+  proxy_url         TEXT,
+  proxy_identity    TEXT,
+  lease_token       TEXT,
+  lease_expires_at  BIGINT,
+  created_at        BIGINT NOT NULL,
+  updated_at        BIGINT NOT NULL
+);
+
+-- 取号时按 status 过滤 —— 没有这个索引,账号池一大就退化成全表扫。
+CREATE INDEX IF NOT EXISTS idx_accounts_status ON accounts(status);
+-- 候选查询要「按 (used_count, id) 排」。
+CREATE INDEX IF NOT EXISTS idx_accounts_status_used ON accounts(status, used_count, id);
+-- 到期扫描要「按状态筛出带到期时间的行、再看 status_until 到没到」。
+CREATE INDEX IF NOT EXISTS idx_accounts_status_until ON accounts(status, status_until);
+-- ⚠️ **维护租约的候选查询**(D6)—— 认领时要按「租约空着或已过期」筛。
+CREATE INDEX IF NOT EXISTS idx_accounts_lease ON accounts(status, lease_expires_at);
+```
+
+⚠️ **`fingerprint_id` 保持 `INTEGER`**（模板 id，32 位够）—— 上面已写。
+
+### 3.5 `internal/pool/postgres` —— 与 SQLite 实现的**差异清单**（逐条）
+
+⚠️ **Postgres 实现 = SQLite 实现逐行照抄 + 下面这张表**。**表里没有的，一律照抄。**
+
+| # | SQLite 侧 | Postgres 侧 | 为什么 |
+|---|---|---|---|
+| 1 | 驱动 `modernc.org/sqlite`，`sql.Open("sqlite", dsn)` | `sql.Open("pgx", dsn)`，**驱动 import `_ "github.com/jackc/pgx/v5/stdlib"`** | pgx 的 stdlib 适配器让 `*sql.DB` / `*sql.Tx` 满足现有的 `querier` 接缝 |
+| 2 | 占位符 `?` | 占位符 **`$1` `$2` …**（按出现顺序编号） | D5 |
+| 3 | `INTEGER PRIMARY KEY AUTOINCREMENT` | `BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY` | D4 |
+| 4 | `res.LastInsertId()` | **`INSERT … RETURNING id`** + `QueryRowContext(...).Scan(&id)` | Postgres 的 `LastInsertId` 不支持 |
+| 5 | 唯一性冲突：`msqlite.Error` 的 `Code()&0xff == 19` | **`pgconn.PgError` 的 `Code == "23505"`**（unique_violation） | 方言差异 |
+| 6 | `db.SetMaxOpenConns(1)` | **不设上限**（或设一个适中的值）；⚠️ **事务仍然绑定单条连接**（`tx` 天然如此） | SQLite 的写是整库串行，Postgres 不是 |
+| 7 | DSN `file:accounts.db?_pragma=…` | DSN `postgres://user:pass@host:5432/db?sslmode=disable` | — |
+| 8 | `PRAGMA journal_mode(WAL)` / `busy_timeout` | **没有对应物**（Postgres 自己管 WAL 与锁等待） | — |
+| 9 | `_txlock=immediate`（所有事务都是写事务） | **默认 READ COMMITTED** ⇒ D3 的「UPDATE 阻塞后重新求值 WHERE」语义**依赖它** | D3 |
+| 10 | 错误文本里带 DSN 吗？ | ⚠️ **不许带 DSN**（DSN 里有口令）⇒ 只许带 host / dbname | D9 |
+| 11 | `nullString` / `nullInt` / `toDBTime` / `fromDBTime` | **逐字照抄**（Postgres 有真 NULL，语义一致） | D4 |
+| 12 | `querier` 接口 | **逐字照抄**（`*sql.DB` 与 `*sql.Tx` 都满足） | D1 |
+
+### 3.6 `internal/token/postgres.go` 与 `internal/usage/postgres.go`
+
+- ⚠️ **这两个包的实现与契约在同一个包里**（`internal/token/token.go` + `sqlite.go` + `memory.go`）
+  ⇒ **Postgres 实现也放在同一个包里**（`internal/token/postgres.go` / `internal/usage/postgres.go`），
+  **不要**另开子包（那会与现有布局不一致）。
+- **差异**：同 §3.5 的第 1/2/4/5/6/8/10/12 条；`internal/token` 的 id 是 `TEXT PRIMARY KEY` ⇒ **没有第 4 条**；
+  `internal/usage` 的 `id` 是自增但**用不上**（`Record` 不返回 id）⇒ **也没有第 4 条**。
+- ⚠️ **`internal/usage` 的 `COALESCE(SUM(ok), 0)`** —— Postgres 有 `COALESCE` ⇒ 照抄 ✅。
+- ⚠️ **`internal/usage` 的 `Events` 查询带 `ORDER BY at, id`** ⇒ Postgres 的 id 是 IDENTITY ⇒ 顺序语义一致 ✅。
+
+### 3.7 `cmd/gateway` —— DSN 开关与接线
+
+⚠️ **三个开关留空 = 行为与今天一字不差**（D9）。
+
+```go
+	// ---- 共享存储(Postgres)----
+	// ⚠️ **留空 = 用上面的 SQLite 文件** —— 单机默认路径完全不变。
+	//
+	// ⚠️ **DSN 里可能有口令** —— 它**不许**进日志、不许进错误文本、不许进 metrics。
+	accountsDSN string
+	tokensDSN   string
+	usageDSN    string
+```
+
+```go
+	fs.StringVar(&o.accountsDSN, "accounts-dsn", "", "账号库的 PostgreSQL DSN;留空 = 用 -accounts-db 的 SQLite 文件")
+	fs.StringVar(&o.tokensDSN, "tokens-dsn", "", "令牌库的 PostgreSQL DSN;留空 = 用 -tokens-db 的 SQLite 文件")
+	fs.StringVar(&o.usageDSN, "usage-dsn", "", "用量库的 PostgreSQL DSN;留空 = 用 -usage-db 的 SQLite 文件")
+```
+
+⚠️ **接线口径**：`openPoolStore` / `openTokenStore` / `openUsageStore` 现在返回**具体类型**
+（`*poolsqlite.Store` / `*token.SQLiteStore` / `*usage.SQLiteStore`）⇒
+**要改成返回接口**（`pool.Store` / `token.Store` / `usage.Store`）⇒ 调用方本来就是按接口用的 ⇒ 不受影响。
+⇒ **DSN 非空 ⇒ 开 Postgres；为空 ⇒ 开 SQLite**（两条路径共用同一个 `pool.Store` 契约）。
+
+### 3.8 端到端链路
+
+```
+运维改主控的规则文件
+   ↓（P5-2 已有）
+主控把配置快照塞进心跳响应
+   ↓（P5-2 已有）
+agent 比版本 → ApplyConfig 回调
+   ↓（P5-2 已有）
+网关改并发数与限流规则
+   ↓
+（**本卡新增**）节点 A 取号 → Postgres 上的 accounts 行被 UPDATE … WHERE status='fresh' 盖上租约
+节点 B 同时取号 → 同一条 UPDATE 影响 0 行 ⇒ 换下一个候选 ⇒ **同一个号不会被两个节点同时领走**
+   ↓
+（**本卡新增**）节点 A 的续期 worker 认领 need_refresh 的号（维护租约）⇒ 节点 B 的 worker 认领不到 ⇒ **不会同时续期**
+```
+
+---
+
+## 四、端到端链路（验收时的观察点）
+
+| 要验的东西 | 怎么看 |
+|---|---|
+| 两节点不重复借出 | 两个 `pool.Scheduler` 共用一个 Postgres ⇒ 并发取号 ⇒ 断言**同一时刻**没有两个租约指向同一个账号 id |
+| 跨节点原子领号 | **契约套件**里那条并发用例（SQLite 侧离线可跑） |
+| 巡检不打架 | 两个 `RefreshWorker` 共用一个 Postgres ⇒ 同一个号**只被续期一次**（用假的 refresher 数调用次数） |
+| 崩溃不留死租约 | 认领后**不归还** ⇒ TTL 到了 ⇒ 另一个节点能重新认领 |
+| 单机路径不变 | 不给任何 DSN ⇒ `go test ./cmd/gateway/...` 全绿 + 行为与今天一致 |
+
+---
+
+## 五、用例表
+
+| 用例 | 性质 | 断言 |
+|---|---|---|
+| **T53.1** | 契约 · 基本 CRUD | `pool.Store` 的 CRUD 语义（插入/按 id 取/按邮箱取/更新/列出） |
+| **T53.2** | 契约 · 状态与计数 | `SetStatus` / `IncrementForbidden` / `IncrementUsed` / `SetQuota` 的语义（**含 nil 额度落成 NULL**） |
+| **T53.3** | 契约 · 原子领号 | 两个 goroutine 同时领同一个号 ⇒ **只有一个拿到**（**这条是本卡的核心护栏**） |
+| **T53.4** | 契约 · 租约归还与续租 | `ReleaseLease` / `RenewLease` / 令牌对不上 ⇒ `ErrLeaseLost` |
+| **T53.5** | 契约 · 到期回收 | `ReclaimExpiredLeases` 只动 `in_use` 的行 ⇒ **不动维护租约的行** |
+| **T53.6** | 契约 · 维护认领 | `ClaimForMaintenance` 认领到 ⇒ **租约列被盖上、status 不变** |
+| **T53.7** | 契约 · 维护认领互斥 | 两个 goroutine 同时认领同一批号 ⇒ **每个号只被认领一次** |
+| **T53.8** | 契约 · 维护归还 | `ReleaseMaintenance` 归还 ⇒ 租约列清空、**status 不变**；令牌对不上 ⇒ `ErrLeaseLost` |
+| **T53.9** | 契约 · 维护租约可过期 | 租约过期后 ⇒ 另一个节点能重新认领 |
+| **T53.10** | 契约 · 令牌库 | `token.Store` 的四条契约（Create / GetByHash / List / Revoke）**同一套用例**跑 memory / SQLite / Postgres |
+| **T53.11** | 契约 · 用量库 | `usage.Store` 的三条契约（Record / Summary / Events）**同一套用例**跑 memory / SQLite / Postgres |
+| **T53.12** | worker · 先认领后动手 | `RefreshWorker` **先认领**再续期 ⇒ 没认领到就**不调上游** |
+| **T53.13** | worker · 判死要核对租约 | 租约已被别人接管 ⇒ **不许判死**（这是 D6 的核心断言） |
+| **T53.14** | 接线 · DSN 留空 | 不给 DSN ⇒ **行为与今天一字不差**（SQLite 路径） |
+| **T53.15** | 接线 · DSN 非空 | 给了 DSN ⇒ 走 Postgres；⚠️ **没有 DSN 的机器上这条要 `t.Skip`** |
+| **T53.16** | 凭据卫生 | **DSN 不许进**日志、错误文本、metrics；⚠️ **DSN 的口令一个字都不许出现** |
+| **T53.17** | 端到端 · 两节点 | 两个调度器共用一个 Postgres ⇒ **同一个号不会被两个节点同时领走**（⚠️ 没有 Postgres 时 `t.Skip`） |
+
+⚠️ **每条用例都要有牙** —— 「断言了但恒真」= 没写。写完自己看一遍：
+把实现里的关键判断去掉，用例**必须变红**。
+
+---
+
+## 六、变异表
+
+| # | 变异点 | 应红的用例 |
+|---|---|---|
+| **P53-M1** | `claimAccount`（领号）里**去掉 `status='fresh'` 守卫** | T53.3 |
+| **P53-M2** | `claimMaintenance` 里**去掉「租约空着或已过期」那段守卫** | T53.7 |
+| **P53-M3** | `claimMaintenance` 里**顺手改了 `status`** | T53.6 |
+| **P53-M4** | `ReleaseMaintenance` 里**不核对令牌**（去掉 `WHERE lease_token = ?`） | T53.8 |
+| **P53-M5** | `ClaimForMaintenance` 里**不设租约**（只 SELECT 不 UPDATE） | T53.6 |
+| **P53-M6** | `RefreshWorker` 里**不先认领**（直接用 `ListByStatus` 的结果动手） | T53.12 |
+| **P53-M7** | `markDead` 路径里**不核对维护租约** | T53.13 |
+| **P53-M8** | `ReclaimExpiredLeases` 里**把 `status='in_use'` 的条件去掉** | T53.5 |
+| **P53-M9** | Postgres 实现里 `RETURNING id` **换成不取 id**（或用 `LastInsertId`） | T53.1 |
+| **P53-M10** | Postgres 实现里**唯一性冲突不翻译成领域错误** | T53.1 |
+
+### 6.1 硬约束
+
+- 变异必须**真的让测试变红**，而且**红在指定用例上**。
+- ⚠️ **编译失败或 panic 算「假红」** —— 那说明变异点写错了，要重写这条变异。
+- ⚠️ **锚点必须逐字且唯一** —— 短片段会命中注释里的同一段话；**锚在代码上**。
+- ⚠️ **还原不许用 `git checkout --` / `git restore`** —— 要**重新拷一份干净的**文件再拷回去，并核对 sha1。
+- ⚠️ **变异期间的临时改动不进提交**；跑完**必须还原**，`git status` 里不能留下它。
+- ⚠️ **P53-M9 / P53-M10 只在有 Postgres 的机器上做** ⇒ 没有就**如实写「没做，缺 Postgres」**，**不许编**。
+
+---
+
+## 七、下游义务
+
+| 义务 | 归属卡 | 内容 |
+|---|---|---|
+| **SQLite → Postgres 的数据迁移** | **另开卡** | 本卡**不做**迁移工具（见 D10）；账号可走现有的 JSON 导入，令牌库**缺导出工具**，用量库可只迁近 N 天 |
+| **配置模板里的 DSN 开关** | **另开卡** | 本卡**不**往 `config/gateway.example.conf` 写新开关（P5-2 的下游义务同款：会牵动 P4-8~P4-11 的验收） |
+| **`docs/gateway-ops.md` 的 DSN 说明** | **另开卡** | 那份手册的验收写死「手册里出现的每条命令都能在 `cmd/gateway` 的子命令表里找到」⇒ 新开关要写进去，但要跟 P4-8~P4-11 一起做 |
+| **Postgres 的部署与备份** | **另开卡 / 运维** | 本卡只管「代码能连上」；备份、复制、监控是运维的事 |
+| **主控多实例 / 配置持久化** | **另开卡** | P5-2 的下游义务同款：本卡的规则文件仍是**单机**的 |
+| **谁能改配置（远程管理面）** | **P5-4** | 本卡不碰 |
+
+---
+
+## 八、Task
+
+### Task 1: 存储契约的可移植性收口 —— 两个新原语 + 契约套件
+
+**Files:**
+- Modify: `internal/pool/store.go`（加 `ClaimForMaintenance` / `ReleaseMaintenance` 两个方法）
+- Modify: `internal/pool/sqlite/sqlite.go`（两个原语的 SQLite 实现，见 §3.2）
+- Create: `internal/pool/contract_test.go`（**`pool.Store` 的契约套件** —— 今天没有）
+- Modify: `internal/usage/usage_test.go`（把 memory 与 SQLite 两条用例**合成一个套件**，照抄 `internal/token/token_test.go` 的 `runStoreSuite` 形状）
+
+**Interfaces:**
+- Consumes: 现有的 `pool.Store`、`AcquireLease` 的形状（`internal/pool/sqlite/sqlite.go:576` 的 `acquireLease`）。
+- Produces: `pool.Store.ClaimForMaintenance` / `pool.Store.ReleaseMaintenance`；
+  `internal/pool/contract_test.go` 里的 `runPoolStoreSuite(t, open)`。
+
+- [ ] **Step 1**: 给 `pool.Store` 加两个方法 —— 照抄 §3.1。
+- [ ] **Step 2**: 给 SQLite 实现这两个方法 —— 照抄 §3.2（含 `claimMaintenance` 与 `maintenanceCandidateIDs`）。
+- [ ] **Step 3**: 写 `internal/pool/contract_test.go` 的契约套件 —— 覆盖 T53.1~T53.9；
+  ⚠️ **套件的形状照抄 `internal/token/token_test.go:103` 的 `runStoreSuite`**（一个 `open func(t *testing.T) Store` 参数）。
+- [ ] **Step 4**: 把 `internal/usage/usage_test.go` 的两条用例合成一个套件 —— 照抄 token 的形状；覆盖 T53.11。
+- [ ] **Step 5**: 跑 `go test ./internal/pool/... -count=1` 全绿。
+- [ ] **Step 6**: 变异自证 **P53-M2 / P53-M3 / P53-M4 / P53-M5 / P53-M8**。
+- [ ] **Step 7**: 提交（显式 pathspec）。
+
+```bash
+git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go \
+          internal/pool/contract_test.go internal/usage/usage_test.go
+```
+
+### Task 2: 巡检 worker 改成「先认领、后动手」
+
+**Files:**
+- Modify: `internal/pool/refresh.go`（`RefreshWorker`）
+- Modify: `internal/pool/quota.go`（`QuotaChecker`）
+- Modify: `internal/pool/expiry.go`（`ExpiryScanner`）
+- Modify: `internal/pool/refresh_test.go` / `quota_test.go` / `expiry_test.go`（加断言）
+
+**Interfaces:**
+- Consumes: Task 1 的 `ClaimForMaintenance` / `ReleaseMaintenance`。
+- Produces: 三个 worker 的「先认领后动手」流程。
+
+- [ ] **Step 1**: `RefreshWorker` 改造 —— 照抄 §3.3 的形状；**先认领、再动手、最后归还**。
+  ⚠️ **判死路径必须核对维护租约**（D6 的核心）。
+- [ ] **Step 2**: `QuotaChecker` 改造 —— 同样的形状。
+  ⚠️ **额度巡检的「跳过」判定**（`skip()`，按 `QuotaCheckedAt` 的间隔）**必须在认领之前或之后？**
+  ⇒ **在认领之后**（省一次上游调用）—— 但 `skip` 判定要用**认领回来的那份账号**（可能比列表里的新）。
+- [ ] **Step 3**: `ExpiryScanner` 改造 —— 同样的形状。
+  ⚠️ **到期回池**（`recover`）要**核对维护租约** ⇒ 已被别人接管就跳过。
+- [ ] **Step 4**: 写断言 —— T53.12 / T53.13。
+- [ ] **Step 5**: 跑 `go test ./internal/pool/... -count=1` 全绿。
+- [ ] **Step 6**: 变异自证 **P53-M6 / P53-M7**。
+- [ ] **Step 7**: 提交（显式 pathspec）。
+
+### Task 3: `internal/pool/postgres` —— 账号池的 Postgres 实现
+
+**Files:**
+- Create: `internal/pool/postgres/schema.sql`（照抄 §3.4）
+- Create: `internal/pool/postgres/postgres.go`（**照抄 SQLite 实现 + §3.5 的差异清单**）
+- Create: `internal/pool/postgres/postgres_test.go`（**跑 Task 1 的契约套件**；⚠️ 没有 DSN 时 `t.Skip`）
+- Modify: `go.mod` / `go.sum`（加 `github.com/jackc/pgx/v5`）
+
+**Interfaces:**
+- Consumes: Task 1 的契约套件（`internal/pool/contract_test.go` 的 `runPoolStoreSuite`）。
+- Produces: `postgres.Open(dsn string, opts ...Option) (*Store, error)`，满足 `pool.Store`。
+
+- [ ] **Step 1**: 写 `schema.sql` —— 照抄 §3.4。
+- [ ] **Step 2**: 写 `postgres.go` —— 照抄 `internal/pool/sqlite/sqlite.go` 的**结构**，逐条套 §3.5 的差异清单。
+  ⚠️ **`querier` / `toDBTime` / `fromDBTime` / `nullString` / `nullInt` / `accountColumns` / `scanAccount` 逐字照抄**。
+  ⚠️ **错误文本里不许带 DSN**（D9）。
+- [ ] **Step 3**: 写 `postgres_test.go` —— 跑契约套件；⚠️ **`GOPTRGTRY_TEST_PG_DSN` 没设就 `t.Skip`**。
+- [ ] **Step 4**: 跑 `go test ./internal/pool/... -count=1`（**没 Postgres ⇒ Postgres 那几条跳过，其余全绿**）。
+- [ ] **Step 5**: 变异自证 **P53-M1 / P53-M9 / P53-M10**（⚠️ 后两条**没有 Postgres 就如实写「没做」**）。
+- [ ] **Step 6**: 提交（显式 pathspec）。
+
+### Task 4: `internal/token/postgres.go` 与 `internal/usage/postgres.go`
+
+**Files:**
+- Create: `internal/token/postgres.go`
+- Create: `internal/usage/postgres.go`
+- Modify: `internal/token/token_test.go` / `internal/usage/usage_test.go`（**把 Postgres 加进套件的第三种实现**）
+- Modify: `go.mod` / `go.sum`（pgx 已在 Task 3 加过，这里不再动）
+
+**Interfaces:**
+- Consumes: Task 1/3 的套件形状与 Postgres 实现。
+- Produces: `token.OpenPostgres(dsn string, ...) (Store, error)` / `usage.OpenPostgres(dsn string, ...) (Store, error)`。
+
+- [ ] **Step 1**: `internal/token/postgres.go` —— 照抄 `internal/token/sqlite.go` + §3.5 的差异（**注意它没有第 4 条**）。
+- [ ] **Step 2**: `internal/usage/postgres.go` —— 照抄 `internal/usage/sqlite.go` + §3.5 的差异。
+- [ ] **Step 3**: 把 Postgres 加进两边的套件；⚠️ **没 DSN 就 `t.Skip`**。
+- [ ] **Step 4**: 跑 `go test ./internal/token/... ./internal/usage/... -count=1`。
+- [ ] **Step 5**: 提交（显式 pathspec）。
+
+### Task 5: 接线 —— DSN 开关 + 端到端
+
+**Files:**
+- Modify: `cmd/gateway/main.go`（三个开关 + `open*Store` 改返回接口）
+- Modify: `cmd/gateway/main_test.go`（T53.14 / T53.15 / T53.16 / T53.17）
+
+**Interfaces:**
+- Consumes: Task 3/4 的 Postgres 实现。
+- Produces: `-accounts-dsn` / `-tokens-dsn` / `-usage-dsn` 三个开关。
+
+- [ ] **Step 1**: 加三个开关 + 改 `open*Store` 的返回类型为接口 —— 照抄 §3.7。
+- [ ] **Step 2**: `open*Store` 里「DSN 非空 ⇒ Postgres，为空 ⇒ SQLite」两条路径。
+  ⚠️ **DSN 不许进日志、不许进错误文本**（D9）⇒ 错误只许带 host / dbname。
+- [ ] **Step 3**: 写断言 —— T53.14 / T53.15 / T53.16 / T53.17。
+- [ ] **Step 4**: 跑 `go build ./... && go vet ./... && go test ./... -count=1` 全绿。
+- [ ] **Step 5**: 提交（显式 pathspec）。
+
+---
+
+## 九、明确不做
+
+- ❌ **SQLite → Postgres 的数据迁移工具**（D10）—— 另开卡。
+- ❌ **Postgres 的部署/备份/复制/监控** —— 运维的事。
+- ❌ **Redis / MySQL / etcd** —— P5-1 D1 已排除（Redis 塞不进关系数据；MySQL 要 8.0 才有 `SKIP LOCKED`；etcd 只适合当协调）。
+- ❌ **`FOR UPDATE SKIP LOCKED`** —— D3 已排除（破坏排序语义 + 两套实现漂移）。
+- ❌ **主控多实例 / 主控状态共享** —— D7；另开卡。
+- ❌ **跨机房容灾 / 多活** —— 不在本卡。
+- ❌ **Postgres 连接池调优 / pgbouncer** —— 运维的事。
+- ❌ **把三个库合成一个 Go 对象** —— D2。
+
+---
+
+## 十、协调方订正与验证记录
+
+### 第一轮（落盘前的现状核对 —— 2026-12-04）
+
+- ⚠️ **好消息**（这几条让本卡的工作量远小于预期）：
+  ① `pool.Store` 的注释早就写明「**接口里不能出现任何实现专有的类型**（不出现 `[]byte`、不出现裸整数时间戳、不出现 SQL 字符串、不出现 `*sql.DB`）」，
+     而且**租约原语（AcquireLease/RenewLease/ReleaseLease/ReclaimExpiredLeases）已经在接口里**了
+     ⇒ **换 Postgres 时调度器（`internal/pool/lease.go`）一个字都不用改**；
+  ② `internal/token/token_test.go` **已经有共享契约套件**（`runStoreSuite(t, open)`）⇒ D8 的模式**是本仓既有惯例**，不是本卡新造；
+  ③ `internal/token` / `internal/usage` **各有 memory 实现** ⇒ 「存储层可替换」的口径**是本仓既有惯例**；
+  ④ SQLite 侧的 `querier` 接缝（`internal/pool/sqlite/sqlite.go:66`）**正好是 `*sql.DB` 与 `*sql.Tx` 的公共部分**
+     ⇒ **pgx 的 stdlib 适配器可以直接复用它** ⇒ Postgres 实现能**逐行照抄**；
+  ⑤ **领号的原子性靠的是「UPDATE 带守卫 + 看影响行数」**（`claimAccount`）
+     ⇒ 这条 SQL 在 Postgres 上**语义完全一样** ⇒ **不必发明新的领号语句**。
+- ⚠️ **核过 SQLite 专有构造**（全仓扫描）：只有 `INTEGER PRIMARY KEY AUTOINCREMENT`（2 处）、
+  `?` 占位符、`LastInsertId()`（**只有 pool 有**）、唯一性冲突的错误码（`sqliteConstraint = 19`）、
+  `_txlock=immediate` / WAL / `busy_timeout` ⇒ **方言差异一共就 §3.5 那 12 条**，没有隐藏的 SQLite 依赖。
+  ⚠️ **没有**用到 `json_each`、`strftime`、`sqlite_master`、`INSERT OR IGNORE` ⇒ 不依赖 JSON1 扩展。
+- ⚠️ **发现了本卡真正的坑（D6）**：共享存储之后，**两个节点的巡检 worker 会同时续期同一个号**；
+  而 `RefreshWorker.markDead` 的注释（`internal/pool/refresh.go:315`）自己写着
+  「两个 worker 同时续期同一个号时，后到的那个必然拿到 400 invalid_grant」——
+  ⚠️ **但「事务里重读状态」那个守卫挡不住「对方还没提交」的窗口**
+  ⇒ **后到的那个会把一个好号打成 `dead`**，而 dead 只能人工重新导入 ⇒ **不可逆**。
+  ⇒ **本卡必须给巡检 worker 加「先认领后动手」** ⇒ 这**超出了卡片「坑」一节写的范围**，是本卡**扩出来**的一条。
+- ⚠️ **核过主控的注册表**：`internal/control/master/registry.go:67` 是 `map[string]control.NodeInfo` + 互斥锁
+  ⇒ **本来就是单进程内存态** ⇒ **不共享、不动**（D7）。
+- ⚠️ **本机没有 PostgreSQL、没有 docker/podman、没有 psql** ⇒
+  ⇒ **Postgres 侧的真实验收需要一台有 Postgres 的机器**（D8）⇒ **这是本卡的一条人工前置**；
+  ⇒ **契约套件 + `t.Skip`** 是本卡能做到的最好兜底（离线可跑的部分全跑，Postgres 的部分在有库时跑）。
+- ⚠️ **卡片的工作量估计（5h）明显偏小** ⇒ 本卡拆成 5 个任务（§八），并注明**可以砍掉 Task 4**（见 §1.4）。
