@@ -851,8 +851,9 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- \
   - ⚠️⚠️ **`-worker-drain` 的开关说明必须写明「它必须 ≥ 一轮续期的最长时间」**（L5 的默认值错配：
     默认 `drain` 30 秒 **小于** 默认 `timeout` 10 分钟 ⇒ 默认配置下停机可能截断在飞的那一轮
     ⇒ 丢已轮换的 token ⇒ **号被判死、不可逆**）⇒ **这句话是 Task 2 的交付内容之一**。
-- [ ] **Step 2**: 改 `buildServer` 的**签名与七处 return** —— 逐字照抄 §3.2.4。
+- [ ] **Step 2**: 改 `buildServer` 的**签名与 12 处 return**（**11 处错误 return + 1 处成功 return**）—— 逐字照抄 §3.2.4。
   - ⚠️ **末尾的 return 必须带上 `poolStore`** ⇒ worker 用的是**同一个库**（L9）。
+  - ⚠️ **改完再数一遍**：`grep -c "return nil, nil, " cmd/gateway/main.go` 改前是 **11** ⇒ 改后应为 **0**（那 11 处都要变成四个返回值）。
 - [ ] **Step 3**: 改 `runServe` —— 起 worker + `defer workers.Stop()`，逐字照抄 §3.2.4。
   - ⚠️ **`defer workers.Stop()` 必须在 `defer closeAll()` **之后**注册** ⇒ LIFO ⇒ worker 先停、库后关（L11）。
   - ⚠️ **起 worker 失败 ⇒ `return err`** ⇒ 进程起不来（L4）。
@@ -969,4 +970,12 @@ Task 1 实现者交回时提了一条顾虑：**§3.2.1 要求把 `defaultWorker
 留给 [X-4](X-4.md) 的整枝评审 triage。其中两条**已在本轮就地订正**：
 **M-12**（§6.1 的 M4 行补「两处必须一起改，只改一半不会红」）与 **M-13**（实现者报告 §五·1 回填「已被订正消解」）。
 
-⚠️ **Task 1 已关闭，Task 2 尚未派发**。
+### 第五轮（Task 2 派发前 —— 又抓出一处方案自相矛盾）
+
+Task 2 的 brief 生成出来后，发现 **§八 Task 2 的 Step 2 还写着「七处 return」**，
+而 §3.2.4 早已订正成「**11 处错误 return + 1 处成功 return**」⇒ **方案内部两处对不上**
+⇒ 照 Step 2 的字面做会漏改 4 处 ⇒ 编译不过。
+⇒ **订正**：Step 2 改成「**12 处 return（11 + 1）**」，并写明「**改完再数一遍**
+（`grep -c "return nil, nil, " cmd/gateway/main.go` 改前是 11，改后应为 0）」。
+
+⚠️ **Task 1 已关闭；Task 2 本轮派发**。
