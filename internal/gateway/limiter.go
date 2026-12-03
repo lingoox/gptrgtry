@@ -305,10 +305,10 @@ func defaultRateLimitKey(r *http.Request) string {
 }
 
 // writeRateLimited 写限流拒绝。
-//
-// ⚠️ **状态码 / type / code / 文案都从表里取** —— 表是唯一真源,
-// 这里不许再写一份字面量(否则表改了、这里没改,两处就分叉了)。
 func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
+	// ⚠️ **状态码 / type / code / 文案都从表里取** —— 表是唯一真源,
+	// 这里不许再写一份字面量(否则表改了、这里没改,两处就分叉了)。
+	// ⚠️ **Retry-After 必须在写状态码之前设好** —— 头一旦写出就改不了了。
 	oc := outwardFor(catRateLimited)
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retryAfter)))
 	writeJSON(w, oc.status, ErrorResponse{

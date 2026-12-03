@@ -15,7 +15,7 @@ import (
 // ⚠️ **与白名单 / 限流那两组分开** —— 「你不许来」(403/ip_not_allowed)、
 // 「你叫得太勤」(429/rate_limit_error)、「你是谁」(401/invalid_api_key) 是三回事。
 //
-// ⚠️ **P4-7（对外错误码定稿）要把这一组收进它的表** ⇒ 见方案的「交给下游的义务」。
+// ⚠️ **P4-7（对外错误码定稿）已把这一组收进 `errors.go` 的表** —— 见 errors.go 的 outwardTable。
 const (
 	// kindInvalidAPIKey 是「令牌缺失或不对」。
 	//
