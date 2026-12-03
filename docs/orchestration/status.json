@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-03 17:04:57",
+  "generated_at": "2026-12-03 17:23:41",
   "counts": {
-    "done": 31,
-    "doing": 1,
-    "todo": 16,
+    "done": 32,
+    "doing": 0,
+    "todo": 18,
     "blocked": 0,
     "human": 4
   },
-  "next": "P4-8",
-  "next_todo": "P5-1",
-  "in_flight": [
-    "P4-8"
-  ],
+  "next": "P4-9",
+  "next_todo": "P4-9",
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -630,18 +628,18 @@
       "title": "网关 cmd 入口 + 令牌管理面",
       "phase": "P4",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P4-5"
       ],
-      "stage": "impl",
-      "fix_round": "",
+      "stage": "archive",
+      "fix_round": "1/5",
       "goal": "给网关一个可运行的 cmd/ 入口，并提供运维用的对外访问令牌创建/吊销入口。",
       "result": "运维能用一条命令起网关、能创建/吊销对外访问令牌；令牌明文只在创建时输出一次。",
       "human_only": false,
-      "agent": "a45a788c62336be4e",
+      "agent": "impl1=subagent(a030d82f0c2a5a5b0); fix1=impl1(resumed); review1=subagent(a71e86cd4d11f2d5a); rereview1=subagent(ae10715c91ed7f487); impl2=subagent(a6670018244c6f0d6); fix1=impl2(resumed); review2=subagent(a13d7a1026b928043); rereview2=subagent(ad3518141d15914ea); impl3=subagent(a863646ba9b2c7375); review3=subagent(afcbb57e811094a80); impl4=subagent(a45a788c62336be4e); review4=subagent(ae24b4cd7ee141e00)",
       "updated": "2026-12-03",
-      "commit": "3101890,0baa0c6,f3b56e8,d027250,a36eb2d",
+      "commit": "3101890,0baa0c6,f3b56e8,d027250,a36eb2d,8c9abc5c",
       "file": "docs/orchestration/tasks/P4-8.md"
     },
     {
@@ -681,6 +679,25 @@
       "updated": "2026-12-03",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-10.md"
+    },
+    {
+      "id": "P4-11",
+      "title": "网关的运维手册",
+      "phase": "P4",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-8"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "运维照着一份手册就能把网关跑起来：写配置、建令牌、导账号、调限流与白名单、读懂报错。",
+      "result": "docs/gateway-ops.md 落盘 —— 手册里的每个命令与开关都对得上 cmd/gateway 的真实 flag。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-03",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P4-11.md"
     },
     {
       "id": "P5-1",
@@ -739,6 +756,25 @@
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P5-3.md"
+    },
+    {
+      "id": "X-4",
+      "title": "分支整枝评审 + 遗留 Minor 的合并前 triage",
+      "phase": "X",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-8"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "在把这条分支合回主干之前，对全分支的改动做一次整体评审，并把 deferred-minors 里几百条遗留 Minor 分诊成「必须修 / 可以接受 / 已修」。",
+      "result": "一份 triage 结论落盘：每条 Minor 都有归类与处置；评审发现的 Critical/Important 全部修完；分支可以合。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-03",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-4.md"
     },
     {
       "id": "P0-7",
