@@ -706,6 +706,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -753,11 +754,20 @@ type Config struct {
 	Wait func(ctx context.Context, d time.Duration) error
 	// Now 是时钟来源;nil ⇒ time.Now。
 	Now func() time.Time
+	// OnError 是「出错时通知调用方」的钩子;nil ⇒ 不通知。
+	//
+	// ⚠️ **agent 自己不写日志** —— 怎么记(日志文件 / 告警 / 丢弃)由调用方决定。
+	// ⚠️ **回调必须快速返回、不要阻塞** —— 它在 agent 的主循环里被**同步**调用。
+	//
+	// ⚠️ **404 不走这个钩子** —— 「主控不认识我 ⇒ 重新注册」是正常流程,不是错误。
+	OnError func(error)
 }
 
 // Agent 是节点侧的注册客户端。
 //
-// ⚠️ **不是并发安全的** —— 一个 Agent 只由一个 goroutine 驱动(通常是 Run)。
+// ⚠️ **Run 不是并发安全的** —— 一个 Agent 只由一个 goroutine 驱动(通常是 Run)。
+// ⚠️ **但导出的 Register / Heartbeat 是并发安全的** —— 它们只读配置,
+// 只写 session 与 interval(后者有锁保护)。
 type Agent struct {
 	cfg     Config
 	client  *http.Client
@@ -774,6 +784,10 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.MasterURL == "" {
 		return nil, errors.New("agent: 必须给主控地址")
 	}
+	// ⚠️ **裁掉尾斜杠** —— 否则拼出来的是 `//control/v1/nodes/register`,
+	// ServeMux 会 301 重定向 ⇒ Go 客户端把 POST 降级成 GET ⇒ 主控回 405
+	// ⇒ **节点永远注册不上**,而错误文本只有「主控返回状态码 405」。
+	cfg.MasterURL = strings.TrimRight(cfg.MasterURL, "/")
 	if cfg.Secret == "" {
 		return nil, errors.New("agent: 必须给注册密钥")
 	}
@@ -869,6 +883,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		if !registered {
 			err := a.Register(ctx)
 			if err != nil {
+				// ⚠️ **出错要通知调用方** —— 否则节点连不上主控时会每 30s 静默重试,
+				// 运维零抓手(密钥配错 ⇒ 401/403 也是这样静默失败)。
+				a.reportError(err)
 				if werr := a.wait(ctx, backoff); werr != nil {
 					return werr
 				}
@@ -885,6 +902,8 @@ func (a *Agent) Run(ctx context.Context) error {
 				continue
 			}
 			if err != nil {
+				// ⚠️ **出错要通知调用方** —— 同上。
+				a.reportError(err)
 				if werr := a.wait(ctx, backoff); werr != nil {
 					return werr
 				}
@@ -897,6 +916,17 @@ func (a *Agent) Run(ctx context.Context) error {
 			return werr
 		}
 	}
+}
+
+// reportError 把错误交给调用方。
+//
+// ⚠️ **agent 自己不写日志** —— 怎么记由调用方决定(见 Config.OnError)。
+// ⚠️ **404 不走这里** —— 重新注册是正常流程,不是错误。
+func (a *Agent) reportError(err error) {
+	if a.cfg.OnError == nil || err == nil {
+		return
+	}
+	a.cfg.OnError(err)
 }
 
 // currentInterval 读当前生效的心跳间隔。
@@ -1366,7 +1396,7 @@ control agent ──(按主控给的间隔)──POST /control/v1/nodes/heartbea
 | **T51.7** | 排序 | 注册三个乱序的节点 ⇒ 列表按 `node_id` 升序 |
 | **T51.8** | 鉴权 | 错密钥 ⇒ **401**；正确密钥 + **别的 `node_id`** ⇒ **403**；没带 `Authorization` ⇒ **401**。⚠️ **注册与心跳两条路径都要测** —— 心跳那处的 `node_id` 校验是「拿着 A 的密钥不能冒充 B」的**唯一**防线（`session_id` 会随节点列表泄露给任意已鉴权节点，当不了第二因子） |
 | **T51.9** | 目录清空 | 换一个空目录 ⇒ 心跳 ⇒ **404** ⇒ agent 重新注册 |
-| **T51.10** | agent 循环 | 对着假主控跑 `Run`：注册一次 ⇒ 之后周期心跳；假主控回 404 ⇒ **重新注册**；假主控挂掉 ⇒ **退避重试**（等待时长递增且有上限） |
+| **T51.10** | agent 循环 | 对着假主控跑 `Run`：注册一次 ⇒ 之后周期心跳；假主控回 404 ⇒ **重新注册**；假主控挂掉 ⇒ **退避重试**（等待时长递增且有上限）。⚠️ **401 与 403 都要有独立用例**（403 = 「节点名与密钥不匹配」，是最常见的部署事故）；⚠️ **出错必须能通知调用方**（`Config.OnError`）—— 否则节点连不上主控时会每 30s 静默重试、运维零抓手；⚠️ **`MasterURL` 带尾斜杠要能正常工作**（否则 ServeMux 301 ⇒ POST 降级 ⇒ 405 ⇒ 节点永远注册不上） |
 | **T51.11** | 构造期校验 | `TTL <= HeartbeatInterval` ⇒ `master.New` **直接报错** |
 | **T51.12** | 凭据卫生 | 错误文本里**不出现**注册密钥（逐条断言：鉴权失败、主控 4xx、连接失败） |
 | **T51.13** | 主控自检 | `GET /control/v1/health` ⇒ 200 且带节点数 |
@@ -1389,6 +1419,8 @@ control agent ──(按主控给的间隔)──POST /control/v1/nodes/heartbea
 | **P51-M7** | `master.New` 里把 `o.TTL <= o.HeartbeatInterval` 的报错去掉 | T51.11 |
 | **P51-M8** | `Registry.Register` 里改成「同 `node_id` 已存在就报错」而不是 upsert | T51.2 |
 | **P51-M10** | `Server.handleHeartbeat` 里把 `req.NodeID != caller ⇒ 403` 的判断去掉 | T51.8（**新增的心跳子用例**） |
+| **P51-M12** | `agent.New` 里把 `strings.TrimRight(cfg.MasterURL, "/")` 删掉 | T51.10（**尾斜杠用例**） |
+| **P51-M13** | `agent.Run` 里把 `a.reportError(err)` 去掉 | T51.10（**OnError 通知用例**） |
 
 ### 6.2 硬约束（**与前几卡同款**）
 
