@@ -314,7 +314,22 @@ type Store interface {
 	//   ⇒ 要保留租约就别用这个方法,用 ReleaseMaintenance。
 	//
 	// ⚠️ **令牌对不上 ⇒ pool.ErrLeaseLost** —— 与 RenewLease / ReleaseLease 同一个口径。
-	// ⚠️ **这是「维护租约」专用的原语** —— 请求租约(in_use 的号)不要用它。
+	//
+	// ⚠️ **只核对 `lease_token`,不核对租约是否过期** —— 与 `ReleaseMaintenance` 同口径。
+	//   ⇒ 「已过期但**还没被别人接管**」的租约**仍然可以落状态**(返回 nil);
+	//   ⇒ 「已过期**且已被接管**」⇒ 令牌对不上 ⇒ `pool.ErrLeaseLost`(ABA 防护)。
+	//   ⚠️ **为什么不过期也能安全落状态**:过期只说明「持有人在 TTL 内没回来」,
+	//     **不**说明「已经有别人接管了同一个号」—— 接管必然换掉令牌,
+	//     而那一条已经被上面的令牌守卫挡住 ⇒ 不构成重复借出。
+	//   ⚠️ **这是契约,不是实现细节**:实现**不许**在这里加过期守卫
+	//     (那会让「过期后能否收尾」有两种语义,worker 会拿到一个
+	//     看起来像「租约被抢」的假 `pool.ErrLeaseLost`),
+	//     且两套实现会静默分叉 —— 契约套件的 **T53.14** 把这条钉住。
+	//
+	// ⚠️ **实现不校验租约类型** —— 拿**请求租约**(in_use 的号)的令牌调它
+	//   **也会成功**(并把那个请求租约清掉)。
+	//   ⇒ **调用方自己保证只用维护租约的令牌**;
+	//   授权即「持有令牌」(请求路径本来就有 `ReleaseLease` 这个能力)⇒ 不新增越权面。
 	// ⚠️ **事务内可调用** —— 同一个口径。
 	SetStatusGuarded(ctx context.Context, id int64, st Status, until time.Time, reason string, leaseToken string) error
 

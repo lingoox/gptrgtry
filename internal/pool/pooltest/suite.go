@@ -826,4 +826,38 @@ func runMaintenanceCases(t *testing.T, open openStore) {
 			t.Fatalf("旧令牌归还的错误 = %v,想要 ErrLeaseLost(id=%d)", err, idTaken)
 		}
 	})
+
+	t.Run("T53.14 落状态不核对过期", func(t *testing.T) {
+		s, clk := open(t)
+		id := insertAccount(t, s, "maint-guarded-expired", pool.StatusNeedRefresh)
+
+		claims, err := s.ClaimForMaintenance(ctx, []pool.Status{pool.StatusNeedRefresh}, 10, time.Minute)
+		if err != nil {
+			t.Fatalf("认领维护租约 id=%d: %v", id, err)
+		}
+		// ⚠️ 认领数必须 == 1 —— 否则这条用例证明不了任何事。
+		if len(claims) != 1 {
+			t.Fatalf("维护认领数 = %d,想要 1", len(claims))
+		}
+
+		// ⚠️ **推注入的时钟,不是 sleep** —— 把实现自己的时钟推过租约的 TTL。
+		clk.Advance(2 * time.Minute)
+
+		// ⚠️ **过期但还没被接管** ⇒ 落状态**必须成功** ——
+		//   SetStatusGuarded 只核对 lease_token,不核对租约是否过期(与 ReleaseMaintenance 同口径)。
+		if err := s.SetStatusGuarded(ctx, id, pool.StatusFresh, time.Time{}, "续期完成", claims[0].Token); err != nil {
+			t.Fatalf("过期但未被接管的租约落状态的错误 = %v,想要 nil(id=%d)", err, id)
+		}
+
+		// ⚠️ 不许只看返回值 —— 状态**真的**要落成 fresh。
+		a, err := s.GetAccount(ctx, id)
+		if err != nil {
+			t.Fatalf("取账号 id=%d: %v", id, err)
+		}
+		if a.Status != pool.StatusFresh {
+			t.Fatalf("过期租约落状态后的状态 = %q,想要 %q(id=%d)", a.Status, pool.StatusFresh, id)
+		}
+		// ⚠️ **不许**在落状态之后再 ReleaseMaintenance ——
+		//   SetStatusGuarded **消费**租约 ⇒ 再归还会拿到 ErrLeaseLost(那是 N-6 的语义,不是这条用例要钉的)。
+	})
 }
