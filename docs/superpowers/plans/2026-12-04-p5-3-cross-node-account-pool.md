@@ -139,8 +139,18 @@ P5-1（节点注册与健康）已经把共享存储的选型拍板了（**D1 = 
 - ⚠️ **维护租约必须能被「判死」这条路径验证**：即使租约超时被别人接管，
   原持有者也**不许**再判死 ⇒ `markDead` 的 UPDATE 带上 `lease_token = ?` 守卫 ⇒ 影响 0 行就跳过。
 - ⚠️ **维护租约与请求租约共用同一对列**（`lease_token` / `lease_expires_at`）⇒ **不需要改表**。
-  两者不会撞：请求路径只领 `fresh` 的号；维护路径只认领 `need_refresh` / `quota_exhausted` / `cooldown` 这类**非 fresh** 的号。
-  ⇒ 而 `SetStatus` 离开 `in_use` 时**会清租约字段**（M82）⇒ 一个 `need_refresh` 的号租约列必然是 NULL ✅。
+  - ⚠️ **但「共用 ⇒ 两者不会撞」是错的**（**第六轮订正**：原方案只想到「请求路径只领 fresh 的号」，
+    **没想到 `SetStatus` 会把租约两列清掉**）⇒ 有两条撞法：
+    - **撞法一（落状态）**：`SetStatus` 的口径是「**新状态不是 `in_use` ⇒ 清掉租约两列**」（M82）
+      ⇒ worker 干完活落状态（`need_refresh → fresh` / `→ dead`）⇒ **维护租约当场消失**
+      ⇒ 另一个节点立刻能抢同一个号，而第一个 worker 可能还在动它 ⇒ **正是本卡要防的那个窗口**。
+      ⇒ **解法**：落状态改用**带租约守卫**的新原语 **`SetStatusGuarded`**（见 §3.1 / §3.2）——
+        它**带 `lease_token = ?` 守卫**（令牌对不上 ⇒ 一个字都不写）**并消费掉这个租约**；
+        ⇒ 普通 `SetStatus` 的 M82 语义**一个字都不改**（不碰既有测试、不改表、不加列）。
+    - **撞法二（认领 fresh）**：接口原本允许 `statuses` 里带 `fresh`
+      ⇒ 维护认领一个 `fresh` 的号 ⇒ 请求路径随时能把它抢走并覆盖维护租约。
+      ⇒ **解法**：**实现层直接去掉 `fresh`**（`withoutFresh`）—— 调用方传了也没用 ⇒ 由代码保证，不由注释保证。
+  - ⇒ 两条撞法都堵死之后 ⇒ 「共用同一对列 ⇒ 不需要改表」这句话**又成立**了。
 - ⚠️ **`ReclaimExpiredLeases` 不会误伤维护租约** —— 它只处理 `status='in_use'` 的行 ✅。
 
 ### D7 · 主控的注册表**不共享**（它是内存 map，单点控制面）
@@ -162,7 +172,11 @@ P5-1（节点注册与健康）已经把共享存储的选型拍板了（**D1 = 
   - 设了 ⇒ 同一个套件对 Postgres 跑一遍 ⇒ **两套实现的语义必须一致**。
 - ⚠️ **「跨节点原子领号」这条并发用例必须写进契约套件**（不是 Postgres 专属）：
   两个 goroutine 同时 `AcquireLease` 抢同一个号 ⇒ **只有一个拿到** ⇒
-  **SQLite 侧离线可跑**（真并发、真事务）⇒ **Postgres 侧在有 DSN 时跑同一条**。
+  **SQLite 侧离线可跑** ⇒ **Postgres 侧在有 DSN 时跑同一条**。
+  ⚠️ **但 SQLite 侧证明的不是「真并发」** —— `internal/pool/sqlite/sqlite.go` 的 `db.SetMaxOpenConns(1)`
+  ⇒ **两个事务在库层面是串行的**（第二个 goroutine 等第一条连接）
+  ⇒ SQLite 上证明的是「**UPDATE 的 WHERE 守卫互斥**」（谁先提交谁拿到，后到的那个影响 0 行），
+  **不是真并发下的原子性** ⇒ **真并发那一条只能靠 Postgres**（Task 3 ⇒ 需要一台有 Postgres 的机器）。
 - ⚠️ **本机没有 Postgres 也没有 docker** ⇒ **Postgres 侧的真实验收需要一台有 Postgres 的机器**
   ⇒ **这是本卡的一条人工前置**（见 §十 与汇报）。
 
@@ -233,6 +247,22 @@ P5-1（节点注册与健康）已经把共享存储的选型拍板了（**D1 = 
 	// ⚠️ **不改 status** —— 维护租约不是请求租约,归还不意味着「号回到池子」。
 	// ⚠️ **事务内可调用** —— 同一个口径。
 	ReleaseMaintenance(ctx context.Context, token string) error
+	// SetStatusGuarded 在**持有维护租约**的前提下改状态,并**消费掉**这个租约。
+	//
+	// ⚠️ **为什么需要它** —— 巡检 worker(续期/额度/到期)干完活要把状态落回去
+	//   (need_refresh → fresh / quota_exhausted → fresh / → dead),
+	//   而**普通 SetStatus 会把租约两列清掉**(M82 的口径:新状态不是 in_use 就清)
+	//   ⇒ **维护租约当场消失** ⇒ 另一个节点立刻能抢同一个号,
+	//   而第一个 worker 可能还在动它 ⇒ **正是本卡要防的那个窗口**。
+	// ⇒ 所以落状态**必须带租约守卫**:令牌对不上 ⇒ `pool.ErrLeaseLost` ⇒ 一个字都不写。
+	//
+	// ⚠️ **租约被消费** —— 改完状态,租约两列被清空(不用再调 ReleaseMaintenance)。
+	//   ⇒ 要保留租约就别用这个方法,用 ReleaseMaintenance。
+	//
+	// ⚠️ **令牌对不上 ⇒ pool.ErrLeaseLost** —— 与 RenewLease / ReleaseLease 同一个口径。
+	// ⚠️ **这是「维护租约」专用的原语** —— 请求租约(in_use 的号)不要用它。
+	// ⚠️ **事务内可调用** —— 同一个口径。
+	SetStatusGuarded(ctx context.Context, id int64, st Status, until time.Time, reason string, leaseToken string) error
 ```
 
 ### 3.2 `internal/pool/sqlite/sqlite.go` —— 两个原语的 SQLite 实现
@@ -275,6 +305,10 @@ func (s *Store) ClaimForMaintenance(ctx context.Context, statuses []pool.Status,
 // ⚠️ 与 acquireLease 的拆法一样:**领号逻辑只有一份**,
 // 顶层与事务内跑的是同一段代码,不存在「事务内的 Store 走另一套语义」的问题。
 func (s *Store) claimForMaintenance(ctx context.Context, statuses []pool.Status, limit int, ttl time.Duration, q querier) ([]pool.Lease, error) {
+	// ⚠️ **维护认领永远不碰 fresh 的号** —— 请求路径(AcquireLease)只领 fresh 的号;
+	//   两者共用同一对租约列 ⇒ 撞上就是两个 worker 同时动一个号。
+	//   ⇒ 由**代码**保证(而不是靠注释提醒调用方)。
+	statuses = withoutFresh(statuses)
 	if len(statuses) == 0 {
 		return nil, nil
 	}
@@ -341,6 +375,10 @@ func claimMaintenance(ctx context.Context, q querier, id int64, statuses []pool.
 // ⚠️ **令牌对不上 ⇒ pool.ErrLeaseLost** —— 与 RenewLease / ReleaseLease 同一个口径。
 // ⚠️ **不改 status** —— 维护租约不是请求租约。
 //
+// ⚠️ **只核对 `lease_token`,不核对是否过期** ——
+//   ⇒ 「已过期但**还没被别人接管**」的租约**仍然可以归还**(返回 nil);
+//   ⇒ 「已过期**且已被接管**」⇒ 令牌对不上 ⇒ `pool.ErrLeaseLost`(ABA 防护)。
+//
 // ⚠️ **用 s.q 而不是新开事务** —— 与 ReleaseLease 同一个口径:
 // s.q 在事务里就是那条事务的 querier ⇒ 事务内调用也安全。
 func (s *Store) ReleaseMaintenance(ctx context.Context, token string) error {
@@ -359,6 +397,59 @@ WHERE lease_token = ?`, toDBTime(now), token)
 		return pool.ErrLeaseLost
 	}
 	return nil
+}
+
+// SetStatusGuarded 在持有维护租约的前提下改状态,并消费掉这个租约。
+//
+// ⚠️ **守卫是 `lease_token = ?`** —— 令牌对不上 ⇒ 影响 0 行 ⇒ pool.ErrLeaseLost ⇒ 一个字都不写。
+// ⚠️ **租约被消费** —— 状态与租约两列在**同一条 UPDATE** 里改,
+//   所以不存在「状态改了、租约还在」的中间态。
+// ⚠️ **不改额度字段**(与 SetStatus 同一个口径)。
+//
+// ⚠️ **用 s.q 而不是新开事务** —— 与 ReleaseLease / ReleaseMaintenance 同一个口径。
+func (s *Store) SetStatusGuarded(ctx context.Context, id int64, st pool.Status, until time.Time, reason string, leaseToken string) error {
+	if !st.Valid() {
+		return fmt.Errorf("状态 %q 不在词表里", st)
+	}
+	now := s.nowSec()
+	res, err := s.q.ExecContext(ctx, `
+UPDATE accounts SET
+  status = ?, status_until = ?, last_error = ?, updated_at = ?,
+  lease_token = NULL, lease_expires_at = NULL
+WHERE id = ? AND lease_token = ?`,
+		string(st), toDBTime(until), nullString(reason), toDBTime(now), id, leaseToken,
+	)
+	if err != nil {
+		return fmt.Errorf("带租约改状态 id=%d: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("看带租约改状态影响行数: %w", err)
+	}
+	if n != 1 {
+		return pool.ErrLeaseLost
+	}
+	return nil
+}
+```
+
+⚠️ **配套的一个小改动**（同一处房规）：
+
+```go
+// withoutFresh 把「fresh」从状态列表里去掉。
+//
+// ⚠️ **维护认领永远不碰 fresh 的号** —— 请求路径(AcquireLease)只领 fresh 的号;
+//   两者共用同一对租约列 ⇒ 同一个号被两边同时动 ⇒ 正是本卡要防的那个窗口。
+//   ⇒ 就算调用方把 fresh 传进来,实现层也**去掉它**(由代码保证,不由注释保证)。
+func withoutFresh(statuses []pool.Status) []pool.Status {
+	out := make([]pool.Status, 0, len(statuses))
+	for _, st := range statuses {
+		if st == pool.StatusFresh {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
 }
 ```
 
@@ -576,30 +667,40 @@ import (
 	"gptrgtry/internal/pool"
 )
 
-// RunStoreSuite 跑 pool.Store 的契约套件(T53.1~T53.9)。
+// Clock 是「被测实现自己的时钟」。
+//
+// ⚠️ **为什么套件要拿到它** ——
+//   ① T53.6 要断言「到期时刻 = 现在 + TTL」⇒ **TTL 的大小必须被钉住**
+//     (用「两次认领的到期时刻之差」那种写法 ⇒ TTL 写错也测不出来);
+//   ② T53.9 要**确定性地**推时间;
+//   而 **time.Sleep 是 flaky 的根源**(本仓的硬规矩)。
+//
+// ⚠️ **两个实现都必须支持注入时钟** —— SQLite 已有 `WithClock`(见
+//   `internal/pool/sqlite/sqlite.go`);Postgres 实现**照抄一个**(§3.5 第 13 条)。
+// ⚠️ 这也**正是 D4 要求的**:SQLite 的「现在」来自 **Go 的时钟**(不是数据库时间),
+//   Postgres 若用数据库的 `now()` ⇒ 两套实现的时间口径就会漂移 ⇒ 套件会失真。
+type Clock struct {
+	// Now 读实现自己的时钟。
+	Now func() time.Time
+	// Advance 把实现自己的时钟往前推 d。
+	Advance func(time.Duration)
+}
+
+// RunStoreSuite 跑 pool.Store 的契约套件(T53.1~T53.13)。
 //
 // ⚠️ **open 是参数** —— 同一套用例要跑 SQLite 与 Postgres 两个实现。
 //
-// ⚠️ **open 的第二个返回值是「把实现自己的时钟往前推」** ——
-//   T53.9(「维护租约可过期 ⇒ 过期后能再认领」)要**确定性地**推时间,
-//   而 **time.Sleep 是 flaky 的根源**(本仓的硬规矩)。
-//   ⇒ 契约套件因此需要一个**能推进时钟**的钩子。
-//   ⚠️ **两个实现都必须支持注入时钟** —— SQLite 已有 `WithClock`(见
-//   `internal/pool/sqlite/sqlite.go`);Postgres 实现**照抄一个**(§3.5 第 13 条)。
-//   ⚠️ 这也**正是 D4 要求的**:SQLite 的「现在」来自 **Go 的时钟**(不是数据库时间),
-//   Postgres 若用数据库的 `now()` ⇒ 两套实现的时间口径就会漂移 ⇒ 套件会失真。
-//
 // ⚠️ **每条用例都要有牙** —— 「断言了但恒真」= 没写(见 §五 的口诀)。
-func RunStoreSuite(t *testing.T, open func(t *testing.T) (pool.Store, func(time.Duration))) {
+func RunStoreSuite(t *testing.T, open func(t *testing.T) (pool.Store, Clock)) {
 	t.Helper()
 	runCases(t, open)
 }
 
 // runCases 是全部用例的实现:CRUD 与状态计数(T53.1/T53.2)、
-// 租约(T53.3/T53.4/T53.5)、维护租约(T53.6~T53.9)。
-func runCases(t *testing.T, open func(t *testing.T) (pool.Store, func(time.Duration))) {
+// 租约(T53.3/T53.4/T53.5)、维护租约(T53.6~T53.13)。
+func runCases(t *testing.T, open func(t *testing.T) (pool.Store, Clock)) {
 	t.Helper()
-	// ⚠️ 九条用例写在这里:逐条的要求见 §五 的用例表。
+	// ⚠️ 十三条用例写在这里:逐条的要求见 §五 的用例表。
 }
 ```
 
@@ -630,19 +731,23 @@ func runCases(t *testing.T, open func(t *testing.T) (pool.Store, func(time.Durat
 | **T53.2** | 契约 · 状态与计数 | `SetStatus` / `IncrementForbidden` / `IncrementUsed` / `SetQuota` 的语义（**含 nil 额度落成 NULL**） |
 | **T53.3** | 契约 · 原子领号 | 两个 goroutine 同时领同一个号 ⇒ **只有一个拿到**（**这条是本卡的核心护栏**） |
 | **T53.4** | 契约 · 租约归还与续租 | `ReleaseLease` / `RenewLease` / 令牌对不上 ⇒ `ErrLeaseLost` |
-| **T53.5** | 契约 · 到期回收 | `ReclaimExpiredLeases` 只动 `in_use` 的行 ⇒ **不动维护租约的行** |
-| **T53.6** | 契约 · 维护认领 | `ClaimForMaintenance` 认领到 ⇒ **租约列被盖上、status 不变** |
+| **T53.5** | 契约 · 到期回收 | `ReclaimExpiredLeases` 只动 `in_use` 的行 ⇒ **不动维护租约的行**（⚠️ 「未来时刻」用 `lease.ExpiresAt.Add(1m)`，**不写死绝对时刻**） |
+| **T53.6** | 契约 · 维护认领 | `ClaimForMaintenance` 认领到 ⇒ **租约列被盖上、status 不变**；⚠️ **到期时刻 == 实现自己的「现在」+ TTL**（用套件的 `Clock.Now()` 断言 ⇒ **TTL 的大小必须被钉住**；⚠️ **不许**用「两次认领的到期时刻之差」那种对 TTL 不敏感的写法） |
 | **T53.7** | 契约 · 维护认领互斥 | 两个 goroutine 同时认领同一批号 ⇒ **每个号只被认领一次** |
 | **T53.8** | 契约 · 维护归还 | `ReleaseMaintenance` 归还 ⇒ 租约列清空、**status 不变**；令牌对不上 ⇒ `ErrLeaseLost` |
-| **T53.9** | 契约 · 维护租约可过期 | 租约过期后 ⇒ 另一个节点能重新认领（⚠️ **用注入的时钟推时间**，不许 `time.Sleep`） |
-| **T53.10** | 契约 · 令牌库 | `token.Store` 的四条契约（Create / GetByHash / List / Revoke）**同一套用例**跑 memory / SQLite / Postgres |
-| **T53.11** | 契约 · 用量库 | `usage.Store` 的三条契约（Record / Summary / Events）**同一套用例**跑 memory / SQLite / Postgres |
-| **T53.12** | worker · 先认领后动手 | `RefreshWorker` **先认领**再续期 ⇒ 没认领到就**不调上游** |
-| **T53.13** | worker · 判死要核对租约 | 租约已被别人接管 ⇒ **不许判死**（这是 D6 的核心断言） |
-| **T53.14** | 接线 · DSN 留空 | 不给 DSN ⇒ **行为与今天一字不差**（SQLite 路径） |
-| **T53.15** | 接线 · DSN 非空 | 给了 DSN ⇒ 走 Postgres；⚠️ **没有 DSN 的机器上这条要 `t.Skip`** |
-| **T53.16** | 凭据卫生 | **DSN 不许进**日志、错误文本、metrics；⚠️ **DSN 的口令一个字都不许出现** |
-| **T53.17** | 端到端 · 两节点 | 两个调度器共用一个 Postgres ⇒ **同一个号不会被两个节点同时领走**（⚠️ 没有 Postgres 时 `t.Skip`） |
+| **T53.9** | 契约 · 维护租约可过期 | 推时钟到 TTL 的一半 ⇒ **还抢不走**；再推过 TTL ⇒ **能抢走**（⚠️ **用注入的时钟推时间**，不许 `time.Sleep`） |
+| **T53.10** | 契约 · 事务内可调用 | `WithTx` 里 `ClaimForMaintenance` / `ReleaseMaintenance` / `SetStatusGuarded` 都可用；⚠️ **事务回滚 ⇒ 认领随事务回滚**（回滚之后再认领拿得到 ⇒ 没有脏租约） |
+| **T53.11** | 契约 · 维护不碰 fresh | `ClaimForMaintenance` **永不领 `fresh` 的号**（就算调用方传了 `fresh` 也一样）⇒ 请求路径与维护路径**不会动同一个号** |
+| **T53.12** | 契约 · 落状态带租约守卫 | `SetStatusGuarded` 令牌对得上 ⇒ 状态改了**且租约被消费**；令牌对不上 ⇒ `pool.ErrLeaseLost`（**一个字都不写**） |
+| **T53.13** | 契约 · 归还不核对过期 | 「**已过期但尚未被接管**」的维护租约 ⇒ **仍然可以归还**（返回 nil）；「已过期**且被接管**」⇒ 令牌对不上 ⇒ `ErrLeaseLost` |
+| **T53.14** | 契约 · 令牌库 | `token.Store` 的四条契约（Create / GetByHash / List / Revoke）**同一套用例**跑 memory / SQLite / Postgres |
+| **T53.15** | 契约 · 用量库 | `usage.Store` 的三条契约（Record / Summary / Events）**同一套用例**跑 memory / SQLite / Postgres |
+| **T53.16** | worker · 先认领后动手 | `RefreshWorker` **先认领**再续期 ⇒ 没认领到就**不调上游** |
+| **T53.17** | worker · 判死要核对租约 | 租约已被别人接管 ⇒ **不许判死**（这是 D6 的核心断言） |
+| **T53.18** | 接线 · DSN 留空 | 不给 DSN ⇒ **行为与今天一字不差**（SQLite 路径） |
+| **T53.19** | 接线 · DSN 非空 | 给了 DSN ⇒ 走 Postgres；⚠️ **没有 DSN 的机器上这条要 `t.Skip`** |
+| **T53.20** | 凭据卫生 | **DSN 不许进**日志、错误文本、metrics；⚠️ **DSN 的口令一个字都不许出现** |
+| **T53.21** | 端到端 · 两节点 | 两个调度器共用一个 Postgres ⇒ **同一个号不会被两个节点同时领走**（⚠️ 没有 Postgres 时 `t.Skip`） |
 
 ⚠️ **每条用例都要有牙** —— 「断言了但恒真」= 没写。写完自己看一遍：
 把实现里的关键判断去掉，用例**必须变红**。
@@ -657,12 +762,15 @@ func runCases(t *testing.T, open func(t *testing.T) (pool.Store, func(time.Durat
 | **P53-M2** | 「租约空着或已过期」那段守卫 —— ⚠️ **候选查询与 UPDATE 两处**一起去掉（只去掉一处 ⇒ 另一处照样挡住 ⇒ **不会红**，是假阴性） | T53.7 |
 | **P53-M3** | `claimMaintenance` 里**顺手改了 `status`** | T53.6 |
 | **P53-M4** | `ReleaseMaintenance` 里**不核对令牌**（去掉 `WHERE lease_token = ?`） | T53.8 |
-| **P53-M5** | `ClaimForMaintenance` 里**不设租约**（只 SELECT 不 UPDATE） | T53.6 |
-| **P53-M6** | `RefreshWorker` 里**不先认领**（直接用 `ListByStatus` 的结果动手） | T53.12 |
-| **P53-M7** | `markDead` 路径里**不核对维护租约** | T53.13 |
+| **P53-M5** | **不设租约**（在 `claimForMaintenance` 里**跳过那条认领 UPDATE**）—— ⚠️ **改写时必须让 `token` 仍被使用**（补一句 `_ = token`），否则**编译失败 = 假红** | T53.6 |
+| **P53-M6** | `RefreshWorker` 里**不先认领**（直接用 `ListByStatus` 的结果动手） | T53.16 |
+| **P53-M7** | `markDead` 路径里**不核对维护租约** | T53.17 |
 | **P53-M8** | `ReclaimExpiredLeases` 里**把 `status='in_use'` 的条件去掉** | T53.5 |
 | **P53-M9** | Postgres 实现里 `RETURNING id` **换成不取 id**（或用 `LastInsertId`） | T53.1 |
 | **P53-M10** | Postgres 实现里**唯一性冲突不翻译成领域错误** | T53.1 |
+| **P53-M11** | `SetStatusGuarded` 里**不核对租约令牌**（去掉 `WHERE … AND lease_token = ?`） | T53.12 |
+| **P53-M12** | 维护认领**不再排除 `fresh`**（去掉 `withoutFresh` 过滤） | T53.11 |
+| **P53-M13** | `ReleaseMaintenance` 里**加上过期守卫**（`AND lease_expires_at > ?`） | T53.13 |
 
 ### 6.1 硬约束
 
@@ -690,37 +798,39 @@ func runCases(t *testing.T, open func(t *testing.T) (pool.Store, func(time.Durat
 
 ## 八、Task
 
-### Task 1: 存储契约的可移植性收口 —— 两个新原语 + 契约套件
+### Task 1: 存储契约的可移植性收口 —— 三个新原语 + 契约套件
 
 **Files:**
-- Modify: `internal/pool/store.go`（加 `ClaimForMaintenance` / `ReleaseMaintenance` 两个方法）
-- Modify: `internal/pool/sqlite/sqlite.go`（两个原语的 SQLite 实现，见 §3.2）
+- Modify: `internal/pool/store.go`（加 `ClaimForMaintenance` / `ReleaseMaintenance` / `SetStatusGuarded` 三个方法）
+- Modify: `internal/pool/sqlite/sqlite.go`（三个原语的 SQLite 实现，见 §3.2）
 - Create: `internal/pool/pooltest/suite.go`（**`pool.Store` 的契约套件** —— 今天没有；⚠️ 必须是**普通包**，理由见 §3.9）
 - Modify: `internal/pool/sqlite/sqlite_test.go`（加一个 `TestStoreSuite`，把套件跑在 SQLite 实现上）
 - Modify: `internal/usage/usage_test.go`（⚠️ **共享套件已经在了**（第 16 行的 `runStoreSuite`）⇒ 这一步**只核对**，缺哪条补哪条）
 
 **Interfaces:**
 - Consumes: 现有的 `pool.Store`、`AcquireLease` 的形状（`internal/pool/sqlite/sqlite.go:576` 的 `acquireLease`）。
-- Produces: `pool.Store.ClaimForMaintenance` / `pool.Store.ReleaseMaintenance`；
+- Produces: `pool.Store.ClaimForMaintenance` / `pool.Store.ReleaseMaintenance` / `pool.Store.SetStatusGuarded`；
   `internal/pool/pooltest/suite.go` 里的
-  `pooltest.RunStoreSuite(t, open func(t *testing.T) (pool.Store, func(time.Duration)))`。
+  `pooltest.RunStoreSuite(t, open func(t *testing.T) (pool.Store, pooltest.Clock))`，
+  以及 `pooltest.Clock{Now func() time.Time; Advance func(time.Duration)}`。
 
-- [ ] **Step 1**: 给 `pool.Store` 加两个方法 —— 照抄 §3.1。
+- [ ] **Step 1**: 给 `pool.Store` 加三个方法 —— 照抄 §3.1。
   ⚠️ **加接口方法会让所有实现 `pool.Store` 的类型失效** —— 全仓只有一个实现
   （`internal/pool/sqlite/sqlite.go:63` 的 `var _ pool.Store = (*Store)(nil)`）⇒ 补上实现即可。
-- [ ] **Step 2**: 给 SQLite 实现这两个方法 —— 照抄 §3.2（含 `claimMaintenance` 与 `maintenanceCandidateIDs`）。
-- [ ] **Step 3**: 写 `internal/pool/pooltest/suite.go` 的契约套件 —— 覆盖 T53.1~T53.9；
+- [ ] **Step 2**: 给 SQLite 实现这三个方法 —— 照抄 §3.2（含 `claimMaintenance` 与 `maintenanceCandidateIDs`）。
+  ⚠️ **`claimForMaintenance` 的开头要加 `statuses = withoutFresh(statuses)`**（维护认领永远不碰 fresh 的号）。
+- [ ] **Step 3**: 写 `internal/pool/pooltest/suite.go` 的契约套件 —— 覆盖 T53.1~T53.13；
   ⚠️ **它必须是普通包 `pooltest`（§3.9）**，且**导出**（`RunStoreSuite`）——
   因为 Postgres 那边的测试在**另一个目录**，要 import 它。
-  ⚠️ **`open` 的形状是 `func(t *testing.T) (pool.Store, func(time.Duration))`** ——
-  第二个返回值是「把实现自己的时钟往前推」（T53.9 要用；⚠️ **不许 `time.Sleep`**）。
-  ⚠️ **不是** token 那个 `open func(t *testing.T) Store` 的形状 —— **pool 的契约要能推时钟**。
+  ⚠️ **`open` 的形状是 `func(t *testing.T) (pool.Store, pooltest.Clock)`** ——
+  `Clock` 有 `Now` 与 `Advance` 两个函数（T53.6 用 `Now` 钉住 TTL，T53.9 用 `Advance` 推时间；⚠️ **不许 `time.Sleep`**）。
+  ⚠️ **不是** token 那个 `open func(t *testing.T) Store` 的形状 —— **pool 的契约要能读时钟、也能推时钟**。
 - [ ] **Step 4**: 在 `internal/pool/sqlite/sqlite_test.go` 加 `TestStoreSuite`，把套件跑在 SQLite 实现上
   （**这是套件的第一次落地** —— 没有它，套件只是一堆没人跑的代码）。
 - [ ] **Step 5**: 核对 `internal/usage/usage_test.go` —— 共享套件**已经在**（第 16 行）⇒
   只需确认 **Record / Summary / Events 三条契约**都在套件里，缺哪条补哪条；**不许重构成别的形状**。
 - [ ] **Step 6**: 跑 `go build ./... && go vet ./... && go test ./internal/pool/... ./internal/usage/... -count=1` 全绿。
-- [ ] **Step 7**: 变异自证 **P53-M2 / P53-M3 / P53-M4 / P53-M5 / P53-M8**。
+- [ ] **Step 7**: 变异自证 **P53-M2 / P53-M3 / P53-M4 / P53-M5 / P53-M8 / P53-M11 / P53-M12 / P53-M13**。
 - [ ] **Step 8**: 提交（显式 pathspec）。
 
 ```bash
@@ -748,7 +858,7 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go \
   ⇒ **在认领之后**（省一次上游调用）—— 但 `skip` 判定要用**认领回来的那份账号**（可能比列表里的新）。
 - [ ] **Step 3**: `ExpiryScanner` 改造 —— 同样的形状。
   ⚠️ **到期回池**（`recover`）要**核对维护租约** ⇒ 已被别人接管就跳过。
-- [ ] **Step 4**: 写断言 —— T53.12 / T53.13。
+- [ ] **Step 4**: 写断言 —— T53.16 / T53.17。
 - [ ] **Step 5**: 跑 `go test ./internal/pool/... -count=1` 全绿。
 - [ ] **Step 6**: 变异自证 **P53-M6 / P53-M7**。
 - [ ] **Step 7**: 提交（显式 pathspec）。
@@ -804,7 +914,7 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go \
 
 **Files:**
 - Modify: `cmd/gateway/main.go`（三个开关 + `open*Store` 改返回接口）
-- Modify: `cmd/gateway/main_test.go`（T53.14 / T53.15 / T53.16 / T53.17）
+- Modify: `cmd/gateway/main_test.go`（T53.18 / T53.19 / T53.20 / T53.21）
 
 **Interfaces:**
 - Consumes: Task 3/4 的 Postgres 实现。
@@ -813,7 +923,7 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go \
 - [ ] **Step 1**: 加三个开关 + 改 `open*Store` 的返回类型为接口 —— 照抄 §3.7。
 - [ ] **Step 2**: `open*Store` 里「DSN 非空 ⇒ Postgres，为空 ⇒ SQLite」两条路径。
   ⚠️ **DSN 不许进日志、不许进错误文本**（D9）⇒ 错误只许带 host / dbname。
-- [ ] **Step 3**: 写断言 —— T53.14 / T53.15 / T53.16 / T53.17。
+- [ ] **Step 3**: 写断言 —— T53.18 / T53.19 / T53.20 / T53.21。
 - [ ] **Step 4**: 跑 `go build ./... && go vet ./... && go test ./... -count=1` 全绿。
 - [ ] **Step 5**: 提交（显式 pathspec）。
 
@@ -921,3 +1031,63 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go \
   ⇒ 落成具体动作 = **在 `claimForMaintenance` 里跳过那条认领 UPDATE** ⇒ 租约列永远是 NULL
   ⇒ T53.6（归还时令牌对不上 ⇒ `ErrLeaseLost`）与 T53.7（互斥）变红。
   ⚠️ **不许**用「把 UPDATE 的列改少」那种写法 —— 那会让参数个数对不上 ⇒ 变成**运行时 SQL 错误**而不是断言失败。
+
+### 第五轮（**Task 1 交回后的订正** —— 2026-12-04）
+
+⚠️ **本轮的订正全部来自「派发之后」才暴露的东西** —— 派发前的四轮核对**没能**发现它们。
+
+- ⚠️ **简报里 P53-M5 那条变异**写成 `ok, err := true, error(nil)`
+  ⇒ 会让 `token` 变成**未使用的局部变量** ⇒ **编译失败**
+  ⇒ 按简报自己的判据（「编译失败或 panic 算假红」）⇒ **那条变异交不出证据**。
+  ⇒ 实现者补了 `_ = token`（**变异语义不变**：仍跳过那条 UPDATE）⇒ 证据成立。
+  ⇒ **已把 §六 的 P53-M5 改成能编译的那版**。
+  ⇒ ⚠️ **新规矩**：**变异本身也必须编译得过** —— 改写时别把变量变成「未使用」。
+- ⚠️ **D8 那句「SQLite 侧离线可跑（真并发、真事务）」不准确** ——
+  `internal/pool/sqlite/sqlite.go` 的 **`db.SetMaxOpenConns(1)`** ⇒ **两个事务在库层面是串行的**
+  ⇒ SQLite 上证明的是「**UPDATE 的 WHERE 守卫互斥**」，**不是真并发下的原子性**
+  ⇒ **真并发那一条只能靠 Postgres**（Task 3 ⇒ 需要一台有 Postgres 的机器）⇒ **D8 已改**。
+- ⚠️ **T53.5 / T53.6 的断言改成了相对量**（实现者改的，比原写法更正确）：
+  - T53.6：「到期时刻 == 库里的现在 + 1min」⇒「**推 2 分钟 ⇒ 到期时刻也推 2 分钟**」；
+  - T53.5：「未来时刻」⇒ **`lease.ExpiresAt.Add(1m)`**。
+  ⇒ 理由：**套件拿不到实现的时钟** ⇒ 写死绝对时刻会让**同一套件在 Postgres 侧（真时钟）直接失效**
+  ⇒ 与 §3.9 的 `open` 返回 `(store, advance)` 是一套的 ⇒ **用例表已改**。
+  ⇒ ⚠️ **后面四个 Task 的 brief 都要照这个相对量的写法**。
+
+### 第六轮（**Task 1 评审的四个 Important** —— 2026-12-04）
+
+⚠️ **评审结果**：规格 ❌（T53.6 的断言被降级）、质量「需修改」；0 Critical、4 Important（I-1~I-4）、5 Minor。
+⚠️ **协调方用真实代码独立复现了四个 Important**（探针打的是 `internal/pool/sqlite/sqlite.go` 本身，不是正则副本）：
+
+- **I-1（TTL 没被钉住）** —— 把 `ttl` 写死成 `90 * time.Second` 或 `30 * time.Second`，套件**仍然全绿**
+  ⇒ 第五轮那条「相对量断言」虽然**跨实现可用**，却**对 TTL 的大小不敏感** ⇒ 等于没测。
+  ⇒ **解法**：套件的 `open` 第二个返回值从「只会推时钟的函数」升级成 **`pooltest.Clock{Now, Advance}`**
+  ⇒ T53.6 直接断言 **`ExpiresAt == Clock.Now() + TTL`** ⇒ TTL 写错就红。
+- **I-2（普通 `SetStatus` 会把维护租约清掉）** —— D6 原方案写「两者不会撞」，**错的**：
+  `SetStatus` 的口径是「新状态不是 `in_use` ⇒ 清租约两列」（M82）
+  ⇒ worker 落状态（`need_refresh → fresh`）⇒ **维护租约当场消失** ⇒ 另一个节点能抢同一个号
+  ⇒ **正是本卡要防的那个窗口**。
+  ⇒ **解法**：新增第三个原语 **`SetStatusGuarded`**（**带 `lease_token = ?` 守卫**、**并消费掉该租约**）
+  ⇒ 普通 `SetStatus` 的 M82 语义**一个字都不改** ⇒ **不改表、不加列、不碰既有测试**。
+  ⇒ ⚠️ **另两条候选方案被否掉了**：
+  - 「改成离开 `in_use` 才清租约」⇒ **推翻 M82 的既定语义** ⇒ 既有测试
+    `TestSetStatus_NonInUseWithResidualTokenClearsLease` 明确写着「非 `in_use` 的号不许留残留令牌」；
+  - 「另加 `maint_token` / `maint_expires_at` 两列」⇒ **要改表** ⇒ `Open` 是用 `CREATE TABLE IF NOT EXISTS`
+    施加 `schema.sql` 的 ⇒ **既有的库文件拿不到新列** ⇒ 要么加迁移（本仓没有迁移工具），
+    要么**直接把用户的库搞坏** ⇒ 否。
+  ⇒ **`SetStatusGuarded` 也不是凭空发明的** —— §3.3 的 worker 改造本来就说「判死路径必须核对维护租约」，
+    而 `pool.Store` 接口里**根本没有**带守卫的落状态原语 ⇒ **接口缺一个 D6 早就要求的东西**。
+- **I-3（维护认领可以领 `fresh` 的号）** —— 接口允许 `statuses` 里带 `fresh`
+  ⇒ 维护认领一个 `fresh` 的号 ⇒ **请求路径把它抢走并覆盖维护租约**（探针实测：请求路径确实领走了）。
+  ⇒ **解法**：**实现层**加 `withoutFresh` 过滤 —— **调用方传了也没用** ⇒ 由代码保证，不由注释保证。
+- **I-4（`ReleaseMaintenance` 的注释「超期即拒」是空头承诺）** —— 实现其实**只核对令牌、不核对过期**
+  ⇒ 「已过期但还没被接管」的租约**仍然可以归还**。
+  ⇒ **解法**：**把注释改成实现真正的口径**（不核对过期）+ 加一条契约用例把边界钉住（T53.13）。
+  ⇒ **不改实现** —— 因为「不核对过期」正是我们要的（ABA 防护只靠令牌就够了）。
+
+⚠️ **连带改动**（都写进 §三 / §五 / §六 / §八 了）：
+
+- §3.1 加第三个方法 `SetStatusGuarded`；§3.2 加它的 SQLite 实现 + `withoutFresh`；
+- §3.9 套件的 `open` 形状改成 **`func(t *testing.T) (pool.Store, Clock)`**；
+- §五 新增 **T53.10（事务内可调用）/ T53.11（维护不碰 fresh）/ T53.12（落状态带租约守卫）/ T53.13（归还不核对过期）**，
+  ⚠️ 后面原有的 T53.10~T53.17 顺延成 **T53.14~T53.21**（引用处一并改了）；
+- §六 新增 **P53-M11 / P53-M12 / P53-M13** 三条变异。

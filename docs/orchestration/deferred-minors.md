@@ -9282,3 +9282,36 @@
   ⇒ 调用点也就被覆盖了。
   ⚠️ **复评者的意见：不必为此再开一轮修复轮**（一行调用点 + 已有红线注释 + 故障吵闹）。
 - **状态**：todo（Minor / 整分支评审处置）
+
+## M667 · T53.3 / T53.7 在 SQLite 上只验「守卫互斥」，**不验真并发**
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 1 范围评审的 Minor M-1
+- **位置**：`internal/pool/sqlite/sqlite.go` 的 `db.SetMaxOpenConns(1)`；`internal/pool/pooltest/suite.go` 的 T53.3 / T53.7
+- **事实**：连接池被压到 1 ⇒ **两个事务在库层面严格串行** ⇒ 那两条并发用例的两个 goroutine **从不重叠**。
+  ⇒ SQLite 上证明的是「**对方已经盖上租约时，WHERE 守卫能挡住**」（去掉守卫立刻变红 ⇒ 是有价值的回归护栏）；
+  ⇒ **没证明**「两个**真正同时**的事务不会都领到同一个号」⇒ 那依赖行锁 / EvalPlanQual 语义，**只能靠 Postgres**。
+- **为什么重要**：这套套件将来是**验 Postgres 实现**的 ⇒ 跨节点互斥这个**本卡的核心目标**在 SQLite 上**验不到**。
+- **处置建议**：① 已写进方案的 **D8**（第六轮订正）；② **Task 3 的验收标准里必须再写一遍**：
+  「T53.3 / T53.7 在 SQLite 上只验守卫、不验真并发；**跨节点互斥必须在 Postgres 上验**」⇒ 需要一台有 Postgres 的机器。
+- **状态**：todo（Minor / **Task 3 的验收标准里必须再写一遍**）
+
+## M668 · `ClaimForMaintenance` 的 `limit` 限的是**候选数**，不是**认领成功数**
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 1 范围评审的 Minor M-4
+- **位置**：`internal/pool/sqlite/sqlite.go` 的候选查询（`LIMIT ?`）+ 认领循环里的 `continue`（跳过已被抢走的候选）
+- **事实**：并发下若前 N 个候选正好被别人抢走，本轮可能**一个都领不到**（**不补位**）。
+  ⇒ 这是**少认领**（liveness）问题，**不是双认领**（safety）问题 ⇒ 不影响本卡的核心前提。
+- **为什么重要**：Task 2 的 worker 若假设「拿到 N 个就是 N 个」，并发下会少干活（**不致命**）；
+  但如果 worker 把「领到 0 条」当成「没有需要续期的号」，就会**漏掉一部分号**。
+- **处置建议**：① **修复轮 1/5 已在接口注释里写明这条**（`limit` 限的是候选数）；
+  ② **Task 2 的 worker 要能容忍「少于 limit 的结果」** ⇒ 这是 Task 2 的验收项。
+- **状态**：todo（Minor / **Task 2 的验收项**）
+
+## M669 · Task 1 的报告落盘了两份（`.superpowers/` 那份不进库）
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 1 范围评审的 Minor M-5
+- **事实**：实现者把报告写在了 `.superpowers/sdd/…/task-1-report.md`（**被 gitignore ⇒ 不入库**）
+  **和** `docs/orchestration/reports/P5-3-task1-report.md`（入库）⇒ **两份内容可能不同步**。
+- **为什么重要**：**只有 `docs/` 那份有 git 历史可查** ⇒ 复盘、评审、审计都只能看它。
+- **处置建议**：以 **`docs/orchestration/reports/`** 那份为准；后续轮次的报告**只写 `docs/` 那份**。
+- **状态**：todo（Minor / 口径约定 —— 后续报告只写 `docs/` 那份）
