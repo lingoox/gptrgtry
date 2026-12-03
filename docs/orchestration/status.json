@@ -1,14 +1,14 @@
 {
-  "generated_at": "2026-12-03 08:40:33",
+  "generated_at": "2026-12-03 11:07:46",
   "counts": {
-    "done": 28,
+    "done": 29,
     "doing": 0,
     "todo": 16,
     "blocked": 0,
     "human": 4
   },
-  "next": "P4-5",
-  "next_todo": "P4-5",
+  "next": "P4-6",
+  "next_todo": "P4-6",
   "in_flight": [],
   "tasks": [
     {
@@ -569,18 +569,18 @@
       "title": "访问 token 创建与绑定",
       "phase": "P4",
       "tier": "next",
-      "status": "todo",
+      "status": "done",
       "deps": [
         "P4-3"
       ],
-      "stage": "",
-      "fix_round": "",
+      "stage": "archive",
+      "fix_round": "1/5",
       "goal": "创建对外访问 token，并把它绑定到白名单与限流策略。",
       "result": "能创建/吊销 token，请求凭 token 鉴权。",
       "human_only": false,
-      "agent": "",
-      "updated": "2026-12-01",
-      "commit": "",
+      "agent": "impl1=subagent(a3fa459955689c359); review1=subagent(ae620868de2289dd2); fix1=impl1(resumed); re-review1=subagent(ad0ac9ce20fa37109); fix2=subagent(a25a44d0d0121bfb4); fix3=fix2(resumed); re-review2=subagent(a9b807cc36b2ba7c9); impl2=subagent(a18107c7a3da785b2); review2=subagent(a4a10d2a4eabc2a6d); fix4=impl2(resumed); re-review3=subagent(a63eba2628bf6de04)",
+      "updated": "2026-12-03",
+      "commit": "73a13a4, 2d3e054, f0ae6c5, 8f73172, 6200db3, 7b4baf9, 2468658, ced9ac2, 2e02023, d3d88bf, 707ee9a, 0e2a7d2",
       "file": "docs/orchestration/tasks/P4-5.md"
     },
     {
@@ -622,6 +622,25 @@
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-7.md"
+    },
+    {
+      "id": "P4-8",
+      "title": "网关 cmd 入口 + 令牌管理面",
+      "phase": "P4",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P4-5"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "给网关一个可运行的 cmd/ 入口，并提供运维用的对外访问令牌创建/吊销入口。",
+      "result": "运维能用一条命令起网关、能创建/吊销对外访问令牌；令牌明文只在创建时输出一次。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-03",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P4-8.md"
     },
     {
       "id": "P5-1",
