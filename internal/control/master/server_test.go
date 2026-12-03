@@ -1,0 +1,358 @@
+package master
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"gptrgtry/internal/control"
+)
+
+// testSecret 是**占位值** —— 测试里不许出现真实密钥。
+const testSecret = "test-control-secret"
+
+// newTestServer 起一个假主控(httptest,全程离线)。
+func newTestServer(t *testing.T, clk *testClock, secrets map[string]string) (*httptest.Server, *Registry) {
+	t.Helper()
+	reg, err := New(Options{
+		HeartbeatInterval: 10 * time.Second,
+		TTL:               30 * time.Second,
+		Grace:             30 * time.Second,
+		Now:               clk.now,
+	})
+	if err != nil {
+		t.Fatalf("New 应当成功,却报错: %v", err)
+	}
+	srv := httptest.NewServer(NewServer(reg, secrets).Handler())
+	t.Cleanup(srv.Close)
+	return srv, reg
+}
+
+// postJSON 发一个 JSON 请求。
+func postJSON(t *testing.T, url string, secret string, body any) (int, string) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("json.Marshal 失败: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("NewRequest 失败: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求 %s 失败: %v", url, err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读响应体失败: %v", err)
+	}
+	return resp.StatusCode, string(out)
+}
+
+// getJSON 发一个 GET 请求。
+func getJSON(t *testing.T, url string, secret string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("NewRequest 失败: %v", err)
+	}
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求 %s 失败: %v", url, err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读响应体失败: %v", err)
+	}
+	return resp.StatusCode, string(out)
+}
+
+// T51.8 · 鉴权 —— 错密钥 ⇒ 401;正确密钥 + 别的 node_id ⇒ 403;没带 Authorization ⇒ 401。
+func TestServerAuth(t *testing.T) {
+	clk := newTestClock()
+	srv, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+
+	t.Run("错密钥 ⇒ 401", func(t *testing.T) {
+		code, body := postJSON(t, srv.URL+control.PathRegister, "wrong-secret",
+			control.RegisterRequest{NodeID: "node-a", SessionID: "sess-1"})
+		if code != http.StatusUnauthorized {
+			t.Fatalf("状态码 = %d, 期望 401(响应体=%s)", code, body)
+		}
+	})
+
+	t.Run("没带 Authorization ⇒ 401", func(t *testing.T) {
+		code, body := postJSON(t, srv.URL+control.PathRegister, "",
+			control.RegisterRequest{NodeID: "node-a", SessionID: "sess-1"})
+		if code != http.StatusUnauthorized {
+			t.Fatalf("状态码 = %d, 期望 401(响应体=%s)", code, body)
+		}
+	})
+
+	t.Run("正确密钥 + 别的 node_id ⇒ 403", func(t *testing.T) {
+		code, body := postJSON(t, srv.URL+control.PathRegister, testSecret,
+			control.RegisterRequest{NodeID: "node-b", SessionID: "sess-1"})
+		if code != http.StatusForbidden {
+			t.Fatalf("状态码 = %d, 期望 403(响应体=%s)", code, body)
+		}
+	})
+
+	t.Run("正确密钥 + 对的 node_id ⇒ 200", func(t *testing.T) {
+		code, body := postJSON(t, srv.URL+control.PathRegister, testSecret,
+			control.RegisterRequest{NodeID: "node-a", SessionID: "sess-1"})
+		if code != http.StatusOK {
+			t.Fatalf("状态码 = %d, 期望 200(响应体=%s)", code, body)
+		}
+		var resp control.RegisterResponse
+		if err := json.Unmarshal([]byte(body), &resp); err != nil {
+			t.Fatalf("响应体不是合法 JSON: %v(体=%s)", err, body)
+		}
+		if resp.NodeID != "node-a" {
+			t.Fatalf("RegisterResponse.NodeID = %q, 期望 %q", resp.NodeID, "node-a")
+		}
+	})
+
+	t.Run("列表也要鉴权", func(t *testing.T) {
+		code, _ := getJSON(t, srv.URL+control.PathNodes, "wrong-secret")
+		if code != http.StatusUnauthorized {
+			t.Fatalf("状态码 = %d, 期望 401", code)
+		}
+		code, _ = getJSON(t, srv.URL+control.PathNodes, testSecret)
+		if code != http.StatusOK {
+			t.Fatalf("状态码 = %d, 期望 200", code)
+		}
+	})
+}
+
+// T51.5(HTTP 侧) · 心跳的 session_id 与注册的不一致 ⇒ 404。
+func TestServerHeartbeatSessionMismatchIs404(t *testing.T) {
+	clk := newTestClock()
+	srv, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+
+	code, body := postJSON(t, srv.URL+control.PathRegister, testSecret,
+		control.RegisterRequest{NodeID: "node-a", SessionID: "sess-1"})
+	if code != http.StatusOK {
+		t.Fatalf("注册状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+
+	code, body = postJSON(t, srv.URL+control.PathHeartbeat, testSecret,
+		control.HeartbeatRequest{NodeID: "node-a", SessionID: "sess-other"})
+	if code != http.StatusNotFound {
+		t.Fatalf("状态码 = %d, 期望 404(体=%s)", code, body)
+	}
+}
+
+// T51.9 · 目录清空 —— 换一个空目录 ⇒ 心跳 ⇒ 404 ⇒ agent 应当重新注册。
+func TestServerEmptyRegistryHeartbeatIs404(t *testing.T) {
+	clk := newTestClock()
+	// 先在一个目录里注册过,再换一个**空目录**起主控。
+	srv1, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+	code, body := postJSON(t, srv1.URL+control.PathRegister, testSecret,
+		control.RegisterRequest{NodeID: "node-a", SessionID: "sess-1"})
+	if code != http.StatusOK {
+		t.Fatalf("注册状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+
+	// ⚠️ 新主控 = 新目录 ⇒ 里面什么都没有。
+	srv2, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+
+	code, body = postJSON(t, srv2.URL+control.PathHeartbeat, testSecret,
+		control.HeartbeatRequest{NodeID: "node-a", SessionID: "sess-1"})
+	if code != http.StatusNotFound {
+		t.Fatalf("空目录下心跳的状态码 = %d, 期望 404(体=%s)", code, body)
+	}
+	if !strings.Contains(body, "重新注册") {
+		t.Fatalf("404 的错误文本应当提示重新注册,实际 = %s", body)
+	}
+
+	// 重新注册应当成功(agent 的补救路径)。
+	code, body = postJSON(t, srv2.URL+control.PathRegister, testSecret,
+		control.RegisterRequest{NodeID: "node-a", SessionID: "sess-1"})
+	if code != http.StatusOK {
+		t.Fatalf("重新注册的状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+}
+
+// T51.12 · 凭据卫生 —— 错误文本里**不出现**注册密钥(逐条断言真实值)。
+func TestServerCredentialHygiene(t *testing.T) {
+	clk := newTestClock()
+	srv, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+
+	t.Run("鉴权失败 ⇒ 401 的文本里没有密钥", func(t *testing.T) {
+		code, body := postJSON(t, srv.URL+control.PathRegister, "wrong-secret",
+			control.RegisterRequest{NodeID: "node-a", SessionID: "sess-1"})
+		if code != http.StatusUnauthorized {
+			t.Fatalf("状态码 = %d, 期望 401(体=%s)", code, body)
+		}
+		if strings.Contains(body, testSecret) {
+			t.Fatalf("401 的响应体里出现了密钥 %q: %s", testSecret, body)
+		}
+	})
+
+	t.Run("主控 4xx(403)的文本里没有密钥", func(t *testing.T) {
+		code, body := postJSON(t, srv.URL+control.PathRegister, testSecret,
+			control.RegisterRequest{NodeID: "node-b", SessionID: "sess-1"})
+		if code != http.StatusForbidden {
+			t.Fatalf("状态码 = %d, 期望 403(体=%s)", code, body)
+		}
+		if strings.Contains(body, testSecret) {
+			t.Fatalf("403 的响应体里出现了密钥 %q: %s", testSecret, body)
+		}
+	})
+
+	t.Run("主控 4xx(404)的文本里没有密钥", func(t *testing.T) {
+		code, body := postJSON(t, srv.URL+control.PathHeartbeat, testSecret,
+			control.HeartbeatRequest{NodeID: "node-a", SessionID: "sess-1"})
+		if code != http.StatusNotFound {
+			t.Fatalf("状态码 = %d, 期望 404(体=%s)", code, body)
+		}
+		if strings.Contains(body, testSecret) {
+			t.Fatalf("404 的响应体里出现了密钥 %q: %s", testSecret, body)
+		}
+	})
+
+	t.Run("连接失败的错误文本里没有密钥", func(t *testing.T) {
+		// 起一个主控再立刻关掉 ⇒ 连接会被拒。
+		dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		url := dead.URL
+		dead.Close()
+
+		req, err := http.NewRequest(http.MethodPost, url+control.PathRegister, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatalf("NewRequest 失败: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+testSecret)
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			t.Fatalf("对着已关闭的主控发请求应当失败,却成功了")
+		}
+		if strings.Contains(err.Error(), testSecret) {
+			t.Fatalf("连接失败的错误文本里出现了密钥 %q: %v", testSecret, err)
+		}
+	})
+}
+
+// T51.13 · 主控自检 —— GET /control/v1/health ⇒ 200 且带节点数。
+func TestServerHealth(t *testing.T) {
+	clk := newTestClock()
+	srv, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+
+	// ⚠️ 主控的健康**不鉴权** —— 没带 Authorization 也要 200。
+	code, body := getJSON(t, srv.URL+control.PathHealth, "")
+	if code != http.StatusOK {
+		t.Fatalf("状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+	var out struct {
+		Status string `json:"status"`
+		Nodes  int    `json:"nodes"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v(体=%s)", err, body)
+	}
+	if out.Status != "ok" {
+		t.Fatalf("status = %q, 期望 %q", out.Status, "ok")
+	}
+	if out.Nodes != 0 {
+		t.Fatalf("nodes = %d, 期望 0(目录还空着)", out.Nodes)
+	}
+
+	if code, body := postJSON(t, srv.URL+control.PathRegister, testSecret,
+		control.RegisterRequest{NodeID: "node-a", SessionID: "sess-1"}); code != http.StatusOK {
+		t.Fatalf("注册状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+	code, body = getJSON(t, srv.URL+control.PathHealth, "")
+	if code != http.StatusOK {
+		t.Fatalf("状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+	out.Nodes = -1
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v(体=%s)", err, body)
+	}
+	if out.Nodes != 1 {
+		t.Fatalf("nodes = %d, 期望 1", out.Nodes)
+	}
+}
+
+// TestServerListContainsNode —— 注册完在列表里能看到那个节点(端到端的一小段)。
+func TestServerListContainsNode(t *testing.T) {
+	clk := newTestClock()
+	srv, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+
+	if code, body := postJSON(t, srv.URL+control.PathRegister, testSecret,
+		control.RegisterRequest{
+			NodeID:    "node-a",
+			SessionID: "sess-1",
+			Addr:      "10.0.0.1:8080",
+			Version:   "v1.2.3",
+		}); code != http.StatusOK {
+		t.Fatalf("注册状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+
+	code, body := getJSON(t, srv.URL+control.PathNodes, testSecret)
+	if code != http.StatusOK {
+		t.Fatalf("列表状态码 = %d, 期望 200(体=%s)", code, body)
+	}
+	var resp control.NodeListResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v(体=%s)", err, body)
+	}
+	if len(resp.Nodes) != 1 {
+		t.Fatalf("列表节点数 = %d, 期望 1", len(resp.Nodes))
+	}
+	if resp.Nodes[0].NodeID != "node-a" {
+		t.Fatalf("NodeID = %q, 期望 %q", resp.Nodes[0].NodeID, "node-a")
+	}
+	if resp.Nodes[0].State != control.StateHealthy {
+		t.Fatalf("State = %q, 期望 %q", resp.Nodes[0].State, control.StateHealthy)
+	}
+}
+
+// TestServerMethodNotAllowed —— 路径对了但方法不对 ⇒ 405。
+func TestServerMethodNotAllowed(t *testing.T) {
+	clk := newTestClock()
+	srv, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+
+	code, _ := getJSON(t, srv.URL+control.PathRegister, testSecret)
+	if code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET 注册路径的状态码 = %d, 期望 405", code)
+	}
+	code, _ = postJSON(t, srv.URL+control.PathNodes, testSecret, control.RegisterRequest{})
+	if code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST 列表路径的状态码 = %d, 期望 405", code)
+	}
+}
+
+// TestServerBadJSON ⇒ 400。
+func TestServerBadJSON(t *testing.T) {
+	clk := newTestClock()
+	srv, _ := newTestServer(t, clk, map[string]string{"node-a": testSecret})
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+control.PathRegister, strings.NewReader("这不是 JSON"))
+	if err != nil {
+		t.Fatalf("NewRequest 失败: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testSecret)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求失败: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d, 期望 400", resp.StatusCode)
+	}
+}
