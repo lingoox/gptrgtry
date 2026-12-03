@@ -804,35 +804,65 @@ type serverParts struct {
 	// ⚠️ **控制面是可选的** —— 没给 -control-master 就不接主控,
 	// 行为与 P4-8~P4-11 完全一致。
 	if o.controlMaster != "" {
-		a, err := agent.New(agent.Config{
-			MasterURL:        o.controlMaster,
-			NodeID:           o.controlNodeID,
-			Secret:           o.controlSecret,
-			Addr:             o.addr,
-			Version:          "gateway/1",
-			HeartbeatInterval: o.controlInterval,
-			OnError: func(err error) {
-				logger.Printf("控制面: %v", err)
-			},
-			// ⚠️ **这就是「热生效」的那一刀** —— 并发数与限流规则一起改。
-			ApplyConfig: func(c control.NodeConfig) error {
-				if err := applyControlConfig(parts, c); err != nil {
-					return err
-				}
-				logger.Printf("控制面: 已应用配置(并发=%d 每调用方速率=%g 全局速率=%g)", c.Concurrency, c.Rate, c.GlobalRate)
-				return nil
-			},
-		})
+		a, err := agent.New(controlAgentConfig(parts, logger, o))
 		if err != nil {
 			return err
 		}
+		// ⚠️ **必须先把 ctx 取成值再进协程** —— 闭包捕获的是**变量**,
+		// 而下面 `ctx, stop := signal.NotifyContext(ctx, …)` 会**重新赋值同一个 ctx 变量**
+		// ⇒ 主协程写、agent 协程读 ⇒ **数据竞争**;
+		// 而且「agent 到底拿到原始 ctx 还是信号派生的 ctx」变成**不确定**。
+		// ⚠️ **这个写法与 worker 那边的 `workerCtx, cancel := context.WithCancel(ctx)` 一致**
+		// —— 都是**进协程之前把 ctx 取成值 / 派生一份**。
+		agentCtx := ctx
 		go func() {
 			// ⚠️ **Run 在 ctx 取消时返回** —— 停机时它自己会退出。
-			if err := a.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			if err := a.Run(agentCtx); err != nil && !errors.Is(err, context.Canceled) {
 				logger.Printf("控制面: agent 退出: %v", err)
 			}
 		}()
 	}
+```
+
+并把 agent 的配置**抽成具名函数**（`controlAgentConfig`）—— 理由见 §十 第八轮：
+
+```go
+// controlAgentConfig 构造内嵌 agent 的配置。
+//
+// ⚠️ **单独抽出来是为了能被测试直接驱动** —— 这里返回的 `ApplyConfig`
+// 就是生产接线里 agent 真正会调的那个回调 ⇒ 测它等于测生产接线。
+// ⇒ **回调体不许在 runServe 里另写一份** —— 那会让测试测不到真正在跑的那份。
+// ⚠️ **回调里的两条硬约束仍然有效** —— 见下面 `ApplyConfig` 的注释。
+func controlAgentConfig(parts *serverParts, logger *log.Logger, o options) agent.Config {
+	return agent.Config{
+		MasterURL:         o.controlMaster,
+		NodeID:            o.controlNodeID,
+		Secret:            o.controlSecret,
+		Addr:              o.addr,
+		Version:           "gateway/1",
+		HeartbeatInterval: o.controlInterval,
+		OnError: func(err error) {
+			logger.Printf("控制面: %v", err)
+		},
+		// ⚠️ **这就是「热生效」的那一刀** —— 并发数与限流规则一起改。
+		//
+		// ⚠️ **回调里不许回调进 agent 的 Register / Heartbeat** ——
+		// Task 2 之后 ApplyConfig 是**持 applyMu** 被调用的,
+		// 回调里再调 Register/Heartbeat ⇒ **同一个 goroutine 自死锁**
+		// (sync.Mutex 不可重入)。
+		//
+		// ⚠️ **回调必须快速返回、不要阻塞** —— 慢回调会**同时**堵住
+		// 「并发心跳」与「404 归零」两条路。
+		// ⇒ 这里只做「改并发 + 改限流规则」这种**内存内、毫秒级**的事。
+		ApplyConfig: func(c control.NodeConfig) error {
+			if err := applyControlConfig(parts, c); err != nil {
+				return err
+			}
+			logger.Printf("控制面: 已应用配置(并发=%d 每调用方速率=%g 全局速率=%g)", c.Concurrency, c.Rate, c.GlobalRate)
+			return nil
+		},
+	}
+}
 ```
 
 再加一个翻译函数：
@@ -977,6 +1007,8 @@ agent 报错走 OnError ⇒ cmd/gateway 打到日志里
 | **T52.23** | 字段名拼错必须报错 | 规则文件里写 `globalRate`(tag 是 `global_rate`)⇒ **必须报错并沿用旧配置** ⇒ **不许静默忽略**(静默忽略 = 全局限流被悄悄关掉) |
 | **T52.24** | 没有 `ApplyConfig` 回调 | 节点**不记版本**（本地版本仍是 0）⇒ **不许记成「已生效」** —— 记了等于骗主控「这个节点在用配置」，主控从 `config_version` 就看不出来它根本没在用 |
 | **T52.25** | 并发应用 | 两个**并发**的 `applySnapshot` ⇒ **同一时刻只有一个在 `ApplyConfig` 回调里** ⇒ 旧配置**不能**后到先赢 |
+| **T52.26** | 生产接线 | **生产接线里那个** `ApplyConfig` 回调（`controlAgentConfig` 构造出来的那个）被调用 ⇒ **真的改了** `parts.Loader` 的并发数**和** `parts.Limiter` 的限流规则 |
+| **T52.27** | 启动时不限流 | 启动时**不给任何速率** ⇒ 装的是 `Unlimited` 限流器 ⇒ **连发 11 次都放行**（每调用方桶只有 10 ⇒ 有限流时第 11 次必被拒） |
 
 ---
 
@@ -1000,6 +1032,9 @@ agent 报错走 OnError ⇒ cmd/gateway 打到日志里
 | **P52-M12** | `ConfigStore.Reload` 里**去掉** `DisallowUnknownFields()` | T52.23 |
 | **P52-M13** | `Agent.applySnapshot` 里**没有 `ApplyConfig` 回调时也记版本**（在「没有回调就不记版本」那个分支里补一句 `a.setConfigVersion(s.Version)`） | T52.24 |
 | **P52-M14** | `Agent.applySnapshot` 里**去掉 `applyMu` 的串行化**（把 `a.applyMu.Lock()` 与 `defer a.applyMu.Unlock()` 去掉） | T52.25 |
+| **P52-M15** | `controlAgentConfig` 里 `ApplyConfig` 的回调体改成 `return nil`（**不调** `applyControlConfig`） | T52.26 |
+| **P52-M16** | `buildServer` 里 `Unlimited: o.rate <= 0 && o.globalRate <= 0` 写成**恒 false** | T52.27 |
+| **P52-M17** | `runServe` 里**删掉** `agentCtx := ctx`（改回 `a.Run(ctx)`）⇒ ⚠️ **本机没有 gcc ⇒ `-race` 跑不了 ⇒ 这条变异无法用测试自证** ⇒ **如实记录、靠代码审查** | （无 —— 见 §6.4） |
 
 ### 6.2 硬约束（**与前几卡同款**）
 
@@ -1012,6 +1047,16 @@ agent 报错走 OnError ⇒ cmd/gateway 打到日志里
 
 - **不设**「把 `Newer` 的 `>` 改成 `<`」—— 那会让「版本更大」与「版本更小」两条用例**同时红**，指不出是哪条坏了。
 - **不设**「把 `ConfigStore` 的 `version` 换成时间戳」—— 行为等价，测不出来。
+
+### 6.4 ⚠️ **P52-M17 是「自证不了」的**（写在这里免得后人以为漏了）
+
+- **P52-M17**（删掉 `agentCtx := ctx`）打的是**数据竞争**。
+- ⚠️ **数据竞争没有「红」的用例** —— 只有 `-race`（TSan）能报出来，
+  而**本机没有 gcc ⇒ `go test -race` 跑不了**（与 **M651** 同一条限制）。
+- ⇒ **处置**：这条修复的正确性**靠代码审查**（闭包捕获的是值、不是会被重新赋值的变量），
+  **报告里如实写「本条无法自证」**，**不许编一条假红的用例**、**不许假装跑过 `-race`**。
+- ⇒ **整分支评审/收口时**，把「在有 gcc 的机器上补跑 `go test -race ./cmd/gateway/... ./internal/control/...`」
+  列为**待人工执行的一条**（并进 **M651**）。
 
 ---
 
@@ -1358,3 +1403,57 @@ git add -- internal/gateway/limiter.go internal/gateway/limiter_test.go \
   而本任务新增了第三个受保护的字段）、
   **M655**（**注册路径的 404 不清版本** —— `resetConfigVersion` 只挂在心跳 404 分支，
   当前主控的注册端点不回 404 ⇒ **潜伏**）。
+
+### 第八轮（Task 3 评审：**规格 ✅ / 质量需修改**，0 Critical / **3 Important** / 6 Minor ⇒ 修复轮 1/5）
+
+- **评审交回**：评审者 `ac6728c09d20bee57`（opus）⇒ **规格 ✅**（brief 的 10 个代码块
+  7 个逐字、另 3 个的出入**恰好**落在 brief §4 授权的 8 处之内；T52.17~T52.22 六条齐全；
+  P52-M8~M11 四条锚点唯一、只红指定用例）· **质量需修改** ⇒
+  **0 Critical / 3 Important / 6 Minor**。
+- ⚠️ **协调方自己复核了三条 Important（不信评审报告），全部成立**：
+  - **I-1 · 新引入的 `ctx` 数据竞争**：`runServe` 里 `go func(){ … a.Run(ctx) … }()`
+    捕获的是**变量 `ctx` 本身**；而下面 `ctx, stop := signal.NotifyContext(ctx, …)`
+    在**同一作用域**里**重新赋值同一个 `ctx` 变量** ⇒ 主协程写、agent 协程读 ⇒
+    **按 Go 内存模型就是 data race**；而且「agent 拿到原始 ctx 还是信号派生的 ctx」
+    **变成不确定** ⇒ brief §4④ 想要的行为**没有可靠实现**。
+    ⚠️ **对照**：worker 那边的写法是对的 —— `cmd/gateway/worker.go:227`
+    `workerCtx, cancel := context.WithCancel(ctx)` 是**进协程之前派生一份** ⇒ 那边没有这个问题。
+  - **I-2 · 生产接线零覆盖**：T52.19 **自建 agent**，回调体是自己写的
+    `return applyControlConfig(parts, c)` ⇒ 它测的是 `applyControlConfig`，
+    **不是** `runServe` 里那个 `agent.Config` 字面量里的回调
+    ⇒ 变异「把生产回调体改成 `return nil`」⇒ **六条用例全绿**。
+  - **I-3 · 「启动时装 Unlimited 限流器」没有任何用例钉住**：
+    `buildServer` 里 `Unlimited: o.rate <= 0 && o.globalRate <= 0` 是
+    「没给速率 ⇒ 行为与从前完全一致」这条承诺的**唯一实现点**，
+    而**没有用例断言启动时它是 `Unlimited`** ⇒ 变异「把判定写反 / 恒 false」
+    ⇒ 启动时装一个**有限流**限流器（每调用方 1.0/秒）而**六条新用例大概率全绿**
+    ⇒ 产品行为从「不限流」变成「默默限速」—— 正是本卡承诺要避免的回归。
+- ⇒ **两条根因都在方案 §3.8 的参考实现里 ⇒ 第八次订正方案**：
+  ① **§3.8 的 `runServe` 片段加 `agentCtx := ctx`**（进协程之前把 ctx **取成值**）
+     ⇒ 消掉竞争，**同时**确定性地满足 brief §4④「agent 拿到 runServe 的原始 ctx」；
+     ⚠️ **不许**为此重构 `runServe`（brief §4④ 明写「不要为此重构」）——
+     取值这一步**不改变 runServe 的结构**，只是把值先取出来；
+  ② **§3.8 把 agent 的配置抽成具名函数 `controlAgentConfig(parts, logger, o)`**
+     ⇒ 测试可以直接拿**生产接线真正会用的那个 `agent.Config`**，
+     调它的 `ApplyConfig` ⇒ **生产的回调体就有覆盖了**；
+     ⚠️ **回调体不许在 `runServe` 里另写一份**（那正是覆盖落空的根因）；
+  ③ §五 加 **T52.26**（生产接线真的改了并发数**和**限流规则）、
+     **T52.27**（启动时不限流 ⇒ 连发 11 次都放行）；
+  ④ §六 加 **P52-M15 / P52-M16**（两条都能自证真红）与 **P52-M17**
+     ⚠️ **P52-M17 自证不了**（数据竞争只有 `-race` 能报，**本机没有 gcc**）
+     ⇒ §6.4 写死「如实记录、靠代码审查、**不许编假红**」。
+- ⚠️ **6 条 Minor 不进修复轮** ⇒ `deferred-minors.md` **M658~M663**。
+- ⚠️ **评审请我裁决的语义点（`rate=0` 的口径）—— 维持上一轮的结论，不在本卡改**：
+  `internal/control/config.go` 的注释写「0 ⇒ 不限流」，而 `limiterConfigFrom`
+  只在「**两个都是 0**」时才翻译成 `Unlimited` ⇒ **混合情况**（`rate=0, global_rate=3`）
+  **每调用方速率落到默认 1.0/秒**。
+  ⚠️ **这不是本卡引入的**（改本卡之前 `cmd/gateway` 的 `-rate`/`-global-rate` 就是同一口径，
+  开关帮助文本也写着「0 = 不限流」）⇒ **产品既有语义**；方案 D7 把 `Unlimited` 设计成二元状态。
+  ⚠️ **但协议注释与实现不符**（那是**对运维的承诺**）⇒ 作为**文档缺陷**成立 ⇒ **需要用户拍板**：
+  (a) **改注释对齐现状**（最小、最安全）；或 (b) 若产品语义本应是「单维不限流」，
+  则要给 `LimiterConfig` 加**两个独立**的 unlimited 标志并改 `withDefaults` ⇒ **设计变更，另开卡**。
+  ⇒ **协调方的建议是 (a)**，但**裁决权在用户**（与上一轮汇报一致）。
+  ⚠️ **同族一条**：`Burst` 的「0 ⇒ 用节点自己的默认值」在 `limiterConfigFrom` 里
+  被原样传下去 ⇒ `withDefaults` 填成硬编码的 `DefaultPerKeyBurst`(=10) ⇒
+  节点的**本地 `-burst` 值被主控的一条「0」悄悄顶掉** ⇒ 一并记入待裁决。
+
