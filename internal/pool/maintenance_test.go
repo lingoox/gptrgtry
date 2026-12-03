@@ -597,6 +597,18 @@ func (s *releaseFailStore) ClaimForMaintenance(ctx context.Context, statuses []p
 	return leases, nil
 }
 
+// ClaimForMaintenanceIDs 认领之后立刻改状态(**到期扫描器**走的是这一条)。
+func (s *releaseFailStore) ClaimForMaintenanceIDs(ctx context.Context, ids []int64, ttl time.Duration) ([]pool.Lease, error) {
+	leases, err := s.Store.ClaimForMaintenanceIDs(ctx, ids, ttl)
+	if err != nil {
+		return nil, err
+	}
+	if s.mutate != nil {
+		s.mutate(ctx, leaseIDs(leases))
+	}
+	return leases, nil
+}
+
 // ReleaseMaintenance 一律返回 relErr(模拟写库失败)。
 func (s *releaseFailStore) ReleaseMaintenance(ctx context.Context, token string) error {
 	return s.relErr
@@ -663,6 +675,146 @@ func TestRefreshWorkerCountsReleaseFailure(t *testing.T) {
 		}
 		// ⚠️ **失败明细里不许有凭据** —— token / 邮箱一个字都不许出现。
 		for _, bad := range []string{"old-access-token", "old-refresh-token", "t5329@example.invalid"} {
+			if strings.Contains(rep.Failures[0].Reason, bad) {
+				t.Errorf("失败明细里出现了凭据 %q: %q", bad, rep.Failures[0].Reason)
+			}
+		}
+		if !strings.Contains(rep.Failures[0].Reason, "归还维护租约失败") {
+			t.Errorf("失败明细 = %q,想要提到「归还维护租约失败」", rep.Failures[0].Reason)
+		}
+	})
+
+	t.Run("ErrLeaseLost ⇒ 仍然只算 Skipped", func(t *testing.T) {
+		rep, _ := run(t, pool.ErrLeaseLost)
+		if rep.Failed != 0 {
+			t.Errorf("Failed=%d,想要 0(ErrLeaseLost 是正常的并发现象,不算失败)", rep.Failed)
+		}
+		if rep.Skipped != 1 {
+			t.Errorf("Skipped=%d,想要 1(ErrLeaseLost ⇒ 跳过)", rep.Skipped)
+		}
+		if len(rep.Failures) != 0 {
+			t.Errorf("失败明细 = %v,想要空", rep.Failures)
+		}
+	})
+}
+
+// ---- 到期扫描器的同款覆盖(**不占 T53 编号**) ----
+//
+// ⚠️ **为什么不占编号** —— T53.20~T53.25 归 Task 4/5、T53.26~T53.29 归本轮
+//   ⇒ 多占一个编号会和后面的 Task 撞车 ⇒ 这里只用名字。
+//
+// ⚠️ **为什么还要写** —— I-1 / I-3 在 **expiry.go** 里也有一份同形的代码
+//   ⇒ 没有用例的话,那两份改动就是**没人验证过的代码**。
+
+// TestExpiryScannerReleasesUnprocessedClaimsOnCancel 是 T53.27 的**到期扫描器同款**。
+//
+// ⚠️ **一次认领 ⇒ 恰好一次收尾** —— ctx 取消时,本批还没处理的 claim 必须被归还
+//
+//	(否则那些租约挂到 TTL(2 分钟)才释放)。
+func TestExpiryScannerReleasesUnprocessedClaimsOnCancel(t *testing.T) {
+	st, now, _ := newAdvanceableStore(t, maintBaseTime)
+	ids := make([]int64, 0, 3)
+	for i := 0; i < 3; i++ {
+		ids = append(ids, insertAccount(t, st, pool.Account{
+			Email:       fmt.Sprintf("expiry-cancel-%d@example.invalid", i),
+			Status:      pool.StatusCooldown,
+			StatusUntil: maintBaseTime.Add(-time.Minute),
+		}))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ss := &cancelAfterTxStore{Store: st, cancel: cancel}
+
+	sc := pool.NewExpiryScanner(ss, pool.ExpiryScannerOptions{Now: now})
+	rep, err := sc.Sweep(ctx)
+
+	if err == nil {
+		t.Fatal("Sweep 的错误 = nil,想要 ctx.Err()(取消仍然要往上传)")
+	}
+	if !errors.Is(err, ctx.Err()) {
+		t.Errorf("Sweep 的错误 = %v,想要 %v", err, ctx.Err())
+	}
+	if rep.Recovered != 1 {
+		t.Errorf("Recovered=%d,想要 1(只有第一个账号被处理了)", rep.Recovered)
+	}
+
+	// ⚠️ **第一个账号已被回池**。
+	acc, err := st.GetAccount(context.Background(), ids[0])
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Status != pool.StatusFresh {
+		t.Errorf("第一个账号 status=%q,想要 %q(它已经被回池了)", acc.Status, pool.StatusFresh)
+	}
+
+	// ⚠️ **这是本用例的牙** —— 后两个账号的租约**已被归还** ⇒ 立刻能再认领。
+	again, err := st.ClaimForMaintenanceIDs(context.Background(), ids[1:], pool.ExpiryMaintenanceTTL)
+	if err != nil {
+		t.Fatalf("再认领后两个账号: %v", err)
+	}
+	if len(again) != 2 {
+		t.Errorf("再认领数 = %d,想要 2(未处理的 claim 必须被归还 ⇒ 立刻能再认领)", len(again))
+	}
+	// ⚠️ **状态一个字都不许动**。
+	for _, id := range ids[1:] {
+		acc, err := st.GetAccount(context.Background(), id)
+		if err != nil {
+			t.Fatalf("GetAccount: %v", err)
+		}
+		if acc.Status != pool.StatusCooldown {
+			t.Errorf("未处理的账号 status=%q,想要 %q(id=%d)", acc.Status, pool.StatusCooldown, id)
+		}
+	}
+}
+
+// TestExpiryScannerCountsReleaseFailure 是 T53.29 的**到期扫描器同款**。
+//
+// ⚠️ 归还失败(写库失败)必须**看得见** —— 计入 Failed + 进失败明细(带账号 id)。
+func TestExpiryScannerCountsReleaseFailure(t *testing.T) {
+	run := func(t *testing.T, relErr error) (pool.ExpirySweepReport, int64) {
+		t.Helper()
+		st, now, _ := newAdvanceableStore(t, maintBaseTime)
+		id := insertAccount(t, st, pool.Account{
+			Email:       "expiry-release@example.invalid",
+			Status:      pool.StatusCooldown,
+			StatusUntil: maintBaseTime.Add(-time.Minute),
+		})
+		ss := &releaseFailStore{
+			Store:  st,
+			relErr: relErr,
+			mutate: func(ctx context.Context, ids []int64) {
+				for _, id := range ids {
+					// ⚠️ 改成 in_use —— 事务里重读时状态已经不是「自带到期时间」的那几种
+					//   ⇒ 状态机返回 ErrIllegalTransition ⇒ 走**跳过**那条路
+					//   ⇒ 那条路**要归还租约** ⇒ 归还失败必须看得见。
+					if err := st.SetStatus(ctx, id, pool.StatusInUse, time.Time{}, "被别的节点领走了"); err != nil {
+						t.Errorf("改状态: %v", err)
+					}
+				}
+			},
+		}
+		sc := pool.NewExpiryScanner(ss, pool.ExpiryScannerOptions{Now: now})
+		rep, err := sc.Sweep(context.Background())
+		if err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
+		return rep, id
+	}
+
+	t.Run("写库失败 ⇒ 计入 Failed 并进失败明细", func(t *testing.T) {
+		rep, id := run(t, errors.New("写库失败"))
+		if rep.Failed != 1 {
+			t.Errorf("Failed=%d,想要 1(归还失败必须计入 Failed)", rep.Failed)
+		}
+		if len(rep.Failures) != 1 {
+			t.Fatalf("失败明细条数 = %d,想要 1", len(rep.Failures))
+		}
+		if rep.Failures[0].ID != id {
+			t.Errorf("失败明细里的账号 id = %d,想要 %d", rep.Failures[0].ID, id)
+		}
+		// ⚠️ **失败明细里不许有凭据**。
+		for _, bad := range []string{"test-access-token", "test-refresh-token", "expiry-release@example.invalid"} {
 			if strings.Contains(rep.Failures[0].Reason, bad) {
 				t.Errorf("失败明细里出现了凭据 %q: %q", bad, rep.Failures[0].Reason)
 			}
