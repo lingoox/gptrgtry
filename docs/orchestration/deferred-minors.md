@@ -7512,3 +7512,94 @@
 - **建议**：P4-6 的查询接口**在文档里写明**「消耗额 = 成功产出的张数，
   不含失败请求在上游已烧掉的额度」；账号级额度一律看池的额度探针。
 - **状态**：todo（Minor / 口径说明）
+
+---
+
+## M508 · `Events` 的**排序契约**没有守门人（两个实现都没断言顺序）
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 1 的任务评审（Minor 1）
+- **位置**：`internal/usage/usage.go` 的 `Store.Events` 契约注释（「按时刻升序,同刻按写入顺序」）
+  vs `internal/usage/memory.go` 的 `sort.SliceStable` 与 `internal/usage/sqlite.go` 的 `ORDER BY at, id`
+- **事实**：共享用例套里**只断言条数，从不断言顺序** ⇒ 把排序方向写反**不会让任何测试变红**。
+- **为什么不是缺陷**：两个实现**现在的行为是对的**（升序 + 同刻按写入顺序）。
+  这是**覆盖缺口**。
+- **建议**：共享套里记 3 条**乱序**时刻 + 两条同刻记录，断言返回顺序为升序且同刻按写入顺序。
+- **状态**：todo（Minor / 覆盖缺口）
+
+---
+
+## M509 · `error_kind` 的「写入 + 读回」全链路没有验证
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 1 的任务评审（Minor 2）
+- **位置**：`internal/usage/sqlite.go` 的 INSERT（带 `error_kind`）与 Scan（读进 `&e.ErrorKind`）
+- **事实**：失败用例写了 `ErrorKind: "upstream_error"`，但只查 `Summary` 的计数，
+  **从不调 `Events`** ⇒ INSERT / Scan 两处写错也不会红；`Event.OK == false` 的读回同样没被验证。
+- **为什么不是缺陷**：实现**是对的**；是**覆盖缺口**。
+- **建议**：失败子测试里追加一次 `Events` 调用，断言 `got[0].ErrorKind == "upstream_error"`
+  且 `got[0].OK == false`。
+- **状态**：todo（Minor / 覆盖缺口）
+
+---
+
+## M510 · L5「失败请求消耗额 = 0」在**存储层不强制**，只靠调用方自觉
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 1 的任务评审（Minor 3；实施者报告 §6.2 已自报）
+- **位置**：`internal/usage/usage.go` 的 `validate`（只查 `Subject` 非空与 `Images >= 0`）
+- **事实**：`!OK && Images > 0` 的记录**会被落库**，而且那 2 张会进 `Summary.Images`
+  ⇒ 与 L2/L5 的口径相悖。
+- **为什么现在不是缺陷**：**当前唯一的写入方是 Task 2 的网关埋点**，它失败时恒传 0 张
+  ⇒ 实际影响为 0。而且方案 §三·3.1 的参考实现**就是如此**（plan-mandated）。
+- **风险窗口**：将来多一个写入方（管理面补录、批量导入）⇒ 一条填错的失败记录就会**虚增消耗额**。
+- **建议**：二选一 —— ① `validate` 里对 `!e.OK && e.Images > 0` 返回 `ErrInvalidEvent`
+  （会**偏离方案的逐字实现**，需协调方拍板）；② 或在 `Event.Images` 的注释里写明
+  「**本包不校验这条，由调用方保证**」。
+- **状态**：todo（Minor / 口径；**plan-mandated**，由最终整枝评审 triage）
+
+---
+
+## M511 · 两个实现对 **`ctx` 的取消语义**不一致
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 1 的任务评审（Minor 4）
+- **位置**：`internal/usage/memory.go`（**完全忽略** `ctx`）vs `internal/usage/sqlite.go`
+  （用 `*Context` ⇒ 取消会返回 `context.Canceled`）
+- **事实**：同一个被取消的 ctx 下，内存实现记成功、SQLite 报 `context.Canceled`。
+- **为什么现在不是缺陷**：L9 强制落库走 `context.WithoutCancel(ctx)` ⇒ 实际影响为 0。
+- **建议**：在 `usage.go` 的 `Store` 接口注释里写明「**ctx 的取消语义由实现自定，两实现可能不同**」。
+- **状态**：todo（Minor / 契约未写明）
+
+---
+
+## M512 · `At` 为**零值**时两个实现的读回不完全同形
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 1 的任务评审（Minor 5）
+- **位置**：`internal/usage/usage.go` 的 `normalizeTime`（零值**原样返回**）
+- **事实**：内存侧存的是 `time.Time{}`（loc 为 nil），SQLite 侧存 `Unix()` = -62135596800，
+  读回 `time.Unix(-62135596800, 0).UTC()` ⇒ `Equal` / `IsZero` 一致，但 `==` / `reflect.DeepEqual` **不一致**。
+- **为什么现在不是缺陷**：现有断言用 `Equal` + `Location()` ⇒ 抓不到；且 Task 2 恒传非零时刻。
+- **建议**：在 `Event.At` 的注释里写明「**不允许零值**」，或在 `validate` 里拒绝零值 `At`。
+- **状态**：todo（Minor / 契约未写明）
+
+---
+
+## M513 · 实施报告里有**两处事实性偏差**（不修代码，但别留着误导）
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 1 的任务评审（Minor 6）
+- **位置**：`docs/orchestration/reports/P4-6-task1-report.md`
+- **事实 1**：报告「修复轮 1」§五·2 说「`until` 归一 ⇒ 闭区间 + 向下取整 ⇒ **上界最多多含 1 秒**」——
+  **方向说反了**：存储列是整秒，`floor(until)` 对整秒记录是**恒等变换**（`at <= until` ⟺ `at <= floor(until)`）
+  ⇒ `until` 侧既不会多含也不会少含；真正会**放宽**的只有 `since` 一侧（同报告 §五·1 说得对）。
+- **事实 2**：报告 §二「交付物」表的行数仍是**修复轮 1 之前**的数（`usage_test.go` 176、`memory.go` 76），
+  实际是 193 / 85 ⇒ 两处并存易被误读成「表没更新」。
+- **建议**：改这两处措辞（纯文档，不动代码）。
+- **状态**：todo（Minor / 报告措辞）
+
+---
+
+## M514 · `DefaultDSN` 与 `OpenSQLite("")` 这条路径**没有测试**
+
+- **来源卡**：[P4-6](tasks/P4-6.md) · Task 1 的任务评审（Minor 7）
+- **位置**：`internal/usage/sqlite.go` 的 `DefaultDSN`（落 `file:usage.db`）与 `OpenSQLite` 的空串兜底
+- **事实**：测试只用 `:memory:` ⇒ 该常量写错（例如 `_txlock` 拼错）**不会被发现**。
+- **为什么现在不是缺陷**：常量本身是对的（与 `internal/token` 同款）。
+- **建议**：加一条用 `t.TempDir()` + 绝对路径 DSN 的用例（**避免在仓库里留 `usage.db`**）。
+- **状态**：todo（Minor / 覆盖缺口）
