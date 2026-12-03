@@ -464,6 +464,11 @@ func TestServerRetriesOnQuotaExhausted(t *testing.T) {
 	if resp.Error.Code != "upstream_quota_exhausted" {
 		t.Fatalf("error.code = %v,想要 %q", resp.Error.Code, "upstream_quota_exhausted")
 	}
+	// ⚠️ **条数也要断言** —— 只遍历不数条数的话,归还路径整个不发生
+	// (`p.triggers` 为空)时那个循环**白过**。
+	if len(p.triggers) != DefaultMaxAttempts {
+		t.Fatalf("归还路径被调 %d 次,想要 %d 次(每次尝试都归还一次)", len(p.triggers), DefaultMaxAttempts)
+	}
 	for i, tr := range p.triggers {
 		if tr != pool.TriggerQuotaExhausted {
 			t.Fatalf("第 %d 次归还的 trigger = %v,想要 %v", i, tr, pool.TriggerQuotaExhausted)

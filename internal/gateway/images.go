@@ -52,6 +52,11 @@ type gatewayError struct {
 	//
 	// ⚠️ **只有额度耗尽有** —— 上游说了「额度几小时后重置」才知道。
 	retryAfter time.Duration
+	// cat 是**内部的失败类别** —— 与对外的 kind **分开**。
+	//
+	// ⚠️ **内部判定不许拿对外的 kind 字符串比** —— kind 是线上协议的一部分,
+	// 拿它做内部控制会跟表里那一行**隐式耦合**:表改了、这里没改,就静默失效。
+	cat failureCategory
 	// cause 是原始错误 —— **只进日志**。
 	cause error
 }
@@ -109,7 +114,7 @@ func (s *Server) generateWithRetry(ctx context.Context, opts imgapi.GenerateOpti
 		// ⚠️ **重试期间池里没号 ⇒ 保留上一次的上游失败**(502 而不是 503):
 		// 「上游失败」才是这次请求的根因,池空只是让它没法再试了。
 		// 首发就取不到号(没有上一次失败)⇒ 503(池里没号,等一会儿再来)。
-		if last != nil && ge.kind == kindNoAccount {
+		if last != nil && ge.cat == catNoAccount {
 			return imgapi.Image{}, last
 		}
 		last = ge
@@ -146,6 +151,7 @@ func (s *Server) generateOnce(ctx context.Context, opts imgapi.GenerateOptions) 
 				kind:    oc.kind,
 				code:    oc.code,
 				message: oc.message,
+				cat:     catNoAccount,
 				cause:   err,
 			}
 		}

@@ -155,7 +155,9 @@ func TestUsageCountsImagesNotRequests(t *testing.T) {
 // `ErrorKind` 记的是**对外的 error.type**(L6)= "rate_limit_error"。
 func TestUsageRecordsFailure(t *testing.T) {
 	sink := &recordingSink{}
-	s := newUsageServer(t, sink, &fakeImageClient{err: imgapi.ErrQuotaExhausted})
+	// ⚠️ **用生产形态**(`internal/imgapi` 的 classifyText 返回的就是 `&Error{Kind: …}`)
+	// —— 裸 sentinel 认不出来 ⇒ 池的 trigger 会落成 Transient ⇒ 池那一半就验不到。
+	s := newUsageServer(t, sink, &fakeImageClient{err: &imgapi.Error{Kind: imgapi.ErrQuotaExhausted}})
 
 	rec := postJSON(t, s, `{"prompt":"一只猫"}`)
 	if rec.Code != http.StatusTooManyRequests {
