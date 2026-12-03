@@ -961,6 +961,9 @@ func runCases(t *testing.T, open func(t *testing.T) (pool.Store, Clock)) {
 | **T53.28** | worker · `RefreshOne` 对非 `need_refresh` 的号**不续期** | 点名一个**不是 `need_refresh`** 的号 ⇒ **不认领、不调上游**（假续期器调用次数 = 0）⇒ 状态与 token 一个字都不许动 —— **第八轮补** |
 | **T53.29** | worker · **归还失败**不被静默吞掉 | `ReleaseMaintenance` 返回**非 `ErrLeaseLost`** 的错误 ⇒ 报告里 **`Failed` 递增 + 失败明细里有这个号的 id**（⚠️ `ErrLeaseLost` 仍然只算 `Skipped`）—— **第八轮补** |
 | **T53.30** | worker · **处理途中** `ctx` 被取消 ⇒ 那个号的租约仍被归还 | 取消点落在「**某个号正在处理**」的窗口里（不是「一号处理完、二号未处理」的批量窗口）⇒ **那个号的租约仍被归还**（⇒ 立刻能用 `ClaimForMaintenanceIDs` 再认领到）⇒ 状态仍是 `need_refresh`（取消时不该落状态）⇒ `Sweep` 的 error 仍是 `ctx.Err()` —— **第九轮补**（T53.27 验的是**批量**路径，本条验**单条**路径） |
+| **T53.31** | postgres · **离线** · 占位符编号审计 | 用**假 querier** 抓下**每一条** SQL 构造点产生的真实 SQL + 参数 ⇒ 断言 ① **编号集合 == `{1..len(args)}`**（不多不少不缺）② **没有同一个 `$n` 被引用两次**（参数复用）—— ⚠️ **必须覆盖 N=1 与 N=3 两种状态个数**（`ClaimForMaintenance` 曾经在这里错位）—— **第十轮补** |
+| **T53.32** | postgres · **离线** · DSN 脱敏 | 三种 DSN 形态（`postgres://u:pw@h/db` · `host=… password=pw …` 的 keyword/value 形态 · **percent 编码**的口令）⇒ 口令**一个字都不许出现在**错误文本里；且**短口令**（如 `"a"`）**不许**把整条消息打成碎片 —— **第十轮补** |
+| **T53.33** | postgres · **离线** · 唯一性冲突判列 | `pgconn.PgError{Code:"23505"}` ⇒ ① 只有 `ConstraintName:"accounts_email_key"` ⇒ 翻译成 `pool.ErrEmailExists`；② **没有** `ConstraintName`、只有 `Detail`（形如 `Key (email)=…`）⇒ **也**翻译成 `pool.ErrEmailExists`；③ `ConstraintName:"accounts_device_id_key"` ⇒ **不许**误报成邮箱冲突 —— **第十轮补** |
 
 ⚠️ **每条用例都要有牙** —— 「断言了但恒真」= 没写。写完自己看一遍：
 把实现里的关键判断去掉，用例**必须变红**。
@@ -992,6 +995,10 @@ func runCases(t *testing.T, open func(t *testing.T) (pool.Store, Clock)) {
 | **P53-M21** | `RefreshOne` 里**去掉「只有 need_refresh 才认领」的前置判断** ⇒ 对不是 need_refresh 的号也会认领 | T53.28 |
 | **P53-M22** | `releaseClaim` 里**重新吞掉所有归还错误**（忽略非 `ErrLeaseLost` 的错误）⇒ 归还失败不可观测 | T53.29 |
 | **P53-M23** | **单条归还路径**里去掉「不被取消的 ctx」（把 `releaseClaim` 内部那层 `context.WithoutCancel` 去掉，或把某一处调用点改回可取消的 ctx）⇒ 取消恰好落在「某个号正在处理」时，那个号的租约**挂到 TTL** ⇒ **号 20 分钟续不了期、也回不了池** | T53.30 |
+| **P53-M24** | `internal/pool/postgres` 的 `placeholders(n)` 里把 `$n` 生成改回 `?`（照抄 SQLite 版的写法） | postgres 的占位符离线单测（**第十轮**：随 T53.31 一并纳入编号审计） |
+| **P53-M25** | `claimMaintenance` 的 IN 列表退回 `placeholders(len(statuses))`（**编号从 $1 起编 ⇒ 状态值没被引用**） | T53.31 |
+| **P53-M26** | `dsnPassword` 去掉 **keyword/value 形态**（`password=…`）的支持 ⇒ 口令原样进错误文本 | T53.32 |
+| **P53-M27** | `mapWriteError` 去掉基于 `pe.Detail`（`Key (email)=…`）的兜底 ⇒ 只剩约束名判据 | T53.33 |
 
 ### 6.1 硬约束
 
@@ -1494,3 +1501,26 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go internal/pool/p
 - ⚠️ **复评的范围外观察**：`cmd/gateway` 文案 ⇒ **Task 5**；TTL 只覆盖单次调用的注释 ⇒ **Task 5**；
   `store.go` 里 `ClaimForMaintenanceIDs` 注释末行漏了 `in_use` ⇒ **下一轮统一措辞**（本轮不动）。
 - ⚠️ **编号**：T53.30 从 **T53.30** 起编、变异从 **P53-M23** 起编 ⇒ **仍不与 Task 4 / Task 5 的编号撞车**。
+
+### 第十轮（Task 3 的评审结论与修复轮 1/5 的开卡依据 —— 2026-12-04）
+
+- **Task 3（`internal/pool/postgres`）已交回**（`799d1b0` / `2d6edac`）⇒ 协调方独立验收通过（全仓 build/vet/test 全绿；
+  Postgres 的 `TestStoreSuite` 如预期 **SKIP**；守卫与订正后的 SQLite 版逐字一致；协调方自己复做 P53-M24 变红在指定用例）。
+- **任务评审（`review6`，用 opus —— 这份 diff 有 1386 行且从未在实机跑过）结论**：
+  **规格 ❌ · 质量 需要修改** ⇒ **1 个 Critical + 4 个 Important + 8 个 Minor**。
+- ⚠️ **Critical（C-1）**：`claimMaintenance` 的 IN 列表用 `placeholders(len(statuses))` ⇒ **编号从 `$1` 起编**
+  ⇒ **状态值根本没被引用**（`$1` 被复用成租约令牌）。
+  - **N=1（生产与契约套件的常态）** ⇒ `status IN ($1)` 拿令牌去比 ⇒ **静默认领 0 条**
+    ⇒ `internal/pool/refresh.go:201` 的续期认领**每轮返回 `Candidates=0` 且 `err==nil`**
+    ⇒ **一个号都不会被续期，而报告说「成功」**；
+  - **N≥2** ⇒ `$2`（int64）被绑到被推成 `text` 的参数上 ⇒ pgx **无编码计划** ⇒ **直接报错**。
+  - ⇒ **根因不是「没实机」**，而是「**没有离线的机制能抓住编号错位**」。
+- ⚠️ **本轮（修复轮 1/5）要做的事**：
+  ① **F-1**：`placeholders` 加「起始编号」（`placeholdersFrom(start, n)`）⇒ IN 列表从 `$5` 起编；
+  ② **F-2**：补一条**离线**的**占位符编号审计**用例 **T53.31**（假 querier 抓真实 SQL ⇒ 编号集合 == `{1..len(args)}` 且**无 `$n` 复用**）
+     ⇒ **它是 C-1 的牙**（**不需要 Postgres 就能抓住**）；
+  ③ **F-3**：`scrubDSN` 补 **keyword/value 形态**与 **percent 编码**口令 + **短口令最小长度门槛**（用例 **T53.32**）；
+  ④ **F-4**：`mapWriteError` 补 `pe.Detail`（`Key (email)=…`）兜底 + 约束名改**全等/前缀**匹配（用例 **T53.33**）；
+  ⑤ **F-5**：4 处注释的**技术依据是错的**（pgx v5.13 的 `Conn.exec` 在 **0 参数时走简单协议** ⇒ 多命令 DDL 本来就能跑）⇒ 改对理由（**拆句保留**）。
+- ⚠️ **编号**：T53.31 / T53.32 / T53.33、变异 **P53-M25 / P53-M26 / P53-M27**（**P53-M24** 沿用上一轮的编号）。
+- ⚠️ **本轮不做（记账本）**：**I-4**（PG collation 与 SQLite BINARY 比较语义不同）· Minor 2 / 3 / 4 / 5 / 7。
