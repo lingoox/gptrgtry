@@ -204,7 +204,6 @@ func runMaster(ctx context.Context, cmd *command, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "控制面已启动: %s\n", ln.Addr())
 
 	// ⚠️ **启动时先读一次规则文件** —— 主控从这一刻起就有配置可下发:
 	// 节点注册/心跳立刻就能拿到快照,不用干等一个心跳周期(默认 10 秒)。
@@ -218,6 +217,11 @@ func runMaster(ctx context.Context, cmd *command, stdout io.Writer) error {
 	// ⚠️ **读失败只记日志、不崩** —— 运维把文件写坏了不该把主控带走
 	// (主控一挂,全部节点的心跳都拿到 404 ⇒ 重新注册风暴)。
 	go reloadRules(ctx, configs, cmd.opts.rulesInterval, stdout)
+
+	// ⚠️ **「已启动」这行提示必须打在预读之后** —— 它是运维的「我起来了」信号,
+	// 也是测试等「可以发请求了」的信号 ⇒ 打在预读之前 ⇒ 有一段窗口里
+	// 主控「已启动」却**手上没有配置** ⇒ 这段时间注册进来的节点拿不到配置。
+	fmt.Fprintf(stdout, "控制面已启动: %s\n", ln.Addr())
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()

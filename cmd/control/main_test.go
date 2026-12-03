@@ -258,6 +258,16 @@ func TestRunMaster_起真服务器(t *testing.T) {
 	if health.Status != "ok" {
 		t.Fatalf("健康状态不对: %q", health.Status)
 	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("主控退出时报错: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("超时:主控没有退出")
+	}
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -711,11 +721,29 @@ func startMaster(t *testing.T, opts options) (string, *notifyWriter) {
 	out := stdout.waitFor(t, 10*time.Second, "stdout 上出现启动提示", func(s string) bool {
 		return strings.Contains(s, "控制面已启动")
 	})
-	addr := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(out), "控制面已启动:"))
-	if addr == "" || !strings.Contains(addr, ":") {
+	addr := masterAddrFrom(out)
+	if addr == "" {
 		t.Fatalf("启动提示里没有可用的地址: %q", out)
 	}
 	return addr, stdout
+}
+
+// masterAddrFrom 从 stdout 里抠出主控的监听地址。
+//
+// ⚠️ **不能对整段输出直接 TrimPrefix** —— 给了 -rules-file 时,「规则文件已更新」
+// 那行会打在「控制面已启动」**之前**(预读在前,见 runMaster)⇒
+// 整段输出的开头并不是「控制面已启动:」。
+func masterAddrFrom(out string) string {
+	const mark = "控制面已启动:"
+	idx := strings.Index(out, mark)
+	if idx < 0 {
+		return ""
+	}
+	rest := out[idx+len(mark):]
+	if nl := strings.IndexAny(rest, "\r\n"); nl >= 0 {
+		rest = rest[:nl]
+	}
+	return strings.TrimSpace(rest)
 }
 
 // writeMasterSecrets 写一份密钥文件(**占位密钥**)。
@@ -866,4 +894,55 @@ func TestT52_8_规则文件写坏了只记日志不崩(t *testing.T) {
 			t.Fatalf("应当沿用旧配置(版本 1、并发 4),实际: %+v", hb.Config)
 		}
 	}
+}
+
+// TestT52_9_命令行开关名与值被认出来 是 I-2 的用例。
+//
+// ⚠️ **必须真的走 parseCommand** —— 直接构造 options{} 结构体是**绕开 flag 解析**的,
+// 开关名写错了(比如把 `-rules-file` 写成 `-rulesfiles`)也没有任何测试会发现。
+//
+// ⚠️ **「开关名 + 值」两条都要钉死** —— 只钉值不钉名,换个名字照样全绿。
+func TestT52_9_命令行开关名与值被认出来(t *testing.T) {
+	t.Run("两个开关名与值", func(t *testing.T) {
+		// ⚠️ **flag 的报错输出不要打到 os.Stderr** —— 免得测试日志里全是噪音。
+		var buf bytes.Buffer
+		cmd, err := parseCommand([]string{
+			cmdMaster,
+			"-rules-file=/tmp/rules.json",
+			"-rules-interval=5s",
+		}, &buf)
+		if err != nil {
+			t.Fatalf("解析失败: %v(flag 输出=%q)", err, buf.String())
+		}
+		if cmd.opts.rulesFile != "/tmp/rules.json" {
+			t.Fatalf("rulesFile = %q, 期望 %q", cmd.opts.rulesFile, "/tmp/rules.json")
+		}
+		if cmd.opts.rulesInterval != 5*time.Second {
+			t.Fatalf("rulesInterval = %v, 期望 5s", cmd.opts.rulesInterval)
+		}
+	})
+
+	t.Run("不给这两个开关时的默认值", func(t *testing.T) {
+		var buf bytes.Buffer
+		cmd, err := parseCommand([]string{cmdMaster}, &buf)
+		if err != nil {
+			t.Fatalf("解析失败: %v(flag 输出=%q)", err, buf.String())
+		}
+		// ⚠️ **默认不启用下发** —— 不给 -rules-file 就一个字节都不下发。
+		if cmd.opts.rulesFile != "" {
+			t.Fatalf("rulesFile 默认 = %q, 期望空串", cmd.opts.rulesFile)
+		}
+		if cmd.opts.rulesInterval != defaultRulesInterval {
+			t.Fatalf("rulesInterval 默认 = %v, 期望 %v", cmd.opts.rulesInterval, defaultRulesInterval)
+		}
+	})
+
+	t.Run("开关名拼错要被拒", func(t *testing.T) {
+		// ⚠️ **这条是「开关名有护栏」的正面证明** —— 名字不对就该报错,
+		// 而不是「安静地什么都不发生」。
+		var buf bytes.Buffer
+		if _, err := parseCommand([]string{cmdMaster, "-rulesfiles=/tmp/rules.json"}, &buf); err == nil {
+			t.Fatal("拼错的开关名应当报错")
+		}
+	})
 }

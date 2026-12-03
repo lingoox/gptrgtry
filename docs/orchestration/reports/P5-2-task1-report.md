@@ -19,6 +19,7 @@
 | 变异自证 | P52-M1 / M2 / M3 **三条全部按预期变红**,每条都用**仓库外**的 pristine 副本 `cp` 回去 + `sha1sum` 复核(见 §5) |
 | 凭据卫生 | 代码 / 测试 / 文档 / 提交里只有占位密钥 `test-control-secret`;测试全部离线(`httptest` / 临时端口) |
 | 第三方依赖 | **零**(只用标准库) |
+| **修复轮 1/5** | 评审没过 ⇒ 进了**修复轮 1/5**(I-1 补回被删的既有断言 / I-2 补 `-rules-file`、`-rules-interval` 的命令行解析护栏 / I-3 字段名拼错必须报错 + 新增 T52.23 与变异 P52-M12 / D-4「已启动」提示挪到预读之后 / D-5 订正本报告 §3.2 的定性)。详见 **`docs/orchestration/reports/P5-2-task1-fix1-report.md`** |
 
 ---
 
@@ -149,6 +150,18 @@ P52-M1 是「内容变了**不** `version++` ⇒ 应红 T52.6」。
 
 ### 3.2 `cmd/control/main.go` —— 首读从 `reloadRules` 挪到 `runMaster`
 
+> **【修复轮 1/5 订正 · D-5】本节原来的定性是错的,保留原文以便追溯。**
+>
+> 原文把「启动时先读一次规则文件」写成「与参考实现的偏离」——
+> ⚠️ **它本来就在参考实现里**:方案 §3.7 的 `runMaster` 尾部就写着
+> `if configs.Path() != "" { reportReload(configs, stdout) }`(首读在 `Serve` 之前)。
+> ⇒ **它不是偏离**,是本任务照抄参考实现的结果。
+> ⇒ 真正的偏离只有 §3.1(版本号自增拆两支)与 §3.3(`reloadRules` 里不重复首读)。
+> ⇒ 修复轮 1/5 另按方案 §3.7 把「控制面已启动」那行提示挪到了**预读之后**
+> (见 `docs/orchestration/reports/P5-2-task1-fix1-report.md`)。
+>
+> 下面两段原文照留,**不要再拿它当「偏离」的依据**。
+
 参考实现在 `reloadRules` 循环**之前**没有首读,`reloadRules` 内部也没有首读
 (第一次 `Reload` 要等到第一个 ticker 触发,默认 2 秒之后)。
 
@@ -174,6 +187,10 @@ P52-M1 是「内容变了**不** `version++` ⇒ 应红 T52.6」。
 顺带把「重读一次并记日志」抽成了 `reportReload`(首读与循环共用同一段逻辑,避免两份代码漂)。
 
 ### 3.3 `cmd/control/main.go` —— `reloadRules` 里不再首读
+
+> **【修复轮 1/5 订正 · D-5】** 与 §3.2 配套:首读归 `runMaster`,`reloadRules` 只负责「按间隔重读」。
+> 这一条**仍然是偏离**(参考实现的 `reloadRules` 里也没有首读,但它在 `runMaster` 里有),
+> 保留原文。
 
 与 §3.2 配套:首读归 `runMaster`,`reloadRules` 只负责「按间隔重读」。
 `reloadRules` 的路径为空(没给 `-rules-file`)时仍然直接返回,一个 goroutine 都不起。

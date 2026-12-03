@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -248,4 +249,51 @@ func newConfigServer(t *testing.T, clk *testClock, secrets map[string]string, cs
 	srv := httptest.NewServer(NewServer(reg, secrets, WithConfigStore(cs)).Handler())
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// T52.23 · 规则文件里**字段名拼错** ⇒ 必须报错,并沿用旧配置。
+//
+// ⚠️ **为什么这条最要紧**:普通 `json.Unmarshal` 遇到不认识的字段名
+// (`globalRate`,而 json tag 是 `global_rate`)**照单全收地忽略掉** ⇒
+// 不报错、不留痕迹 ⇒ **全局限流被静默关掉**,运维以为限流开着、其实没开。
+// ⇒ 必须用 `DisallowUnknownFields` 让它**报错**。
+func TestConfigStore_字段名拼错时报错并沿用旧配置(t *testing.T) {
+	path := rulesPath(t)
+	cs := NewConfigStore(path)
+
+	want := control.NodeConfig{Concurrency: 4, Rate: 2, Burst: 8, GlobalRate: 10, GlobalBurst: 20}
+	writeRules(t, path, `{"concurrency":4,"rate":2,"burst":8,"global_rate":10,"global_burst":20}`)
+	if changed, err := cs.Reload(); err != nil || !changed {
+		t.Fatalf("首次重读应当成功且 changed=true,实际 changed=%v err=%v", changed, err)
+	}
+
+	t.Run("字段名拼错(globalRate)", func(t *testing.T) {
+		writeRules(t, path, `{"concurrency":4,"globalRate":5,"RATE":9}`)
+		changed, err := cs.Reload()
+		if err == nil {
+			t.Fatal("字段名拼错时应当报错(否则限流会被静默关掉)")
+		}
+		if changed {
+			t.Fatal("字段名拼错时 changed 应当是 false")
+		}
+		// ⚠️ **错误文本要点名那个字段** —— 运维得知道打错了哪个字。
+		if !strings.Contains(err.Error(), "globalRate") {
+			t.Fatalf("错误文本里应当点名 globalRate,实际: %v", err)
+		}
+		// ⚠️ **旧配置必须原封不动** —— 版本号也不许动。
+		assertSnapshot(t, cs.Snapshot(), 1, want)
+	})
+
+	t.Run("文件里有第二个 JSON", func(t *testing.T) {
+		// ⚠️ **`Decode` 只读第一个** —— 后面的会被静默忽略 ⇒ 也要报错。
+		writeRules(t, path, `{"concurrency":4} {"concurrency":9}`)
+		changed, err := cs.Reload()
+		if err == nil {
+			t.Fatal("文件里有第二个 JSON 时应当报错")
+		}
+		if changed {
+			t.Fatal("文件里有第二个 JSON 时 changed 应当是 false")
+		}
+		assertSnapshot(t, cs.Snapshot(), 1, want)
+	})
 }

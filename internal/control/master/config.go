@@ -1,6 +1,7 @@
 package master
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -56,9 +57,19 @@ func (s *ConfigStore) Reload() (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("读规则文件 %s 失败: %w", s.path, err)
 	}
+	// ⚠️ **不许静默忽略拼错的字段名** —— `json.Unmarshal` 遇到 `globalRate`
+	// (json tag 是 `global_rate`)**照单全收地忽略掉** ⇒ 全局限流被静默关掉,
+	// 而且**不报错、不留痕迹** ⇒ 运维以为限流开着,其实没开。
+	// ⇒ 用 `DisallowUnknownFields` 让它**报错** ⇒ 沿用旧配置 + 日志里看得见。
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
 	var cfg control.NodeConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return false, fmt.Errorf("规则文件 %s 不是合法的 JSON: %w", s.path, err)
+	if err := dec.Decode(&cfg); err != nil {
+		return false, fmt.Errorf("规则文件 %s 不是合法的 JSON(或含不认识的字段): %w", s.path, err)
+	}
+	// ⚠️ **不许有第二个 JSON** —— `Decode` 只读第一个,后面的会被静默忽略。
+	if dec.More() {
+		return false, fmt.Errorf("规则文件 %s 里有多余的内容", s.path)
 	}
 	if err := cfg.Validate(); err != nil {
 		return false, fmt.Errorf("规则文件 %s 内容不合法: %w", s.path, err)
