@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-03 20:49:39",
+  "generated_at": "2026-12-03 23:55:38",
   "counts": {
     "done": 35,
-    "doing": 0,
-    "todo": 15,
+    "doing": 1,
+    "todo": 14,
     "blocked": 0,
     "human": 4
   },
   "next": "P5-1",
-  "next_todo": "P5-1",
-  "in_flight": [],
+  "next_todo": "X-4",
+  "in_flight": [
+    "P5-1"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -704,17 +706,17 @@
       "title": "节点注册与健康检查",
       "phase": "P5",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P4-1"
       ],
-      "stage": "",
-      "fix_round": "",
+      "stage": "review",
+      "fix_round": "3/5",
       "goal": "多节点部署时，节点向主控注册并上报健康。",
       "result": "主控能看到所有节点及其健康状态。",
       "human_only": false,
-      "agent": "",
-      "updated": "2026-12-01",
+      "agent": "rereview2=subagent(a8cea0a8c7769ebb4,resumed)",
+      "updated": "2026-12-03",
       "commit": "",
       "file": "docs/orchestration/tasks/P5-1.md"
     },
