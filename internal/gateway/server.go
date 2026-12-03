@@ -76,6 +76,10 @@ type Server struct {
 	whitelist *Whitelist
 	// authenticator 是访问令牌鉴权;nil ⇒ **不要求令牌**(P4-5 之前的行为)。
 	authenticator *TokenAuthenticator
+	// usageSink 是用量落库的出口;nil ⇒ **不记用量**。
+	//
+	// ⚠️ **不记不是错** —— 网关在没装用量存储时行为与本卡之前完全一致。
+	usageSink UsageSink
 }
 
 // ServerOptions 是网关的可调项;零值即可用。
@@ -104,6 +108,8 @@ type ServerOptions struct {
 	// ⚠️ **装了就必须带令牌** —— 鉴权在最前面,令牌不对的请求连白名单都进不去。
 	// ⚠️ **不装就是老行为** —— P4-1~P4-4 的既有调用方不受影响。
 	Authenticator *TokenAuthenticator
+	// UsageSink 是用量落库的出口;nil ⇒ **不记用量**。
+	UsageSink UsageSink
 }
 
 // NewServer 构造网关。
@@ -132,6 +138,7 @@ func NewServer(p AccountPool, c ClientFactory, opts ServerOptions) (*Server, err
 		rateLimitKey:  key,
 		whitelist:     opts.Whitelist,
 		authenticator: opts.Authenticator,
+		usageSink:     opts.UsageSink,
 	}, nil
 }
 
@@ -168,8 +175,11 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 	// ⇒ 早 capture 会拿不到令牌,用量会静默归不到 token id。
 	ctx := r.Context()
 
-	// ⚠️ **白名单在最前面** —— 不在名单里的请求连请求体都不读(L4):
+	// ⚠️ **白名单在鉴权之后** —— 不在名单里的请求连请求体都不读(L4):
 	// 不消耗限流令牌、不领号、不解析参数。
+	//
+	// ⚠️ **它排在鉴权之后是有讲究的** —— 先认「你是谁」(令牌),再判「你能不能来」(名单);
+	// 令牌不对的请求连名单都进不去(L12)。
 	if s.whitelist != nil && !s.whitelist.Allowed(r) {
 		writeIPNotAllowed(w)
 		return
@@ -207,13 +217,20 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request) {
 		var ge *gatewayError
 		if errors.As(err, &ge) {
 			writeError(w, ge.status, ge.kind, ge.message)
+			// ⚠️ **失败也要记** —— 失败数是分母的一部分,
+			// 只记成功会让「成功率」恒等于 100%(L3)。
+			s.recordUsage(ctx, r, 0, false, ge.kind)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, kindInternalError, "网关内部错误")
+		s.recordUsage(ctx, r, 0, false, kindInternalError)
 		return
 	}
 
 	writeJSON(w, http.StatusOK, buildImageResponse(s.now().Unix(), images))
+	// ⚠️ **响应写完之后才记** —— 客户端没拿到图就不算消耗(L7)。
+	// ⚠️ **一次请求只记一行** —— n 是几都在这一行里(L19)。
+	s.recordUsage(ctx, r, len(images), true, "")
 }
 
 // ⚠️ writeError 在**协议层**(openai.go)—— 本文件直接用它,不要再定义一份。
