@@ -333,3 +333,229 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>" -- \
    否则覆盖规则会反过来 —— **这一点已写进 `internal/cliconf` 的包注释**（说明本包只做解析）。
 6. **本 Task 没有碰 `cmd/gateway`**：网关进程入口（Task 2~4）现在可以直接
    `import "gptrgtry/internal/cliconf"` 读同一种格式的配置文件。
+
+
+---
+
+# P4-8 · Task 1 修复轮 1 —— 订正「格式规则写两遍」+ 测试环境隔离
+
+- **状态**：DONE
+- **执行者**：Task 1 worker（`superpowers:subagent-driven-development` 派发）
+- **日期**：2026-12-03
+- **分支 / worktree**：`worktree-feature+p2-imgapi-fingerprint-templates`
+  （`D:/lingoox_workspace/gptrgtry/.claude/worktrees/feature+p2-imgapi-fingerprint-templates`）
+- **commit**：`0baa0c67017fef0e0e20532bda499b6d6a423c62`
+  （`refactor(cli): 格式规则只留一份(包文档),ConfigFileArgs 注释不再重复;测试先清环境变量`）
+
+> 本轮背景：Task 1 的评审结论是 **Approved**（零 Critical、零 Important，7 条全是 Minor）。
+> 本轮**不是**修那些 Minor，而是**修方案自身的缺陷**（方案 §3.1 的参考代码与 §3.2 的说明文字
+> 自相矛盾 ⇒ 格式规则在同一个文件里写了两遍），再让代码跟上**协调方已订正**的方案。
+> ⚠️ 本轮**只动注释**（外加测试里两处调用方式）⇒ **代码语义一个字没变**
+> ⇒ 按 brief §五 **不做变异自证**（注释上的变异是假红，违反 loop-prompt 硬约束 #13）。
+
+---
+
+## 一、两个文件各改了什么
+
+### 1.1 `internal/cliconf/cliconf.go`（**整体替换成订正后的方案 §3.1 全文**）
+
+**逐字照抄** brief §二（= 订正后的 `docs/superpowers/plans/2026-12-03-p4-8-gateway-cmd-token-admin.md` §3.1；
+动手前已用 `diff` 核对两者**逐字一致**，`rc=0`）。与上一版的差异**全是注释**，共四类：
+
+1. 包文档新增「⚠️ **配置文件的格式规则只写在这一处**(下面各函数的注释里**不重复**)」那一段；
+2. 包文档里「格式:**一行一个开关**,**和命令行一模一样**」改成
+   「与命令行**用同一个开关名**」，并新增「⚠️ **只认 `-开关=值` 这一种写法**」那一段
+   （flag 包支持 `-开关 值` 空格分隔，**本解析器不支持** ⇒ 写错时报「flag provided but not defined」，
+   完全不指向真正原因，值得点破）；
+3. 包文档里「命令行里给的开关**覆盖**配置文件里的同名开关」补上了
+   「**这条由调用方保证**:文件读出来的参数必须排在命令行参数**前面**」+
+   `cmd/regtest` 的做法 `parseArgs = append(fileArgs, rest...)`；
+4. **`ConfigFileArgs` 的注释不再重复那几条规则**，只留一句「规则见包文档」+
+   「本函数**只返回文件里的参数**,不负责合并」。
+
+⇒ **上一轮顾虑 1（格式规则在同一个文件里写了两遍）已消除**：现在**唯一真源是包文档**。
+
+**语义未变的自证**（去掉注释行与空行后逐字比对 HEAD 版与新版）：
+
+```
+$ grep -v '^\s*//' internal/cliconf/cliconf.go | grep -v '^\s*$' > /d/tmp/new_code.txt
+$ git show HEAD:internal/cliconf/cliconf.go | grep -v '^\s*//' | grep -v '^\s*$' > /d/tmp/old_code.txt
+$ diff /d/tmp/old_code.txt /d/tmp/new_code.txt && echo "代码语义(去注释后)逐字未变"
+代码语义(去注释后)逐字未变
+```
+
+函数签名、解析逻辑、错误文本、行号计算（`lineNo := i + 1`）全部原样。
+
+### 1.2 `cmd/regtest/config_cliconf_test.go`（**只改两处**）
+
+| 改动 | 内容 |
+|---|---|
+| import | 加 `"io"`（`os` 保留，`os.WriteFile` 在用） |
+| 调 `parseFlags` 之前 | 加 `clearNetworkEnv(t)`；`parseFlags(..., os.Stderr)` ⇒ `parseFlags(..., io.Discard)` |
+
+配套注释（**brief §三 明确要求写明**，否则下一个人很可能「顺手修成」`parseFlagsOffline`）：
+
+```go
+	// ⚠️ 必须**先**清环境变量再调 parseFlags:旗标的默认值是在
+	// **注册旗标那一刻**读的环境变量,清晚了就来不及了。
+	// (同 cmd/regtest/main_test.go 里 parseFlagsOffline 的做法。)
+	//
+	// ⚠️ **不能用 parseFlagsOffline**:它会断言 opts.proxyFile == "",
+	// 而本用例的配置文件**恰恰**设了 proxy-file ⇒ 用它会当场 Fatalf,把测试改坏。
+	clearNetworkEnv(t)
+	o, err := parseFlags([]string{"-config", path}, io.Discard)
+```
+
+- `clearNetworkEnv` **直接调 `cmd/regtest/main_test.go` 里同一个包的那个**，**没有复制一份**；
+- `clearNetworkEnv` 清的是 `networkEnvVars` 那张表（`OPENAI_REFRESH_TOKEN` / `OPENAI_ACCESS_TOKEN` /
+  `OPENAI_PROXY*` / `OPENAI_PASSWORD` / `OPENAI_TOTP_SECRET` 等），
+  **不含**本用例的 `TEST_CONFIG_TOKEN` ⇒ 用例断言不受影响；
+- `writeSharedConfig` **留着**（评审提的「与 `config_test.go` 的 `writeConfig` 重复」是 Minor，
+  记在 `docs/orchestration/deferred-minors.md` 里，留给整分支评审裁定，**本轮不处理**）；
+- **断言一个字未改**。
+
+---
+
+## 二、验收命令的真实输出
+
+### 2.1 完工（`go build` / `go vet` / `go test` 全仓）
+
+```
+$ env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN -u OPENAI_SESSION_TOKEN -u OPENAI_ACCOUNT_ID \
+    go build ./... && go vet ./... && go test ./... -count=1
+build OK
+vet OK
+ok  	gptrgtry/cmd/regtest	0.649s
+ok  	gptrgtry/internal/auth	0.316s
+ok  	gptrgtry/internal/browserfp	0.677s
+ok  	gptrgtry/internal/cliconf	0.710s
+ok  	gptrgtry/internal/fingerprint	0.672s
+ok  	gptrgtry/internal/gateway	0.349s
+ok  	gptrgtry/internal/httpclient	0.858s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.593s
+ok  	gptrgtry/internal/mailbox	1.685s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pkce	0.673s
+ok  	gptrgtry/internal/pool	4.768s
+ok  	gptrgtry/internal/pool/authrefresh	0.227s
+ok  	gptrgtry/internal/pool/errmap	0.658s
+ok  	gptrgtry/internal/pool/imgquota	0.297s
+ok  	gptrgtry/internal/pool/sqlite	2.959s
+ok  	gptrgtry/internal/prooftoken	0.875s
+ok  	gptrgtry/internal/proxy	0.274s
+ok  	gptrgtry/internal/register	0.316s
+ok  	gptrgtry/internal/sentinel	0.326s
+ok  	gptrgtry/internal/so	0.554s
+ok  	gptrgtry/internal/token	1.176s
+ok  	gptrgtry/internal/totp	0.454s
+ok  	gptrgtry/internal/turnstile	0.743s
+ok  	gptrgtry/internal/usage	1.099s
+ok  	gptrgtry/internal/util	0.838s
+```
+
+**`cmd/regtest` 的既有测试全部照旧通过**（`cmd/regtest/config_test.go`、`cmd/regtest/main.go` 一字未改）。
+
+### 2.2 索引版 gofmt（**两个文件都为空**）
+
+```
+$ for f in internal/cliconf/cliconf.go cmd/regtest/config_cliconf_test.go; do
+    git show ":$f" | gofmt -d          # 必须为空
+  done
+--- internal/cliconf/cliconf.go
+--- cmd/regtest/config_cliconf_test.go
+=== 结束 ===
+```
+
+### 2.3 本 Task 的目标测试
+
+```
+$ env -u OPENAI_API_KEY -u OPENAI_ACCESS_TOKEN -u OPENAI_SESSION_TOKEN -u OPENAI_ACCOUNT_ID \
+    go test ./internal/cliconf/ ./cmd/regtest/ -count=1
+ok  	gptrgtry/internal/cliconf	0.752s
+ok  	gptrgtry/cmd/regtest	0.448s
+```
+
+逐条（`-v`）：
+
+```
+--- PASS: TestSplitConfigArg (0.00s)
+--- PASS: TestSplitConfigArg_NoConfig (0.00s)
+--- PASS: TestSplitConfigArg_MissingPath (0.00s)
+--- PASS: TestConfigFileArgs (0.00s)
+--- PASS: TestConfigFileArgs_BadLineReportsLineNumber (0.00s)
+--- PASS: TestConfigFileArgs_EmptySwitch (0.00s)
+--- PASS: TestConfigFileArgs_MissingFile (0.00s)
+--- PASS: TestExpandEnv (0.00s)
+--- PASS: TestExpandEnv_MissingVariable (0.00s)
+--- PASS: TestConfigFileArgs_ExpandsEnv (0.00s)
+--- PASS: TestConfigFileArgs_MissingEnv (0.00s)
+ok  	gptrgtry/internal/cliconf	0.749s
+--- PASS: TestConfigFileArgs_MatchesRegtestParseFlags (0.00s)
+--- PASS: TestParseFlags_ConfigFile (0.00s)
+--- PASS: TestParseFlags_CommandLineOverridesConfig (0.00s)
+--- PASS: TestParseFlags_ConfigEnvExpansion (0.01s)
+--- PASS: TestParseFlags_ConfigMissingEnv (0.00s)
+--- PASS: TestParseFlags_ConfigBadLine (0.00s)
+--- PASS: TestParseFlags_ConfigMissingFile (0.00s)
+--- PASS: TestSplitConfigArg (0.00s)
+--- PASS: TestSplitConfigArg_MissingValue (0.00s)
+ok  	gptrgtry/cmd/regtest	0.448s
+```
+
+### 2.4 改动范围与提交
+
+```
+$ git diff --cached --stat
+ cmd/regtest/config_cliconf_test.go | 11 ++++++++++-
+ internal/cliconf/cliconf.go        | 32 ++++++++++++++++++--------------
+ 2 files changed, 28 insertions(+), 15 deletions(-)
+
+$ git status --short
+M  cmd/regtest/config_cliconf_test.go
+M  internal/cliconf/cliconf.go
+```
+
+⇒ **只动了 brief §一 允许的两个文件**；`internal/cliconf/cliconf_test.go`、`cmd/regtest/config.go`、
+`cmd/regtest/config_test.go`、`cmd/regtest/main.go` **一律未动**。
+
+提交（显式 pathspec，**没有** `git add -A` / `git add .`）：
+
+```
+$ git add -- internal/cliconf/cliconf.go cmd/regtest/config_cliconf_test.go
+$ git commit -m "refactor(cli): 格式规则只留一份(包文档),ConfigFileArgs 注释不再重复;测试先清环境变量
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>" --   internal/cliconf/cliconf.go cmd/regtest/config_cliconf_test.go
+[worktree-feature+p2-imgapi-fingerprint-templates 0baa0c6] refactor(cli): 格式规则只留一份(包文档),ConfigFileArgs 注释不再重复;测试先清环境变量
+ 2 files changed, 28 insertions(+), 15 deletions(-)
+```
+
+- 临时辅助文件 `/d/tmp/brief_cliconf.go`、`/d/tmp/plan_cliconf.go`、`/d/tmp/old_code.txt`、
+  `/d/tmp/new_code.txt` 已删，**未提交**；
+- **本轮没有造任何变异副本**（按 brief §五）；
+- 卡片 `docs/orchestration/tasks/P4-8.md` **未碰**。
+
+---
+
+## 三、顾虑
+
+1. **上一轮的顾虑 1 已消除**（格式规则只留包文档一处）；**顾虑 5 的落点更明确了** ——
+   包文档现在明确写着「命令行覆盖文件」**这条由调用方保证**（文件参数排在前面），
+   并点名 `cmd/regtest` 的做法 `parseArgs = append(fileArgs, rest...)`。
+   ⇒ **Task 2 的 `cmd/gateway` 必须照抄这个顺序**，否则覆盖方向会反过来；
+   方案 §3.3 的参考代码已经是这个顺序（已核）。
+2. **包文档里「只认 `-开关=值` 这一种写法」是新的行为约束说明**，但**代码本来就是这样**
+   （`ConfigFileArgs` 只在 `=` 处拆，flag 包支持而本解析器不支持的 `-开关 值` 会被当成
+   一个整体的开关名 ⇒ flag 报「flag provided but not defined」）。
+   ⇒ 这条只是把**既有行为写清楚**，不是新加的限制；但**写进文档就等于承诺**：
+   将来若有人想支持空格分隔，得同时改实现与这段文案。
+3. **本轮改动全在注释层 ⇒ 行为无变化 ⇒ 没有变异自证**。
+   按 loop-prompt 硬约束 #13，注释上的变异是「假红」，**故本轮不做**；
+   上一轮（代码语义层面的 P48-M1 / P48-M2）的自证证据仍然有效（代码一字未改）。
+4. **`clearNetworkEnv(t)` 用的是 `t.Setenv`**（把网络类环境变量置空串），
+   它把 `OPENAI_PROXY_FILE` 等也置空了 —— 这正是我们要的（防止默认值把测试带进真实网络）。
+   副作用：旗标的**默认值**在本用例里全是空串，因此断言里「配置文件里的值覆盖了默认值」
+   这一层反而更干净。**没有**把 `clearNetworkEnv` 复制到本文件（直接调 `main_test.go` 里那个）。
+5. **评审提的 7 条 Minor 本轮一条未处理**（按 brief §三 §3.2，`writeSharedConfig` 的重复
+   明确留给整分支评审裁定）。其中「与 `config_test.go` 的 `writeConfig` 重复」记在
+   `docs/orchestration/deferred-minors.md`。
