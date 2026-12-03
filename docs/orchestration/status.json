@@ -1,17 +1,17 @@
 {
-  "generated_at": "2026-12-04 04:19:22",
+  "generated_at": "2026-12-04 04:34:01",
   "counts": {
-    "done": 37,
+    "done": 38,
     "doing": 2,
-    "todo": 13,
+    "todo": 16,
     "blocked": 0,
     "human": 4
   },
   "next": "P5-3",
-  "next_todo": null,
+  "next_todo": "X-5",
   "in_flight": [
     "P5-3",
-    "X-4a"
+    "X-4b"
   ],
   "tasks": [
     {
@@ -235,6 +235,47 @@
       "updated": "2026-12-01",
       "commit": "235b202,4f1aee5,4d8154d,06731f1,9c0ac38,08f9972",
       "file": "docs/orchestration/tasks/P2-6.md"
+    },
+    {
+      "id": "X-5",
+      "title": "额度 remaining 的 null 与 0 必须分开（别把「上游没报数」当成额度用完）",
+      "phase": "X",
+      "tier": "now",
+      "status": "todo",
+      "deps": [
+        "P3-6"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "让 internal/imgapi 保住上游 remaining 的「null（没报数）」与「0（真用完了）」的区别，并让账号池侧的额度桥包按「未知」落库。",
+      "result": "上游 remaining 为 null 时账号池落的是 NULL（未知），该账号不会被误标成额度耗尽；上游真的报 0 时才落成 quota_exhausted。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-04",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-5.md"
+    },
+    {
+      "id": "X-6",
+      "title": "错误文本与代理脱敏的凭据面收口（sig= 兜底 / transport 错误一律脱敏 / 标签形状扩充 / 无协议代理）",
+      "phase": "X",
+      "tier": "now",
+      "status": "todo",
+      "deps": [
+        "P2-3",
+        "P2-4",
+        "P2-5",
+        "P3-5"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "把 internal/imgapi 与 internal/proxy 里剩下的凭据泄漏面（裸 sig= / transport 错误没脱敏 / 标签形状只认最后一段 / 无协议代理写法）一次收口，并把代理脱敏下沉到共享叶子包。",
+      "result": "错误文本里不再出现任何凭据形态（含上游裸回显的 sig=、transport 错误里的 URL 与 token、标签在任意一段的 password_hash/token_value）；代理脱敏只有一份实现，无协议写法也不漏口令。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-04",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-6.md"
     },
     {
       "id": "P1-3",
@@ -750,12 +791,12 @@
         "P3-4",
         "P5-1"
       ],
-      "stage": "review",
-      "fix_round": "1/5",
+      "stage": "impl",
+      "fix_round": "2/5",
       "goal": "账号池跨节点共享，保证同一账号不被两个节点同时使用。",
       "result": "跨节点场景下账号不被重复借出。",
       "human_only": false,
-      "agent": "review2=subagent(a4e0f736d81ac7473)",
+      "agent": "fix2=subagent(a0497cf57b7bd7a25)",
       "updated": "2026-12-04",
       "commit": "932296b,fc646a6,a4d21bd,753ba05",
       "file": "docs/orchestration/tasks/P5-3.md"
@@ -765,18 +806,18 @@
       "title": "遗留 Minor 的合并前分诊（前半 M1~M340）",
       "phase": "X",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P4-8"
       ],
-      "stage": "impl",
+      "stage": "archive",
       "fix_round": "",
       "goal": "把 deferred-minors.md 里前一半（M1~M340）的每一条 Minor 都归类成 fixed / accepted / todo 之一，并写明理由。",
       "result": "M1~M340 每一条都有明确状态与一句理由；核对脚本对这一段全绿。",
       "human_only": false,
       "agent": "exec1=subagent(ab8359de9bd7b7a95)",
       "updated": "2026-12-04",
-      "commit": "",
+      "commit": "8d74aaf",
       "file": "docs/orchestration/tasks/X-4a.md"
     },
     {
@@ -784,17 +825,17 @@
       "title": "遗留 Minor 的合并前分诊（后半 M341~M669）",
       "phase": "X",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P4-8",
         "X-4a"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "把 deferred-minors.md 里后一半（M341~M669）的每一条 Minor 都归类成 fixed / accepted / todo 之一，并写明理由。",
       "result": "M341~M669 每一条都有明确状态与一句理由；核对脚本对这一段全绿。",
       "human_only": false,
-      "agent": "",
+      "agent": "exec1=subagent(a1aeafe40a25d03dd)",
       "updated": "2026-12-04",
       "commit": "",
       "file": "docs/orchestration/tasks/X-4b.md"
@@ -820,6 +861,45 @@
       "updated": "2026-12-03",
       "commit": "",
       "file": "docs/orchestration/tasks/X-4.md"
+    },
+    {
+      "id": "X-7",
+      "title": "重试时长加上限钳制（time.Duration 溢出成负数 ⇒ 正在被限流的号被立刻重试）",
+      "phase": "X",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P2-3"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "让 internal/imgapi 解析出来的重试时长有一个上限，极大值不再溢出成负数。",
+      "result": "上游给出荒谬的重试秒数时，账号池拿到的是一个**有上限的正数**（不是负数、不是乱值），正在被限流的号不会被立刻再打一次。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-04",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-7.md"
+    },
+    {
+      "id": "X-8",
+      "title": "pool.Store.SetStatus 不许把状态置成 in_use（否则能造出永久回收不掉的号）",
+      "phase": "X",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "P3-4",
+        "P5-3"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "在存储层挡住 SetStatus(id, in_use)，杜绝造出「status=in_use 但没有租约到期时刻」的号。",
+      "result": "SetStatus 置 in_use 会返回错误且不改库；于是不存在「永久卡在 in_use」的号。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-04",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-8.md"
     },
     {
       "id": "P0-7",
@@ -910,7 +990,7 @@
       "result": "任何身份模板配置错误都不会把邮箱带进日志或错误回显。",
       "human_only": false,
       "agent": "",
-      "updated": "2026-12-02",
+      "updated": "2026-12-04",
       "commit": "",
       "file": "docs/orchestration/tasks/P3-12.md"
     },

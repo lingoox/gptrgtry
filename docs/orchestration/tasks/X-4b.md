@@ -3,26 +3,26 @@ id: X-4b
 title: 遗留 Minor 的合并前分诊（后半 M341~M669）
 phase: X
 tier: next
-status: todo
-stage: ""
+status: doing
+stage: "impl"
 deps: [P4-8, X-4a]
 goal: "把 deferred-minors.md 里后一半（M341~M669）的每一条 Minor 都归类成 fixed / accepted / todo 之一，并写明理由。"
 result: "M341~M669 每一条都有明确状态与一句理由；核对脚本对这一段全绿。"
 human_only: false
 estimate: "3h"
-agent: ""
-started: ""
+agent: "exec1=subagent(a1aeafe40a25d03dd)"
+started: "2026-12-04"
 updated: "2026-12-04"
 commit: ""
 plan: ""
 acceptance:
-  - python docs/orchestration/check_minor_status.py --list   # 退出码 0，且列表里不出现 M341~M669
+  - python docs/orchestration/check_minor_status.py --list   # 本段无遗漏：输出里不出现 M341~M669
   - git diff --stat -- docs/orchestration/deferred-minors.md  # 只动了状态行
 ---
 
 # X-4b 遗留 Minor 的合并前分诊（后半 M341~M669）
 
-**层级**：`next` · **状态**：`todo` · **依赖**：[P4-8]
+**层级**：`next` · **状态**：`doing` · **依赖**：[P4-8, X-4a]
 ## 全局约束（对本卡同样生效）
 
 - **真实凭据只走环境变量 / 命令行参数。** 代码、测试、文档、提交里不出现真实邮箱、密码、token、TOTP 密钥、代理口令。测试一律用占位值（如 `test-access-token`）。
@@ -58,13 +58,31 @@ python docs/orchestration/check_minor_status.py --list
 ```
 ⚠️ **退出码 0**（= 全部 669 条都已分诊完才算 0 —— 分两段做时，**后半段没做完之前退出码必然是 1**），
 ⇒ 所以你**真正的验收标准是**：
-**输出里的「状态未落三类 / 缺状态行」列表中不出现任何 `M1`~`M340` 的条目**，
-且「已分诊(fixed/accepted/todo)」这一行的数字**比你开工前至少多了 243**。
+**输出里的「状态未落三类 / 缺状态行」列表中不出现任何 `M341`~`M669` 的条目**
+⇒ 即「**本段无遗漏**」。
+
+⚠️ **不要拿「已分诊计数增加了多少」当判据** ——
+`check_minor_status.py` 判「已分诊」用的是**子串匹配**（状态里含 `fixed` / `accepted` / `todo` 就算），
+所以开工前那些**已经是 `todo` 的条目本来就已被计入** ⇒ 「+N」这种数字**没有意义**
+（**协调方已订正**：X-4a 卡片里原写的「+161」在算术上不可能达成，见 `X-4a-report.md` §五 顾虑 1）。
+⇒ **本卡只看「本段无遗漏」。**
 
 ```bash
 git diff --stat -- docs/orchestration/deferred-minors.md
 ```
 ⚠️ **只应该动状态行** —— 不许动标题、不许动正文、不许改小节顺序。
+
+### 开工前的基线（**协调方 2026-12-04 归档 X-4a 时实测**）
+
+| 项 | 值 |
+|---|---|
+| 条目总数 | **669** |
+| 已落三类 | **593** |
+| **未落三类** | **76**（最早的未分诊条目是 **M389**） |
+| M1~M340 | ✅ **已全部落类**（X-4a 已归档，commit `8d74aaf`） |
+
+⇒ **本段（M341~M669，329 条）里待判的是那 76 条**（M389 起）。
+⇒ 做完这 76 条 ⇒ 脚本的「状态未落三类」应为 **0** ⇒ **退出码 0**。
 
 ## 依赖
 - P4-8（本分支的 P4 阶段收尾）
@@ -75,12 +93,11 @@ git diff --stat -- docs/orchestration/deferred-minors.md
   ⇒ 写成 `todo（**必须修**：理由…）` 并**在报告里单列一张「建议新开的卡」清单**（卡号留给协调方分配）。
 - ⚠️ **判断依据只准用「已提交的代码」** ——
   用 `git show HEAD:<path>`、`git diff master...HEAD -- <path>`，
-  ⚠️ **不许直接 `Read` 工作区里的源文件**：此刻工作区是 **P5-3 修复轮的变异自证现场**（**故意改坏的实现**）
+  ⚠️ **不许直接 `Read` 工作区里的源文件**：此刻工作区是 **P5-3 修复轮 2/5 的变异自证现场**（**故意改坏**的实现）
   ⇒ 读了会误判（把「故意改坏」当成「缺陷」）。
 - ⚠️ **不许跑 `go build` / `go vet` / `go test`** —— 同上（会测一份故意改坏的实现，结论必然是假的）。
 - ⚠️ ⚠️ **提交必须带 pathspec** —— 此刻**索引里压着别的执行者的文件**
-  （`internal/pool/store.go` / `internal/pool/sqlite/sqlite.go` / `internal/pool/pooltest/suite.go` /
-  `internal/pool/sqlite/sqlite_test.go` —— 那是 **P5-3 修复轮正在做的变异自证**，**不是你的东西**）
+  （`internal/pool/store.go` / `internal/pool/pooltest/suite.go` —— 那是 **P5-3 修复轮 2/5 的活**，**不是你的东西**）
   ⇒ **不带 pathspec 的 `git commit`（或 `git commit -a`）会把它们一起提交进去** ⇒ **绝对不许**。
   ⇒ 只提交你这两个文件：
   ```bash
@@ -88,6 +105,8 @@ git diff --stat -- docs/orchestration/deferred-minors.md
   git commit --only -m "..." -- docs/orchestration/deferred-minors.md docs/orchestration/reports/X-4b-report.md
   ```
   ⚠️ **`git commit --only -- <paths>`** = 只提交列出的文件，**索引里别人的暂存内容原样留着**。
+  ⚠️ **如果 `git commit` 报 `index.lock` 存在**（另一个执行者正在提交）⇒ **等 10 秒再试一次**，
+  ⚠️ **不要**用 `git add -A` 绕开（那会把别人的文件扫进来）。
 - ⚠️ **不许改 `docs/orchestration/` 里的其它文件**（卡片、status.json、README、sync.py、check_minor_status.py）。
 - ⚠️ **不许改 `docs/superpowers/**`**（方案与简报）。
 - ⚠️ **「已拆卡 → 见 [P2-10]」这种形态不算归类** —— 要改写成三类之一：
@@ -151,3 +170,5 @@ git diff --stat -- docs/orchestration/deferred-minors.md
 | 时间 | 动作 | 执行者 | commit | 结果 |
 |---|---|---|---|---|
 | 2026-12-04 | 建卡（从 X-4 拆出；分两段串行做，本卡是后半段） | 协调方 | — | 已登记 |
+| 2026-12-04 | ⚠️ **协调方订正了本卡的验收判据** | 协调方 | — | 原「已分诊比开工前至少多 243」**作废**（子串匹配 ⇒ 开工前的 `todo` 本来就被计入 ⇒ 「+N」无意义）⇒ 改为「**本段无遗漏**」；**并补上开工前的基线**：669 条 / 已落三类 593 / **未落三类 76（最早 M389）** |
+| 2026-12-04 | **派发分诊（后半 M341~M669）** | 协调方 | — | `status: doing` · `stage: impl` · `agent: exec1=subagent(a1aeafe40a25d03dd)`；⚠️ 与 **P5-3 修复轮 2/5** 并行 ⇒ 提交必须带 pathspec（已写进卡片的「坑」一节） |

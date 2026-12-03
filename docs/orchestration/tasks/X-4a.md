@@ -3,8 +3,8 @@ id: X-4a
 title: 遗留 Minor 的合并前分诊（前半 M1~M340）
 phase: X
 tier: next
-status: doing
-stage: "impl"
+status: done
+stage: "archive"
 deps: [P4-8]
 goal: "把 deferred-minors.md 里前一半（M1~M340）的每一条 Minor 都归类成 fixed / accepted / todo 之一，并写明理由。"
 result: "M1~M340 每一条都有明确状态与一句理由；核对脚本对这一段全绿。"
@@ -13,16 +13,16 @@ estimate: "3h"
 agent: "exec1=subagent(ab8359de9bd7b7a95)"
 started: "2026-12-04"
 updated: "2026-12-04"
-commit: ""
+commit: "8d74aaf"
 plan: ""
 acceptance:
-  - python docs/orchestration/check_minor_status.py --list   # 退出码 0，且列表里不出现 M1~M340
+  - python docs/orchestration/check_minor_status.py --list   # 本段无遗漏：输出里不出现 M1~M340
   - git diff --stat -- docs/orchestration/deferred-minors.md  # 只动了状态行
 ---
 
 # X-4a 遗留 Minor 的合并前分诊（前半 M1~M340）
 
-**层级**：`next` · **状态**：`todo` · **依赖**：[P4-8]
+**层级**：`next` · **状态**：`done` · **依赖**：[P4-8]
 ## 全局约束（对本卡同样生效）
 
 - **真实凭据只走环境变量 / 命令行参数。** 代码、测试、文档、提交里不出现真实邮箱、密码、token、TOTP 密钥、代理口令。测试一律用占位值（如 `test-access-token`）。
@@ -58,8 +58,15 @@ python docs/orchestration/check_minor_status.py --list
 ```
 ⚠️ **退出码 0**（= 全部 669 条都已分诊完才算 0 —— 分两段做时，**后半段没做完之前退出码必然是 1**），
 ⇒ 所以你**真正的验收标准是**：
-**输出里的「状态未落三类 / 缺状态行」列表中不出现任何 `M1`~`M340` 的条目**，
-且「已分诊(fixed/accepted/todo)」这一行的数字**比你开工前至少多了 161**。
+**输出里的「状态未落三类 / 缺状态行」列表中不出现任何 `M1`~`M340` 的条目**
+⇒ 即「**本段无遗漏**」。
+
+⚠️ **不要拿「已分诊计数增加了多少」当判据** ——
+`check_minor_status.py` 判「已分诊」用的是**子串匹配**（状态里含 `fixed` / `accepted` / `todo` 就算），
+而开工前那 **142 条 `todo` 本来就被算进那 574 条里**
+⇒ 本段**最多**只能把数字从 574 推到 **593（+19）** ⇒ 「**+161**」在算术上**不可能**达成。
+⚠️ **协调方已确认这一点**（执行者 §五 顾虑 1）⇒ 归档时本卡的判据已订正为「本段无遗漏」，
+**X-4b 沿用同一条口径**（它的卡片里那句「+243」同样作废）。
 
 ```bash
 git diff --stat -- docs/orchestration/deferred-minors.md
@@ -152,3 +159,4 @@ git diff --stat -- docs/orchestration/deferred-minors.md
 |---|---|---|---|---|
 | 2026-12-04 | 建卡（从 X-4 拆出；分诊只针对已交付的 P0~P4，不等 P5-3） | 协调方 | — | 已登记 |
 | 2026-12-04 | **派发分诊（前半 M1~M340）** | 协调方 | — | `status: doing` · `stage: impl` · `agent: exec1=subagent(ab8359de9bd7b7a95)`；基线 669 条 / 已分诊 574 / 本段待判 **161** 条；核对脚本已就位 |
+| 2026-12-04 | **协调方独立验收 ⇒ 通过 ⇒ 归档** | 协调方 | `8d74aaf` | 执行者状态 **DONE_WITH_CONCERNS**（8 条顾虑）。协调方**不信报告、信命令**重跑：条目数 669→669 · M 集合不变 · **M1~M340 无一**落在「未落三类 / 缺状态行」列表 · `git diff -U0` 里全部增删行**都**是状态行（258 增 / 258 删）· 抽验 6 条分类有据（M25/M38/M78/M166/M203/M334）⇒ **通过**。<br>⚠️ **协调方订正了本卡的验收判据**：原「已分诊比开工前至少多 161」**在算术上不可能**（子串匹配 ⇒ 上限 +19，执行者已实测 574→593）⇒ 改为「**本段无遗漏**」。<br>⇒ 顾虑 2（M7）**升级成新卡 [X-5]**；顾虑 3/4/5/6/7/8 见 `docs/orchestration/reports/X-4a-report.md` §五。 |
