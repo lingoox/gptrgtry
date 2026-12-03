@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03 19:38:56",
+  "generated_at": "2026-12-03 19:53:44",
   "counts": {
     "done": 33,
     "doing": 1,
@@ -672,14 +672,14 @@
       "deps": [
         "P4-8"
       ],
-      "stage": "impl",
+      "stage": "review",
       "fix_round": "",
       "goal": "运维能用一条命令查某个对外访问令牌的历史用量（请求数、成功数、失败数、出的图张数）。",
       "result": "网关的用量能按令牌查出来 —— 吊销掉的令牌也查得到它的历史。",
       "human_only": false,
-      "agent": "subagent(af1a9e08cf184e1e8)",
+      "agent": "impl1=subagent(af1a9e08cf184e1e8); review1=subagent(a7b3234b0f9a2f912)",
       "updated": "2026-12-03",
-      "commit": "",
+      "commit": "8a1f95d",
       "file": "docs/orchestration/tasks/P4-10.md"
     },
     {
