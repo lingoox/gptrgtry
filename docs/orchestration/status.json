@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-03 11:29:02",
+  "generated_at": "2026-12-03 11:46:15",
   "counts": {
     "done": 29,
-    "doing": 0,
-    "todo": 16,
+    "doing": 1,
+    "todo": 15,
     "blocked": 0,
     "human": 4
   },
   "next": "P4-6",
-  "next_todo": "P4-6",
-  "in_flight": [],
+  "next_todo": "P4-7",
+  "in_flight": [
+    "P4-6"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -588,17 +590,17 @@
       "title": "usage 落库（按 apikey 查生图用量）",
       "phase": "P4",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P4-2",
         "P4-5"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "记录每次生图的使用情况，支持按 apikey 查询。",
       "result": "能按 apikey 查出历史生图次数、成功数、消耗额。",
       "human_only": false,
-      "agent": "",
+      "agent": "subagent(aadaf8e069d59da02)",
       "updated": "2026-12-03",
       "commit": "",
       "file": "docs/orchestration/tasks/P4-6.md"
