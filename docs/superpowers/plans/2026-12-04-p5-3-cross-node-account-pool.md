@@ -960,6 +960,7 @@ func runCases(t *testing.T, open func(t *testing.T) (pool.Store, Clock)) {
 | **T53.27** | worker · `ctx` 取消时归还未处理的租约 | 一批认领里**中途 `ctx` 被取消** ⇒ **本批还没处理的那几个 claim 全部被归还**（⇒ 立刻就能被再次认领）⇒ **一次认领 ⇒ 恰好一次收尾**（⚠️ 归还要用**不被取消的 ctx**，否则归还自己就失败了）—— **第八轮补** |
 | **T53.28** | worker · `RefreshOne` 对非 `need_refresh` 的号**不续期** | 点名一个**不是 `need_refresh`** 的号 ⇒ **不认领、不调上游**（假续期器调用次数 = 0）⇒ 状态与 token 一个字都不许动 —— **第八轮补** |
 | **T53.29** | worker · **归还失败**不被静默吞掉 | `ReleaseMaintenance` 返回**非 `ErrLeaseLost`** 的错误 ⇒ 报告里 **`Failed` 递增 + 失败明细里有这个号的 id**（⚠️ `ErrLeaseLost` 仍然只算 `Skipped`）—— **第八轮补** |
+| **T53.30** | worker · **处理途中** `ctx` 被取消 ⇒ 那个号的租约仍被归还 | 取消点落在「**某个号正在处理**」的窗口里（不是「一号处理完、二号未处理」的批量窗口）⇒ **那个号的租约仍被归还**（⇒ 立刻能用 `ClaimForMaintenanceIDs` 再认领到）⇒ 状态仍是 `need_refresh`（取消时不该落状态）⇒ `Sweep` 的 error 仍是 `ctx.Err()` —— **第九轮补**（T53.27 验的是**批量**路径，本条验**单条**路径） |
 
 ⚠️ **每条用例都要有牙** —— 「断言了但恒真」= 没写。写完自己看一遍：
 把实现里的关键判断去掉，用例**必须变红**。
@@ -990,6 +991,7 @@ func runCases(t *testing.T, open func(t *testing.T) (pool.Store, Clock)) {
 | **P53-M20** | `claimMaintenanceByID` 里**去掉「永不碰 `in_use`」**（守卫退回 `status <> 'fresh'`）⇒ 会领到「租约已过期但未回收」的 in_use 号 | T53.26 |
 | **P53-M21** | `RefreshOne` 里**去掉「只有 need_refresh 才认领」的前置判断** ⇒ 对不是 need_refresh 的号也会认领 | T53.28 |
 | **P53-M22** | `releaseClaim` 里**重新吞掉所有归还错误**（忽略非 `ErrLeaseLost` 的错误）⇒ 归还失败不可观测 | T53.29 |
+| **P53-M23** | **单条归还路径**里去掉「不被取消的 ctx」（把 `releaseClaim` 内部那层 `context.WithoutCancel` 去掉，或把某一处调用点改回可取消的 ctx）⇒ 取消恰好落在「某个号正在处理」时，那个号的租约**挂到 TTL** ⇒ **号 20 分钟续不了期、也回不了池** | T53.30 |
 
 ### 6.1 硬约束
 
@@ -1468,3 +1470,27 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go internal/pool/p
 ⚠️ **编号**：**T53.20~T53.25 仍归 Task 4 / Task 5**（令牌库 / 用量库 / 接线 / 端到端）⇒
 修复轮 1/5 的四条新用例**从 T53.26 起编**（T53.26 / T53.27 / T53.28 / T53.29），
 变异同理从 **P53-M19 起编**（P53-M19~P53-M22）⇒ **不与后面几个 Task 的编号撞车**。
+
+### 第九轮（Task 2 修复轮 2/5 的开卡依据 —— 2026-12-04）
+
+- **scoped 复评的结论**：修复轮 1/5 的 **I-1 / I-2 / I-3 全部 ADDRESSED**，**无新的 Critical/Important** ⇒
+  修复轮 1/5 的三条 finding **不必再动**。
+- ⚠️ **但复评指出一条残留缺口（协调方判定为「修复轮 1/5 没做全」，不是可选的 Minor）**：
+  **单条归还路径仍用「可被取消的 ctx」** ——
+  `internal/pool/refresh.go:331,347,370,472,480,523,529` 与 `internal/pool/expiry.go:235,243`
+  调 `releaseClaim(ctx, claim)` 时传的是**可被取消的** ctx。
+  - **判据**：修复轮 1/5 的简报 §2.3 明文写的是「⚠️ **归还要用「不被取消的 ctx」**」
+    ⇒ **批量路径（`releaseClaims`）照做了，单条路径没照做** ⇒ 属**未做完**，不是「可以留」。
+  - **后果**：网关优雅停机用 ctx 取消 worker ⇒ 若取消恰好落在「**某个号正在处理**」的那一刻
+    ⇒ 那个号的归还被 `database/sql` 的 ctx 检查拒掉 ⇒ **租约挂到 TTL**（续期 20 分钟 / 到期 2 分钟）
+    ⇒ **20 分钟里这个号续不了期、也回不了池** ⇒ 「一次认领 ⇒ 恰好一次收尾」这条硬规则在这一条上不成立。
+- **本轮要做的事（F-4）**：
+  ① **所有**单条归还都用**不被取消的 ctx**（推荐在 `releaseClaim` **内部**统一套一层 `context.WithoutCancel(ctx)`
+     ⇒ 一次改动覆盖全部调用点，不会漏改；`releaseClaims` 批量路径**不许动**）；
+  ② 新用例 **T53.30**（取消点落在「**某个号正在处理**」的窗口 ⇒ 那个号的租约仍被归还 ⇒ 立刻能再认领）；
+  ③ 新变异 **P53-M23**（去掉那层 `WithoutCancel` ⇒ T53.30 必须变红）。
+- ⚠️ **复评的另外两条 Minor 本轮不做**（记档，合入前统一处置）：
+  「`releaseClaims` 与 `releaseClaim` 的判定逻辑重复两份」·「错误文案构造方式不一致（`fmt.Errorf("%s", …)` vs `errors.New(…)`）」。
+- ⚠️ **复评的范围外观察**：`cmd/gateway` 文案 ⇒ **Task 5**；TTL 只覆盖单次调用的注释 ⇒ **Task 5**；
+  `store.go` 里 `ClaimForMaintenanceIDs` 注释末行漏了 `in_use` ⇒ **下一轮统一措辞**（本轮不动）。
+- ⚠️ **编号**：T53.30 从 **T53.30** 起编、变异从 **P53-M23** 起编 ⇒ **仍不与 Task 4 / Task 5 的编号撞车**。
