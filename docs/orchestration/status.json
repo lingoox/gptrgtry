@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04 16:17:43",
+  "generated_at": "2026-12-04 17:14:25",
   "counts": {
     "done": 44,
     "doing": 1,
@@ -946,7 +946,7 @@
       "status": "doing",
       "deps": [],
       "stage": "impl",
-      "fix_round": "",
+      "fix_round": "1/5",
       "goal": "把三处「凭据可能进错误文本 / 报告」的小口子收掉：① 账号池失败明细的 Reason 原样存 err.Error()（M347）② 导入文件打不开时错误文本里带着完整路径（M564）③ internal/imgapi 的包级注释与薄转发仍指向本包实现（M729）。",
       "result": "失败明细与导入错误里不再出现邮箱 / token / 代理口令 / DSN 口令 / 文件路径；pool.Store 的接口注释把「错误文本不得含凭据」写死；imgapi 的注释指向 internal/util。",
       "human_only": false,
