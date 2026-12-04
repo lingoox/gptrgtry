@@ -7,7 +7,7 @@
 | 简报 | `.superpowers/sdd/2026-12-04-p5-3-cross-node-account-pool/task-5-fix5-brief.md` |
 | 简报说的基线 | `d137d16`（上一轮最后一个提交） |
 | **实际起点（HEAD）** | **`8dc77c0`**（协调方在本轮开工前落的「派发修复轮 5/5」提交，只动 `docs/orchestration/**`） |
-| 本轮提交 | 见 §9 |
+| 本轮提交 | **`5a91d3b`**（`fix(cliconf): 代理片段之后的敏感键值不再原样回显(F9/F10/F11,修复轮 5/5)`）＋ 本报告的补交提交 |
 | 改动文件 | `internal/cliconf/cliconf.go`、`internal/cliconf/cliconf_test.go`、本报告 |
 | 状态 | **DONE_WITH_CONCERNS**（三条缺陷都修好了；顾虑见 §6.3 与 §12） |
 
@@ -433,7 +433,7 @@ $ git show :internal/cliconf/cliconf_test.go | gofmt -d
 ## 9. 改动边界自检
 
 ```
-$ git diff --name-only 8dc77c0..<本轮提交>
+$ git diff --name-only 8dc77c0..5a91d3b
 docs/orchestration/reports/P5-3-task5-fix5-report.md
 internal/cliconf/cliconf.go
 internal/cliconf/cliconf_test.go
@@ -441,11 +441,12 @@ internal/cliconf/cliconf_test.go
 
 ⚠️ **与简报写的基线 `d137d16` 的差异**：本轮开工时 HEAD 已经是 **`8dc77c0`**
 （协调方落的「派发修复轮 5/5」提交，**只动 `docs/orchestration/**`**）
-⇒ `git diff --name-only d137d16..<本轮提交>` 会**额外**列出协调方那 4 个 docs 文件：
+⇒ `git diff --name-only d137d16..5a91d3b` 会**额外**列出协调方那 4 个 docs 文件：
 
 ```
 docs/orchestration/deferred-minors.md      ← 8dc77c0（协调方的提交，不是我改的）
 docs/orchestration/reports/P5-3-task5-fix4-rereview.md  ← 8dc77c0
+docs/orchestration/reports/P5-3-task5-fix5-report.md   ← 本轮
 docs/orchestration/status.json              ← 8dc77c0
 docs/orchestration/tasks/P5-3.md            ← 8dc77c0
 internal/cliconf/cliconf.go                 ← 本轮
