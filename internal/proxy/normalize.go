@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"gptrgtry/internal/util"
 )
 
 // allowedSchemes 是允许的代理协议。
@@ -177,16 +179,23 @@ func ApplyCredentials(proxyURL, user, pass string) (string, error) {
 	return u.String(), nil
 }
 
-// Redact 把代理 URL 里的账号密码抹掉,用于打印。
+// Redact 把代理地址里的账号密码抹掉,用于打印。
 //
-// 密码用 url.URL.Redacted() 的写法替换成 xxxxx —— 保留「有没有带凭据」
+// 口令用 xxxxx 替换(与 url.URL.Redacted() 同一套写法)—— 保留「有没有带凭据」
 // 这个信息,但不泄露内容。日志和 CLI 输出里一律用这个。
+//
+// ⚠️ **实现下沉到 internal/util.RedactProxy** —— 它同时认**四种**写法
+// (scheme://… / user:pass@host:port / host:port:user:pass / host:port),
+// 所以拿**原始行**来打印也不会漏口令。
+//
+// (旧实现只是 url.Parse + u.Redacted():对 `user:pass@host:port` 这种
+// **不带协议**的写法,url.Parse 会把 "user" 当成 scheme、u.User 是 nil
+// ⇒ u.Redacted() **原样返回** ⇒ 口令原样出去。)
+//
+// ⚠️ 认不出来的写法返回 "***"(而不是旧实现的 "<invalid proxy url>")——
+// 宁可少说,也不能把口令说出去。
 func Redact(proxyURL string) string {
-	u, err := url.Parse(proxyURL)
-	if err != nil {
-		return "<invalid proxy url>"
-	}
-	return u.Redacted()
+	return util.RedactProxy(proxyURL)
 }
 
 // JoinHostPort 把 host 和 port 拼成能放进 URL 的 host 部分。

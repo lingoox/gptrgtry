@@ -110,6 +110,50 @@ func TestNewStickyProvider_BadEndpoint(t *testing.T) {
 	}
 }
 
+// M154 · 模板写错时的错误文本里**不许有邮箱**。
+//
+// 旧实现的错误文本里带的是**渲染结果** —— 模板写成 "{email}{acc" 这种
+// (占位符拼错)时,渲染结果里就有**原始邮箱** ⇒ 邮箱进了错误文本,
+// 违反全局硬约束「邮箱一律不进错误文本」。
+//
+// 现在的错误文本只说「模板里有没被替换的占位符」+ **占位符名**。
+func TestNewStickyProvider_BadTemplateErrorHasNoEmail(t *testing.T) {
+	const email = "leak@example.com"
+
+	cases := []struct {
+		name string
+		tmpl string
+		// wantName 是错误文本里**应该**出现的占位符名。
+		wantName string
+	}{
+		{"占位符拼错(没闭合)", "{email}{acc", "{acc"},
+		{"占位符拼错(闭合了)", "{email}{acc}", "{acc}"},
+		{"只有错的占位符", "{acount}", "{acount}"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewStickyProvider(StickyConfig{
+				Endpoint: "http://127.0.0.1:2260",
+				Identity: tc.tmpl,
+				Email:    email,
+			})
+			if err == nil {
+				t.Fatal("模板里没被替换的占位符应该报错")
+			}
+			if strings.Contains(err.Error(), email) {
+				t.Errorf("错误文本里带出了邮箱:%s", err.Error())
+			}
+			if !strings.Contains(err.Error(), tc.wantName) {
+				t.Errorf("错误文本里该有占位符名 %q:%s", tc.wantName, err.Error())
+			}
+			// 模板本身可以带(它是配置文本,不含真实邮箱)。
+			if !strings.Contains(err.Error(), tc.tmpl) {
+				t.Errorf("错误文本里该有模板 %q:%s", tc.tmpl, err.Error())
+			}
+		})
+	}
+}
+
 // TestStickyProvider_Entries 粘性网关只有一个入口,列举出来就一条。
 func TestStickyProvider_Entries(t *testing.T) {
 	p, err := NewStickyProvider(StickyConfig{

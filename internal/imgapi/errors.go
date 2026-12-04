@@ -305,6 +305,15 @@ func unitDuration(unit string) time.Duration {
 // 那是**凭据泄漏**,评审实测到过:
 //   redactSecrets("authorization: Bearer s3cr3tvalue123")
 //     == "authorization=*** s3cr3tvalue123"   ← token 原样留着
+//
+// ⚠️ **cookie 那条排在「带标签」那条前面**(账本 M62 收口时改的)。
+// 为什么:带标签那条的替换值是 "***",而 **"*" 不在 cookie 规则的值字符集里**
+// ⇒ 带标签那条先跑的话,cookie 的**整串**值会被从中间截断,
+// 后半截("; other=zzz987654")就留在错误文本里 —— 那是**凭据泄漏**。
+//   redactSecrets("Cookie: sid=abc123456; other=zzz987654")
+//     标签先跑 → "Cookie: sid=***; other=zzz987654"
+//     cookie 先跑 → "Cookie=***"                    ← 后半截也没了
+// ⚠️ 「scheme 先于带标签」这条**不变**(见上面)。
 
 // bearerSecretRe 认「认证 scheme + 值」:Bearer xxx(也覆盖 Basic / Digest)。
 //
@@ -315,19 +324,21 @@ func unitDuration(unit string) time.Duration {
 // 代价是**非 ASCII 的凭据形态理论上会漏**(实际凭据都是 ASCII)。
 var bearerSecretRe = regexp.MustCompile(`(?i)\b(bearer|basic|digest)\s+([A-Za-z0-9._\-+/=~]+)`)
 
-// secretLabelPattern 是「凭据标签」的通用形状。
-//
-// 为什么是这么写的(修复轮 2 的追加条目):
-//
-//   - **JSON 形状的键是 `"token":"值"`** —— 标签后面多了一个**闭引号**,
-//     所以标签与分隔符之间必须容忍一个可选的引号(否则 `\btoken\b\s*[:=]`
-//     匹配不上 `"token":`,JSON 形态的凭据一个都认不出来);
-//   - `access_token` / `refresh_token` / `x-api-key` 这类标签的关键词前面是
-//     **下划线或连字符**(都是单词字符)⇒ `\btoken\b` **压根匹配不到**。
-//     所以标签允许「若干个 `词 + 分隔符`」的前缀。
+// secretLabelPattern 是「凭据标签」的形状。
 //
 // 关键词:authorization / token / secret / password / passwd / key / id / bearer /
 // signature / sig。
+//
+// ⚠️ 形状为什么是「**任一段以关键词结尾**」而不是「关键词落在标签的**最后一段**」
+// (旧形状是 `(?:[a-z0-9]+[_\-])*(关键词)`):
+//
+//   - **后缀型**:`password_hash=abc` / `token_value=abc` / `sig_value=abc`
+//     —— 旧形状认不出来(关键词不在最后一段);
+//   - **粘连型**:`mysig=abc` / `xsignature=abc`
+//     —— 旧形状也认不出来(关键词与前词之间**没有分隔符**,没有词边界)。
+//
+// 新形状:标签先按分隔符(`_` / `-` / 其它非字母数字)切词,
+// **任一段以关键词结尾**就算命中 —— 上面两种形态一起解决。
 //
 // ⚠️ 「sig」是 estuary 的**资产级一次性下载签名** ——
 // `internal/imgapi/assets.go` 自己写着它「等同资产级 bearer capability」,
@@ -336,11 +347,16 @@ var bearerSecretRe = regexp.MustCompile(`(?i)\b(bearer|basic|digest)\s+([A-Za-z0
 // ⚠️ 「cookie」**不在**这里 —— cookie 有自己的规则(cookieSecretRe),
 // 它要抹的是**整串** cookie 值("k=v; k2=v2"),不是第一段。
 //
-// ⚠️ 扩表会**多抹一点散文**(比如 {"id":"file_x"} 里的 id 也会被抹)——
+// ⚠️ 扩表会**多抹一点散文**(比如 {"id":"file_x"} 里的 id 也会被抹,
+// `valid=1` / `monkey=1` 这类也会被抹)——
 // 这是**已知且可接受**的取舍:宁可丢一点诊断信息,也不能漏凭据。
-const secretLabelPattern = `(?:[a-z0-9]+[_\-])*(?:authorization|token|secret|password|passwd|key|id|bearer|signature|sig)`
+const secretLabelPattern = `(?:[a-z0-9_\-]*)(?:authorization|token|secret|password|passwd|key|id|bearer|signature|sig)(?:[_\-][a-z0-9_\-]*)?`
 
 // labelledSecretRe 认「带标签的凭据」:token=xxx / secret: xxx / authorization: xxx。
+//
+// ⚠️ 标签与分隔符之间必须容忍一个**可选的引号** ——
+// JSON 形状的键是 `"token":"值"`,标签后面多了一个**闭引号**
+// (否则 `\btoken\b\s*[:=]` 匹配不上 `"token":`,JSON 形态的凭据一个都认不出来)。
 //
 // ⚠️ 值**不含空格** —— 值后面跟的是空格就算另一个词了。
 // 这条规则**不认识认证 scheme**:scheme 由上面那条处理。
@@ -377,8 +393,9 @@ var emailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2
 // 「authorization=*** ***」这种轻微冗余 —— 宁可丑,也不能让真 token 剩下一个字符。
 func redactSecrets(text string) string {
 	text = bearerSecretRe.ReplaceAllString(text, "${1} ***")
-	text = labelledSecretRe.ReplaceAllString(text, "${1}=***")
+	// ⚠️ cookie 必须在带标签**之前**(理由见本节开头的注释)。
 	text = cookieSecretRe.ReplaceAllString(text, "${1}=***")
+	text = labelledSecretRe.ReplaceAllString(text, "${1}=***")
 	text = jwtRe.ReplaceAllString(text, "***")
 	text = emailRe.ReplaceAllString(text, "***")
 	return text

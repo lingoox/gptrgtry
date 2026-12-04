@@ -9,6 +9,18 @@
 //
 // ⚠️ 规格文档 §「包划分」那张表里写的是 internal/chatgpt/sentinel.go,
 // 与 §12.3 和本计划不一致。**以本计划为准:包路径是 internal/imgapi/。**
+//
+// ⚠️ **包级规则(凭据纪律)** —— 错误文本里不许出现任何凭据形态:
+//
+//  1. **凡是把 transport 错误拼进文本的地方,一律走 safeTransportError**
+//     (它抹掉 URL 的 query 与 userinfo,并对裸键值对兜底);
+//     —— getJSON / postJSON / estuary 那一跳 / conversation 那一跳,全都走它。
+//  2. **凡是把上游响应体拼进文本的地方,一律走 redactSecrets**,
+//     且**先脱敏、再截断**(顺序反了会把凭据劈成两半 —— 半截凭据不带完整形态,
+//     脱敏规则认不出来,就以「裸片段」的形式留在错误文本里);
+//     —— httpError / classifyText 这两条链路全都走它。
+//  3. **邮箱 / token / cookie / 签名一律不进错误文本** ——
+//     哪怕它只是「看起来像散文的一部分」。
 package imgapi
 
 import (
@@ -19,7 +31,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 
@@ -208,6 +219,10 @@ func acceptLanguage(code string) string {
 
 // redactProxy 把代理地址里的账号密码脱敏,用于拼进错误文本。
 //
+// ⚠️ **实现下沉到 internal/util.RedactProxy** —— 它是全仓唯一的一份,
+// 认得全部四种写法(协议形式 / `user:pass@host:port` /
+// `host:port:user:pass` / `host:port`),所以**无协议写法也不漏口令**。
+//
 // 为什么不能只用 url.Parse:项目支持的代理写法里有一半**不带协议**
 // (user:pass@host:port、host:port:user:pass),
 // url.Parse 会把 "user:pass@1.2.3.4:8080" 解析成
@@ -216,73 +231,10 @@ func acceptLanguage(code string) string {
 // 上游 SetProxy 解析失败会静默回退直连并返回 nil,于是 New 的核对分支
 // 把带口令的原文拼进了错误文本。
 //
-// 这里按 internal/proxy.Normalize 支持的写法逐个认,但**不引入那个包**
-// (它是代理池子系统:文件源/API 源/出口探活;imgapi 是纯协议库)。
-// 认不出来的写法一律返回 "***" —— 宁可少说,不能把口令说出去。
+// 为什么不下沉到 internal/proxy:那是代理池子系统(文件源 / API 源 /
+// 出口探活),而 imgapi 是纯协议库 —— **不许** import 它(账本 M11)。
 func redactProxy(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if strings.Contains(s, "://") {
-		u, err := url.Parse(s)
-		if err != nil {
-			return "***"
-		}
-		// 只遮口令,用户名保留(与 url.URL.Redacted() 一致)。
-		if u.User != nil {
-			if _, hasPass := u.User.Password(); hasPass {
-				u.User = url.UserPassword(u.User.Username(), "xxxxx")
-			}
-		}
-		return u.String()
-	}
-
-	// 裸写法。IPv6([::1]:8080)里面全是冒号,不能按四段式切。
-	if strings.HasPrefix(s, "[") {
-		return s
-	}
-	parts := strings.SplitN(s, ":", 4)
-	// 四段式 host:port:user:pass —— 口令里可以带 ':'(只切前三个冒号)。
-	if len(parts) == 4 && isDigits(parts[1]) {
-		host, port, user, pass := parts[0], parts[1], parts[2], parts[3]
-		if pass != "" {
-			return host + ":" + port + ":" + user + ":xxxxx"
-		}
-		if user != "" {
-			return host + ":" + port + ":" + user
-		}
-		return host + ":" + port
-	}
-	// user:pass@host:port —— 按**最后一个** @ 切,口令里可以带 @。
-	if idx := strings.LastIndex(s, "@"); idx >= 0 {
-		userinfo, rest := s[:idx], s[idx+1:]
-		user, pass, hasColon := strings.Cut(userinfo, ":")
-		if hasColon && pass != "" {
-			return user + ":xxxxx@" + rest
-		}
-		// 只有用户名 —— 用户名不是秘密,保留。
-		return userinfo + "@" + rest
-	}
-	// host:port(没有凭据)。
-	if len(parts) == 2 && isDigits(parts[1]) {
-		return s
-	}
-	// 认不出来的写法:可能藏着口令,不说。
-	return "***"
-}
-
-// isDigits 判断字符串是不是全数字(端口)。
-func isDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
+	return util.RedactProxy(raw)
 }
 
 // postJSON 发一个 JSON POST,返回状态码、响应头和原始响应体。
@@ -301,12 +253,12 @@ func (c *Client) postJSON(ctx context.Context, path string, h httpclient.AuroraH
 	h.Set("Content-Type", "application/json")
 	resp, err := c.HTTP.Request(httpclient.POST, c.BaseURL+path, h, nil, bytes.NewReader(buf))
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("imgapi: post %s: %w", path, err)
+		return 0, nil, nil, fmt.Errorf("imgapi: post %s: %w", path, safeTransportError(c.BaseURL+path, err))
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("imgapi: read %s: %w", path, err)
+		return 0, nil, nil, fmt.Errorf("imgapi: read %s: %w", path, safeTransportError(c.BaseURL+path, err))
 	}
 	return resp.StatusCode, resp.Header, raw, nil
 }

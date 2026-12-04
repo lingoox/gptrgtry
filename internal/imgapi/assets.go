@@ -65,7 +65,10 @@ func (c *Client) downloadAsset(ctx context.Context, conversationID string, a ass
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return Image{}, fmt.Errorf("imgapi: read estuary: %w", err)
+		// ⚠️ 同一包规则:凡是把 transport 错误拼进文本的地方,一律走 safeTransportError。
+		// 这一处的错误本身不含 URL,但规则要**统一** —— 下一个改这里的人
+		// 不用再猜「这里要不要套」。
+		return Image{}, fmt.Errorf("imgapi: read estuary: %w", safeTransportError(u, err))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return Image{}, fmt.Errorf("imgapi: estuary HTTP %d (%d bytes)", resp.StatusCode, len(data))
@@ -108,7 +111,8 @@ func (c *Client) getJSON(ctx context.Context, path string, h httpclient.AuroraHe
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("imgapi: read %s: %w", path, err)
+		// ⚠️ 同一包规则:transport 错误一律走 safeTransportError(见包级注释)。
+		return 0, nil, nil, fmt.Errorf("imgapi: read %s: %w", path, safeTransportError(c.BaseURL+path, err))
 	}
 	return resp.StatusCode, resp.Header, raw, nil
 }
@@ -141,8 +145,49 @@ type safeErr struct {
 
 func (e *safeErr) Error() string { return e.text }
 
+// Timeout / Temporary 透传内层错误的判定。
+//
+// 为什么要有:Unwrap 交回的是 *url.Error 的**脱敏副本**,而
+// url.Error.Timeout() 的实现是「看 e.Err 是不是 net.Error」——
+// 内层错误一旦被包成 safeErr 而 safeErr 自己不实现这两个方法,
+// Timeout() / Temporary() 就恒为 false ⇒ 语义被改掉了。
+func (e *safeErr) Timeout() bool {
+	t, ok := e.err.(interface{ Timeout() bool })
+	return ok && t.Timeout()
+}
+
+func (e *safeErr) Temporary() bool {
+	t, ok := e.err.(interface{ Temporary() bool })
+	return ok && t.Temporary()
+}
+
 // Unwrap 交回原始错误,保住 errors.Is / errors.As 的语义。
-func (e *safeErr) Unwrap() error { return e.err }
+//
+// ⚠️ **但交回去的不是原样的那一份** —— 若是 *url.Error,交回的是一份
+// **脱敏副本**:URL 字段里的 query(estuary 的 `sig=` 就在那儿)与 userinfo
+// 已经被抹掉,内层错误的文本也一并脱敏。
+//
+// 为什么:调用方若写 `var ue *url.Error; errors.As(err, &ue)`,
+// 再打印 ue.Error() 或 ue.URL,**签名又出来了** ——
+// safeErr.Error() 给的文本是干净的,可错误链里还留着脏的那一份。
+//
+// ⚠️ errors.Is(context.Canceled) 必须仍然成立 ——
+// 副本的 Err 字段指向**同一个**内层错误(只是文本被脱敏),
+// 语义链没断;Timeout() / Temporary() 也照样透传(见上面两个方法)。
+func (e *safeErr) Unwrap() error {
+	var ue *url.Error
+	if !errors.As(e.err, &ue) || ue == nil {
+		return e.err
+	}
+	ue2 := *ue
+	ue2.URL = redactURL(ue.URL)
+	if ue.Err != nil {
+		// 内层错误的文本里也可能带 URL / 裸键值对 ⇒ 一并脱敏。
+		// (safeErr 的 Unwrap 仍交回原错误 ⇒ errors.Is / errors.As 不受影响。)
+		ue2.Err = &safeErr{err: ue.Err, text: transportErrText("", ue.Err)}
+	}
+	return &ue2
+}
 
 // transportErrText 从 transport 错误里取出**不带地址**的文本。
 //
@@ -160,11 +205,29 @@ func transportErrText(rawURL string, err error) string {
 		text = strings.ReplaceAll(text, rawURL, redactURL(rawURL))
 	}
 	text = urlInTextRe.ReplaceAllStringFunc(text, redactURL)
+	// 兜底:按**键名**抹键值对(见 secretKVRe 的注释)。
+	text = secretKVRe.ReplaceAllString(text, "${1}=***")
 	return strings.TrimSpace(text)
 }
 
 // urlInTextRe 认出错误文本里夹带的 URL。
 var urlInTextRe = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]+`)
+
+// secretKVRe 是「按键名」的兜底替换:裸 `sig=xxx` / `token=xxx` 之类。
+//
+// 为什么需要它:上面的规则只认**完整 URL**(scheme://…)——
+// 上游自己在错误文本里回显**裸** `sig=xxx` 时,那段文本匹配不到任何 URL 规则
+// ⇒ 原样留在错误文本里。P2-4 的复审实测出**两条**这样的漏网路径:
+//
+//	① 不走 *url.Error 的路径(`upstream said: sig=SUPERSECRET is invalid`);
+//	② 走 *url.Error 分支时**内层**错误里的裸 `sig=`(该分支只丢外层 URL)。
+//
+// ⚠️ 取舍:宁可多抹、不能漏抹 —— 所以键名表给得宽,
+// 且键名前面允许有别的词(`mysig=` 也要挡)。
+//
+// ⚠️ 只抹**键值对**,其余文本一个字都不动 ——
+// 「upstream said: sig=*** is invalid」里的诊断信息必须留着。
+var secretKVRe = regexp.MustCompile(`(?i)\b([a-z0-9_\-]*(?:sig|signature|token|key|secret|password|passwd|authorization|auth|bearer)[a-z0-9_\-]*)\s*=\s*([^\s"'&;]+)`)
 
 // redactURL 抹掉 URL 的 query 与 userinfo,保留 scheme/host/path。
 //

@@ -130,8 +130,59 @@ func renderIdentity(cfg StickyConfig) (string, error) {
 		return "", errors.New("proxy: 身份模板渲染出来是空的")
 	}
 	// 模板里有没被替换掉的占位符 —— 拼错的名字会变成一个谁也认不出的用户名。
+	//
+	// ⚠️ 错误文本里**只说模板与占位符名**,**不许带渲染结果**:
+	// 渲染结果里混着账号身份 / 邮箱 —— 模板写成 "{email}{acc" 这种
+	// (占位符拼错)时,渲染结果里就有**原始邮箱** ⇒ 违反全局硬约束
+	// 「邮箱一律不进错误文本」。
+	//
+	// 模板本身可以带:它是**配置里的模板**(默认 "{account}"),
+	// 邮箱是 cfg.Email 的**值**、不是模板的一部分 ⇒ 模板文本里不含真实邮箱。
 	if strings.Contains(out, "{") || strings.Contains(out, "}") {
-		return "", fmt.Errorf("proxy: 身份模板 %q 里有没被替换的占位符(渲染结果 %q)", tmpl, out)
+		return "", fmt.Errorf("proxy: 身份模板 %q 里有没被替换的占位符:%s", tmpl, unknownPlaceholders(tmpl))
 	}
 	return out, nil
+}
+
+// unknownPlaceholders 列出模板里**没被替换掉**的占位符(给人看的名字)。
+//
+// ⚠️ 为什么从**模板**里取,而不是从渲染结果里取:
+// 渲染结果里混着账号身份 / 邮箱,把它带进错误文本就违反全局硬约束
+// 「邮箱一律不进错误文本」。模板是配置文本,不含真实邮箱 ⇒ 可以带。
+func unknownPlaceholders(tmpl string) string {
+	known := map[string]bool{"{account}": true, "{platform}": true, "{email}": true}
+	var names []string
+	for _, seg := range placeholderSegments(tmpl) {
+		if !known[seg] {
+			names = append(names, seg)
+		}
+	}
+	if len(names) == 0 {
+		// 花括号来自**替换值**而不是模板(例如账号身份里带 "{")——
+		// 这种情况连占位符名都看不出来 ⇒ 宁可少说,也不能带出渲染结果。
+		return "(占位符名未知)"
+	}
+	return strings.Join(names, " ")
+}
+
+// placeholderSegments 把模板里的大括号片段切出来。
+//
+// 「{account}」与「{acc」两种形态都算 ——
+// 占位符拼错时,闭合的那半个括号往往也一起丢了。
+func placeholderSegments(tmpl string) []string {
+	var segs []string
+	for i := 0; i < len(tmpl); i++ {
+		if tmpl[i] != '{' {
+			continue
+		}
+		rest := tmpl[i:]
+		if j := strings.IndexByte(rest, '}'); j >= 0 {
+			segs = append(segs, rest[:j+1])
+			i += j
+			continue
+		}
+		segs = append(segs, rest)
+		break
+	}
+	return segs
 }

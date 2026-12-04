@@ -3,6 +3,8 @@ package imgapi
 import (
 	"strings"
 	"testing"
+
+	"gptrgtry/internal/util"
 )
 
 // 代理口令脱敏:项目支持的**全部**写法都不能把口令漏出去。
@@ -79,5 +81,25 @@ func TestRedactProxy_ObfuscatedPassword(t *testing.T) {
 func TestRedactProxy_Empty(t *testing.T) {
 	if got := redactProxy(""); got != "" {
 		t.Fatalf("空串脱敏=%q", got)
+	}
+}
+
+// 代理脱敏**只有一份实现** —— internal/imgapi 与 internal/proxy 都调
+// internal/util.RedactProxy。
+//
+// ⚠️ 以前两边各写一份(手工对齐 internal/proxy.Normalize 支持的写法):
+// Normalize 以后加新写法时,另一份不会跟着变 ⇒ 两份迟早漂 ⇒
+// 漏掉的新写法会退化成「原样返回」⇒ 口令泄漏。
+func TestRedactProxy_IsTheSharedImplementation(t *testing.T) {
+	for _, raw := range []string{
+		"http://bob:placeholder-pass@1.2.3.4:8080",
+		"bob:placeholder-pass@1.2.3.4:8080",
+		"1.2.3.4:8080:bob:placeholder-pass",
+		"1.2.3.4:8080",
+		"这不是一个代理地址",
+	} {
+		if got, want := redactProxy(raw), util.RedactProxy(raw); got != want {
+			t.Errorf("redactProxy(%q)=%q,共享实现给的是 %q", raw, got, want)
+		}
 	}
 }

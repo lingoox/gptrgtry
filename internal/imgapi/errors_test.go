@@ -730,6 +730,54 @@ func TestHTTPError_NoHalfCredentialAtBoundary(t *testing.T) {
 	}
 }
 
+// M62 · 凭据标签:关键词落在标签的**任意一段**都要认得出来。
+//
+// 旧形状(关键词必须在标签的**最后一段**)实测漏掉两种形态:
+//   - **后缀型**:password_hash= / token_value= / sig_value=
+//   - **粘连型**:mysig= / xsignature=(与前词之间没有分隔符)
+//
+// ⚠️ 断言查的是**凭据的实际值**,不是「"***" 出现没出现」。
+func TestSecretLabelPattern_AnySegmentHits(t *testing.T) {
+	const secret = "SUPERSECRET"
+
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"后缀型 password_hash", "password_hash=" + secret},
+		{"后缀型 token_value", "token_value=" + secret},
+		{"后缀型 sig_value", "sig_value=" + secret},
+		{"粘连型 mysig", "mysig=" + secret},
+		{"粘连型 xsignature", "xsignature=" + secret},
+		{"多段前缀 password_hash", "my_password_hash=" + secret},
+		{"JSON 形状", `{"password_hash":"` + secret + `"}`},
+		{"JSON 形状(粘连)", `{"mysig":"` + secret + `"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := redactSecrets(tc.text)
+			if strings.Contains(out, secret) {
+				t.Errorf("输出里还留着凭据 %q:%s", secret, out)
+			}
+		})
+	}
+}
+
+// M62 的另一头:扩表不许把**普通词**当成标签。
+//
+// 「signal」「design」「assigned」里都含 sig/id,但它们**不是**凭据标签
+// (旧用例只查了 "sig" 这一类;这里把 "id" 也钉上)。
+func TestSecretLabelPattern_DoesNotOverreach(t *testing.T) {
+	for _, text := range []string{
+		"design=abc123 signal=def456 assigned=ghi789",
+		"the design of the signal is fine, signature mismatch",
+	} {
+		if out := redactSecrets(text); out != text {
+			t.Errorf("普通词被当成标签抹掉了:\n输入:%s\n输出:%s", text, out)
+		}
+	}
+}
+
 // ─── 修复轮 3 新增 ───────────────────────────────────────────
 
 // 脱敏值的字符集必须覆盖 base64 的 `/` `+` `=`。
