@@ -236,7 +236,10 @@ func (w *RefreshWorker) Sweep(ctx context.Context) (RefreshSweepReport, error) {
 			rep.Skipped++
 		case outcome.dead:
 			rep.Dead++
-			rep.Deaths = append(rep.Deaths, RefreshFailure{ID: claim.Account.ID, Reason: outcome.reason})
+			// ⚠️ **写入前过 util.RedactText** —— 判死理由**通常**是我们自己写的短标签
+			// (如 "refresh_token_invalidated"),但它也可能由上游的错误码拼成
+			// ⇒ 口径统一:报告里的每一段文本都过这一道。
+			rep.Deaths = append(rep.Deaths, RefreshFailure{ID: claim.Account.ID, Reason: util.RedactText(outcome.reason)})
 		default:
 			rep.Refreshed++
 		}
@@ -457,7 +460,9 @@ func (w *RefreshWorker) releaseClaims(ctx context.Context, claims []Lease) []Ref
 		err := w.store.ReleaseMaintenance(ctx, claim.Token)
 		cancel()
 		if err != nil && !errors.Is(err, ErrLeaseLost) {
-			fails = append(fails, RefreshFailure{ID: claim.Account.ID, Reason: releaseFailureReason(claim.Account.ID, err)})
+			// ⚠️ **写入前过 util.RedactText** —— 这条路径**没有**外层脱敏
+			// (releaseFailureReason 只拼字符串,不脱敏)⇒ 这里就是**唯一**的一道。
+			fails = append(fails, RefreshFailure{ID: claim.Account.ID, Reason: util.RedactText(releaseFailureReason(claim.Account.ID, err))})
 		}
 	}
 	return fails
@@ -469,17 +474,18 @@ func (w *RefreshWorker) releaseClaims(ctx context.Context, claims []Lease) []Ref
 //
 //	(凭据一律不进报告;账号 id 可以)。
 //
-// ⚠️ **底层错误的文本也要过 util.RedactText** —— 归还失败的原因来自存储层,
-// 存储层哪天把 DSN / 代理口令 / 邮箱写进错误文本,这条 Reason 就跟着泄出去
-// ⇒ 抹一道再写进去。
+// ⚠️ **本函数只拼字符串,不脱敏** —— 脱敏统一在**写进报告的那一处**做
+// (internal/pool/expiry.go 与 internal/pool/refresh.go 的 releaseClaims)。
+//
+//	理由:**一道防线一处** —— 同一段文本被抹两遍,两遍的口径迟早漂;
+//	而报告里的每一段文本都必定经过某一个写入点 ⇒ 只在写入点抹就够。
+//
+// ⚠️ **调用点必须自己过 util.RedactText** —— 本函数的输出**可能带着**
+// 存储层错误文本里的凭据(那正是它要挡的东西)。
 //
 // ⚠️ **两个文件共用这一个措辞** —— 续期与到期两条路的报告是给人一起看的。
 func releaseFailureReason(id int64, err error) string {
-	text := "<nil>"
-	if err != nil {
-		text = util.RedactText(err.Error())
-	}
-	return fmt.Sprintf("归还维护租约失败 id=%d: %s", id, text)
+	return fmt.Sprintf("归还维护租约失败 id=%d: %v", id, err)
 }
 
 // applyTokens 把新 token 落库,并把账号放回池子。

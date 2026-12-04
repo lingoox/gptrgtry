@@ -315,7 +315,9 @@ func (s *ExpiryScanner) releaseClaims(ctx context.Context, claims []Lease) []Exp
 		err := s.store.ReleaseMaintenance(ctx, claim.Token)
 		cancel()
 		if err != nil && !errors.Is(err, ErrLeaseLost) {
-			fails = append(fails, ExpiryFailure{ID: claim.Account.ID, Reason: releaseFailureReason(claim.Account.ID, err)})
+			// ⚠️ **写入前过 util.RedactText** —— 这条路径**没有**外层脱敏
+			// (releaseFailureReason 只拼字符串,不脱敏)⇒ 这里就是**唯一**的一道。
+			fails = append(fails, ExpiryFailure{ID: claim.Account.ID, Reason: util.RedactText(releaseFailureReason(claim.Account.ID, err))})
 		}
 	}
 	return fails

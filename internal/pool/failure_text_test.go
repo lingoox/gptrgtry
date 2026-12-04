@@ -171,3 +171,229 @@ func TestRefreshFailureReasonHasNoCredentials(t *testing.T) {
 		t.Fatalf("失败明细里的账号 id = %d,想要 %d", rep.Failures[0].ID, id)
 	}
 }
+
+// ---- 修复轮 1(F1):额度巡检的失败明细 ----
+
+// credFailQuotaStore 是「落额度时返回一个**带凭据**的错误」的假存储层。
+//
+// ⚠️ **为什么要它** —— 额度巡检的失败有两个来源:
+// 上游探测失败(prober)与**写库失败**(落额度)⇒ 两个来源都进同一份报告
+// ⇒ 都要挡住。
+//
+// ⚠️ WithTx 必须覆写:巡检器在事务里调的是**事务绑定的那份 Store**
+// ⇒ 不覆写的话事务里拿到的还是真库 ⇒ 写库不会失败 ⇒ 凭据根本进不了报告。
+type credFailQuotaStore struct {
+	pool.Store
+	err error
+}
+
+// SetQuota 一律失败(错误文本里带着凭据)。
+func (s *credFailQuotaStore) SetQuota(ctx context.Context, id int64, remaining *int, resetAt time.Time) error {
+	return s.err
+}
+
+// WithTx 把事务绑定的那份 Store 也包一层假 Store。
+func (s *credFailQuotaStore) WithTx(ctx context.Context, fn func(pool.Store) error) error {
+	return s.Store.WithTx(ctx, func(tx pool.Store) error {
+		return fn(&credFailQuotaStore{Store: tx, err: s.err})
+	})
+}
+
+// credText 是「带邮箱 + 带 DSN 口令」的存储层错误文本(占位值)。
+//
+// ⚠️ **两个真实值都在** —— 只放一个的话,另一条防线就没有牙。
+const credText = "连库失败: postgres://user:placeholder-pass@127.0.0.1:1/db, 账号 leaky@example.invalid"
+
+// TestQuotaFailureReasonHasNoCredentials —— 额度巡检的失败明细**不许带凭据**。
+//
+// ⚠️ **两个来源都要测** —— 上游探测失败(prober)与写库失败(SetQuota)
+// ⇒ 两者都进 `QuotaSweepReport.Failures` ⇒ 两者都要抹。
+func TestQuotaFailureReasonHasNoCredentials(t *testing.T) {
+	// leak 是**绝对不许**出现在 Reason 里的两个真实值。
+	leaks := []string{"placeholder-pass", "leaky@example.invalid"}
+
+	t.Run("上游探测失败", func(t *testing.T) {
+		st := newQuotaStore(t)
+		id := insertAccount(t, st, pool.Account{Email: "x12-fix1-prober@example.invalid"})
+
+		p := &fakeProber{probe: func(ctx context.Context, acc pool.Account) (pool.QuotaInfo, error) {
+			return pool.QuotaInfo{}, errors.New(credText)
+		}}
+
+		rep, err := newChecker(st, p, pool.QuotaCheckerOptions{}).Sweep(context.Background())
+		if err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
+		if len(rep.Failures) != 1 {
+			t.Fatalf("失败明细条数 = %d,想要 1", len(rep.Failures))
+		}
+		reason := rep.Failures[0].Reason
+		for _, leak := range leaks {
+			if strings.Contains(reason, leak) {
+				t.Fatalf("失败明细里出现了真实值 %q: %q", leak, reason)
+			}
+		}
+		// ⚠️ **诊断信息不许全丢** —— 错在哪一步要看得见。
+		if !strings.Contains(reason, "连库失败") {
+			t.Fatalf("失败明细 = %q,里面没有该保留的「连库失败」", reason)
+		}
+		if rep.Failures[0].ID != id {
+			t.Fatalf("失败明细里的账号 id = %d,想要 %d", rep.Failures[0].ID, id)
+		}
+	})
+
+	t.Run("写库失败", func(t *testing.T) {
+		st := newQuotaStore(t)
+		id := insertAccount(t, st, pool.Account{Email: "x12-fix1-store@example.invalid"})
+
+		ss := &credFailQuotaStore{Store: st, err: errors.New(credText)}
+		p := &fakeProber{}
+
+		rep, err := newChecker(ss, p, pool.QuotaCheckerOptions{}).Sweep(context.Background())
+		if err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
+		if len(rep.Failures) != 1 {
+			t.Fatalf("失败明细条数 = %d,想要 1", len(rep.Failures))
+		}
+		reason := rep.Failures[0].Reason
+		for _, leak := range leaks {
+			if strings.Contains(reason, leak) {
+				t.Fatalf("失败明细里出现了真实值 %q: %q", leak, reason)
+			}
+		}
+		if !strings.Contains(reason, "连库失败") {
+			t.Fatalf("失败明细 = %q,里面没有该保留的「连库失败」", reason)
+		}
+		if rep.Failures[0].ID != id {
+			t.Fatalf("失败明细里的账号 id = %d,想要 %d", rep.Failures[0].ID, id)
+		}
+	})
+}
+
+// ---- 修复轮 1(F2):归还失败那条路(**没有**外层脱敏) ----
+
+// cancelAndFailStore 是「认领之后立刻取消 ctx、且归还一律失败」的假存储层。
+//
+// ⚠️ **为什么要它** —— 归还失败走的是 `releaseClaims` 那条路,
+// 而那条路**没有**外层脱敏 ⇒ 写进报告前必须**自己**抹一道
+// ⇒ 用例必须**直达**那条路,否则照不到那道防线。
+//
+// ⚠️ **取消 ctx 是唯一的入口** —— 扫描器/工作者在**循环开头**检查 ctx.Err(),
+// 取消之后才会走「归还没处理的那批 claim」那条路。
+type cancelAndFailStore struct {
+	pool.Store
+	cancel context.CancelFunc
+	relErr error
+}
+
+// ClaimForMaintenanceIDs 认领之后立刻取消 ctx(到期扫描器走这一条)。
+func (s *cancelAndFailStore) ClaimForMaintenanceIDs(ctx context.Context, ids []int64, ttl time.Duration) ([]pool.Lease, error) {
+	leases, err := s.Store.ClaimForMaintenanceIDs(ctx, ids, ttl)
+	if err != nil {
+		return nil, err
+	}
+	s.cancel()
+	return leases, nil
+}
+
+// ClaimForMaintenance 认领之后立刻取消 ctx(续期工作者走这一条)。
+func (s *cancelAndFailStore) ClaimForMaintenance(ctx context.Context, statuses []pool.Status, limit int, ttl time.Duration) ([]pool.Lease, error) {
+	leases, err := s.Store.ClaimForMaintenance(ctx, statuses, limit, ttl)
+	if err != nil {
+		return nil, err
+	}
+	s.cancel()
+	return leases, nil
+}
+
+// ReleaseMaintenance 一律失败(错误文本里带着凭据)。
+func (s *cancelAndFailStore) ReleaseMaintenance(ctx context.Context, token string) error {
+	return s.relErr
+}
+
+// TestExpiryReleaseFailureReasonHasNoCredentials —— 到期扫描器**归还失败**那条路上的
+// 失败明细**不许带凭据**。
+//
+// ⚠️ **这条路径没有外层脱敏** —— 它的 Reason 是 `releaseFailureReason(...)`
+// **直接**写进报告的 ⇒ 写进去之前的那道 `util.RedactText` 是**唯一**的防线
+// ⇒ 摘掉它,这条用例必须红。
+func TestExpiryReleaseFailureReasonHasNoCredentials(t *testing.T) {
+	st := newExpiryStore(t, expiryBaseTime)
+	id := insertAccount(t, st, pool.Account{
+		Email:       "x12-fix1-expiry@example.invalid",
+		Status:      pool.StatusCooldown,
+		StatusUntil: expiryBaseTime.Add(-time.Minute),
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ss := &cancelAndFailStore{Store: st, cancel: cancel, relErr: errors.New(credText)}
+
+	rep, err := newScanner(ss, fixedNow(expiryBaseTime), 0).Sweep(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Sweep 的错误 = %v,想要 context.Canceled", err)
+	}
+	if rep.Failed != 1 {
+		t.Fatalf("Failed=%d,想要 1(归还失败必须计入 Failed)", rep.Failed)
+	}
+	if len(rep.Failures) != 1 {
+		t.Fatalf("失败明细条数 = %d,想要 1", len(rep.Failures))
+	}
+	reason := rep.Failures[0].Reason
+	for _, leak := range []string{"placeholder-pass", "leaky@example.invalid"} {
+		if strings.Contains(reason, leak) {
+			t.Fatalf("失败明细里出现了真实值 %q: %q", leak, reason)
+		}
+	}
+	// ⚠️ **诊断信息不许全丢** —— 归还失败这件事要看得见。
+	if !strings.Contains(reason, "归还维护租约失败") {
+		t.Fatalf("失败明细 = %q,想要提到「归还维护租约失败」", reason)
+	}
+	if rep.Failures[0].ID != id {
+		t.Fatalf("失败明细里的账号 id = %d,想要 %d", rep.Failures[0].ID, id)
+	}
+}
+
+// TestRefreshReleaseFailureReasonHasNoCredentials —— 续期工作者**归还失败**那条路上的
+// 失败明细**不许带凭据**。
+//
+// ⚠️ **同到期扫描器** —— 但那是**另一个写入点**(internal/pool/refresh.go 的
+// releaseClaims)⇒ 两处都得有用例,否则其中一处是没人验证过的代码。
+func TestRefreshReleaseFailureReasonHasNoCredentials(t *testing.T) {
+	st := newQuotaStore(t)
+	id := insertAccount(t, st, pool.Account{
+		Email:        "x12-fix1-refresh@example.invalid",
+		Status:       pool.StatusNeedRefresh,
+		AccessToken:  "old-access-token",
+		RefreshToken: "old-refresh-token",
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ss := &cancelAndFailStore{Store: st, cancel: cancel, relErr: errors.New(credText)}
+
+	w := pool.NewRefreshWorker(ss, &fakeRefresher{}, pool.RefreshWorkerOptions{Now: fixedNow(quotaBaseTime)})
+	rep, err := w.Sweep(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Sweep 的错误 = %v,想要 context.Canceled", err)
+	}
+	if rep.Failed != 1 {
+		t.Fatalf("Failed=%d,想要 1(归还失败必须计入 Failed)", rep.Failed)
+	}
+	if len(rep.Failures) != 1 {
+		t.Fatalf("失败明细条数 = %d,想要 1", len(rep.Failures))
+	}
+	reason := rep.Failures[0].Reason
+	for _, leak := range []string{"placeholder-pass", "leaky@example.invalid"} {
+		if strings.Contains(reason, leak) {
+			t.Fatalf("失败明细里出现了真实值 %q: %q", leak, reason)
+		}
+	}
+	if !strings.Contains(reason, "归还维护租约失败") {
+		t.Fatalf("失败明细 = %q,想要提到「归还维护租约失败」", reason)
+	}
+	if rep.Failures[0].ID != id {
+		t.Fatalf("失败明细里的账号 id = %d,想要 %d", rep.Failures[0].ID, id)
+	}
+}

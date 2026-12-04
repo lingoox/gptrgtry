@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"gptrgtry/internal/util"
 )
 
 // QuotaInfo 是一个账号的生图额度。
@@ -21,6 +23,9 @@ type QuotaInfo struct {
 //
 // ⚠️ **实现方必须保证返回的 error 里不含 token / cookie / 邮箱** ——
 // 调用方会把它写进巡检报告。
+//
+// ⚠️ **调用方还会自己抹一道**(util.RedactText)—— 但那是**第二道防线**,
+// 不许拿它当「实现方可以随便写」的理由。
 type QuotaProber interface {
 	// ProbeQuota 查这个账号的额度。
 	ProbeQuota(ctx context.Context, acc Account) (QuotaInfo, error)
@@ -34,16 +39,15 @@ type QuotaFailure struct {
 	ID int64
 	// Reason 是失败的短描述。
 	//
-	// ⚠️ **本巡检器不做任何脱敏** —— 这里**原样**存 `err.Error()`。
+	// ⚠️ **写入前一律过 util.RedactText** —— 报告是**产品产物**
+	// (会进可观测链路)⇒ 上游 / 存储层哪天把凭据写进错误文本,
+	// 额度报告就会泄凭据 ⇒ 巡检器侧自己也要抹一道。
 	//
-	// 脱敏是 **`QuotaProber` 实现方**的责任:契约里已经写死
-	// 「返回的 error 里不含 token / cookie / 邮箱」(见 QuotaProber)。
-	// 巡检器只是转述,不做二次加工 ——
-	// 它无从判断一段文本里哪部分是凭据(上游的错误文本形态千奇百怪),
-	// 硬要自己脱敏,只会出现「漏抹真凭据」或「抹掉正常诊断信息」两头都不好的结果。
+	// ⚠️ **两道防线** —— 这道是巡检器侧的(第二道);
+	// `QuotaProber` 的契约(「返回的 error 里不含 token / cookie / 邮箱」)是第一道。
 	//
-	// 要给 `Reason` 加一道兜底脱敏,得先在 `internal/imgapi` 侧把脱敏规则补全
-	// (裸 token 形态目前不覆盖)—— 那是账本 M215,不在本卡范围。
+	// ⚠️ **抹的是凭据,不是诊断信息** —— 非凭据的部分(错在哪一步、什么错)
+	// 原样留着;账号 id 另在 ID 字段里 ⇒ 诊断信息不丢。
 	Reason string
 }
 
@@ -251,11 +255,15 @@ func (c *QuotaChecker) Sweep(ctx context.Context) (QuotaSweepReport, error) {
 }
 
 // failed 记一次失败(不写库)。
+//
+// ⚠️ **写入前过 util.RedactText** —— 报告是产品产物,不许带凭据。
+// 详见 QuotaFailure.Reason 的注释。
 func (r *QuotaSweepReport) failed(acc Account, err error) {
 	r.Failed++
 	r.Failures = append(r.Failures, QuotaFailure{
-		ID:     acc.ID,
-		Reason: err.Error(),
+		ID: acc.ID,
+		// ⚠️ **写入前过 util.RedactText** —— 报告是产品产物,不许带凭据。
+		Reason: util.RedactText(err.Error()),
 	})
 }
 
