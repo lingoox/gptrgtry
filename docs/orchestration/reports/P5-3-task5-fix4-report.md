@@ -368,7 +368,7 @@ $ git show :internal/cliconf/cliconf_test.go | gofmt -d
 ## 7. 改动边界自检
 
 ```
-$ git diff --name-only abb08e2..<本轮提交>
+$ git diff --name-only abb08e2..aa2fe78
 docs/orchestration/reports/P5-3-task5-fix4-report.md
 internal/cliconf/cliconf.go
 internal/cliconf/cliconf_test.go
@@ -376,10 +376,24 @@ internal/cliconf/cliconf_test.go
 
 ⇒ **只有** 两个 cliconf 文件 ＋ 本报告。
 
-（`e562fb6..<本轮提交>` 里**另外**含 `docs/orchestration/tasks/P5-3.md`、`docs/orchestration/status.json`、
+```
+$ git diff --name-only e562fb6..aa2fe78
+docs/orchestration/deferred-minors.md
+docs/orchestration/reports/P5-3-task5-fix3-rereview.md
+docs/orchestration/reports/P5-3-task5-fix4-report.md
+docs/orchestration/status.json
+docs/orchestration/tasks/P5-3.md
+internal/cliconf/cliconf.go
+internal/cliconf/cliconf_test.go
+```
+
+⇒ `e562fb6..aa2fe78` 里**另外**含 `docs/orchestration/tasks/P5-3.md`、`docs/orchestration/status.json`、
 `docs/orchestration/deferred-minors.md`、`docs/orchestration/reports/P5-3-task5-fix3-rereview.md`
 —— 这四个是**协调方**在 `380bcdc` / `abb08e2` 两个提交里动的，**不是本轮动的**；
-本轮的提交对象里只含上面那三个文件。）
+本轮提交（`aa2fe78`）的对象里**只含**上面那三个文件。
+
+> 本报告的 §7 是在提交**之后**补上真实 sha 的，因此另有一个**只改本报告**的补提交；
+> 补提交不碰代码 ⇒ 边界自检结果不变（仍是同样那三个文件）。
 
 **卡片状态 / 账本状态行：未动**（`docs/orchestration/status.json` 与 `docs/orchestration/tasks/P5-3.md`
 都不在本轮提交的改动清单里）。
