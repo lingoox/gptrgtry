@@ -1,14 +1,14 @@
 {
-  "generated_at": "2026-12-04 18:05:15",
+  "generated_at": "2026-12-04 18:14:43",
   "counts": {
     "done": 46,
     "doing": 0,
-    "todo": 14,
+    "todo": 15,
     "blocked": 1,
     "human": 5
   },
-  "next": null,
-  "next_todo": null,
+  "next": "X-14",
+  "next_todo": "X-14",
   "in_flight": [],
   "tasks": [
     {
@@ -969,6 +969,23 @@
       "updated": "2026-12-04",
       "commit": "42dae8e,4f52d9f,253e2b0",
       "file": "docs/orchestration/tasks/X-13.md"
+    },
+    {
+      "id": "X-14",
+      "title": "让验收可信：计时 flake、死分支断言、注释重复（M742 + M740 + M743）",
+      "phase": "X",
+      "tier": "next",
+      "status": "todo",
+      "deps": [],
+      "stage": "",
+      "fix_round": "",
+      "goal": "把上上轮（X-13）收尾时留下、且会影响「验收结论可信度」的三条小口子收掉：① cmd/gateway 的一条计时用例在负载高时会**假红**（M742）② internal/util 里那条「两边输出必然不同」的断言被前两条**逻辑蕴含** ⇒ 死分支（M740）③ internal/pool 的包级注释与三处字段注释**重复同一句规则**（M743）。",
+      "result": "计时用例不再假红（连跑 N 次全绿）；util 的测试文件里没有永远不会红的断言；internal/pool 的规则只写一遍（包级写规则 + 为什么，字段级只指回包级）。",
+      "human_only": false,
+      "agent": "",
+      "updated": "",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-14.md"
     },
     {
       "id": "P0-7",
