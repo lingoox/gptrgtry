@@ -195,5 +195,41 @@ type redactedError struct {
 // Error 返回抹过凭据的文本。
 func (e *redactedError) Error() string { return e.text }
 
-// Unwrap 返回原始错误。
-func (e *redactedError) Unwrap() error { return e.err }
+// Unwrap 交回**脱敏副本** —— 绝不交回原错误。
+//
+// 为什么:原错误里**带着邮箱与代理口令**(那正是本包要抹的东西)
+// ⇒ 交回原错误 = 把它们留在错误链里 —— 调用方 errors.As 拿到的就是脏的那一份
+// (同包先例:internal/imgapi 的 safeErr.Unwrap 写的就是这件事)。
+//
+// 内层是 *auth.APIError ⇒ 交回**副本**:结构化字段(Status / Code)留着
+// ⇒ errors.As 的判定不受影响;但**未脱敏的 Raw 不许再进链**
+// (Raw 就是凭据的来源 —— 它的文档里写着「直接打印会把凭据打出去」)
+// ⇒ 副本里把 Raw 清空(完整正文在**上一层**的文本里,那里已经是脱敏过的)。
+// 不是 APIError ⇒ 交回一份「文本已脱敏、**不再往下 Unwrap**」的包装。
+func (e *redactedError) Unwrap() error {
+	if e.err == nil {
+		return nil
+	}
+	var apiErr *auth.APIError
+	if errors.As(e.err, &apiErr) && apiErr != nil {
+		cp := *apiErr
+		cp.Raw = ""
+		return &cp
+	}
+	return &redactedInner{err: e.err, text: e.text}
+}
+
+// redactedInner 是「文本已脱敏、**不再往下 Unwrap**」的内层错误。
+//
+// 为什么要有它:内层错误**不可复制**时(上游的 errors.New),
+// 而它的文本又**带凭据** ⇒ 交回原错误就等于把凭据留在错误链里。
+type redactedInner struct {
+	err  error
+	text string
+}
+
+// Error 返回抹过凭据的文本。
+func (e *redactedInner) Error() string { return e.text }
+
+// Unwrap 返 nil —— 链到此为止(原错误不许再进链)。
+func (e *redactedInner) Unwrap() error { return nil }

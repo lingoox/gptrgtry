@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -45,5 +47,52 @@ func TestProber_ProbeErrorDoesNotLeakPassword(t *testing.T) {
 	// ⚠️ 口令本身绝不许出现。
 	if strings.Contains(msg, password) {
 		t.Errorf("错误文本里出现了口令: %v", err)
+	}
+}
+
+// 探活的代理错误分支:错误**链**里也不许出现代理口令。
+//
+// ⚠️ 顶层文本干净**不代表错误链干净**:调用方若写
+// `var ue *url.Error; errors.As(err, &ue)`,再打印 ue.Error() 或 ue.URL,
+// **代理口令就又出来了** —— 而探活的错误会一路带进导入报告。
+//
+// ⚠️ 上游(tls-client)的 url.Parse 失败就是 *url.Error,它的 URL 字段
+// **原样**是我们传进去的那一串 ⇒ 链上确实会带着带口令的地址。
+func TestProxySetErrorChainCarriesNoPassword(t *testing.T) {
+	// ⚠️ 占位口令不带任何凭据词(否则别的规则会顺手抹掉 ⇒ 断言恒真);
+	// 主机用 127.0.0.1(域名会被邮箱规则认走 ⇒ 同样恒真)。
+	const password = "not-a-real-pw-4821"
+	const proxyURL = "http://testuser:" + password + "@127.0.0.1:18081"
+
+	inner := &url.Error{
+		Op:  "parse",
+		URL: proxyURL,
+		Err: errors.New(`invalid port ":x" after host`),
+	}
+	err := proxySetError(proxyURL, inner)
+
+	// 顶层文本。
+	if strings.Contains(err.Error(), password) {
+		t.Fatalf("顶层文本里出现了代理口令:%q", err.Error())
+	}
+	// 链:errors.Unwrap(err)。
+	unwrapped := errors.Unwrap(err)
+	if unwrapped == nil {
+		t.Fatal("错误链被断了 —— 链上必须还有一层可查")
+	}
+	if strings.Contains(unwrapped.Error(), password) {
+		t.Fatalf("错误链里出现了代理口令:%q", unwrapped.Error())
+	}
+	// 链:errors.As(err, &ue) ⇒ ue.URL。
+	var ue *url.Error
+	if !errors.As(err, &ue) || ue == nil {
+		t.Fatal("errors.As 拿不到 *url.Error")
+	}
+	if strings.Contains(ue.URL, password) {
+		t.Fatalf("错误链的 url.Error.URL 里出现了代理口令:%q", ue.URL)
+	}
+	// ⚠️ 诊断价值必须留住:host:port 还在。
+	if !strings.Contains(ue.URL, "127.0.0.1:18081") {
+		t.Fatalf("错误链里没有代理地址的 host:port:%q", ue.URL)
 	}
 }

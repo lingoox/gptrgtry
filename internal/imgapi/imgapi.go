@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -257,18 +258,25 @@ func proxyError(op, rawProxy string, err error) error {
 		op:   op,
 		addr: redactProxy(rawProxy),
 		text: proxyErrText(rawProxy, err),
+		raw:  rawProxy,
 		err:  err,
 	}
 }
 
 // proxyErr 是「代理相关」的错误:文本里只有脱敏后的地址与抹过的理由。
 //
-// Unwrap 交回原始错误 ⇒ errors.Is / errors.As 的语义不变。
+// ⚠️ **Unwrap 交回的是「脱敏副本」,不是原错误** ——
+// 顶层文本干净**不代表错误链干净**:调用方若写
+// `var ue *url.Error; errors.As(err, &ue)`,再打印 ue.Error() 或 ue.URL,
+// **代理口令就又出来了**(同包先例:assets.go 的 safeErr.Unwrap 写的就是这件事)。
 type proxyErr struct {
 	op   string
 	addr string
 	text string
-	err  error
+	// raw 是**原始**代理地址 —— 只用于「逐字替换」时命中,
+	// **绝不**进任何文本。
+	raw string
+	err error
 }
 
 // Error 给出脱敏后的文本。
@@ -279,8 +287,50 @@ func (e *proxyErr) Error() string {
 	return fmt.Sprintf("imgapi: %s: %s: %s", e.op, e.addr, e.text)
 }
 
-// Unwrap 交回原始错误,保住 errors.Is / errors.As 的语义。
-func (e *proxyErr) Unwrap() error { return e.err }
+// Unwrap 交回内层错误的**脱敏副本** —— 绝不交回原错误。
+//
+// 两条分支:
+//  1. 内层是 *url.Error ⇒ 交回**副本**:URL 走脱敏(redactURL),
+//     内层理由走 proxyErrText;
+//  2. 内层不是 *url.Error(上游 newConnectDialer 的 `invalid url …` 是 errors.New,
+//     **复制不了**)⇒ 原文本本来就干净(e.text == 原文本)就交回原错误
+//     (保住 errors.Is / errors.As 的语义);
+//     不干净就交回一份「文本已脱敏、**不再往下 Unwrap**」的包装
+//     —— 宁可丢语义,也不能把口令留在错误链里。
+func (e *proxyErr) Unwrap() error {
+	if e.err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(e.err, &ue) && ue != nil {
+		ue2 := *ue
+		ue2.URL = redactURL(ue.URL)
+		if ue2.Err != nil {
+			ue2.Err = &proxyInnerErr{err: ue2.Err, text: proxyErrText(e.raw, ue2.Err)}
+		}
+		return &ue2
+	}
+	if e.text == strings.TrimSpace(e.err.Error()) {
+		return e.err
+	}
+	return &proxyInnerErr{err: e.err, text: e.text}
+}
+
+// proxyInnerErr 是「文本已脱敏、**不再往下 Unwrap**」的内层错误。
+//
+// 为什么要有它:内层错误有时**不可复制**(上游的 errors.New),
+// 而它的文本又**带凭据** ⇒ 交回原错误就等于把口令留在错误链里。
+// ⇒ 交回它:文本是脱敏后的,Unwrap 返 nil(链到此为止)。
+type proxyInnerErr struct {
+	err  error
+	text string
+}
+
+// Error 给出脱敏后的文本。
+func (e *proxyInnerErr) Error() string { return e.text }
+
+// Unwrap 返 nil —— 链到此为止(原错误不许再进链)。
+func (e *proxyInnerErr) Unwrap() error { return nil }
 
 // proxyErrText 把代理相关的底层错误文本抹成「不带凭据」的形状。
 //

@@ -3,10 +3,13 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -100,7 +103,10 @@ func probeOnce(ctx context.Context, probeURL, proxyURL string) (Exit, error) {
 	}
 	if proxyURL != "" {
 		if err := client.SetProxy(proxyURL); err != nil {
-			return Exit{}, fmt.Errorf("set proxy: %w", err)
+			// ⚠️ **不许 %w 直拼**:上游(tls-client)的报错里**原样回显**代理地址
+			// (可能带 `user:pass@` 的**代理口令**)⇒ 走 proxySetError 统一脱敏
+			// (顶层文本与**错误链**里都不许有原始地址)。
+			return Exit{}, proxySetError(proxyURL, err)
 		}
 		// 上游的 SetProxy 解析失败时会静默回退直连(还返回 nil)。
 		// 不核对的话,回显服务返回的是**本机**的出口 IP,
@@ -202,3 +208,104 @@ func firstNonEmpty(vals ...string) string {
 	}
 	return ""
 }
+
+// proxySetError 拼「代理设置失败」那条错误 —— 文本与**错误链**里都不许有原始地址。
+//
+// 为什么:上游(tls-client v1.15.1)的报错里**原样回显**代理地址
+// (可能是 `user:pass@host:port` 这种带**代理口令**的形态)
+// ⇒ `%w` 直拼等于把口令抄进错误文本 —— 探活失败会一路带进导入报告。
+//
+// ⚠️ **形状知识走本包自己的 Redact**(= internal/util.RedactProxy)—— 不另写判定。
+func proxySetError(proxyURL string, err error) error {
+	return &proxyErr{
+		addr: Redact(proxyURL),
+		text: proxyErrText(proxyURL, err),
+		raw:  proxyURL,
+		err:  err,
+	}
+}
+
+// proxyErr 是「代理相关」的错误:文本里只有脱敏后的地址与抹过的理由。
+//
+// ⚠️ **Unwrap 交回的是「脱敏副本」,不是原错误** ——
+// 顶层文本干净**不代表错误链干净**:调用方若写
+// `var ue *url.Error; errors.As(err, &ue)`,再打印 ue.Error() 或 ue.URL,
+// **代理口令就又出来了**。
+type proxyErr struct {
+	addr string
+	text string
+	// raw 是**原始**代理地址 —— 只用于「逐字替换」时命中,**绝不**进任何文本。
+	raw string
+	err error
+}
+
+// Error 给出脱敏后的文本。
+func (e *proxyErr) Error() string {
+	if e.text == "" {
+		return fmt.Sprintf("set proxy: %s", e.addr)
+	}
+	return fmt.Sprintf("set proxy: %s: %s", e.addr, e.text)
+}
+
+// Unwrap 交回内层错误的**脱敏副本** —— 绝不交回原错误。
+//
+// 两条分支:
+//  1. 内层是 *url.Error ⇒ 交回**副本**:URL 走脱敏(Redact),
+//     内层理由走 proxyErrText;
+//  2. 内层不是 *url.Error(上游 newConnectDialer 的 `invalid url …` 是 errors.New,
+//     **复制不了**)⇒ 原文本本来就干净就交回原错误(保住 errors.Is / errors.As);
+//     不干净就交回一份「文本已脱敏、**不再往下 Unwrap**」的包装。
+func (e *proxyErr) Unwrap() error {
+	if e.err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(e.err, &ue) && ue != nil {
+		ue2 := *ue
+		ue2.URL = Redact(ue.URL)
+		if ue2.Err != nil {
+			ue2.Err = &proxyInnerErr{err: ue2.Err, text: proxyErrText(e.raw, ue2.Err)}
+		}
+		return &ue2
+	}
+	if e.text == strings.TrimSpace(e.err.Error()) {
+		return e.err
+	}
+	return &proxyInnerErr{err: e.err, text: e.text}
+}
+
+// proxyInnerErr 是「文本已脱敏、**不再往下 Unwrap**」的内层错误。
+//
+// 为什么要有它:内层错误**不可复制**(上游的 errors.New),
+// 而它的文本又**带凭据** ⇒ 交回原错误就等于把口令留在错误链里。
+type proxyInnerErr struct {
+	err  error
+	text string
+}
+
+// Error 给出脱敏后的文本。
+func (e *proxyInnerErr) Error() string { return e.text }
+
+// Unwrap 返 nil —— 链到此为止(原错误不许再进链)。
+func (e *proxyInnerErr) Unwrap() error { return nil }
+
+// proxyErrText 把代理相关的底层错误文本抹成「不带凭据」的形状。
+//
+// 两步(从严):
+//  1. **原始地址逐字**换成占位符 —— 上游是**原样回显**的,逐字替换就命中;
+//  2. 文本里夹带的 **URL** 走 Redact(= internal/util.RedactProxy)
+//     —— 兜住「换种写法」(地址被转义后逐字替换落空的那种)。
+func proxyErrText(rawProxy string, err error) string {
+	if err == nil {
+		return ""
+	}
+	text := err.Error()
+	if rawProxy != "" {
+		text = strings.ReplaceAll(text, rawProxy, "<proxy>")
+	}
+	text = proxyURLInTextRe.ReplaceAllStringFunc(text, Redact)
+	return strings.TrimSpace(text)
+}
+
+// proxyURLInTextRe 认出错误文本里夹带的 URL。
+var proxyURLInTextRe = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]+`)
