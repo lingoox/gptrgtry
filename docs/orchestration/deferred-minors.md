@@ -9600,3 +9600,57 @@
 - **为什么重要**：**实际无影响** —— 人工卡 P5-3-V 要求 PG ≥ 13 ⇒ 两条约束都满足 ⇒ 只是报告里的一句事实错误。
 - **处置建议**：**不必改**（报告是历史记录，不是活文档）⇒ 但**不许把它当版本依据**。
 - **状态**：accepted（**版本依据以人工卡 P5-3-V 的「PG ≥ 13」为准** ⇒ 报告这句不采信）
+
+## M697 · 三个 DSN 开关只在**判空**时 `TrimSpace`，传给驱动的是**未裁剪**的原串
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 5 的任务评审 Minor 5
+- **位置**：`cmd/gateway/main.go:381` / `:404` / `:427`（`openPoolStore` / `openTokenStore` / `openUsageStore`）
+- **事实**：判空用 `strings.TrimSpace(dsn) != ""`，但 `poolpostgres.Open(dsn)` 等拿到的是**原串**
+  ⇒ 前后带空格的 DSN 会被驱动拒掉（错误文本里那串 DSN 已被 `pgdsn.Scrub` 抹过 ⇒ 不泄漏）。
+- **为什么重要**：**无安全影响**，只是「用户写了空格 ⇒ 连接莫名失败」的可用性小坑。
+- **处置建议**：要么把裁剪后的串传下去，要么在 `-accounts-dsn` 的帮助文本里写明「不要带前后空格」。
+- **状态**：accepted（**简报 §4.3 明确规定的口径** ⇒ 合规；只是可用性打磨 ⇒ 不改代码）
+
+## M698 · 局部变量名**遮蔽**了同名的包级接口类型（`tokenStore` / `usageStore`）
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 5 的任务评审 Minor 6
+- **位置**：`cmd/gateway/main.go:632` / `:705`、`cmd/gateway/usage.go:30` / `:36`
+  （变量名）vs `cmd/gateway/main.go:360` / `:368`（接口类型名）
+- **事实**：`tokenStore, err := openTokenStore(...)` 这类写法让**变量名与接口类型名同名**
+  ⇒ 同一函数后半段再引用该类型就编译不过 ⇒ 合法但易迷路。
+- **为什么重要**：**无行为影响**（Go 允许同名不同作用域）⇒ 纯可读性。
+- **处置建议**：变量改名 `tokenSt` / `usageSt`（与新测试里的写法一致）⇒ 后续改动该文件时顺手做。
+- **状态**：accepted（纯可读性 ⇒ 不改代码）
+
+## M699 · 批量归还的循环体里 `ctx` 被 `:=` **遮蔽**（语义正确，但看不出右值取的是外层）
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 5 的任务评审 Minor 7
+- **位置**：`internal/pool/refresh.go:449`、`internal/pool/expiry.go:307`
+- **事实**：`ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseWriteTimeout)` 在循环体里
+  **新声明**了一个 `ctx` ⇒ 右值的 `ctx` 取的是**外层**参数 ⇒ 每条都从同一父 ctx 派生 10 秒窗口
+  （**不是**从上一条派生）⇒ **语义是对的**，评审专门核过。
+- **为什么重要**：**无行为影响**；但同名遮蔽让人一眼看不出「右值拿的是外层 ctx」⇒ 将来有人改成
+  `ctx = ...`（去掉 `:=`）就会变成「从上一条派生」⇒ **隐患在将来，不在现在**。
+- **处置建议**：改成 `rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseWriteTimeout)`。
+- **状态**：accepted（**语义正确** ⇒ 只做命名打磨，不改行为）
+
+## M700 · 新增的假 Store 与既有假 Store **高度重复**（`WithTx` 与 `SetStatusGuarded` 几乎逐字相同）
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 5 的任务评审 Minor 8
+- **位置**：`internal/pool/maintenance_test.go:1111`（`cancelOnGuardStore`）vs `:952`（`cancelOnGuardedStatusStore`）
+- **事实**：`WithTx` 几乎逐字相同（`:1117` vs `:968`），`SetStatusGuarded` 函数体**完全相同**（`:1127` vs `:975`）；
+  差异只有「额外把 `ReleaseMaintenance` 的 ctx 记下来」。
+- **为什么重要**：**轻微重复**（不是「逐字复制的逻辑块」级损害）—— 因为简报要求 `maintenance_test.go`
+  「只许加不许改既有用例」，新增类型是**合理妥协**。
+- **处置建议**：更省的做法是把「在 `SetStatusGuarded` 里取消」并进 `releaseSpyStore`（`:1097`）⇒ 只留一个假 Store 类型。
+- **状态**：accepted（**简报约束下的合理妥协** ⇒ 测试代码打磨，不进修复轮）
+
+## M701 · T53.24 的 `open` 闭包**丢弃了句柄**（回归成「开库成功」时不会 Close）
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 5 的任务评审 Minor 9
+- **位置**：`cmd/gateway/main_test.go:1561` / `:1566` / `:1571`
+  （`open: func() error { _, err := openPoolStore(ts.accounts, badDSN); return err }`）
+- **事实**：若回归成「开库成功」，句柄不会 `Close`；不过同处 `err == nil` 会先 `t.Fatalf` ⇒ **无实际泄漏**。
+- **为什么重要**：**无实际影响** ⇒ 只是不严谨。
+- **处置建议**：后续改这条用例时把句柄接住并 `t.Cleanup` 掉。
+- **状态**：accepted（**无实际泄漏** ⇒ 不改代码）
