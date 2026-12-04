@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -90,5 +91,129 @@ func TestError_NoKind(t *testing.T) {
 	got := e.Error()
 	if got != "imgapi: 上游错误 (HTTP 500): 正文" {
 		t.Fatalf("Error()=%q", got)
+	}
+}
+
+// 上游给出**荒谬**的重试秒数时,必须被钳到上限 ——
+// 秒数大到 int64 装不下时换算会**绕回负数**,而负数在账号池里意味着
+// 「立刻重试」⇒ 一个**正在被限流**的号被马上又打一次。
+//
+// 三个来源各来一条,证明它们都走到了出口的钳制:
+//   - 响应头的 delta-seconds;
+//   - body 里的 JSON number;
+//   - body 里「长得像数字的字符串」。
+func TestRetryAfter_AbsurdValueClampedToUpperBound(t *testing.T) {
+	cases := []struct {
+		name   string
+		header string
+		body   string
+		// Atoi 走的是 int ⇒ 32 位平台装不下 9223372037 这个秒数,
+		// 会直接「认不出来」而走不到溢出分支 ⇒ 那两条在 32 位上跳过。
+		needInt64 bool
+	}{
+		{
+			// 9223372037 秒 × 1e9 纳秒 > MaxInt64 ⇒ int64 溢出 ⇒ 绕回负数。
+			name: "响应头 delta-seconds 溢出成负数", header: "9223372037", needInt64: true,
+		},
+		{
+			// 5e9 秒(约 158 年)× 1e9 纳秒 = 5e18 纳秒,还在 int64 里但荒谬透顶。
+			name: "body JSON number 极大", body: `{"retry_after": 5e9}`,
+		},
+		{
+			// 前导零是故意的:JSON 数字不允许前导零 ⇒ json.Number 拒收这个字符串
+			// ⇒ 它落到 strconv.Atoi 那条分支(不写前导零的话会被 json.Number 接管)。
+			name: "body 数字字符串 溢出成负数", body: `{"retry_after": "09223372037"}`, needInt64: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.needInt64 && strconv.IntSize < 64 {
+				t.Skip("32 位平台:Atoi 装不下这个秒数,走不到溢出分支")
+			}
+			h := http.Header{}
+			if tc.header != "" {
+				h.Set("Retry-After", tc.header)
+			}
+			got := retryAfter(h, []byte(tc.body))
+			if got <= 0 {
+				t.Fatalf("retryAfter=%v,必须 > 0(绝不许是负数 —— 负数等于「立刻重试」)", got)
+			}
+			if got > maxRetryAfter {
+				t.Fatalf("retryAfter=%v,超过上限 %v", got, maxRetryAfter)
+			}
+			if got != maxRetryAfter {
+				t.Fatalf("retryAfter=%v,想要 %v(钳到上限)", got, maxRetryAfter)
+			}
+		})
+	}
+}
+
+// 钳制**只压上限**:正常的小时长必须**原样**返回 ——
+// 不许被改大(120 秒不能变成 1 小时),也不许被改成 0。
+func TestRetryAfter_NormalValueUnchanged(t *testing.T) {
+	cases := []struct {
+		name   string
+		header string
+		body   string
+		want   time.Duration
+	}{
+		{name: "响应头 delta-seconds 120 秒", header: "120", want: 120 * time.Second},
+		{name: "body JSON number 30 秒", body: `{"retry_after": 30}`, want: 30 * time.Second},
+		{name: "body 数字字符串 120 秒", body: `{"retry_after": "120"}`, want: 120 * time.Second},
+		{name: "body 时长串 90 秒", body: `{"clears_in": "1m30s"}`, want: 90 * time.Second},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{}
+			if tc.header != "" {
+				h.Set("Retry-After", tc.header)
+			}
+			got := retryAfter(h, []byte(tc.body))
+			if got != tc.want {
+				t.Fatalf("retryAfter=%v,想要 %v(正常值必须原样返回)", got, tc.want)
+			}
+		})
+	}
+}
+
+// 上限是**具名常量**,而且恰好卡在 1 小时:
+//   - 常量本身必须是 1 小时且 > 0(不许是 0 或负数);
+//   - 正好等于上限的值**原样**返回(不许被压到上限以下);
+//   - 超过上限一秒的值被钳到上限。
+func TestRetryAfter_UpperBoundIsConstant(t *testing.T) {
+	if maxRetryAfter != time.Hour {
+		t.Fatalf("maxRetryAfter=%v,想要 %v", maxRetryAfter, time.Hour)
+	}
+	if maxRetryAfter <= 0 {
+		t.Fatalf("maxRetryAfter=%v,必须 > 0", maxRetryAfter)
+	}
+
+	h := http.Header{}
+	h.Set("Retry-After", "3600")
+	if got := retryAfter(h, nil); got != time.Hour {
+		t.Fatalf("正好等于上限时 retryAfter=%v,想要 %v", got, time.Hour)
+	}
+
+	h2 := http.Header{}
+	h2.Set("Retry-After", "3601")
+	if got := retryAfter(h2, nil); got != maxRetryAfter {
+		t.Fatalf("超过上限时 retryAfter=%v,想要 %v", got, maxRetryAfter)
+	}
+
+	if got := retryAfter(nil, []byte(`{"retry_after": 3601}`)); got != maxRetryAfter {
+		t.Fatalf("body 超过上限时 retryAfter=%v,想要 %v", got, maxRetryAfter)
+	}
+}
+
+// 下限语义**没被本卡改动**:HTTP-date 的时刻已经过去 ⇒ 仍然是 0
+// (「现在就可以重试」),不是上限,也不是负数。
+func TestRetryAfter_PastHTTPDateStillZero(t *testing.T) {
+	past := time.Now().Add(-2 * time.Minute).UTC().Truncate(time.Second)
+	h := http.Header{}
+	h.Set("Retry-After", past.Format(http.TimeFormat))
+	if got := retryAfter(h, nil); got != 0 {
+		t.Fatalf("已过期的 HTTP-date:retryAfter=%v,想要 0", got)
 	}
 }
