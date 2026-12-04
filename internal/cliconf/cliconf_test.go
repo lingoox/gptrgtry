@@ -457,6 +457,165 @@ func TestConfigFileArgs_BadLineMasksBareProxyCredentials(t *testing.T) {
 	}
 }
 
+// T53.47 代理口令里带空格（F7）—— **半个口令**也不许漏出去。
+//
+// ⚠️ **为什么单开这一组** —— 规则 B 原来只把**第一个空白之前**的那一截
+// 交给 internal/util ⇒ 口令里的空格把口令切成两段 ⇒ 只抹掉前半截，
+// 后半截作为**下一个裸片段**原样留在错误文本里
+// （`proxy=1.2.3.4:8080:bob:zorblax wickerbasket` ⇒ 输出 `…:bob:xxxxx wickerbasket`）。
+// ⇒ 这是**部分凭据泄漏**，与 F5（敏感键的值吃到行尾）同一类。
+//
+// ⚠️ **占位值不许自带凭据词** —— 尾巴用 `zorblax wickerbasket`
+// （词表：secret / token / password / passwd / passphrase / apikey /
+// api-key / key / credential / auth —— 一个都不含）
+// ⇒ 否则尾巴会被**另一条规则**顺手抹掉 ⇒ 断言恒真、测不到东西。
+//
+// ⚠️ **断言挑「真正会被漏出去的那一段」** —— 断 `wickerbasket`
+// （后半截）与整条口令 `zorblax wickerbasket`；
+// **不**断言「`xxxxx` 出现没出现」（那种断言恒真）。
+//
+// ⚠️ **每个用例一个文件** —— `ConfigFileArgs` 遇到**第一个**非法行就返回。
+func TestConfigFileArgs_BadLineMasksProxyPasswordWithSpaces(t *testing.T) {
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+		leak   string
+	}{
+		{
+			name:   "带空格的四段式代理口令",
+			line:   "proxy=1.2.3.4:8080:bob:zorblax wickerbasket",
+			secret: "zorblax wickerbasket",
+			leak:   "wickerbasket",
+		},
+		{
+			name:   "带空格的四段式代理口令(裸形态)",
+			line:   "1.2.3.4:8080:bob:zorblax wickerbasket",
+			secret: "zorblax wickerbasket",
+			leak:   "wickerbasket",
+		},
+		{
+			name:   "带空格的 URL 形态代理口令",
+			line:   "proxy=http://bob:zorblax wickerbasket@1.2.3.4:8080",
+			secret: "zorblax wickerbasket",
+			leak:   "wickerbasket",
+		},
+		{
+			name:   "带空格的 URL 形态代理口令(裸形态)",
+			line:   "http://bob:zorblax wickerbasket@1.2.3.4:8080",
+			secret: "zorblax wickerbasket",
+			leak:   "wickerbasket",
+		},
+		{
+			name:   "带空格的 user:pass@host 形态代理口令",
+			line:   "proxy=bob:zorblax wickerbasket@1.2.3.4:8080",
+			secret: "zorblax wickerbasket",
+			leak:   "wickerbasket",
+		},
+		{
+			// ⚠️ **这条是「URL 兜底」那一层的牙** —— 口令里带 '@'
+			//   （没做 percent 编码）⇒ internal/pgdsn 只抹到**第一个** '@'
+			//   ⇒ '@' 之后的那一截会被漏出去 ⇒ 这条能抓住它。
+			name:   "带空格的 URL 形态代理口令(口令里带 @)",
+			line:   "proxy=http://bob:zorblax wickerbasket@midpart@1.2.3.4:8080",
+			secret: "zorblax wickerbasket",
+			leak:   "midpart",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, c.secret) {
+				t.Errorf("错误文本里有凭据: %q", msg)
+			}
+			// ⚠️ **这一条才是有牙的** —— 漏出去的那一截才是「半个口令」。
+			if strings.Contains(msg, c.leak) {
+				t.Errorf("错误文本里有口令的后半截: %q", msg)
+			}
+			// ⚠️ **诊断价值要留住** —— 行号在、「不是开关」这个提示在。
+			if !strings.Contains(msg, "第 1 行") {
+				t.Errorf("错误 = %v, want 提到「第 1 行」", err)
+			}
+			if !strings.Contains(msg, "不是开关") {
+				t.Errorf("错误 = %v, want 提到「不是开关」", err)
+			}
+		})
+	}
+}
+
+// T53.48 **没有凭据的值不许被误抹**（F7 的反向 · 诊断价值）。
+//
+// ⚠️ **为什么要有这一组** —— 修 F7 时最容易犯的错是把规则写成「凡是值就抹」
+// ⇒ `proxy=1.2.3.4:8080` / `proxy-file=proxies.txt` /
+// `accounts-dsn=postgres://127.0.0.1:1/db` 这三种**没有凭据**的写法
+// 被抹掉 ⇒ 错误文本里什么信息都没有 ⇒ 运维无从下手。
+// ⇒ 断言的是「该保留的还在」，不是「`***` 出现没出现」。
+func TestConfigFileArgs_BadLineKeepsValuesWithoutCredentials(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		keep string
+	}{
+		{name: "没有凭据的代理地址", line: "proxy=1.2.3.4:8080", keep: "proxy=1.2.3.4:8080"},
+		{name: "代理池文件路径", line: "proxy-file=proxies.txt", keep: "proxy-file=proxies.txt"},
+		{name: "没有凭据的 DSN", line: "accounts-dsn=postgres://127.0.0.1:1/db", keep: "accounts-dsn=postgres://127.0.0.1:1/db"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, c.keep) {
+				t.Errorf("错误 = %v, want 原样保留 %q", err, c.keep)
+			}
+		})
+	}
+}
+
+// T53.49 **裸片段不许被整段抹掉**（F8 · 诊断价值）。
+//
+// ⚠️ **为什么要有这一组** —— 现有那些「不许误抹」的用例覆盖的**全是带 `=`** 的形态
+// ⇒ **裸片段**（一行里只有一个值、没有 `=`）被整体抹成 `***` 这件事**没有用例钉住**
+// ⇒ 把裸片段整段抹掉，`go test ./internal/cliconf/` 仍然全绿
+// ⇒ 将来一次重构就能把诊断价值悄悄抹平，没人发现。
+//
+// ⚠️ **这三个形态协调方已实测** —— `util.HasProxyCredentials` 都是 false
+// ⇒ 它们**不该**被抹掉。
+//
+// ⚠️ **断言的是「该保留的还在」**，不是「`***` 出现没出现」。
+func TestConfigFileArgs_BadLineKeepsBareFragmentsWithoutCredentials(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		keep string
+	}{
+		{name: "裸的代理地址(没有凭据)", line: "1.2.3.4:8080", keep: "1.2.3.4:8080"},
+		{name: "裸的 DSN(没有凭据)", line: "postgres://127.0.0.1:1/db", keep: "postgres://127.0.0.1:1/db"},
+		{name: "裸的 user@host:port(只有用户名)", line: "bob@1.2.3.4:8080", keep: "bob@1.2.3.4:8080"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, c.keep) {
+				t.Errorf("错误 = %v, want 原样保留 %q", err, c.keep)
+			}
+		})
+	}
+}
+
 // T53.43 带空格的写法**不许误抹**（诊断价值）。
 //
 // ⚠️ **为什么单开这一组** —— 修 F4 时最容易犯的错是把规则写成「凡是值就抹」

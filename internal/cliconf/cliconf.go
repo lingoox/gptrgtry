@@ -226,9 +226,16 @@ func isSensitiveKey(key string) bool {
 //	① **规则 A（键名含凭据词）**：值整段抹成 `***`（键名照旧回显 ⇒ 诊断价值）；
 //	② **规则 B（值是带凭据的代理地址）**：只抹口令，host:port 留住；
 //	③ **URL 形态**：整段 userinfo 抹掉（**按片段**处理 ⇒ 不跨片段吞内容）。
+//
+// ⚠️ **规则 B 的「值」要一直看到行尾** —— 代理口令里可能有空格
+// (`1.2.3.4:8080:bob:my pw` ⇒ 口令其实是 "my pw")
+// ⇒ 只把**第一个空白之前**的那一截交给 internal/util
+// ⇒ 只抹掉 "my"，"pw" 作为下一个片段**原样**出去 ⇒ **半个口令**泄漏。
+// ⇒ 交给 util 的必须是「值 → 行尾」这一整截（交完它也就吃掉了行尾）。
 func redactFragments(line string) string {
 	var b strings.Builder
 	prev := 0
+fragments:
 	for _, f := range scanFragments(line) {
 		// 片段之间的空白：原样保留（诊断价值：行里的结构看得出来）。
 		b.WriteString(line[prev:f.start])
@@ -242,11 +249,21 @@ func redactFragments(line string) string {
 			// 规则 A：键名含凭据词 ⇒ 值整段抹掉（键名照旧回显）。
 			b.WriteString(line[f.start:f.valStart])
 			b.WriteString(fullyRedacted)
-		case f.hasEq && util.HasProxyCredentials(f.val):
+		case f.hasEq && hasProxyCredentialsIn(line[f.valStart:]):
 			// 规则 B：值是带凭据的代理地址 ⇒ 只抹口令，host:port 留住。
-			masked, _ := util.RedactProxyCredentials(f.val)
+			//
+			// ⚠️ **值区域 = 值 → 行尾**（见 maskProxyRegion 的注释）
+			//   ⇒ 口令里的空格不会把口令切成两段 ⇒ 不会漏掉后半截。
+			masked, end, ok := maskProxyRegion(line, f.valStart, len(line))
+			if !ok {
+				// 判定说有凭据、却抹不掉 ⇒ 宁可整段抹掉（方向安全）。
+				masked, end = fullyRedacted, len(line)
+			}
 			b.WriteString(line[f.start:f.valStart])
 			b.WriteString(redactUserinfo(masked))
+			// 这一截已经吃到行尾 ⇒ 后面的片段都在它里面 ⇒ 不用再单独处理。
+			prev = end
+			break fragments
 		case f.hasEq:
 			b.WriteString(line[f.start:f.valStart])
 			b.WriteString(redactUserinfo(f.val))
@@ -258,7 +275,16 @@ func redactFragments(line string) string {
 		default:
 			// 裸片段：没有键值对 ⇒ 它自己就是值
 			// ⇒ 规则 B 与 URL 兜底照旧适用。
-			b.WriteString(redactUserinfo(maskedProxy(line[f.start:f.end])))
+			//
+			// ⚠️ **同样要看到行尾** —— 裸代理地址的口令里也可能有空格
+			//   (`1.2.3.4:8080:bob:my pw`)⇒ 只抹片段 ⇒ 半个口令原样出去。
+			masked, end, ok := maskProxyRegion(line, f.start, len(line))
+			if ok {
+				b.WriteString(redactUserinfo(masked))
+				prev = end
+				break fragments
+			}
+			b.WriteString(redactUserinfo(line[f.start:f.end]))
 		}
 	}
 	b.WriteString(line[prev:])
@@ -377,16 +403,125 @@ func scanFragments(line string) []fragment {
 	return out
 }
 
-// maskedProxy 抹掉裸片段里的代理口令（规则 B）。
+// maskProxyRegion 抹掉「值区域」里的代理口令（规则 B 的落地处）。
+//
+// ⚠️ **值区域 = 值 → 行尾** —— 代理口令里可能有空格
+// (`1.2.3.4:8080:bob:my pw` ⇒ 口令其实是 "my pw")
+// ⇒ 只交**第一个空白之前**的那一截 ⇒ 只抹掉 "my"
+// ⇒ "pw" 作为下一个片段**原样**出去 ⇒ **半个口令**泄漏。
+// ⇒ 所以交出去的那一截必须一直看到行尾（交完它也就吃掉了行尾）。
+//
+// 返回（脱敏后的这一截, 这一截在原文里的结束下标, 有没有抹掉东西）。
+//
+// ⚠️ **「有没有抹掉东西」这个返回值是安全网** —— 判定说「有凭据」
+// 而这一层却抹不动 ⇒ 调用方宁可整段抹掉，也不能把凭据原样留着。
+func maskProxyRegion(line string, valStart, valEnd int) (string, int, bool) {
+	part := line[valStart:valEnd]
+	masked := maskedProxy(part)
+	if masked == part {
+		return part, valEnd, false
+	}
+	return masked, valEnd, true
+}
+
+// maskedProxy 抹掉一截文本里的代理口令（规则 B）。
 //
 // ⚠️ **裸片段也要走规则 B** —— 一行里可能只有一个代理地址
 // (`1.2.3.4:8080:bob:pw`)⇒ 它自己就是值 ⇒ 口令不许原样出去。
+//
+// ⚠️ **给进来的这一截要一直看到行尾** —— 代理口令里可能有空格
+// (`1.2.3.4:8080:bob:my pw` ⇒ 口令其实是 "my pw")
+// ⇒ 只交**第一个空白之前**的那一截 ⇒ 只抹掉 "my"
+// ⇒ "pw" 落在下一个片段里 ⇒ **半个口令**原样出去。
+//
+// ⚠️ **形状判定只走 internal/util** —— 这里**不**另写一份四段式判定
+// ⇒ 抄一份迟早漂 ⇒ 将来 util 认出新写法时，这一处自动跟上。
+//
+// ⚠️ **util 认不出来时的兜底** —— util 吃不下带**裸空格**的 URL
+// (`http://bob:my pw@1.2.3.4:8080` ⇒ url.Parse 报错)
+// ⇒ 这种写法里**确实藏着口令** ⇒ 形态上像带 userinfo 就**整段抹掉**
+// （方向安全：宁可多抹，也不能漏凭据）。
 func maskedProxy(s string) string {
-	if util.HasProxyCredentials(s) {
-		masked, _ := util.RedactProxyCredentials(s)
+	if masked, ok := util.RedactProxyCredentials(s); ok {
+		return masked
+	}
+	if masked, ok := userinfoURLMasked(s); ok {
 		return masked
 	}
 	return s
+}
+
+// hasProxyCredentialsIn 判断「一截文本」里有没有代理凭据。
+//
+// ⚠️ **为什么不能只看第一个片段** —— 代理口令里可能有空格
+// (`bob:my pw@1.2.3.4:8080` ⇒ 口令是 "my pw")
+// ⇒ 只看 `bob:my` ⇒ util **认不出**有凭据 ⇒ 尾巴原样出去。
+// ⇒ 判据交给**整条尾巴**。
+//
+// ⚠️ **util 认不出来时的兜底** —— 带裸空格的 URL 连 util 都吃不下
+// ⇒ 里面却**确实藏着口令** ⇒ 形态上像带 userinfo 就当成「有凭据」。
+//
+// ⚠️ **判定与脱敏用同一份判据** —— util 那半边是
+// `HasProxyCredentials` ↔ `RedactProxyCredentials`（internal/util 的契约），
+// userinfo 那半边是 `userinfoURLMasked` 一个函数说了算
+// ⇒ 「判出来有凭据」就一定抹得掉 ⇒ 两者不可能不一致。
+func hasProxyCredentialsIn(s string) bool {
+	if util.HasProxyCredentials(s) {
+		return true
+	}
+	_, ok := userinfoURLMasked(s)
+	return ok
+}
+
+// userinfoURLMasked 把「形态上像带 userinfo 的 URL」里的整段 userinfo 抹掉。
+//
+// ⚠️ **判据：userinfo 段里同时有 ':' 与 '@'** ——
+// userinfo 段 = 「`://` 之后、第一个 `/` `?` `#` 之前」那一截
+// （URL 的 userinfo 到那里就结束了）。
+//   - 有 '@' ⇒ 里面有「用户名@」那一截；
+//   - 又有 ':' ⇒ 用户名后面还跟着**口令** ⇒ 里面藏着凭据。
+//
+// ⚠️ **只有用户名没有口令 ⇒ 不算**（`bob@1.2.3.4:8080`、`http://bob@h`）
+// ⇒ 用户名不是秘密（与 internal/util 的取舍一致）。
+//
+// ⚠️ **为什么用「最后一个 '@'」** —— 口令里可能带 '@'（没做 percent 编码）
+// ⇒ 「第一个 '@' 之前的那一截」**不是**完整的口令 ⇒ 只抹它会漏掉后半截。
+//
+// ⚠️ **为什么整段抹（含用户名）** —— 这条路是 util 都认不出来时才走的
+// ⇒ 宁可多抹，也不能漏凭据。
+func userinfoURLMasked(s string) (string, bool) {
+	userinfo, at, ok := splitUserinfo(s)
+	if !ok || !strings.Contains(userinfo, ":") {
+		return s, false
+	}
+	i := strings.Index(s, "://")
+	return s[:i+3] + redactedMarker + s[at:], true
+}
+
+// splitUserinfo 把 URL 形态的 userinfo 段抠出来。
+//
+// 返回（userinfo 段, '@' 在原文里的下标, 有没有 userinfo）。
+//
+// ⚠️ **userinfo 段到第一个 '/' '?' '#' 为止** —— URL 的 userinfo 到那里就结束
+// ⇒ 后面的是 path / query / fragment，不是 userinfo。
+//
+// ⚠️ **取最后一个 '@'** —— 口令里可能带 '@'（没做 percent 编码）
+// ⇒ 第一个 '@' 之前的那一截**不是**完整的 userinfo。
+func splitUserinfo(s string) (string, int, bool) {
+	i := strings.Index(s, "://")
+	if i < 0 {
+		return "", 0, false
+	}
+	rest := s[i+3:]
+	seg := rest
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		seg = rest[:j]
+	}
+	at := strings.LastIndex(seg, "@")
+	if at < 0 {
+		return "", 0, false
+	}
+	return seg[:at], i + 3 + at, true
 }
 
 // isSpaceByte 判断是不是空白字符。
