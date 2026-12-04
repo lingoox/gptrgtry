@@ -180,15 +180,15 @@ acceptance:
 | P3 | 账号池 | 12 | 0 | 1 | 0 | 0 | 13 |
 | P4 | 网关 | 11 | 0 | 0 | 0 | 0 | 11 |
 | P5 | 分布式控制面 | 2 | 1 | 1 | 0 | 1 | 5 |
-| X | 横切 | 3 | 0 | 7 | 0 | 1 | 11 |
+| X | 横切 | 3 | 1 | 7 | 0 | 1 | 12 |
 
-**合计 62 张卡片**：✅ done 40 · 🔄 doing 1 · ⬜ todo 16 · ⚠️ blocked 0 · 👤 human 5
+**合计 63 张卡片**：✅ done 40 · 🔄 doing 2 · ⬜ todo 16 · ⚠️ blocked 0 · 👤 human 5
 
-**正在做（loop 优先处理）**：`P5-3`
+**正在做（loop 优先处理）**：`X-6`, `P5-3`
 
-**下一个该干的任务**：`P5-3`
+**下一个该干的任务**：`X-6`
 
-（队列里排在下一个的待办卡：`X-6`）
+（队列里排在下一个的待办卡：`X-7`）
 
 ## 全量任务表
 
@@ -207,7 +207,7 @@ acceptance:
 | [`P2-5`](tasks/P2-5.md) | 🔴 now | 错误分类 —— 正文文案与重试时间 | ✅ done | P2-4 | 把上游响应分类成：额度用尽 / 内容策略拒绝 / 429 限流 / 401 token 失… |
 | [`P2-6`](tasks/P2-6.md) | 🔴 now | -image 动作 + 端到端 + 删临时探针 | ✅ done | P2-5 | 给 cmd/regtest 加 -image 动作串起全链路，并清掉临时探针 cmd/im… |
 | [`X-5`](tasks/X-5.md) | 🔴 now | 额度 remaining 的 null 与 0 必须分开（别把「上游没报数」当成额度用完） | ✅ done | P3-6 | 让 internal/imgapi 保住上游 remaining 的「null（没报数）」… |
-| [`X-6`](tasks/X-6.md) | 🔴 now | 错误文本与代理脱敏的凭据面收口（sig= 兜底 / transport 错误一律脱敏 / 标签形状扩充 / 无协议代理） | ⬜ todo | P2-3, P2-4, P2-5, P3-5 | 把 internal/imgapi 与 internal/proxy 里剩下的凭据泄漏面（… |
+| [`X-6`](tasks/X-6.md) | 🔴 now | 错误文本与代理脱敏的凭据面收口（sig= 兜底 / transport 错误一律脱敏 / 标签形状扩充 / 无协议代理） | 🔄 doing | P2-3, P2-4, P2-5, P3-5 | 把 internal/imgapi 与 internal/proxy 里剩下的凭据泄漏面（… |
 | [`P1-3`](tasks/P1-3.md) | 🟡 next | 与 gptrgtry proxy 源对接（粘性身份） | ⬜ todo | P1-1, P1-2 | 把 v6-proxy 接进 internal/proxy 的代理源抽象，身份与账号绑定。 |
 | [`P3-1`](tasks/P3-1.md) | 🟡 next | 存储接口与 SQLite 实现 | ✅ done | P2-3 | 定义账号池存储接口（预留分布式租约的位置），并给出 SQLite 实现。 |
 | [`P3-2`](tasks/P3-2.md) | 🟡 next | 账号表结构（fingerprint_id + device_id + 出口 IP） | ✅ done | P3-1, P2-1 | 窄账号表补齐身份字段（session_id），并提供「账号 → 身份」的装配入口。 |
@@ -240,6 +240,7 @@ acceptance:
 | [`X-4`](tasks/X-4.md) | 🟡 next | 分支整枝评审 + 遗留 Minor 的合并前 triage | ⬜ todo | P4-8, P5-3, X-4a, X-4b | 在把这条分支合回主干之前，对全分支的改动做一次整体评审，并把 deferred-minor… |
 | [`X-7`](tasks/X-7.md) | 🟡 next | 重试时长加上限钳制（time.Duration 溢出成负数 ⇒ 正在被限流的号被立刻重试） | ⬜ todo | P2-3 | 让 internal/imgapi 解析出来的重试时长有一个上限，极大值不再溢出成负数。 |
 | [`X-8`](tasks/X-8.md) | 🟡 next | pool.Store.SetStatus 不许把状态置成 in_use（否则能造出永久回收不掉的号） | ⬜ todo | P3-4, P5-3 | 在存储层挡住 SetStatus(id, in_use)，杜绝造出「status=in_u… |
+| [`X-10`](tasks/X-10.md) | 🟡 next | 代理错误分支的凭据面收口（imgapi/auth 的 set proxy 与 got / authrefresh 按值抹 / 拆开回显） | ⬜ todo | X-6 | 把 internal/imgapi、internal/auth、internal/pool… |
 | [`P0-7`](tasks/P0-7.md) | ⚪ later | 浏览器画像池修正（DeviceMemory 与 Platform/UA 矛盾） | ⬜ todo | P0-6 | 修掉既有画像池里真实 Chrome 不存在的字段，以及 UA 池与 navigator.p… |
 | [`P2-8`](tasks/P2-8.md) | ⚪ later | 改图 / 图生图（参考图上传） | ⬜ todo | P2-4 | 支持上传参考图并做改图/图生图。 |
 | [`P2-9`](tasks/P2-9.md) | ⚪ later | 注册/登录链路也走模板画像（sentinel/client.go） | ⬜ todo | P2-2 | 让 internal/sentinel/client.go 与 internal/so/s… |
