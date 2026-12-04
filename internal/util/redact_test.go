@@ -142,3 +142,78 @@ func TestRedactProxy_DropsQuery(t *testing.T) {
 		t.Fatalf("输出=%q,应该保留 host:port", got)
 	}
 }
+
+// HasProxyCredentials 只回答「是不是带凭据的代理地址」。
+//
+// ⚠️ **断言的是「是 / 不是」** —— 不是「输出里有没有 xxxxx」
+// (后者对它没有意义:它返回的是 bool)。
+//
+// ⚠️ **认不出形状的普通值必须判 false** ——
+// 否则每个普通值(文件路径、库名)都被当成凭据 ⇒ 诊断价值全失。
+func TestHasProxyCredentials(t *testing.T) {
+	const secret = "placeholder-pass"
+
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "http 带凭据", raw: "http://bob:" + secret + "@1.2.3.4:8080", want: true},
+		{name: "裸 user:pass@host:port", raw: "bob:" + secret + "@1.2.3.4:8080", want: true},
+		{name: "四段式 host:port:user:pass", raw: "1.2.3.4:8080:bob:" + secret, want: true},
+		{name: "DSN 形态(带口令)", raw: "postgres://u:" + secret + "@127.0.0.1:1/db", want: true},
+		{name: "IPv6 四段式", raw: "[::1]:8080:bob:" + secret, want: true},
+		{name: "无凭据 host:port", raw: "1.2.3.4:8080", want: false},
+		{name: "无凭据带协议", raw: "http://1.2.3.4:8080", want: false},
+		{name: "只有用户名", raw: "bob@1.2.3.4:8080", want: false},
+		{name: "IPv6 无凭据", raw: "[::1]:8080", want: false},
+		{name: "普通文件路径", raw: "proxies.txt", want: false},
+		{name: "普通库名", raw: "gptrgtry", want: false},
+		{name: "中文说明文字", raw: "这不是一个代理地址", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasProxyCredentials(tc.raw); got != tc.want {
+				t.Fatalf("HasProxyCredentials(%q)=%v,想要 %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+// RedactProxyCredentials 只抹口令,**其余原样保留** ⇒ 诊断价值留住。
+//
+// ⚠️ 与 RedactProxy 的区别在**query**:RedactProxy 会抹掉 query,
+// 而本函数保留 ⇒ 调用方能看出「连的是哪个地址、带哪些参数」。
+func TestRedactProxyCredentials_KeepsEverythingElse(t *testing.T) {
+	const secret = "placeholder-pass"
+
+	// 带 query 的 DSN:口令被抹,query 与 host 一个字都不许丢。
+	got, hasCred := RedactProxyCredentials("postgres://u:" + secret + "@127.0.0.1:1/db?sslmode=disable")
+	if !hasCred {
+		t.Fatal("带口令的 DSN 应该判定为「有凭据」")
+	}
+	if strings.Contains(got, secret) {
+		t.Fatalf("输出=%q,泄漏了口令", got)
+	}
+	if !strings.Contains(got, "127.0.0.1:1/db") {
+		t.Fatalf("输出=%q,应该保留 host:port/db", got)
+	}
+	if !strings.Contains(got, "sslmode=disable") {
+		t.Fatalf("输出=%q,应该保留 query(诊断价值)", got)
+	}
+
+	// 四段式:只把口令换成 xxxxx,host:port:user 留住。
+	got, hasCred = RedactProxyCredentials("1.2.3.4:8080:bob:" + secret)
+	if !hasCred {
+		t.Fatal("四段式应该判定为「有凭据」")
+	}
+	if got != "1.2.3.4:8080:bob:xxxxx" {
+		t.Fatalf("输出=%q,想要 1.2.3.4:8080:bob:xxxxx", got)
+	}
+
+	// 没有凭据的值:原样返回,false。
+	got, hasCred = RedactProxyCredentials("proxies.txt")
+	if hasCred || got != "proxies.txt" {
+		t.Fatalf("RedactProxyCredentials(\"proxies.txt\")=(%q,%v),想要 (\"proxies.txt\",false)", got, hasCred)
+	}
+}

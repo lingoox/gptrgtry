@@ -123,32 +123,38 @@ func ConfigFileArgs(path string) ([]string, error) {
 // redactedMarker 是脱敏后替换凭据用的标记。
 const redactedMarker = "[口令已隐藏]"
 
+// fullyRedacted 是「**整段抹掉**」的标记（值本身就是凭据时用）。
+const fullyRedacted = "***"
+
 // redactLine 抹掉一行里可能出现的凭据。
 //
-// ⚠️ **为什么需要它** —— 配置文件里可能写着带口令的 DSN
+// ⚠️ **为什么需要它** —— 配置文件里可能写着带口令的 DSN、代理地址、节点注册密钥
 // (运维把 `-accounts-dsn=postgres://u:口令@…` 里的 `-` 漏掉时最常见)
 // ⇒ 这一行若被**原样回显**进错误文本 ⇒ 口令一路走到 stderr ⇒ 进日志/告警/工单。
 //
 // ⚠️ **三步,顺序不能反** ——
 //
-//	① **敏感开关的值**:键名在表里（proxy / proxy-token / proxy-sticky /
-//	   control-secret / apikey / *-password / *-secret / *-token / *-key）
-//	   ⇒ 值统一走 util.RedactProxy（认得出来的保住 host:port、只抹口令；
-//	   认不出来的一律 ***）;
+//	① **逐个 key=value 片段**:规则 A(键名含凭据词)与规则 B(值是带凭据的代理地址),
+//	   见 redactFragment;
 //	② URL 形态(`scheme://…@host`):把**整段 userinfo** 抹掉,只留 `scheme://[口令已隐藏]@host`;
 //	   ⚠️ **为什么整段抹** —— 口令里带 '@'(没做 percent 编码)时,
 //	   「第一个 '@' 之前的那一截」**不是**完整的口令 ⇒ 只抹口令会漏掉后半截。
 //	③ 其余形态:复用 internal/pgdsn 认出的口令形态
 //	   (keyword=value 形态 / URI query 形态 / percent 编码形态)逐字替换。
 //
-// ⚠️ **「什么算口令」只有一份实现** —— internal/pgdsn 是全仓唯一的 DSN 脱敏器
-// ⇒ 这里**只做替换**,不自己另认形态 ⇒ 抄一份迟早漂。
+// ⚠️ **① 要在 ②③ 之前** —— 规则 B 认的是「带凭据的地址」,DSN 也是这种地址
+//
+//	⇒ ① 用的是「保住 query」的那一版抹法 ⇒ query 不丢;②③ 再收尾。
+//
+// ⚠️ **「什么算口令」只有一份实现** —— internal/pgdsn 是全仓唯一的 DSN 脱敏器,
+// internal/util 是全仓唯一的代理脱敏实现 ⇒ 这里**只做替换**,不自己另认形态
+// ⇒ 抄一份迟早漂。
 //
 // ⚠️ **不成环** —— internal/pgdsn 只依赖标准库(errors / net/url / strings)；
 // internal/util 也是 stdlib-only 的叶子包(只多依赖一个外部 tokenizer 库)
 // ⇒ 两者都不依赖本包 ⇒ 引这两个依赖没有环。
 func redactLine(line string) string {
-	line = redactSensitiveValue(line)
+	line = redactFragments(line)
 	line = redactUserinfo(line)
 	for _, pw := range pgdsn.Passwords(line) {
 		if pw == "" {
@@ -159,72 +165,133 @@ func redactLine(line string) string {
 	return line
 }
 
-// sensitiveKeyNames 是「**值本身就是凭据**」的开关名（精确匹配，忽略大小写）。
+// credentialKeyWords 是「**键名里含它 ⇒ 值就是凭据**」的词表（**规则 A**）。
 //
-// ⚠️ **为什么表放在本包** —— 这张表认的是「**配置文件的结构化 key=value**」
-// （开关名 ⇒ 值），与 internal/imgapi 那个「上游正文里的任意文本」不是一回事
-// ⇒ **不许**把 cliconf 挂到 imgapi 上（纯协议包，反向依赖不合适）。
-// ⚠️ **将来怎么收敛** —— 若别的包也要认「开关名 ⇒ 值是凭据」，
-// 这张表应当**上移**到一个共同的配置层（例如 internal/config），
-// 而不是让各处各抄一份 ⇒ 抄一份迟早漂。
-var sensitiveKeyNames = map[string]bool{
-	"proxy":          true, // 代理地址（可能带 user:pass）
-	"proxy-token":    true, // 粘性网关口令
-	"proxy-sticky":   true, // 粘性网关地址（可能带 user:pass@host）
-	"control-secret": true, // 节点注册密钥
-	"apikey":         true, // 第三方服务的 api key
+// ⚠️ **要加词往这儿加** —— 表 + isSensitiveKey 里的匹配函数,加一行即可。
+//
+// ⚠️ **为什么是「含凭据词」而不是「具体开关名」** ——
+//
+//	① **与本包自己的设计原则冲突**:internal/cliconf 的包文档写着
+//	   「⚠️ **本包只做解析,不懂任何具体的开关名**」——
+//	   表里出现 `control-secret` 这种具体开关名就破了这条;
+//	② **具体开关名永远列不全** ⇒ 将来新造一个凭据开关 = 开一个泄漏口
+//	   (`credential` / `auth` / `-passphrase` 这类新名字都会漏)。
+//
+// ⚠️ **误抹面与 internal/imgapi 的 secretLabelPattern 同款** ——
+// `monkey=` / `valid=` 之类也会被抹 ⇒ 卡片方向是「**宁可多抹一点散文,
+// 也不能漏凭据**」⇒ **认**,不必缩小。
+var credentialKeyWords = []string{
+	"secret",
+	"token",
+	"password",
+	"passwd",
+	"passphrase",
+	"apikey",
+	"api-key",
+	"key",
+	"credential",
+	"auth",
 }
 
-// sensitiveKeySuffixes 是「**以这些后缀结尾 ⇒ 值是凭据**」的开关名后缀。
-//
-// ⚠️ **为什么要后缀规则** —— 具体开关名永远列不全
-// （将来还会加 `*-password` / `*-secret` / `*-token` / `*-key`）
-// ⇒ 后缀规则**兜住新增的同类开关**，不许靠「记得往表里加一行」。
-var sensitiveKeySuffixes = []string{"-password", "-secret", "-token", "-key"}
-
-// isSensitiveKey 判断一个开关名的**值**是不是凭据。
+// isSensitiveKey 判断键名是不是「含凭据词」（**规则 A**）。
 func isSensitiveKey(key string) bool {
 	k := strings.ToLower(strings.TrimSpace(key))
 	// ⚠️ **前缀的 `-` 不参与判断** —— 这一行本来就该以 `-` 开头，
 	//   而「漏了 `-`」正是这里被回显的原因 ⇒ 两种形态要一样对待。
 	k = strings.TrimLeft(k, "-")
-	if sensitiveKeyNames[k] {
-		return true
-	}
-	for _, suffix := range sensitiveKeySuffixes {
-		if strings.HasSuffix(k, suffix) {
+	for _, w := range credentialKeyWords {
+		if strings.Contains(k, w) {
 			return true
 		}
 	}
 	return false
 }
 
-// redactSensitiveValue 把「敏感开关」的值换成脱敏形态。
+// redactFragments 扫**整行**的每一个 key=value 片段，把该脱敏的片段脱敏。
 //
-// ⚠️ **为什么必须有这一步** —— `redactLine` 原本只认 **DSN** 形态
-// ⇒ 配置文件里的**代理口令**（`proxy=host:port:user:pass`）与
-// **节点注册密钥**（`control-secret=…`）会**原样**进错误文本
-// ⇒ 而这一行之所以被回显，恰恰是因为它**漏了 `-` 前缀**
-// ⇒ 运维漏写一个横杠 ⇒ 整行连口令一起进 stderr ⇒ 进日志/告警/工单。
+// ⚠️ **为什么必须扫全行** —— 之前只切了**第一个** `=`
+// ⇒ `foo=bar control-secret=…` 这种「一行里挤了多个开关」的写法
 //
-// ⚠️ **值的脱敏统一走 util.RedactProxy** ——
-// 它是全仓**唯一**的代理脱敏实现（internal/proxy 与 internal/imgapi 都调它）
-// ⇒ 代理口令的形态**不许在这里另认**（认一份迟早漂）
-// ⇒ 认得出来的形态保住 host:port、只抹口令；
-// **认不出来的一律 `***`**（`control-secret=…` 这种不是地址的值）⇒ 安全方向。
+//	后面的凭据会**原样**出去 ⇒ 节点注册密钥泄漏。
+//
+// ⚠️ **一个片段只切键与值之间那一个 `=`** —— 值里可以带 `=`
+// (base64 尾部 `==`)⇒ 后面的 `=` 属于**值**。
+//
+// ⚠️ **片段之间用空白分隔** —— 配置文件本来就要求「一行一个开关」
+// ⇒ 空白分隔的 token 就是「一个开关」。
+func redactFragments(line string) string {
+	var b strings.Builder
+	i := 0
+	// ⚠️ **maskTail** —— 上一段是「值本身就是凭据」时,
+	//   后续**没有 `=`** 的碎片也一并抹掉(凭据值里带空格的情形:
+	//   `control-secret=my secret` 的 `secret` 落在另一个 token 里
+	//   ⇒ 那个 token 认不出键名 ⇒ 宁可多抹)。
+	maskTail := false
+	for i < len(line) {
+		j := i
+		for j < len(line) && !isSpaceByte(line[j]) {
+			j++
+		}
+		tok := line[i:j]
+		masked, ruleA := redactFragment(tok)
+		if maskTail && !strings.Contains(tok, "=") {
+			masked = fullyRedacted
+		}
+		b.WriteString(masked)
+		switch {
+		case ruleA:
+			maskTail = true
+		case strings.Contains(tok, "="):
+			maskTail = false
+		}
+		// 分隔符原样保留(诊断价值:行里的结构看得出来)。
+		k := j
+		for k < len(line) && isSpaceByte(line[k]) {
+			k++
+		}
+		b.WriteString(line[j:k])
+		i = k
+	}
+	return b.String()
+}
+
+// redactFragment 处理一个 key=value 片段。
+//
+// ⚠️ **规则 A（键名含凭据词）** —— 键名(去前导 `-`、转小写)含凭据词
+// ⇒ 值**本身就是凭据** ⇒ 整段抹成 `***`。
+//
+// ⚠️ **规则 B（值是带凭据的代理地址）** —— 值本身长得像**带凭据**的代理地址
+// ⇒ 只抹口令,host:port 留住
+// ⇒ **不必知道这个开关叫什么**（`proxy=1.2.3.4:8080:bob:pw` 就认得出）。
+// ⚠️ **判定走 internal/util** —— 代理形状的知识只有一份
+// ⇒ **不许在 cliconf 里另写一份四段式判定**（抄一份迟早漂）。
+// ⚠️ **不能拿 util.RedactProxy 的返回值当判据** —— 它对认不出来的形态返回 `***`
+// ⇒ 那样每个普通值都会被抹成 `***` ⇒ 诊断价值全失。
 //
 // ⚠️ **键名照旧回显** —— 诊断价值要留住「认出是哪个开关」。
-func redactSensitiveValue(line string) string {
-	i := strings.Index(line, "=")
+func redactFragment(tok string) (string, bool) {
+	i := strings.Index(tok, "=")
 	if i < 0 {
-		// 不是 key=value（少写 `=`）⇒ 没有「键」可判 ⇒ 原样交给后面的步骤。
-		return line
+		// 没有 `=` ⇒ 不是一个 key=value 片段 ⇒ 原样。
+		return tok, false
 	}
-	key, val := line[:i], line[i+1:]
-	if !isSensitiveKey(key) {
-		return line
+	key, val := tok[:i], tok[i+1:]
+	if isSensitiveKey(key) {
+		return key + "=" + fullyRedacted, true
 	}
-	return key + "=" + util.RedactProxy(val)
+	if util.HasProxyCredentials(val) {
+		masked, _ := util.RedactProxyCredentials(val)
+		return key + "=" + masked, false
+	}
+	return tok, false
+}
+
+// isSpaceByte 判断是不是空白字符。
+//
+// ⚠️ **按字节判** —— 只认 ASCII 空白 ⇒ 多字节字符(中文)的字节都 >= 0x80
+// ⇒ 不会被误当成空白。
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
 // redactUserinfo 把 URL 形态里的整段 userinfo 抹掉。

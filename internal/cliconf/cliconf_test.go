@@ -158,6 +158,100 @@ func TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials(t *testing.T) {
 	}
 }
 
+// T53.40 **整行的每一个 key=value 片段**都要扫（协调方第二轮验收发现的缺口 · M706）。
+//
+// ⚠️ **为什么单开这一组** —— 之前的实现只切了**第一个** `=`
+// ⇒ `foo=bar control-secret=…` 这种「一行里挤了多个开关」的写法
+//
+//	后面的凭据会**原样**出去 ⇒ 节点注册密钥泄漏。
+//
+// ⚠️ **凭据词表不许是「具体开关名白名单」** ——
+//
+//	`credential` / `auth` / `proxy-passphrase` 这类名字都不在旧表里
+//	⇒ 新造一个凭据开关 = 开一个泄漏口 ⇒ 改成「键名含凭据词」。
+//
+// ⚠️ **每个用例一个文件** —— `ConfigFileArgs` 遇到**第一个**非法行就返回
+// ⇒ 多个非法行写同一个文件时,后两个根本不会被回显 ⇒ 断言会**恒真**、测不出东西。
+func TestConfigFileArgs_BadLineScansEveryFragment(t *testing.T) {
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+	}{
+		{
+			name:   "一行里挤了多个开关",
+			line:   "foo=bar control-secret=placeholder-multi-secret",
+			secret: "placeholder-multi-secret",
+		},
+		{
+			name:   "凭据词表外的开关名(credential)",
+			line:   "credential=placeholder-credential",
+			secret: "placeholder-credential",
+		},
+		{
+			name:   "凭据词表外的开关名(auth)",
+			line:   "auth=placeholder-auth",
+			secret: "placeholder-auth",
+		},
+		{
+			name:   "后缀表漏掉的开关名(passphrase)",
+			line:   "proxy-passphrase=placeholder-passphrase",
+			secret: "placeholder-passphrase",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, c.secret) {
+				t.Errorf("错误文本里有凭据: %q", msg)
+			}
+			// ⚠️ **诊断价值要留住** —— 行号在、「不是开关」这个提示在。
+			if !strings.Contains(msg, "第 1 行") {
+				t.Errorf("错误 = %v, want 提到「第 1 行」", err)
+			}
+			if !strings.Contains(msg, "不是开关") {
+				t.Errorf("错误 = %v, want 提到「不是开关」", err)
+			}
+		})
+	}
+}
+
+// T53.41 **不是凭据的值不许被误抹**（诊断价值）。
+//
+// ⚠️ **为什么要有这一组** —— 脱敏规则一旦写得太宽
+// （「凡是值就抹」⇒ `proxy-file=proxies.txt` 也被抹掉）
+// ⇒ 错误文本里什么信息都没有 ⇒ 运维无从下手。
+// ⇒ 断言的是「该保留的还在」,不是「`***` 出现没出现」。
+func TestConfigFileArgs_BadLineKeepsNonSensitiveValues(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		keep string
+	}{
+		{name: "代理池文件路径", line: "proxy-file=proxies.txt", keep: "proxy-file=proxies.txt"},
+		{name: "没有凭据的代理地址", line: "proxy=1.2.3.4:8080", keep: "proxy=1.2.3.4:8080"},
+		{name: "没有凭据的 DSN", line: "accounts-dsn=postgres://127.0.0.1:1/db", keep: "accounts-dsn=postgres://127.0.0.1:1/db"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, c.keep) {
+				t.Errorf("错误 = %v, want 原样保留 %q", err, c.keep)
+			}
+		})
+	}
+}
+
 // T48.2 不是开关的行要报错,行号从 1 开始(第 2 行 ⇒ 说「第 2 行」)。
 func TestConfigFileArgs_BadLineReportsLineNumber(t *testing.T) {
 	path := writeConf(t, "# 注释\nproxy-file=proxies.txt\n")
