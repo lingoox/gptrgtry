@@ -204,3 +204,205 @@ go test ./... -count=1             # 全绿（32 个包通过，无 FAIL）
 6. **（次要）`internal/pool/postgres` / `internal/pool/sqlite` 现有实现的错误文本**是否真的不含凭据，
    本卡**没有逐个核**（卡片的裁定是「写死契约 + 扫描器侧加一道最小脱敏」）。
    卡片把「DSN 片段之后的凭据泄漏」明确划给 P5-3 的 F13 ⇒ 本卡不碰。
+
+---
+---
+
+# 修复轮 1/5（协调方简报：`.superpowers/sdd/x12-cred-surface/fix1-brief.md`）
+
+- **本轮基线**：`8eaa817`（开工时的 HEAD）—— ⚠️ 干活期间 HEAD 被协调方推进到 `ffcc69d`
+  （一个只改 `docs/orchestration/status.json` 与 `docs/orchestration/tasks/X-12.md` 的记账提交）
+  ⇒ **我改的源文件一个都没被历史改写碰过**（`git diff 8eaa817..ffcc69d -- internal/ cmd/` 零命中）。
+- **本轮实现提交**：`d15a844` —— `fix(cred): 补上额度巡检的失败明细脱敏,并把归还失败那条路的脱敏钉住(修复轮 1)`
+- **状态**：DONE_WITH_CONCERNS（F1 / F2 都已修；顾虑见 §五）
+
+## 一、F1（评审 I-2）· `internal/pool/quota.go` 的 `QuotaFailure.Reason` 仍原样存 `err.Error()`
+
+### 1.1 改了什么
+
+| 文件 | 行 | 改了什么 |
+|---|---|---|
+| `internal/pool/quota.go` | 4–10（import） | 加 `gptrgtry/internal/util`（`internal/pool` 本来就 import 它 ⇒ 不成环）。 |
+| `internal/pool/quota.go` | 26–28（`QuotaProber` 注释） | 保留「实现方必须保证返回的 error 里不含 token / cookie / 邮箱」这条**第一道**契约，并补一句「调用方还会自己抹一道（`util.RedactText`）—— 但那是**第二道防线**」。 |
+| `internal/pool/quota.go` | 41–50（`QuotaFailure.Reason` 注释） | **原文「⚠️ 本巡检器不做任何脱敏 —— 这里原样存 `err.Error()`」整段删掉**，改成与新行为一致：写入前一律过 `util.RedactText`；两道防线；抹的是凭据不是诊断信息。 |
+| `internal/pool/quota.go` | 258–269（`failed`） | `Reason: err.Error()` ⇒ `Reason: util.RedactText(err.Error())`。 |
+
+### 1.2 用例（断言的是什么）
+
+`internal/pool/failure_text_test.go` 新增 `TestQuotaFailureReasonHasNoCredentials`（2 个子用例）：
+
+| 子用例 | 失败来源 | 断言 |
+|---|---|---|
+| **上游探测失败** | 假 prober 返回带凭据的错误 | **真实值不出现**：`placeholder-pass` 与 `leaky@example.invalid` 都**不在** `Reason` 里；**该保留的还在**：「连库失败」在、`Failures[0].ID` 等于那个账号 id。 |
+| **写库失败** | 假存储层（`credFailQuotaStore`，覆写 `SetQuota` + `WithTx`）在**落额度**时返回带凭据的错误 | 同上（两个真实值都不在；「连库失败」在；ID 相等）。 |
+
+> ⚠️ **两个来源都测** —— 额度巡检的失败有两个来源（上游探测 / 写库），
+> 两者都进同一份 `QuotaSweepReport.Failures` ⇒ 两者都要挡住。
+> ⚠️ 假存储层必须**覆写 `WithTx`** —— 巡检器在事务里调的是**事务绑定的那份 Store**，
+> 不覆写的话事务里拿到的还是真库 ⇒ 写库不会失败 ⇒ 凭据根本进不了报告。
+
+## 二、F2（评审 I-3）· `releaseFailureReason` 那道脱敏没有用例有牙
+
+### 2.1 选了 (b)，理由如下
+
+**简报原文**：(a) 补一条直达用例 + 把外层那层冗余去掉；(b) 删掉内层那道脱敏，
+改为**只在外层套一次**，并把用例钉在外层那条路上。
+
+**我选 (b)**，并把「外层」明确为**「写进报告的那个写入点」**：
+
+1. **「一道防线一处」** —— 同一段文本被抹两遍 ⇒ 两遍的口径迟早漂（简报担心的「抄写/冗余」）。
+   报告里的每一段文本**必定**经过某一个写入点 ⇒ 只在写入点抹就够。
+2. **不删 `refreshOne` 那条路已有的外层脱敏** —— 那道**不是冗余**：
+   它护的是 `refreshOne` 返回的错误里**未经任何脱敏的上游错误原文**（`%w` 部分），
+   删掉它就是简报 §1 明令禁止的「净脱敏」。
+   ⇒ (a) 的后半句「把外层那层冗余去掉」我**没有执行**：按上面的分析它不是冗余；
+   而 (a) 的前半句（补直达用例）我**照做了** —— 用例照样补在「只经过一道」的那条路上。
+3. **不丢任何防线** —— 改完之后，`internal/pool` 里**每一段进报告的文本恰好被抹一次**：
+   `releaseClaims` 那两处写入点补上 `util.RedactText`（它们**本来就没有**外层脱敏 ⇒ 是唯一的一道），
+   `refreshOne` 那条路保留已有的写入点脱敏。
+
+### 2.2 改了什么
+
+| 文件 | 行 | 改了什么 |
+|---|---|---|
+| `internal/pool/refresh.go` | 471–490（`releaseFailureReason`） | **删掉内层那道 `util.RedactText`** ⇒ 退回「只拼字符串，不脱敏」（`%v` 形态回到本卡之前）。注释改成写死契约：「本函数只拼字符串，不脱敏；**调用点必须自己过 `util.RedactText`**」。 |
+| `internal/pool/expiry.go` | 317–322（`releaseClaims` 写入点） | `Reason: releaseFailureReason(...)` ⇒ `Reason: util.RedactText(releaseFailureReason(...))` —— **这条路径没有外层脱敏 ⇒ 这里就是唯一的一道**。 |
+| `internal/pool/refresh.go` | 462–467（`releaseClaims` 写入点） | 同上（续期侧的另一处写入点）。 |
+| `internal/pool/refresh.go` | 239–243（`Deaths` 写入点） | `Reason: outcome.reason` ⇒ `Reason: util.RedactText(outcome.reason)` —— 判死理由**通常**是我们自己写的短标签，但口径统一：**报告里的每一段文本都过这一道**。既有用例（断言 `refresh_token_invalidated` 逐字不变）仍全绿 ⇒ 这道脱敏对短标签是**无损**的。 |
+
+### 2.3 用例（断言的是什么）
+
+`internal/pool/failure_text_test.go` 新增两条**直达**用例 ——
+它们走的是 `releaseClaims`（ctx 在认领后被取消 ⇒ 扫描器/工作者走「归还没处理的那批 claim」那条路）：
+
+| 用例 | 断言 |
+|---|---|
+| `TestExpiryReleaseFailureReasonHasNoCredentials` | **真实值不出现**：`placeholder-pass` 与 `leaky@example.invalid` 都**不在** `Reason` 里；**该保留的还在**：「归还维护租约失败」在、`Failures[0].ID` 等于那个账号 id。 |
+| `TestRefreshReleaseFailureReasonHasNoCredentials` | 同上（**另一个写入点** —— `internal/pool/refresh.go` 的 `releaseClaims`）。 |
+
+> ⚠️ **为什么要两条** —— 到期与续期的 `releaseClaims` 是**两处不同的写入点**
+> ⇒ 只测一处，另一处就是**没人验证过的代码**。
+> ⚠️ 假存储层 `cancelAndFailStore`：**认领之后立刻取消 ctx**（这是进入 `releaseClaims` 的**唯一**入口 ——
+> 扫描器/工作者在**循环开头**检查 `ctx.Err()`）+ **归还一律失败**。
+
+## 三、`internal/pool` 里全部 `Reason:` 写入处（简报 §1 要求的扫描结果）
+
+`grep -rn "Reason:" internal/pool/*.go`（去掉 `_test.go`）**逐处**结果：
+
+| # | 位置 | 是什么 | 本轮之后**有没有**脱敏 |
+|---|---|---|---|
+| 1 | `internal/pool/expiry.go:177` | 到期扫描器 —— 恢复失败的原因（**存储层错误文本**） | ✅ `util.RedactText(err.Error())`（本卡第一轮已有） |
+| 2 | `internal/pool/expiry.go:320` | 到期扫描器 —— **归还失败**（`releaseClaims`） | ✅ **本轮补上** `util.RedactText(releaseFailureReason(...))`（**这一条原先没有**，是 F2 的根因所在） |
+| 3 | `internal/pool/quota.go:266` | 额度巡检 —— 探测失败 / 写库失败（**上游或存储层错误文本**） | ✅ **本轮补上** `util.RedactText(err.Error())`（F1） |
+| 4 | `internal/pool/refresh.go:231` | 续期工作者 —— 系统级失败（**上游错误原文 + 归还失败文本**） | ✅ `util.RedactText(err.Error())`（本卡第一轮已有） |
+| 5 | `internal/pool/refresh.go:242` | 续期工作者 —— **判死理由**（`outcome.reason`） | ✅ **本轮补上** `util.RedactText(outcome.reason)`（短标签 ⇒ 无损） |
+| 6 | `internal/pool/refresh.go:465` | 续期工作者 —— **归还失败**（`releaseClaims`） | ✅ **本轮补上** `util.RedactText(releaseFailureReason(...))`（**这一条原先没有**） |
+| 7 | `internal/pool/state.go:146/154/159/167/169/171/180/190/253/255/258/260/263/266` | 状态机的 `Transition.Reason` —— **我们自己写死的短标签**（`"leased"` / `"cooldown_done"` / `"manual_enable"` …） | ➖ **不需要**：那不是错误文本，是**我们自己写的常量** ⇒ 不含凭据。⚠️ 它落的是**数据库列**（`status_reason`），不是报告。**未动**。 |
+
+> ⚠️ **扫描结论**：`internal/pool` 里**进报告的文本共 6 处**，本轮之后**全部**过 `util.RedactText`，
+> 且**每处恰好一道**（无重复、无遗漏）。
+> ⚠️ `state.go` 的 14 处是**常量短标签**，不是错误文本 ⇒ 未动（也不该动）。
+> ⚠️ 别的包：`grep -rn "Reason:" internal/ cmd/ --include=*.go`（去掉测试）只在
+> `internal/imgapi/assets.go:195` 命中一次，且是**注释里的字样**（不是写入处）⇒ 无其它漏网。
+
+## 四、变异自证（5 条 ≥ 要求的 2 条）
+
+**做法**：仓库**外**的**独占**副本（`git archive HEAD | tar -x -C D:/lingoox_workspace/_x12implfix1/repo`）
+—— 目录名带 `implfix1` 标识（**不与** `x12-coord` / `x12-review` 撞名）。
+本机 `core.autocrlf=true` ⇒ 归档里是 **CRLF** ⇒ 多行锚点按 CRLF 写（脚本按文件实际换行自动换算）。
+**还原不用 `git checkout --` / `git restore`** —— 用**备份副本逐字节拷回** + **sha1 校验**。
+⚠️ 跑测试的子进程**不带 shell**（Windows 下 `cmd.exe` 不认单引号，`|` 会被当管道 ⇒ **假红**）。
+
+### M1 · 去掉 `RedactText` 的「URL 形状」那一步
+
+- **文件**：`internal/util/text.go` · **锚点**：URL 形状那一步 → **命中数 = 1**
+- **编译**：过 · **红**：`TEST_EXIT=1`
+  - `TestRedactText_NeverEchoesCredential`（`DSN 里的口令` / `代理_URL_里的口令`）**FAIL**
+  - `TestExpiryFailureReasonHasNoCredentials`（DSN 档）**FAIL**
+  - **`TestQuotaFailureReasonHasNoCredentials`（两个子用例都）FAIL** ⇒ 证明 F1 新用例的 **DSN 断言有牙**
+- **还原**：`sha_before=f798b819560692f9eac70011e31a8dcb4b88d154` ⇒ `sha_after` **逐字相同**，**RESTORE_OK=True**
+- **还原后全量**：**全绿**
+
+### M2 · 去掉 `RedactText` 的「凭据词」那一步
+
+- **文件**：`internal/util/text.go` · **锚点**：`return RedactSecrets(text)` → **命中数 = 1**
+- **编译**：过 · **红**：`TEST_EXIT=1`
+  - `TestRedactText_NeverEchoesCredential`（邮箱 / 带标签的凭据 / 认证 scheme / cookie / JWT）**FAIL**
+  - `TestExpiryFailureReasonHasNoCredentials`（邮箱档）**FAIL**
+  - `TestRefreshFailureReasonHasNoCredentials` **FAIL**
+  - **`TestQuotaFailureReasonHasNoCredentials`（两个子用例都）FAIL** ⇒ 证明 F1 新用例的 **邮箱断言有牙**
+- **还原**：sha1 **逐字相同**，**RESTORE_OK=True** · **还原后全量**：**全绿**
+
+### M3 · 去掉**到期扫描器**归还失败写入点的那道脱敏（F2 的到期侧）
+
+- **文件**：`internal/pool/expiry.go` · **锚点**：`Reason: util.RedactText(releaseFailureReason(claim.Account.ID, err))` → **命中数 = 1**
+- **编译**：过（`util` 在 `expiry.go:177` 仍被用 ⇒ 不会变成未使用 import ⇒ **不是「假红」**）
+- **红**：`TEST_EXIT=1` —— `TestExpiryReleaseFailureReasonHasNoCredentials` **FAIL**
+  （`Reason` 里留下 `placeholder-pass` 与 `leaky@example.invalid`）
+- **还原**：`sha_before=b764f911b2ad1fe20807b35a4c4d19a77e814c93` ⇒ `sha_after` **逐字相同**，**RESTORE_OK=True**
+- **还原后全量**：**全绿**
+
+### M4 · 去掉**续期工作者**归还失败写入点的那道脱敏（F2 的续期侧）
+
+- **文件**：`internal/pool/refresh.go` · **锚点**：同上那串 → **命中数 = 1**
+- **编译**：过（`util` 在 `refresh.go:231` / `:242` 仍被用）
+- **红**：`TEST_EXIT=1` —— `TestRefreshReleaseFailureReasonHasNoCredentials` **FAIL**
+- **还原**：`sha_before=2bb4845c6441bbf1df74f9d49e0d030edbe1b16d` ⇒ `sha_after` **逐字相同**，**RESTORE_OK=True**
+- **还原后全量**：**全绿**
+
+### M5 · 把额度巡检写入点的脱敏**降级**成只认凭据词的那档
+
+- **文件**：`internal/pool/quota.go` · **锚点**：`Reason: util.RedactText(err.Error())` → **命中数 = 1**
+- **编译**：过（`util` 仍被用）· **红**：`TEST_EXIT=1`
+  - `TestQuotaFailureReasonHasNoCredentials` 的**两个子用例都 FAIL**（`Reason` 里留下 `placeholder-pass`）
+  - ⇒ 证明 F1 写入点上的那道**URL 形状**防线**确实在承重**（不是「反正还有别的层挡着」）
+- **还原**：`sha_before=784dd4c5ee33635ca2a00435f5bbc62b5629b2b5` ⇒ `sha_after` **逐字相同**，**RESTORE_OK=True**
+- **还原后全量**：**全绿**
+
+> ⚠️ 五条变异**都在仓库外**做；临时脚本 `mutate_fix1.py` 与独占副本目录
+> `D:/lingoox_workspace/_x12implfix1/` **用完即删、不提交**。
+> ⚠️ **无假红**：五条的红都是 `--- FAIL: TestXxx` + 断言消息，**没有一条**是 build error。
+
+## 五、验收与顾虑
+
+### 5.1 验收
+
+```
+unset OPENAI_API_KEY OPENAI_ACCESS_TOKEN OPENAI_BASE_URL OPENAI_SESSION_TOKEN
+go build ./... && go vet ./...     # 通过
+go test ./... -count=1             # 全绿（32 个包，无 FAIL）
+```
+
+- **仓库外干净拷贝**（`git archive HEAD`）上同样**全绿**（变异全部还原后复测）。
+- **测试全部离线**（假 prober / 假存储层 / 本地临时目录）；**不继承 `OPENAI_*`**。
+- **测试值全是占位值**：`leaky@example.invalid` / `placeholder-pass` /
+  `postgres://user:placeholder-pass@127.0.0.1:1/db` / `old-access-token` / `old-refresh-token`。
+- **边界**：`internal/cliconf` 未碰；`internal/util/redact.go` / `secrets.go`（`RedactProxy` 等的既有语义与
+  掩码 `xxxxx`）**一字未改**（本轮只动了 `internal/pool` 的四个文件）；
+  I-1（裸形态代理口令）、m-1~m-6 **一律未动**（按简报 §2 登记账本）；
+  卡片 frontmatter **未改**；`.git-rewrite/` **未碰**（连读都没读）。
+
+### 5.2 顾虑清单（本轮）
+
+1. **⚠️ `releaseFailureReason` 的输出**不再**自带**脱敏** —— 它现在只拼字符串。
+   ⇒ 它的输出**必须**经过某个写入点才会进报告；本轮已把 `internal/pool` 里**全部 6 处**写入点都补齐，
+   但**将来若新增一处写入点而忘了过 `util.RedactText`，就会泄**（且没有用例挡着）。
+   ⇒ 这是 (b) 的**代价**：(a) 的「函数自带脱敏」能挡住这一类失误，但会带来简报担心的重复脱敏。
+   **建议**：把「写进报告的文本一律过 `util.RedactText`」这条写进 `internal/pool` 的包级注释，
+   并在账本里留一条「新增报告写入点时必须带脱敏」的检查项。
+2. **⚠️ 导出的 `RefreshWorker.RefreshOne`** 返回的错误里，那**归还失败**的存储层文本现在**不再**被内层脱敏
+   ⇒ 它只受 `pool.Store` 契约保护。
+   ⚠️ 该方法**当前没有任何非测试调用点**（已 grep 全仓）⇒ 实际影响为 0；
+   且它返回的错误里**本来**就带着**未脱敏的上游错误原文**（`%w` 部分，`%w` 不能被重包而不破坏 `errors.Is`）
+   ⇒ 本轮**没有**让这一类出口变差。
+3. **⚠️ 两条路径的 `Reason` 里 id 的形态**：本轮统一成 **`id=***`**（两条路都过整串脱敏）
+   ⇒ 原报告 §七.2 记的「形态不一致」（m-4）**顺带消掉了**；卡片 §一.7 已判定 `id=***` 可接受
+   （`ExpiryFailure.ID` / `RefreshFailure.ID` 字段仍带 id ⇒ 诊断信息不丢）。
+4. **⚠️ `QuotaFailure.Reason` 的文本形态变了** —— 原先是上游错误的**原文**，
+   现在是**脱敏后**的文本。既有用例 `TestQuotaChecker_ProberContractErrorTextIsUsedAsIs`
+   （断言 `Reason` 含「上游返回 502」）**仍然全绿** ⇒ 非凭据部分原样保留，**行为变化只限凭据**。
+5. **（次要）`internal/pool/postgres` / `internal/pool/sqlite` 现有实现的错误文本**是否真的不含凭据，
+   本轮仍**没有逐个核**（卡片的裁定是「写死契约 + 扫描器侧加一道最小脱敏」）。
+6. **（次要）HEAD 在本轮干活期间被协调方推进**（`8eaa817` → `ffcc69d`，记账提交）——
+   **我改的源文件未被历史改写碰过**（已用 `git diff` 核对），但**基线 sha 已变** ⇒
+   协调方贴回成果时请以**本报告与提交 `d15a844`** 为准，不要按 `8eaa817` 的文件内容去贴。
