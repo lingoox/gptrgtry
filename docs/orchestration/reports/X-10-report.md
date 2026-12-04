@@ -337,3 +337,22 @@ go build ./... && go vet ./... \
 | `3bc8dd1` | `fix(security): 代理错误分支统一脱敏(X-10 / M404 M405 M402 M398)` —— 三个源码 + 三个测试文件 |
 | `482d211` | `docs(ledger): X-10 的四条(M404/M405/M402/M398)标记为 done` —— 只改账本那四行状态 |
 | `（本次）` | `docs(report): X-10 报告` —— 本文件 |
+
+---
+
+## 修复轮 1/5（2026-12-04）
+
+**独立评审**（[X-10-review.md](X-10-review.md)）结论：不能归档 —— 2 条 Important + 4 条 Minor。
+⇒ **完整细节见 [X-10-fix1-report.md](X-10-fix1-report.md)**，本节只给摘要。
+
+- **I-1（Important）错误链里仍留着原始代理地址** —— **已修**（提交 `c14c575`）：
+  `internal/imgapi` 与 `internal/auth` 的 `proxyErr.Unwrap` 改成**交回脱敏副本**，
+  绝不交回原错误（`*url.Error` ⇒ 副本；不是 ⇒ 原文本干净才交回，否则交回「脱敏文本、不再往下 Unwrap」的包装）。
+- **I-2（Important）账本四行用了词表外的 `done`** —— **已修**（提交 `5b6d4ed`）：
+  M398 / M402 / M404 / M405 改回 `fixed（commit `3bc8dd1`）` ⇒ 检查器「状态未落三类: 0」。
+- **M-a（Minor，同一个洞的第三处）`internal/pool/authrefresh` 的 `redactedError.Unwrap`** —— **已修**：
+  交回 `*auth.APIError` 的**副本**（`Status` / `Code` 留着 ⇒ `errors.As` 语义保住，未脱敏的 `Raw` 清空）。
+- **协调方特批并入**：`internal/proxy/probe.go` 的 `set proxy: %w` 直拼（第四处）—— **已修**。
+- **M723 / M724 / M725 / M726** —— **已登记进账本**（状态 `todo`）。
+- **变异自证**：本轮 **7 条**变异（4 条「摘掉 Unwrap 的脱敏」+ 上一轮那 3 条）全部
+  **编译过 → 对应用例真红 → 逐字节还原（sha1 一致）→ 还原后全量绿**。
