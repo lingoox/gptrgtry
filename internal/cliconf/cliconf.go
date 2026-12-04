@@ -136,9 +136,11 @@ const fullyRedacted = "***"
 //
 //	① **逐个片段**:规则 A(键名含凭据词)与规则 B(值是带凭据的代理地址),
 //	   见 redactFragments;片段里的 URL 形态(`scheme://…@host`)也在这一步
-//	   **按片段**把整段 userinfo 抹掉,只留 `scheme://[口令已隐藏]@host`;
+//	   把整段 userinfo 抹掉,只留 `scheme://[口令已隐藏]@host`;
 //	   ⚠️ **为什么整段抹** —— 口令里带 '@'(没做 percent 编码)时,
 //	   「第一个 '@' 之前的那一截」**不是**完整的口令 ⇒ 只抹口令会漏掉后半截。
+//	   ⚠️ **这一层可能跨片段** —— 规则 B 脱敏的那一截是「凭据区域」
+//	   (可能跨片段)⇒ 散文会被一起吞掉 ⇒ **方向安全**的取舍(已登记 M716)。
 //	② 其余形态:复用 internal/pgdsn 认出的口令形态
 //	   (keyword=value 形态 / URI query 形态 / percent 编码形态)逐字替换。
 //
@@ -225,18 +227,36 @@ func isSensitiveKey(key string) bool {
 //
 //	① **规则 A（键名含凭据词）**：值整段抹成 `***`（键名照旧回显 ⇒ 诊断价值）；
 //	② **规则 B（值是带凭据的代理地址）**：只抹口令，host:port 留住；
-//	③ **URL 形态**：整段 userinfo 抹掉（**按片段**处理 ⇒ 不跨片段吞内容）。
+//	③ **URL 形态**：整段 userinfo 抹掉（**在凭据区域上**做 ⇒ 可能跨片段 ⇒ 见下面的说明）。
 //
-// ⚠️ **规则 B 的「值」要一直看到行尾** —— 代理口令里可能有空格
-// (`1.2.3.4:8080:bob:my pw` ⇒ 口令其实是 "my pw")
-// ⇒ 只把**第一个空白之前**的那一截交给 internal/util
-// ⇒ 只抹掉 "my"，"pw" 作为下一个片段**原样**出去 ⇒ **半个口令**泄漏。
-// ⇒ 交给 util 的必须是「值 → 行尾」这一整截（交完它也就吃掉了行尾）。
+// ⚠️ **规则 B 的「凭据区域」要切边界** ——
+//
+//	**判定**看的是「值 → 行尾」整截（代理口令里可能有空格 ⇒ 形状必须能在整条尾巴上认），
+//	**脱敏**却只作用于「凭据区域」= 值起点 → **下一个敏感键值片段之前**：
+//
+//	proxy=bob:pw@host:port control-secret=…
+//	└───────── 凭据区域 ─────────┘└─ 这个片段仍要过规则 A ─┘
+//
+//	若把整条尾巴一起交出去（或者抹完就 `break`），
+//	后面那个 `control-secret` 的值就**原样**进了错误文本（F9 · Critical 回退）。
+//
+// ⚠️ **区域之后不许 `break`** —— 区域之后的片段**继续**走规则 A / 规则 B；
+// 被区域覆盖掉的片段**跳过**（它们的原文已经由区域那一截的脱敏结果带上了）。
+//
+// ⚠️ **安全网两处都要有** —— 判定说有凭据、却抹不动 ⇒ 整段抹掉（方向安全）。
 func redactFragments(line string) string {
+	frags := scanFragments(line)
 	var b strings.Builder
 	prev := 0
-fragments:
-	for _, f := range scanFragments(line) {
+	// skipUntil：凭据区域已经吃到的位置 —— 这段里的片段**不再单独处理**
+	//（它们的原文已经由区域那一截的脱敏结果带上了）。
+	skipUntil := 0
+	for i, f := range frags {
+		if f.start < skipUntil {
+			// 被凭据区域覆盖掉的片段 ⇒ 跳过。
+			// ⚠️ **但不许把整个扫描停掉** —— 区域**之后**的片段还要继续走规则 A / 规则 B。
+			continue
+		}
 		// 片段之间的空白：原样保留（诊断价值：行里的结构看得出来）。
 		b.WriteString(line[prev:f.start])
 		prev = f.end
@@ -249,21 +269,30 @@ fragments:
 			// 规则 A：键名含凭据词 ⇒ 值整段抹掉（键名照旧回显）。
 			b.WriteString(line[f.start:f.valStart])
 			b.WriteString(fullyRedacted)
-		case f.hasEq && hasProxyCredentialsIn(line[f.valStart:]):
+		case f.hasEq && (hasProxyCredentialsIn(line[f.valStart:f.end]) || hasProxyCredentialsIn(line[f.valStart:])):
 			// 规则 B：值是带凭据的代理地址 ⇒ 只抹口令，host:port 留住。
 			//
-			// ⚠️ **值区域 = 值 → 行尾**（见 maskProxyRegion 的注释）
-			//   ⇒ 口令里的空格不会把口令切成两段 ⇒ 不会漏掉后半截。
-			masked, end, ok := maskProxyRegion(line, f.valStart, len(line))
+			// ⚠️ **凭据区域 = 值 → 「下一个敏感键值片段之前」**（见 credentialRegionEnd）
+			//   ⇒ 代理口令里的空格不会把口令切成两段 ⇒ 不会漏掉后半截（F7）；
+			//   ⇒ 而**代理片段之后**的敏感键值**不在**区域里
+			//   ⇒ 它仍要过规则 A（F9：它的值不许原样进错误文本）。
+			//
+			// ⚠️ **判据是「自己的值」∪「值 → 行尾」** ——
+			//   ① 「自己的值」：形状在这一截上就认得出来（最常见）；
+			//   ② 「值 → 行尾」：口令里可能有空格 ⇒ 形状要跨过空格才认得出（F7）。
+			//   ⇒ 两条都要：**只看自己的值**会漏掉「口令带空格」的形态，
+			//   **只看行尾**会漏掉「后面有 `://`（比如 DSN）时形状认不出」的那种。
+			regionEnd := credentialRegionEnd(frags, i, line)
+			masked, ok := maskProxyRegion(line, f.valStart, regionEnd)
 			if !ok {
 				// 判定说有凭据、却抹不掉 ⇒ 宁可整段抹掉（方向安全）。
-				masked, end = fullyRedacted, len(line)
+				masked = fullyRedacted
 			}
 			b.WriteString(line[f.start:f.valStart])
 			b.WriteString(redactUserinfo(masked))
-			// 这一截已经吃到行尾 ⇒ 后面的片段都在它里面 ⇒ 不用再单独处理。
-			prev = end
-			break fragments
+			// 区域到此为止 ⇒ 后面的片段**继续**走规则 A / 规则 B（不许 `break`）。
+			prev = regionEnd
+			skipUntil = regionEnd
 		case f.hasEq:
 			b.WriteString(line[f.start:f.valStart])
 			b.WriteString(redactUserinfo(f.val))
@@ -278,17 +307,58 @@ fragments:
 			//
 			// ⚠️ **同样要看到行尾** —— 裸代理地址的口令里也可能有空格
 			//   (`1.2.3.4:8080:bob:my pw`)⇒ 只抹片段 ⇒ 半个口令原样出去。
-			masked, end, ok := maskProxyRegion(line, f.start, len(line))
+			//
+			// ⚠️ **判据是「自己这一截」∪「自己 → 行尾」**（理由同上）。
+			regionEnd := credentialRegionEnd(frags, i, line)
+			hasCred := hasProxyCredentialsIn(line[f.start:f.end]) || hasProxyCredentialsIn(line[f.start:])
+			masked, ok := maskProxyRegion(line, f.start, regionEnd)
+			if !ok && hasCred {
+				// 安全网（与「有 `=`」那一支**对称**）：判定说有凭据、却抹不掉
+				// ⇒ 宁可整段抹掉，也不能把凭据原样留着（F10）。
+				masked, ok = fullyRedacted, true
+			}
 			if ok {
 				b.WriteString(redactUserinfo(masked))
-				prev = end
-				break fragments
+				// 区域到此为止 ⇒ 后面的片段**继续**走规则 A / 规则 B（不许 `break`）。
+				prev = regionEnd
+				skipUntil = regionEnd
+				continue
 			}
 			b.WriteString(redactUserinfo(line[f.start:f.end]))
 		}
 	}
 	b.WriteString(line[prev:])
 	return b.String()
+}
+
+// credentialRegionEnd 算「凭据区域」的终点（**不含**）。
+//
+// ⚠️ **为什么要切这个边界** —— 规则 B 命中时，若把「值 → 行尾」整截交出去，
+//
+//	那一截里**后面**的敏感键值（`proxy=… control-secret=…`）也会被原样带走
+//	⇒ 那条凭据整条进错误文本（F9 · Critical 回退）。
+//	⇒ 区域必须停在**下一个敏感键值片段**之前 ⇒ 那个片段仍要过规则 A。
+//	⇒ 判据与规则 A **同一份**（键名含凭据词）⇒ 不会有第二套口径。
+//
+// ⚠️ **尾巴里没有敏感键值片段时** —— 区域 = **整条尾巴**
+//
+//	⇒ 代理口令里的空格被吃到（F7：半个口令不许漏出去）。
+//
+// ⚠️ **区域末尾的空白不算区域的一部分** —— 抹完之后空白还在原位
+//
+//	⇒ 行里的结构看得出来（诊断价值）。
+func credentialRegionEnd(frags []fragment, idx int, line string) int {
+	end := len(line)
+	for j := idx + 1; j < len(frags); j++ {
+		if isSensitiveKey(frags[j].key) {
+			end = frags[j].start
+			break
+		}
+	}
+	for end > 0 && isSpaceByte(line[end-1]) {
+		end--
+	}
+	return end
 }
 
 // fragment 是「**键 + 值**」的一个片段。
@@ -403,25 +473,68 @@ func scanFragments(line string) []fragment {
 	return out
 }
 
-// maskProxyRegion 抹掉「值区域」里的代理口令（规则 B 的落地处）。
+// maskProxyRegion 抹掉「凭据区域」里的代理口令（规则 B 的落地处）。
 //
-// ⚠️ **值区域 = 值 → 行尾** —— 代理口令里可能有空格
-// (`1.2.3.4:8080:bob:my pw` ⇒ 口令其实是 "my pw")
-// ⇒ 只交**第一个空白之前**的那一截 ⇒ 只抹掉 "my"
-// ⇒ "pw" 作为下一个片段**原样**出去 ⇒ **半个口令**泄漏。
-// ⇒ 所以交出去的那一截必须一直看到行尾（交完它也就吃掉了行尾）。
+// ⚠️ **凭据区域 = 值起点 → 区域终点**（终点由 credentialRegionEnd 算）
 //
-// 返回（脱敏后的这一截, 这一截在原文里的结束下标, 有没有抹掉东西）。
+//	代理口令里可能有空格（`1.2.3.4:8080:bob:my pw` ⇒ 口令其实是 "my pw"）
+//	⇒ 交出去的那一截必须**跨过空格** ⇒ 口令的后半截才不会被漏出去（F7）。
+//
+// ⚠️ **整段抹完之后再逐片段抹一遍** —— 整段的形状判定在「区域里有多个凭据」时
+//
+//	可能挑了**后面**那个（`user:pass@host` 形态取的是**最后一个** '@'）
+//	⇒ 前面的凭据就留在区域里没被抹 ⇒ 逐片段再抹一遍兜住
+//	⇒ 覆盖面与旧版（逐片段抹）一致 ⇒ 不会比旧版露出更多。
+//
+// 返回（脱敏后的这一截, 有没有抹掉东西）。
 //
 // ⚠️ **「有没有抹掉东西」这个返回值是安全网** —— 判定说「有凭据」
 // 而这一层却抹不动 ⇒ 调用方宁可整段抹掉，也不能把凭据原样留着。
-func maskProxyRegion(line string, valStart, valEnd int) (string, int, bool) {
-	part := line[valStart:valEnd]
+func maskProxyRegion(line string, start, end int) (string, bool) {
+	part := line[start:end]
 	masked := maskedProxy(part)
 	if masked == part {
-		return part, valEnd, false
+		// 整段认不出形状 ⇒ 逐片段自己抹（保底：区域里可能有多个凭据）。
+		masked = maskFragmentsIndividually(part)
+		if masked == part {
+			return part, false
+		}
+		return masked, true
 	}
-	return masked, valEnd, true
+	return maskFragmentsIndividually(masked), true
+}
+
+// maskFragmentsIndividually 逐个片段抹掉凭据（**不切凭据区域**的那一层）。
+//
+// ⚠️ **为什么要有它** —— 整段（区域）的形状判定在「区域里有多个凭据」时
+//
+//	可能挑了**后面**那个 ⇒ 前面的凭据留在区域里没被抹
+//	⇒ 抹完整段之后**再逐片段抹一遍** ⇒ 覆盖面与旧版（逐片段抹）一致。
+//
+// ⚠️ **这一层没有安全网** —— 它只是「再抹一遍」，
+//
+//	抹不动就原样留着（真正的安全网在 maskProxyRegion 那一层）。
+func maskFragmentsIndividually(text string) string {
+	var b strings.Builder
+	prev := 0
+	for _, f := range scanFragments(text) {
+		b.WriteString(text[prev:f.start])
+		switch {
+		case f.maskAll:
+			b.WriteString(fullyRedacted)
+		case f.hasEq && isSensitiveKey(f.key):
+			b.WriteString(text[f.start:f.valStart])
+			b.WriteString(fullyRedacted)
+		case f.hasEq:
+			b.WriteString(text[f.start:f.valStart])
+			b.WriteString(redactUserinfo(maskedProxy(f.val)))
+		default:
+			b.WriteString(redactUserinfo(maskedProxy(text[f.start:f.end])))
+		}
+		prev = f.end
+	}
+	b.WriteString(text[prev:])
+	return b.String()
 }
 
 // maskedProxy 抹掉一截文本里的代理口令（规则 B）。
@@ -429,10 +542,11 @@ func maskProxyRegion(line string, valStart, valEnd int) (string, int, bool) {
 // ⚠️ **裸片段也要走规则 B** —— 一行里可能只有一个代理地址
 // (`1.2.3.4:8080:bob:pw`)⇒ 它自己就是值 ⇒ 口令不许原样出去。
 //
-// ⚠️ **给进来的这一截要一直看到行尾** —— 代理口令里可能有空格
+// ⚠️ **给进来的这一截要够长（能跨过空格）** —— 代理口令里可能有空格
 // (`1.2.3.4:8080:bob:my pw` ⇒ 口令其实是 "my pw")
 // ⇒ 只交**第一个空白之前**的那一截 ⇒ 只抹掉 "my"
 // ⇒ "pw" 落在下一个片段里 ⇒ **半个口令**原样出去。
+// ⇒ 交出去的那一截是「凭据区域」（见 credentialRegionEnd）：它够长才吃得到整个口令。
 //
 // ⚠️ **形状判定只走 internal/util** —— 这里**不**另写一份四段式判定
 // ⇒ 抄一份迟早漂 ⇒ 将来 util 认出新写法时，这一处自动跟上。
@@ -465,6 +579,12 @@ func maskedProxy(s string) string {
 // `HasProxyCredentials` ↔ `RedactProxyCredentials`（internal/util 的契约），
 // userinfo 那半边是 `userinfoURLMasked` 一个函数说了算
 // ⇒ 「判出来有凭据」就一定抹得掉 ⇒ 两者不可能不一致。
+//
+// ⚠️ **判定看的是「值 → 行尾」，脱敏只作用于「凭据区域」** ——
+//
+//	这两者**故意**不是同一截：判定要看得够远（口令里可能有空格），
+//	脱敏要切得够短（区域之后的敏感键值仍要过规则 A）。
+//	⇒ 两截不一致时，「判定说有凭据、脱敏却抹不动」⇒ **安全网整段抹掉**。
 func hasProxyCredentialsIn(s string) bool {
 	if util.HasProxyCredentials(s) {
 		return true
@@ -489,6 +609,16 @@ func hasProxyCredentialsIn(s string) bool {
 //
 // ⚠️ **为什么整段抹（含用户名）** —— 这条路是 util 都认不出来时才走的
 // ⇒ 宁可多抹，也不能漏凭据。
+//
+// ⚠️ **这一层工作在「凭据区域」上，不是「一个片段」上** ——
+//
+//	区域可能**跨片段**（区域 = 值起点 → 下一个敏感键值片段之前），
+//	⇒ 在区域上找 `://` 与 `@` 会把区域里**后面**的散文一起吞掉
+//	（`foo=http://h -x=a:b@c` ⇒ `http://h -x=a:b` 都被吞掉）。
+//	⇒ **这是方向安全的取舍**：不这么做就会漏掉口令的后半截
+//	（口令里带 '@' 时，「第一个 '@' 之前的那一截」不是完整的口令）
+//	⇒ **宁可多抹一点散文，也不能漏凭据**。
+//	⇒ 这条过度脱敏已登记为账本条目 **M716**（不阻塞本卡）。
 func userinfoURLMasked(s string) (string, bool) {
 	userinfo, at, ok := splitUserinfo(s)
 	if !ok || !strings.Contains(userinfo, ":") {
@@ -538,9 +668,15 @@ func isSpaceByte(c byte) bool {
 //
 //	没有 '@' 就没有 userinfo(例如 `postgres://host/db` 这种无凭据的写法)⇒ 原样返回。
 //
-// ⚠️ **按片段调用,不按整行** —— 在整行上找 `://` 与 `@` 会**跨片段**吞内容
-// (`foo=http://h -x=a@b` ⇒ `-x=a` 被一起抹掉)
-// ⇒ 只在**一个片段内部**找 ⇒ 跨片段的散文保住(诊断价值)。
+// ⚠️ **拿到的这一截** ——
+//
+//	① **规则 B 命中时**：拿到的是「凭据区域」（可能**跨片段**）
+//	   ⇒ 这一层会把区域里**后面**的散文一起吞掉
+//	   （`foo=http://h -x=a:b@c` ⇒ `http://h -x=a:b` 都被吞掉）；
+//	② **其它情形**：拿到的是**一个片段**的值 ⇒ 跨片段的散文保住（诊断价值）。
+//
+//	⇒ 跨片段吞内容是**方向安全**的取舍（不这么做就会漏口令的后半截），
+//	已登记为账本条目 **M716**。
 func redactUserinfo(fragmentText string) string {
 	i := strings.Index(fragmentText, "://")
 	if i < 0 {

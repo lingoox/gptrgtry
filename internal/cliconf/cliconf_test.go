@@ -616,6 +616,271 @@ func TestConfigFileArgs_BadLineKeepsBareFragmentsWithoutCredentials(t *testing.T
 	}
 }
 
+// T53.50 **代理片段之后**的敏感键值也必须被抹掉（F9 · Critical 回退的钉子）。
+//
+// ⚠️ **为什么单开这一组** —— 上一轮为了修 F7（代理口令带空格），
+//
+//	把「值 → 行尾」整截交给脱敏器，然后 `break` 掉了整个片段扫描
+//	⇒ **排在代理片段之后**的敏感键值（`control-secret=…`）
+//	**再也没机会走规则 A** ⇒ 它的值**原样**进了错误文本。
+//	⇒ 旧版（`e562fb6`）是好的 ⇒ 这是**回退**，且**现有测试看不见它**
+//	（T53.40 的输入第一个片段不是代理 ⇒ 走不到这条路径）。
+//
+// ⚠️ **占位值的尾巴不许自带凭据词** —— 否则会被**另一条规则**顺手抹掉
+//
+//	⇒ 断言恒真、测不到东西。
+//	（这里用 `placeholder-value-N`：尾巴 `value-N` 一个凭据词都不含；
+//	  键名里带凭据词是**故意**的 —— 规则 A 正是靠它认出来的。）
+//
+// ⚠️ **每个用例一个文件** —— `ConfigFileArgs` 遇到**第一个**非法行就返回。
+func TestConfigFileArgs_BadLineMasksSensitiveFragmentsAfterProxy(t *testing.T) {
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+		keep   string
+	}{
+		{
+			name:   "代理片段在前、control-secret 在后",
+			line:   "proxy=bob:placeholder-pw@1.2.3.4:8080 control-secret=placeholder-value-1",
+			secret: "placeholder-value-1",
+			keep:   "bob:xxxxx@1.2.3.4:8080",
+		},
+		{
+			name:   "代理片段在前(URL 形态)、control-secret 在后",
+			line:   "proxy=http://bob:placeholder-pw@1.2.3.4:8080 control-secret=placeholder-value-2",
+			secret: "placeholder-value-2",
+		},
+		{
+			name:   "裸代理片段在前、control-secret 在后",
+			line:   "bob:placeholder-pw@1.2.3.4:8080 control-secret=placeholder-value-3",
+			secret: "placeholder-value-3",
+		},
+		{
+			name:   "代理片段在前、proxy-token 在后",
+			line:   "proxy=bob:placeholder-pw@1.2.3.4:8080 proxy-token=placeholder-value-4",
+			secret: "placeholder-value-4",
+		},
+		{
+			name:   "代理片段在前、credential 在后",
+			line:   "proxy=bob:placeholder-pw@1.2.3.4:8080 credential=placeholder-value-5",
+			secret: "placeholder-value-5",
+		},
+		{
+			name:   "代理片段在前、auth 在后",
+			line:   "proxy=bob:placeholder-pw@1.2.3.4:8080 auth=placeholder-value-6",
+			secret: "placeholder-value-6",
+		},
+		{
+			name:   "代理片段在前、apikey 在后",
+			line:   "proxy=bob:placeholder-pw@1.2.3.4:8080 apikey=placeholder-value-7",
+			secret: "placeholder-value-7",
+		},
+		{
+			name:   "代理片段在前、敏感键没有等号",
+			line:   "proxy=bob:placeholder-pw@1.2.3.4:8080 control-secret placeholder-value-8",
+			secret: "placeholder-value-8",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			// ⚠️ **这一条才是有牙的** —— 排在代理片段之后的那个值不许原样出去。
+			if strings.Contains(msg, c.secret) {
+				t.Errorf("错误文本里有凭据: %q", msg)
+			}
+			// ⚠️ **诊断价值要留住** —— 行号在、「不是开关」这个提示在。
+			if !strings.Contains(msg, "第 1 行") {
+				t.Errorf("错误 = %v, want 提到「第 1 行」", err)
+			}
+			if !strings.Contains(msg, "不是开关") {
+				t.Errorf("错误 = %v, want 提到「不是开关」", err)
+			}
+			// ⚠️ **该保留的还在** —— 代理的 host:port 与用户名留住（诊断价值）。
+			if c.keep != "" && !strings.Contains(msg, c.keep) {
+				t.Errorf("错误 = %v, want 原样保留 %q", err, c.keep)
+			}
+		})
+	}
+}
+
+// T53.51 **裸形态**的代理口令里带 '@' 时，后半截也不许漏出去（F10）。
+//
+// ⚠️ **为什么单开这一组** —— 上一轮只有「有 `=`」的那一支有
+//
+//	「判定说有凭据、却抹不动 ⇒ 整段抹掉」的**安全网**
+//	⇒ 裸形态这一支没有 ⇒ URL 兜底层的**脱敏侧**没有牙：
+//	摘掉它，裸形态的口令后半截会漏出去，而 `go test ./internal/cliconf/` 仍然全绿。
+//	⇒ 这一层是**裸形态下唯一**挡住「口令后半截泄漏」的东西。
+//
+// ⚠️ **第一条用例（简报指定）** —— 裸形态 ＋ 口令里带 '@'
+//
+//	⇒ 断言口令的后半截**不出现**。
+//
+// ⚠️ **第二条用例（安全网的牙）** —— 「判定说有凭据、却抹不动」的那条路：
+//
+//	第一个片段是**认不出代理形状**的 URL（`url.Parse` 报「invalid port」），
+//	而**整条尾巴**的形状判定（最后那个 '@'）命中 ⇒ 判定说有凭据
+//	⇒ 脱敏却抹不动 ⇒ **安全网**把那一段整段抹掉。
+//	⇒ 摘掉安全网 ⇒ 口令**原样**进错误文本 ⇒ 这条用例必红。
+//
+// ⚠️ **占位值的尾巴不许自带凭据词** —— `pw` / `x` 都不在词表里
+//
+//	（secret / token / password / passwd / passphrase / apikey /
+//	api-key / key / credential / auth）⇒ 断言不是恒真。
+//
+// ⚠️ **每个用例一个文件** —— `ConfigFileArgs` 遇到**第一个**非法行就返回。
+func TestConfigFileArgs_BadLineMasksBareProxyPasswordWithAtSign(t *testing.T) {
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+		leak   string
+	}{
+		{
+			name:   "裸形态的 URL 代理口令里带 @",
+			line:   "http://bob:zorblax wickerbasket@midpart@1.2.3.4:8080",
+			secret: "zorblax wickerbasket",
+			leak:   "midpart",
+		},
+		{
+			name:   "裸形态、形状认不出但尾巴认得出(安全网的牙)",
+			line:   "http://bob:placeholder-pw control-secret=placeholder-x@y",
+			secret: "placeholder-pw",
+			leak:   "placeholder-pw",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, c.secret) {
+				t.Errorf("错误文本里有凭据: %q", msg)
+			}
+			// ⚠️ **这一条才是有牙的** —— 漏出去的那一截才是「半个口令」。
+			if strings.Contains(msg, c.leak) {
+				t.Errorf("错误文本里有口令的后半截: %q", msg)
+			}
+			// ⚠️ **诊断价值要留住** —— 行号在、「不是开关」这个提示在。
+			if !strings.Contains(msg, "第 1 行") {
+				t.Errorf("错误 = %v, want 提到「第 1 行」", err)
+			}
+			if !strings.Contains(msg, "不是开关") {
+				t.Errorf("错误 = %v, want 提到「不是开关」", err)
+			}
+		})
+	}
+}
+
+// T53.52 **没有凭据的值不许被误抹**（F9 的反向 · 诊断价值）。
+//
+// ⚠️ **为什么单开这一组** —— 修 F9（切凭据区域）时最容易犯的错是
+//
+//	把「判定说有凭据」写成「凡是值就抹」
+//	⇒ `proxy=1.2.3.4:8080`（没有凭据）被抹成 `***`
+//	⇒ 错误文本里什么信息都没有 ⇒ 运维无从下手。
+//
+// ⚠️ **复合形态也要留住** —— 「一行里挤了多个开关」时，
+//
+//	**没有凭据**的那个代理地址仍要原样保留。
+//
+// ⚠️ **断言的是「该保留的还在」**，不是「`***` 出现没出现」。
+func TestConfigFileArgs_BadLineKeepsValuesWithoutCredentialsAfterProxy(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		keep string
+	}{
+		{name: "没有凭据的代理地址", line: "proxy=1.2.3.4:8080", keep: "proxy=1.2.3.4:8080"},
+		{name: "代理池文件路径", line: "proxy-file=proxies.txt", keep: "proxy-file=proxies.txt"},
+		{name: "没有凭据的 DSN", line: "accounts-dsn=postgres://127.0.0.1:1/db", keep: "accounts-dsn=postgres://127.0.0.1:1/db"},
+		{name: "没有凭据的代理地址(排在别的片段后面)", line: "foo=bar proxy=1.2.3.4:8080", keep: "proxy=1.2.3.4:8080"},
+		{name: "没有凭据的代理地址(后面还有别的片段)", line: "proxy=1.2.3.4:8080 foo=bar", keep: "proxy=1.2.3.4:8080"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, c.keep) {
+				t.Errorf("错误 = %v, want 原样保留 %q", err, c.keep)
+			}
+		})
+	}
+}
+
+// T53.53 **一个凭据区域里有好几个凭据**时，每一个都得被抹掉。
+//
+// ⚠️ **为什么单开这一组** —— 规则 B 的形状判定是**整段**做的，
+// 而 internal/util 的 userinfo 形态取的是**最后一个** '@'
+// ⇒ 整段里**前面**那个凭据可能**没被抹到**
+// （`proxy=bob:…@1.2.3.4:8080 proxy=http://bob:…@1.2.3.4:8080`
+//
+//	⇒ url.Parse 把整段当成「scheme:opaque」，userinfo 那半边也不认
+//	⇒ 只有**后面**那个凭据被抹掉）。
+//
+// ⇒ 抹完整段之后**再逐片段抹一遍**兜住 ⇒ 这一组就是钉它的。
+//
+// ⚠️ **占位值的尾巴不许自带凭据词** —— `placeholder-alpha` / `placeholder-beta`
+//
+//	（secret / token / password / passwd / passphrase / apikey /
+//	api-key / key / credential / auth —— 一个都不含）
+//	⇒ 断言不是恒真。
+//
+// ⚠️ **每个用例一个文件** —— `ConfigFileArgs` 遇到**第一个**非法行就返回。
+func TestConfigFileArgs_BadLineMasksEveryCredentialInOneRegion(t *testing.T) {
+	cases := []struct {
+		name    string
+		line    string
+		secrets []string
+		keep    string
+	}{
+		{
+			name:    "一个区域里有两个凭据(一个是 URL 形态)",
+			line:    "proxy=bob:placeholder-alpha@1.2.3.4:8080 proxy=http://bob:placeholder-beta@1.2.3.4:8080",
+			secrets: []string{"placeholder-alpha", "placeholder-beta"},
+			keep:    "1.2.3.4:8080",
+		},
+		{
+			name:    "一个区域里有两个凭据(都是裸的)",
+			line:    "bob:placeholder-alpha@1.2.3.4:8080 bob:placeholder-beta@1.2.3.4:8080",
+			secrets: []string{"placeholder-alpha", "placeholder-beta"},
+			keep:    "1.2.3.4:8080",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			for _, s := range c.secrets {
+				if strings.Contains(msg, s) {
+					t.Errorf("错误文本里有凭据 %q: %q", s, msg)
+				}
+			}
+			// ⚠️ **诊断价值要留住** —— host:port 还在。
+			if !strings.Contains(msg, c.keep) {
+				t.Errorf("错误 = %v, want 原样保留 %q", err, c.keep)
+			}
+		})
+	}
+}
+
 // T53.43 带空格的写法**不许误抹**（诊断价值）。
 //
 // ⚠️ **为什么单开这一组** —— 修 F4 时最容易犯的错是把规则写成「凡是值就抹」
