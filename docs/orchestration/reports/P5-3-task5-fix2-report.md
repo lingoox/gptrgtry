@@ -388,6 +388,26 @@ internal/cliconf/cliconf_test.go                ← 本轮
 本轮**自己的提交**只碰了 `internal/cliconf/cliconf.go` + `internal/cliconf/cliconf_test.go`
 （外加本报告文件）。**卡片状态与账本状态行本轮一个字都没改。**
 
+本轮的**两个**提交：
+
+| 提交 | 内容 |
+|---|---|
+| `d20155c` | `internal/cliconf/cliconf.go` + `internal/cliconf/cliconf_test.go` |
+| `e5a0615` | `docs/orchestration/reports/P5-3-task5-fix2-report.md`（本文件） |
+
+⇒ 含本报告的最终边界：
+
+```
+$ git diff --name-only bfd8af4..e5a0615
+docs/orchestration/deferred-minors.md                    ← 协调方的提交 2a9a604
+docs/orchestration/reports/P5-3-task5-fix1-rereview.md  ← 协调方的提交 2a9a604
+docs/orchestration/status.json                          ← 协调方的提交 6f82001 / 2a9a604
+docs/orchestration/tasks/P5-3.md                        ← 协调方的提交 6f82001 / 2a9a604
+internal/cliconf/cliconf.go                             ← 本轮 d20155c
+internal/cliconf/cliconf_test.go                        ← 本轮 d20155c
+docs/orchestration/reports/P5-3-task5-fix2-report.md    ← 本轮 e5a0615
+```
+
 ---
 
 ## 8. 过度脱敏清单
