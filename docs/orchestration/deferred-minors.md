@@ -5957,7 +5957,7 @@
   （这符合 `internal/auth` 自己的契约 —— `Raw` 是给排查用的，不是给日志用的）。
 - **裁定**：**accepted（已知限制）** ⇒ 权威修法在 **`internal/auth` 那一层**
   （给 `sanitizeBody` 加自由文本的兜底脱敏）⇒ **另开一张卡**，本卡不改 `internal/auth`。
-- **状态**：todo（**必须修**：`redactCredentials` 是「**按值抹**」，上游把凭据**拆开**回显（片段化 / 换种编码）就挡不住 ——**为什么可以留**：权威修法在 **`internal/auth` 那一层**统一脱敏，不是本卡能改的 ⇒ 但它直接关系到凭据纪律，必须随那张卡在合入前处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：done（commit `3bc8dd1` —— **必须修**：`redactCredentials` 是「**按值抹**」，上游把凭据**拆开**回显（片段化 / 换种编码）就挡不住 ——**为什么可以留**：权威修法在 **`internal/auth` 那一层**统一脱敏，不是本卡能改的 ⇒ 但它直接关系到凭据纪律，必须随那张卡在合入前处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
 
 ---
 
@@ -6004,7 +6004,7 @@
   而 `internal/auth` 走的是 `proxy.Normalize` 的**规范形态** ⇒
   两边形态不一致时（四段式 / 含 `@` / 含 `:` 的口令），规范形态里的口令抹不掉。
 - **裁定**：**deferred（加固建议）** ⇒ 修法：清单里同时加 `proxy.Normalize(acc.ProxyURL)` 的结果。
-- **状态**：todo（**必须修**：脱敏清单里的代理 URL 是**原始形态**，而 `internal/auth` 走的是 `proxy.Normalize` 的**规范形态** ⇒ 两边形态不一致时（四段式 / 含 `@` / 含 `:` 的口令）规范形态里的**代理口令抹不掉**、会留在巡检报告里；**为什么可以留**：修法是「清单里同时加 `proxy.Normalize(acc.ProxyURL)` 的结果」，属 `internal/pool/authrefresh` 的一处改动 ⇒ 归入 **M404 / M405 那张脱敏卡**一起处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：done（commit `3bc8dd1` —— **必须修**：脱敏清单里的代理 URL 是**原始形态**，而 `internal/auth` 走的是 `proxy.Normalize` 的**规范形态** ⇒ 两边形态不一致时（四段式 / 含 `@` / 含 `:` 的口令）规范形态里的**代理口令抹不掉**、会留在巡检报告里；**为什么可以留**：修法是「清单里同时加 `proxy.Normalize(acc.ProxyURL)` 的结果」，属 `internal/pool/authrefresh` 的一处改动 ⇒ 归入 **M404 / M405 那张脱敏卡**一起处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
 
 ---
 
@@ -6029,7 +6029,7 @@
 - **P4-1 里的处置**：网关**自己不回显原始错误**（只给固定文案 / 已脱敏的 `imgapi.Error.Message`）
   ⇒ 这只是**兜底**，**根因还在上游那个包里**。
 - **裁定**：**deferred** ⇒ 根因另开一张卡修（`internal/imgapi` + `internal/auth` 的代理错误分支统一脱敏）。
-- **状态**：todo（**必须修**：`internal/imgapi/imgapi.go:122` 的 `"imgapi: set proxy: %w"` 把**原始代理地址**（可能带 `user:pass@` 的代理口令）原样包进错误文本 ⇒ 网关/池/巡检任何一处把 `imgapi.New` 的错误往上带，口令就进了日志或对外响应；**为什么可以留**：网关侧**自己**不回显原始错误（只给固定文案 / 已脱敏的 `imgapi.Error.Message`）⇒ 这只是**兜底**，**根因还在上游那个包里** ⇒ 必须有一张卡把 `internal/imgapi` 的代理错误分支统一脱敏；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：done（commit `3bc8dd1` —— **必须修**：`internal/imgapi/imgapi.go:122` 的 `"imgapi: set proxy: %w"` 把**原始代理地址**（可能带 `user:pass@` 的代理口令）原样包进错误文本 ⇒ 网关/池/巡检任何一处把 `imgapi.New` 的错误往上带，口令就进了日志或对外响应；**为什么可以留**：网关侧**自己**不回显原始错误（只给固定文案 / 已脱敏的 `imgapi.Error.Message`）⇒ 这只是**兜底**，**根因还在上游那个包里** ⇒ 必须有一张卡把 `internal/imgapi` 的代理错误分支统一脱敏；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
 
 ---
 
@@ -6042,7 +6042,7 @@
   ⚠️ 桥包 `internal/pool/authrefresh` 的 `redactCredentials` **已经按值把 `acc.ProxyURL` 抹掉**了
   ⇒ **续期链这一段是安全的**，但 `internal/auth` 自己被别处直接调用时**没有**这层保护。
 - **裁定**：**deferred** ⇒ 与 M404 合并成一张卡修。
-- **状态**：todo（**必须修**：`internal/auth/auth.go` 的代理错误分支同样没有脱敏 —— `"auth: set proxy: %w"` 与 `"auth: proxy not applied (want %s, got %q)"` 的 `got` 都可能带出口令 ⇒ 续期链（`internal/pool/authrefresh`）会把它带进巡检报告；**为什么可以留**：`"auth: invalid proxy: %w"` 那条**已被兜住**（`proxy.Normalize` 刻意不把原始行拼进错误、`parseReason` 只取内层理由）⇒ 但 `set proxy` / `got` 两条还没脱敏 ⇒ 与 **M404** 合并成一张卡修；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：done（commit `3bc8dd1` —— **必须修**：`internal/auth/auth.go` 的代理错误分支同样没有脱敏 —— `"auth: set proxy: %w"` 与 `"auth: proxy not applied (want %s, got %q)"` 的 `got` 都可能带出口令 ⇒ 续期链（`internal/pool/authrefresh`）会把它带进巡检报告；**为什么可以留**：`"auth: invalid proxy: %w"` 那条**已被兜住**（`proxy.Normalize` 刻意不把原始行拼进错误、`parseReason` 只取内层理由）⇒ 但 `set proxy` / `got` 两条还没脱敏 ⇒ 与 **M404** 合并成一张卡修；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
 
 ---
 
