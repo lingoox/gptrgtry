@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-04 14:11:46",
+  "generated_at": "2026-12-04 14:25:58",
   "counts": {
     "done": 42,
-    "doing": 0,
-    "todo": 15,
+    "doing": 1,
+    "todo": 14,
     "blocked": 1,
     "human": 5
   },
   "next": "X-10",
-  "next_todo": "X-10",
-  "in_flight": [],
+  "next_todo": null,
+  "in_flight": [
+    "X-10"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -903,16 +905,16 @@
       "title": "代理错误分支的凭据面收口（imgapi/auth 的 set proxy 与 got / authrefresh 按值抹 / 拆开回显）",
       "phase": "X",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "X-6"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "把 internal/imgapi、internal/auth、internal/pool/authrefresh 三处的代理错误分支统一脱敏：原始代理地址（可能带 user:pass@ 的代理口令）一个都不许进错误文本与巡检报告。",
       "result": "代理错误文本里只剩脱敏后的代理地址；上游把凭据拆开回显（片段化 / 换种编码）时，巡检报告里也不会留下可还原的片段；authrefresh 的脱敏清单同时覆盖原始形态与规范形态。",
       "human_only": false,
-      "agent": "",
+      "agent": "impl=subagent(a2ffc0c8aa85d39f1)",
       "updated": "2026-12-04",
       "commit": "",
       "file": "docs/orchestration/tasks/X-10.md"
