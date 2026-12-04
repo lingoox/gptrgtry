@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -358,6 +360,44 @@ func TestImportWithoutProxyBindingReportsLineNumber(t *testing.T) {
 	}
 	if strings.Contains(text, "bob@example.invalid") {
 		t.Fatalf("错误文本里出现了邮箱: %q", text)
+	}
+}
+
+// ─── 导入文件打不开时,错误文本里不许有路径 ──────────────────────
+
+// TestImportMissingFileErrorHasNoPath —— 导入文件**不存在**时:
+//
+//	① 错误文本里**不许出现**那个路径(路径是用邮箱命名的 ⇒ 路径一进文本,邮箱就进了文本);
+//	② **错误分类不许丢** —— errors.Is(err, fs.ErrNotExist) 仍要成立。
+//
+// ⚠️ **为什么②也要断言** —— 脱敏很容易顺手把错误**重包成一个新的 errors.New**
+// ⇒ 错误分类没了 ⇒ 调用方分不出「文件不存在」与「权限不足」。
+//
+// ⚠️ **路径要真的像邮箱** —— 用一个普通的 "missing.jsonl" 断言不出问题:
+// 那种路径本来就不算凭据。
+func TestImportMissingFileErrorHasNoPath(t *testing.T) {
+	db := importDBPath(t)
+	missing := filepath.Join(t.TempDir(), "leaky@example.invalid.jsonl")
+
+	_, _, err := runImportCmd(t, db, missing)
+	if err == nil {
+		t.Fatal("导入文件不存在时不该成功")
+	}
+	text := err.Error()
+
+	// ⚠️ **本用例的牙** —— 路径(以及路径里的邮箱)一个字都不许出现。
+	for _, leak := range []string{missing, "leaky@example.invalid"} {
+		if strings.Contains(text, leak) {
+			t.Fatalf("错误文本里出现了路径 %q: %q", leak, text)
+		}
+	}
+	// ⚠️ **诊断信息要留住** —— 前缀不许被脱敏吃掉。
+	if !strings.Contains(text, "打开导入文件") {
+		t.Fatalf("错误 = %q,想要含「打开导入文件」", text)
+	}
+	// ⚠️ **错误分类不许丢** —— 「文件不存在」这件事必须还能被判定。
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("错误 = %q,errors.Is(err, fs.ErrNotExist) 不成立(错误分类被脱敏弄丢了)", text)
 	}
 }
 

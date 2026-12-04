@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"gptrgtry/internal/util"
 )
 
 // ExpiryGrace 是到期扫描的保守余量。
@@ -50,8 +52,12 @@ type ExpiryFailure struct {
 	ID int64
 	// Reason 是失败的短描述。
 	//
-	// ⚠️ 本扫描器**不做脱敏** —— 原样存 err.Error();
-	// 脱敏是**存储层实现方**的责任(见 pool.Store 的注释)。
+	// ⚠️ **写入前一律过 util.RedactText** —— 报告是**产品产物**
+	// (会进可观测链路)⇒ 将来任一存储层把凭据写进错误文本,
+	// 报告就会泄凭据 ⇒ 扫描器侧自己也要抹一道。
+	//
+	// ⚠️ **抹的是凭据,不是诊断信息** —— 非凭据的部分(错在哪一步、什么错)
+	// 原样留着;账号 id 另在 ID 字段里 ⇒ 诊断信息不丢。
 	Reason string
 }
 
@@ -167,7 +173,8 @@ func (s *ExpiryScanner) Sweep(ctx context.Context) (ExpirySweepReport, error) {
 		ok, err := s.recover(ctx, claim, now)
 		if err != nil {
 			rep.Failed++
-			rep.Failures = append(rep.Failures, ExpiryFailure{ID: claim.Account.ID, Reason: err.Error()})
+			// ⚠️ **写入前过 util.RedactText** —— 报告是产品产物,不许带凭据。
+			rep.Failures = append(rep.Failures, ExpiryFailure{ID: claim.Account.ID, Reason: util.RedactText(err.Error())})
 			continue
 		}
 		if ok {

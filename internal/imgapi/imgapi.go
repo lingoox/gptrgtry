@@ -21,6 +21,16 @@
 //     —— httpError / classifyText 这两条链路全都走它。
 //  3. **邮箱 / token / cookie / 签名一律不进错误文本** ——
 //     哪怕它只是「看起来像散文的一部分」。
+//
+// ⚠️ **脱敏的实现在 internal/util,不在本包** ——
+//
+//	凭据词脱敏:**internal/util.RedactSecrets**(全仓唯一的一份);
+//	代理 / DSN 形状脱敏:**internal/util.RedactProxy**;
+//	自由文本那一档:**internal/util.RedactText**(URL 形状 + 凭据词,两步)。
+//
+//	本包里的 redactSecrets 只是**一行薄转发**(见 errors.go)——
+//	留着它是为了本包的既有用例与调用点不必改;
+//	**别以为实现在本包**,也**别在本包另写一份**。
 package imgapi
 
 import (

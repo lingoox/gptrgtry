@@ -157,6 +157,10 @@ func (e *proxyInnerErr) Unwrap() error { return nil }
 //  3. 长得像凭据的东西(token= / password= / 邮箱 / JWT / cookie)
 //     走 RedactSecrets —— 三个包**一律**过这一层。
 //
+// ⚠️ 第 2、3 步**合并成 RedactText** —— 「自由文本脱敏」全仓只有那一份
+// (口径见 internal/util/text.go)⇒ 不许在这里另抄一份正则
+// (两份手工对齐的实现迟早漂,漂的是**凭据面**上的东西)。
+//
 // ⚠️ 代价:地址在**理由**里被抹成占位符(诊断价值少一点)——
 // 但消息里另外带着**脱敏后的地址**(host / 端口 / 用户名的形状都还在)
 // ⇒ 排查时该看得到的信息一条没丢。
@@ -172,8 +176,8 @@ func proxyErrText(rawAddrs []string, err error) string {
 		}
 		text = strings.ReplaceAll(text, addr, "<proxy>")
 	}
-	text = urlInTextRe.ReplaceAllStringFunc(text, RedactProxy)
-	text = RedactSecrets(text)
+	// ⚠️ 第 2、3 步**复用 RedactText** —— 「自由文本脱敏」全仓只有那一份。
+	text = RedactText(text)
 	return strings.TrimSpace(text)
 }
 

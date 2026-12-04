@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"gptrgtry/internal/util"
 )
 
 const (
@@ -88,8 +90,12 @@ type RefreshFailure struct {
 	ID int64
 	// Reason 是失败的短描述。
 	//
-	// ⚠️ 系统级失败时这里存的是 err.Error();
-	// 判死时这里存的是**具体错误码**(如 "refresh_token_invalidated")。
+	// ⚠️ **写入前一律过 util.RedactText** —— 报告是**产品产物**
+	// (会进可观测链路)⇒ 将来任一存储层把凭据写进错误文本,
+	// 报告就会泄凭据 ⇒ 扫描器侧自己也要抹一道。
+	//
+	// ⚠️ **判死时这里存的是具体错误码**(如 "refresh_token_invalidated"),
+	// 那是**我们自己写的短标签**,不是上游文本 ⇒ 不含凭据。
 	Reason string
 }
 
@@ -221,7 +227,8 @@ func (w *RefreshWorker) Sweep(ctx context.Context) (RefreshSweepReport, error) {
 		outcome, err := w.refreshOne(ctx, claim)
 		if err != nil {
 			rep.Failed++
-			rep.Failures = append(rep.Failures, RefreshFailure{ID: claim.Account.ID, Reason: err.Error()})
+			// ⚠️ **写入前过 util.RedactText** —— 报告是产品产物,不许带凭据。
+			rep.Failures = append(rep.Failures, RefreshFailure{ID: claim.Account.ID, Reason: util.RedactText(err.Error())})
 			continue
 		}
 		switch {
@@ -462,9 +469,17 @@ func (w *RefreshWorker) releaseClaims(ctx context.Context, claims []Lease) []Ref
 //
 //	(凭据一律不进报告;账号 id 可以)。
 //
+// ⚠️ **底层错误的文本也要过 util.RedactText** —— 归还失败的原因来自存储层,
+// 存储层哪天把 DSN / 代理口令 / 邮箱写进错误文本,这条 Reason 就跟着泄出去
+// ⇒ 抹一道再写进去。
+//
 // ⚠️ **两个文件共用这一个措辞** —— 续期与到期两条路的报告是给人一起看的。
 func releaseFailureReason(id int64, err error) string {
-	return fmt.Sprintf("归还维护租约失败 id=%d: %v", id, err)
+	text := "<nil>"
+	if err != nil {
+		text = util.RedactText(err.Error())
+	}
+	return fmt.Sprintf("归还维护租约失败 id=%d: %s", id, text)
 }
 
 // applyTokens 把新 token 落库,并把账号放回池子。

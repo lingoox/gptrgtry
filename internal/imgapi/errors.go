@@ -301,13 +301,19 @@ func unitDuration(unit string) time.Duration {
 
 // ─── 错误文本脱敏 ─────────────────────────────────────────────
 //
-// ⚠️ **实现已下沉到 internal/util.RedactSecrets** —— 它是全仓**唯一**的一份
+// ⚠️ **实现不在本包,在 internal/util.RedactSecrets** —— 它是全仓**唯一**的一份
 // (internal/auth 与 internal/proxy 现在也用它,账本 **M728**)
 // => 凭据词脱敏的规则只有一份,不会漂。
 //
 // 规则本身(正则、门槛、**执行顺序**)一个字没改 —— 见 internal/util/secrets.go。
 //
-// 这里只留一个**薄转发**,好让本包的既有用例与调用点不必改。
+// ⚠️ **自由文本那一档是 internal/util.RedactText** —— 它比 RedactSecrets 多一步:
+// 先按 **URL 形状**切(DSN / 代理 URL 的口令走 RedactProxy 抹),
+// 再按**凭据词**切 ⇒ DSN 里的口令过 RedactSecrets 一遍**还在**。
+// 本包这条链路拼的是**上游响应体**(不是 URL)⇒ 用 RedactSecrets 就够。
+//
+// 这里只留一个**薄转发** —— 实现**在 internal/util.RedactSecrets**,
+// 这里只是转发,好让本包的既有用例与调用点不必改。
 func redactSecrets(text string) string {
 	return util.RedactSecrets(text)
 }
