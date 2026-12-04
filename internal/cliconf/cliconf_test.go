@@ -252,6 +252,170 @@ func TestConfigFileArgs_BadLineKeepsNonSensitiveValues(t *testing.T) {
 	}
 }
 
+// T53.42 `=` 两侧有空格 / 根本没有 `=` 时,凭据也不许进错误文本（F4 · 上一轮引入的回归）。
+//
+// ⚠️ **为什么单开这一组** —— 上一轮把片段识别改成「按空白切 token」
+// ⇒ `control-secret = value` 被切成 `key` / `=` / `value` **三个** token
+// ⇒ 键名与值都认不出来 ⇒ 凭据**原样**回显（那是上一轮 diff 引入的回归）。
+//
+// ⚠️ **每个用例一个文件** —— `ConfigFileArgs` 遇到**第一个**非法行就返回
+// ⇒ 多个非法行写同一个文件时,后面的根本不会被回显 ⇒ 断言**恒真**、测不出东西。
+//
+// ⚠️ **断言只查「真实值不出现」** —— 不去断言「`***` 出现没出现」（那种断言恒真）。
+func TestConfigFileArgs_BadLineWithSpacesAroundEquals(t *testing.T) {
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+	}{
+		{
+			name:   "等号两侧都有空格",
+			line:   "control-secret = placeholder-space-secret",
+			secret: "placeholder-space-secret",
+		},
+		{
+			name:   "等号前有空格",
+			line:   "control-secret =placeholder-space-secret",
+			secret: "placeholder-space-secret",
+		},
+		{
+			name:   "等号后有空格",
+			line:   "control-secret= placeholder-space-secret",
+			secret: "placeholder-space-secret",
+		},
+		{
+			name:   "根本没有等号",
+			line:   "control-secret placeholder-space-secret",
+			secret: "placeholder-space-secret",
+		},
+		{
+			name:   "制表符当分隔",
+			line:   "control-secret\t=\tplaceholder-tab-secret",
+			secret: "placeholder-tab-secret",
+		},
+		{
+			name:   "凭据值里带空格",
+			line:   "control-secret=my placeholder-space-secret",
+			secret: "placeholder-space-secret",
+		},
+		{
+			name:   "带空格的代理口令(四段式)",
+			line:   "proxy = 1.2.3.4:8080:bob:placeholder-proxy-pw",
+			secret: "placeholder-proxy-pw",
+		},
+		{
+			name:   "带空格的凭据开关(credential)",
+			line:   "credential = placeholder-credential",
+			secret: "placeholder-credential",
+		},
+		{
+			name:   "带空格的代理口令(URL 形态)",
+			line:   "proxy = http://bob:placeholder-proxy-pw@1.2.3.4:8080",
+			secret: "placeholder-proxy-pw",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, c.secret) {
+				t.Errorf("错误文本里有凭据: %q", msg)
+			}
+			// ⚠️ **诊断价值要留住** —— 行号在、「不是开关」这个提示在。
+			if !strings.Contains(msg, "第 1 行") {
+				t.Errorf("错误 = %v, want 提到「第 1 行」", err)
+			}
+			if !strings.Contains(msg, "不是开关") {
+				t.Errorf("错误 = %v, want 提到「不是开关」", err)
+			}
+		})
+	}
+}
+
+// T53.43 带空格的写法**不许误抹**（诊断价值）。
+//
+// ⚠️ **为什么单开这一组** —— 修 F4 时最容易犯的错是把规则写成「凡是值就抹」
+// ⇒ `proxy = 1.2.3.4:8080` 这种没有凭据的值也被抹成 `***`
+// ⇒ 错误文本里什么信息都没有 ⇒ 运维无从下手。
+// ⇒ 断言的是「该保留的还在」,不是「`***` 出现没出现」。
+func TestConfigFileArgs_BadLineWithSpacesKeepsNonSensitiveValues(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		keep string
+	}{
+		{name: "没有凭据的代理地址", line: "proxy = 1.2.3.4:8080", keep: "proxy = 1.2.3.4:8080"},
+		{name: "代理池文件路径", line: "proxy-file = proxies.txt", keep: "proxy-file = proxies.txt"},
+		{name: "没有凭据的 DSN", line: "accounts-dsn = postgres://127.0.0.1:1/db", keep: "accounts-dsn = postgres://127.0.0.1:1/db"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, c.keep) {
+				t.Errorf("错误 = %v, want 原样保留 %q", err, c.keep)
+			}
+		})
+	}
+}
+
+// T53.44 两条 Minor 的回归用例。
+//
+// ⚠️ **Minor 1：裸值不许被误当成「键 + 值」** —— 一个值本身带 `=`
+// (`postgres://u:pw@h/db?sslmode=disable`)在旧实现里会从**里面**那个 `=`
+// 切成「键 = 值」⇒ 非敏感值 `disable` 被误抹成 `***`（诊断价值损失）。
+// ⇒ 现在值是**一整段**（只切键与值之间那一个 `=`）⇒ `sslmode=disable` 留住。
+//
+// ⚠️ **Minor 2：userinfo 按片段处理** —— 旧实现是在**整行**上找 `://` 与 `@`
+// ⇒ 会跨片段吞内容(`foo=http://h -x=a@b` ⇒ `-x=a` 被一起抹掉)
+// ⇒ 现在只在**一个片段内部**找 ⇒ 跨片段的散文保住。
+func TestConfigFileArgs_BadLineKeepsDSNQueryAndOtherFragments(t *testing.T) {
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+		keep   []string
+	}{
+		{
+			name:   "DSN 的 query 不许被误抹",
+			line:   "accounts-dsn = postgres://u:placeholder-secret-pw@127.0.0.1:1/db?sslmode=disable",
+			secret: "placeholder-secret-pw",
+			keep:   []string{"sslmode=disable"},
+		},
+		{
+			name: "userinfo 不许跨片段吞内容",
+			line: "foo=http://h -x=a@b",
+			keep: []string{"foo=http://h -x=a@b"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if c.secret != "" && strings.Contains(msg, c.secret) {
+				t.Errorf("错误文本里有凭据: %q", msg)
+			}
+			for _, k := range c.keep {
+				if !strings.Contains(msg, k) {
+					t.Errorf("错误 = %v, want 原样保留 %q", err, k)
+				}
+			}
+		})
+	}
+}
+
 // T48.2 不是开关的行要报错,行号从 1 开始(第 2 行 ⇒ 说「第 2 行」)。
 func TestConfigFileArgs_BadLineReportsLineNumber(t *testing.T) {
 	path := writeConf(t, "# 注释\nproxy-file=proxies.txt\n")

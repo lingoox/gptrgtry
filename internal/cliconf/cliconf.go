@@ -132,19 +132,19 @@ const fullyRedacted = "***"
 // (运维把 `-accounts-dsn=postgres://u:口令@…` 里的 `-` 漏掉时最常见)
 // ⇒ 这一行若被**原样回显**进错误文本 ⇒ 口令一路走到 stderr ⇒ 进日志/告警/工单。
 //
-// ⚠️ **三步,顺序不能反** ——
+// ⚠️ **两步,顺序不能反** ——
 //
-//	① **逐个 key=value 片段**:规则 A(键名含凭据词)与规则 B(值是带凭据的代理地址),
-//	   见 redactFragment;
-//	② URL 形态(`scheme://…@host`):把**整段 userinfo** 抹掉,只留 `scheme://[口令已隐藏]@host`;
+//	① **逐个片段**:规则 A(键名含凭据词)与规则 B(值是带凭据的代理地址),
+//	   见 redactFragments;片段里的 URL 形态(`scheme://…@host`)也在这一步
+//	   **按片段**把整段 userinfo 抹掉,只留 `scheme://[口令已隐藏]@host`;
 //	   ⚠️ **为什么整段抹** —— 口令里带 '@'(没做 percent 编码)时,
 //	   「第一个 '@' 之前的那一截」**不是**完整的口令 ⇒ 只抹口令会漏掉后半截。
-//	③ 其余形态:复用 internal/pgdsn 认出的口令形态
+//	② 其余形态:复用 internal/pgdsn 认出的口令形态
 //	   (keyword=value 形态 / URI query 形态 / percent 编码形态)逐字替换。
 //
-// ⚠️ **① 要在 ②③ 之前** —— 规则 B 认的是「带凭据的地址」,DSN 也是这种地址
+// ⚠️ **① 要在 ② 之前** —— 规则 B 认的是「带凭据的地址」,DSN 也是这种地址
 //
-//	⇒ ① 用的是「保住 query」的那一版抹法 ⇒ query 不丢;②③ 再收尾。
+//	⇒ ① 用的是「保住 query」的那一版抹法 ⇒ query 不丢;② 再收尾。
 //
 // ⚠️ **「什么算口令」只有一份实现** —— internal/pgdsn 是全仓唯一的 DSN 脱敏器,
 // internal/util 是全仓唯一的代理脱敏实现 ⇒ 这里**只做替换**,不自己另认形态
@@ -155,7 +155,6 @@ const fullyRedacted = "***"
 // ⇒ 两者都不依赖本包 ⇒ 引这两个依赖没有环。
 func redactLine(line string) string {
 	line = redactFragments(line)
-	line = redactUserinfo(line)
 	for _, pw := range pgdsn.Passwords(line) {
 		if pw == "" {
 			continue
@@ -207,83 +206,187 @@ func isSensitiveKey(key string) bool {
 	return false
 }
 
-// redactFragments 扫**整行**的每一个 key=value 片段，把该脱敏的片段脱敏。
+// redactFragments 扫**整行**的每一个片段，把该脱敏的片段脱敏。
 //
 // ⚠️ **为什么必须扫全行** —— 之前只切了**第一个** `=`
 // ⇒ `foo=bar control-secret=…` 这种「一行里挤了多个开关」的写法
 //
 //	后面的凭据会**原样**出去 ⇒ 节点注册密钥泄漏。
 //
-// ⚠️ **一个片段只切键与值之间那一个 `=`** —— 值里可以带 `=`
-// (base64 尾部 `==`)⇒ 后面的 `=` 属于**值**。
+// ⚠️ **一个片段 = 「键 + 值」** —— 值的取法见 scanFragments
+// （`key = value` / `key =value` / `key= value` / `key=value` 一样处理，
+// 以及**根本没有 `=`** 的写法）。
 //
-// ⚠️ **片段之间用空白分隔** —— 配置文件本来就要求「一行一个开关」
-// ⇒ 空白分隔的 token 就是「一个开关」。
+// ⚠️ **为什么不能「按空白切 token」** —— 那样 `key = value` 会被切成
+// `key` / `=` / `value` **三个** token ⇒ 键名与值都认不出来
+// ⇒ 凭据**原样**回显（上一轮引入的回归）。
+//
+// ⚠️ **三条规则** ——
+//
+//	① **规则 A（键名含凭据词）**：值整段抹成 `***`（键名照旧回显 ⇒ 诊断价值）；
+//	② **规则 B（值是带凭据的代理地址）**：只抹口令，host:port 留住；
+//	③ **URL 形态**：整段 userinfo 抹掉（**按片段**处理 ⇒ 不跨片段吞内容）。
 func redactFragments(line string) string {
 	var b strings.Builder
-	i := 0
-	// ⚠️ **maskTail** —— 上一段是「值本身就是凭据」时,
-	//   后续**没有 `=`** 的碎片也一并抹掉(凭据值里带空格的情形:
-	//   `control-secret=my secret` 的 `secret` 落在另一个 token 里
-	//   ⇒ 那个 token 认不出键名 ⇒ 宁可多抹)。
-	maskTail := false
-	for i < len(line) {
-		j := i
-		for j < len(line) && !isSpaceByte(line[j]) {
-			j++
-		}
-		tok := line[i:j]
-		masked, ruleA := redactFragment(tok)
-		if maskTail && !strings.Contains(tok, "=") {
-			masked = fullyRedacted
-		}
-		b.WriteString(masked)
+	prev := 0
+	for _, f := range scanFragments(line) {
+		// 片段之间的空白：原样保留（诊断价值：行里的结构看得出来）。
+		b.WriteString(line[prev:f.start])
+		prev = f.end
 		switch {
-		case ruleA:
-			maskTail = true
-		case strings.Contains(tok, "="):
-			maskTail = false
+		case f.maskAll:
+			// 孤零零的一个含凭据词的片段：它自己更可能是**那个值**
+			//（键不会单独成行）⇒ 宁可多抹，也不能把凭据原文留着。
+			b.WriteString(fullyRedacted)
+		case f.hasEq && isSensitiveKey(f.key):
+			// 规则 A：键名含凭据词 ⇒ 值整段抹掉（键名照旧回显）。
+			b.WriteString(line[f.start:f.valStart])
+			b.WriteString(fullyRedacted)
+		case f.hasEq && util.HasProxyCredentials(f.val):
+			// 规则 B：值是带凭据的代理地址 ⇒ 只抹口令，host:port 留住。
+			masked, _ := util.RedactProxyCredentials(f.val)
+			b.WriteString(line[f.start:f.valStart])
+			b.WriteString(redactUserinfo(masked))
+		case f.hasEq:
+			b.WriteString(line[f.start:f.valStart])
+			b.WriteString(redactUserinfo(f.val))
+		case !f.hasEq && f.val != "" && isSensitiveKey(f.key):
+			// 规则 A **不依赖 `=`** —— `control-secret placeholder-secret`
+			// 这种写法也得认出来 ⇒ 值整段抹掉。
+			b.WriteString(line[f.start:f.valStart])
+			b.WriteString(fullyRedacted)
+		default:
+			// 裸片段：没有键值对 ⇒ 它自己就是值
+			// ⇒ 规则 B 与 URL 兜底照旧适用。
+			b.WriteString(redactUserinfo(maskedProxy(line[f.start:f.end])))
 		}
-		// 分隔符原样保留(诊断价值:行里的结构看得出来)。
-		k := j
-		for k < len(line) && isSpaceByte(line[k]) {
-			k++
-		}
-		b.WriteString(line[j:k])
-		i = k
 	}
+	b.WriteString(line[prev:])
 	return b.String()
 }
 
-// redactFragment 处理一个 key=value 片段。
+// fragment 是「**键 + 值**」的一个片段。
 //
-// ⚠️ **规则 A（键名含凭据词）** —— 键名(去前导 `-`、转小写)含凭据词
-// ⇒ 值**本身就是凭据** ⇒ 整段抹成 `***`。
+// ⚠️ **为什么要有这个结构** —— 「按空白切 token」会把 `key = value` 切成三个 token
+// ⇒ 键名与值都认不出来 ⇒ 凭据原样回显 ⇒ 必须按**结构**切。
+type fragment struct {
+	start    int    // 片段在原行里的起点
+	end      int    // 片段在原行里的终点
+	valStart int    // 值的起点（没有值时 = end）
+	key      string // 键名
+	val      string // 值（没有值时是空串）
+	hasEq    bool   // 键与值之间有没有 `=`
+	maskAll  bool   // 整个片段都要抹掉（孤零零的含凭据词的片段）
+}
+
+// scanFragments 把整行切成「键 + 值」的片段。
 //
-// ⚠️ **规则 B（值是带凭据的代理地址）** —— 值本身长得像**带凭据**的代理地址
-// ⇒ 只抹口令,host:port 留住
-// ⇒ **不必知道这个开关叫什么**（`proxy=1.2.3.4:8080:bob:pw` 就认得出）。
-// ⚠️ **判定走 internal/util** —— 代理形状的知识只有一份
-// ⇒ **不许在 cliconf 里另写一份四段式判定**（抄一份迟早漂）。
-// ⚠️ **不能拿 util.RedactProxy 的返回值当判据** —— 它对认不出来的形态返回 `***`
-// ⇒ 那样每个普通值都会被抹成 `***` ⇒ 诊断价值全失。
+// ⚠️ **值的取法** ——
 //
-// ⚠️ **键名照旧回显** —— 诊断价值要留住「认出是哪个开关」。
-func redactFragment(tok string) (string, bool) {
-	i := strings.Index(tok, "=")
-	if i < 0 {
-		// 没有 `=` ⇒ 不是一个 key=value 片段 ⇒ 原样。
-		return tok, false
+//	① **有 `=`**（`=` 可以在键后，也可以隔着空白）：值 = `=` 之后的下一个非空白片段；
+//	② **没有 `=` 但键名含凭据词**：值 = 下一个非空白片段
+//	   （`control-secret placeholder-secret` 这种写法 ⇒ 规则 A 不依赖 `=`）；
+//	③ **两者都不是**：这是一个**裸片段** —— 它自己就是一个值。
+//
+// ⚠️ **一个片段只切键与值之间那一个 `=`** —— 值里可以带 `=`
+// (base64 尾部 `==`)⇒ 后面的 `=` 属于**值**。
+//
+// ⚠️ **含凭据词的键，值一直吃到行尾** —— 凭据值里可能有空格
+// (`control-secret=my secret` 的 `secret` 落在另一个片段里)
+// ⇒ 只抹第一个片段会漏掉后半截 ⇒ 宁可多抹一点散文，也不能漏凭据。
+func scanFragments(line string) []fragment {
+	var out []fragment
+	i := 0
+	for i < len(line) {
+		// 跳过片段之间的空白。
+		for i < len(line) && isSpaceByte(line[i]) {
+			i++
+		}
+		if i >= len(line) {
+			break
+		}
+		// 键：到空白或 `=` 为止（`=` 只切键与值之间那一个）。
+		keyStart := i
+		for i < len(line) && !isSpaceByte(line[i]) && line[i] != '=' {
+			i++
+		}
+		f := fragment{start: keyStart, end: i, valStart: i, key: line[keyStart:i]}
+		// 键后面（可能隔着空白）是不是 `=`？
+		eqAt := -1
+		if i < len(line) && line[i] == '=' {
+			eqAt = i
+		} else {
+			j := i
+			for j < len(line) && isSpaceByte(line[j]) {
+				j++
+			}
+			if j < len(line) && line[j] == '=' {
+				eqAt = j
+			}
+		}
+		if eqAt >= 0 {
+			f.hasEq = true
+			// 值：`=` 之后的下一个非空白片段。
+			v := eqAt + 1
+			for v < len(line) && isSpaceByte(line[v]) {
+				v++
+			}
+			valStart := v
+			for v < len(line) && !isSpaceByte(line[v]) {
+				v++
+			}
+			f.valStart = valStart
+			f.val = line[valStart:v]
+			f.end = v
+			// ⚠️ **含凭据词的键，值一直吃到行尾**（见函数注释）。
+			if isSensitiveKey(f.key) {
+				f.val = line[valStart:]
+				f.end = len(line)
+			}
+			out = append(out, f)
+			i = f.end
+			continue
+		}
+		// 没有 `=`：
+		if isSensitiveKey(f.key) {
+			// ⚠️ **规则 A 不依赖 `=`**（见函数注释的 ②）。
+			v := i
+			for v < len(line) && isSpaceByte(line[v]) {
+				v++
+			}
+			valStart := v
+			for v < len(line) && !isSpaceByte(line[v]) {
+				v++
+			}
+			if valStart < v {
+				f.valStart = valStart
+				f.val = line[valStart:]
+				f.end = len(line)
+			} else {
+				// 孤零零的一个含凭据词的片段 ⇒ 整段抹掉（见 redactFragments）。
+				f.maskAll = true
+			}
+			out = append(out, f)
+			i = f.end
+			continue
+		}
+		// 裸片段：没有键值对。
+		out = append(out, f)
+		i = f.end
 	}
-	key, val := tok[:i], tok[i+1:]
-	if isSensitiveKey(key) {
-		return key + "=" + fullyRedacted, true
+	return out
+}
+
+// maskedProxy 抹掉裸片段里的代理口令（规则 B）。
+//
+// ⚠️ **裸片段也要走规则 B** —— 一行里可能只有一个代理地址
+// (`1.2.3.4:8080:bob:pw`)⇒ 它自己就是值 ⇒ 口令不许原样出去。
+func maskedProxy(s string) string {
+	if util.HasProxyCredentials(s) {
+		masked, _ := util.RedactProxyCredentials(s)
+		return masked
 	}
-	if util.HasProxyCredentials(val) {
-		masked, _ := util.RedactProxyCredentials(val)
-		return key + "=" + masked, false
-	}
-	return tok, false
+	return s
 }
 
 // isSpaceByte 判断是不是空白字符。
@@ -299,17 +402,21 @@ func isSpaceByte(c byte) bool {
 // ⚠️ **只认 `://` 之后、第一个 '@' 之前的那一段** ——
 //
 //	没有 '@' 就没有 userinfo(例如 `postgres://host/db` 这种无凭据的写法)⇒ 原样返回。
-func redactUserinfo(line string) string {
-	i := strings.Index(line, "://")
+//
+// ⚠️ **按片段调用,不按整行** —— 在整行上找 `://` 与 `@` 会**跨片段**吞内容
+// (`foo=http://h -x=a@b` ⇒ `-x=a` 被一起抹掉)
+// ⇒ 只在**一个片段内部**找 ⇒ 跨片段的散文保住(诊断价值)。
+func redactUserinfo(fragmentText string) string {
+	i := strings.Index(fragmentText, "://")
 	if i < 0 {
-		return line
+		return fragmentText
 	}
-	rest := line[i+3:]
+	rest := fragmentText[i+3:]
 	at := strings.Index(rest, "@")
 	if at < 0 {
-		return line
+		return fragmentText
 	}
-	return line[:i+3] + redactedMarker + rest[at:]
+	return fragmentText[:i+3] + redactedMarker + rest[at:]
 }
 
 // ExpandEnv 把 ${NAME} 换成环境变量的值。
