@@ -1,7 +1,7 @@
 # X-12 报告 · 凭据面收尾（M347 失败明细 Reason + M564 导入路径 + M729 imgapi 注释）
 
 - **卡片**：[X-12](../tasks/X-12.md)
-- **BASE commit**：`fade309`
+- **BASE commit**：`a371661`
 - **实现提交**：`57e3a8e` —— `feat(cred): 凭据面收尾 —— 失败明细脱敏 + 导入路径不进错误文本 + imgapi 注释指向 util`
 - **报告提交**：本文件（单独一个提交）
 - **状态**：DONE_WITH_CONCERNS（三处口子都收掉了；有 **4 条顾虑**是卡片没写到的，见 §七）
@@ -163,7 +163,8 @@ go test ./... -count=1             # 全绿（32 个包通过，无 FAIL）
    非凭据的部分原样留着；**账号 id 另在 `ID` 字段里** ⇒ 诊断信息不丢。
 2. **`releaseFailureReason` 的措辞**：`%v` → `%s`（脱敏后的文本）。文案前缀「归还维护租约失败 id=%d: 」**逐字未改**。
 3. **导入文件打不开时的错误文本**：从「打开导入文件: open <完整路径>: …」变成「打开导入文件: <底层原因>」。
-   `errors.Is(err, fs.ErrNotExist)` / `errors.As` 仍成立。
+   **只有** `errors.Is(err, fs.ErrNotExist)` 成立
+   （`errors.As(err, &*fs.PathError)` 实测为 false —— 底层换成了 `syscall.ENOENT`）。
 4. **`internal/imgapi` 的错误文本**：**一个字节都没变**（转发与调用点未动）。
 
 ---
