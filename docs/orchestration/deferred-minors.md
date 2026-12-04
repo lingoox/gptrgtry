@@ -10032,3 +10032,31 @@
 - **处置建议**：随 [X-11](tasks/X-11.md) 一起做（把**凭据词脱敏**也收敛到 `internal/util` 一份，auth 与 imgapi 共用）⇒
   「拆片识别」本身**不做**，只把边界写清楚。
 - **状态**：fixed（commit `6ad6a6f` —— 凭据词脱敏收敛到 `internal/util.RedactSecrets`，`internal/auth` / `internal/proxy` 的代理错误文本**新增**了这一层兜底；「口令被拆片 / 换编码」的识别这一层**仍不做**（无限战线，见本条「处置建议」））
+
+## M729 · `internal/imgapi` 的包级注释与 `redactSecrets` **薄转发**仍指向本包实现（实际已下沉到 `internal/util`）
+
+- **来源卡**：[X-11](tasks/X-11.md) 执行者顾虑 4（协调方验收时确认）
+- **位置**：`internal/imgapi/imgapi.go` 的包级注释（「凡是把上游响应体拼进文本的地方,一律走 redactSecrets」）
+  与 `internal/imgapi/errors.go:311` 的一行薄转发 `func redactSecrets(text string) string { return util.RedactSecrets(text) }`
+- **事实**：实现**已经下沉到 `internal/util.RedactSecrets`**（全仓唯一的一份），
+  但 `internal/imgapi` 里**留了一个薄转发**（让本包既有用例与调用点不必改）⇒ 读代码的人可能以为实现还在本包。
+- **为什么重要**：**可读性 / 文档准确性**（不阻塞、不涉及凭据）。
+  ⚠️ 薄转发本身是**卡片明确允许**的（「不许留副本、不许留『薄封装转发』以外的重复逻辑」）⇒ **不是缺陷**。
+- **处置建议**：将来若要连转发一起删（连同本包调用点改成 `util.RedactSecrets`），
+  一并把包级注释改成指向 `internal/util`；**不要**只删转发不改注释。
+- **状态**：todo（**文档准确性**，不阻塞）
+
+## M730 · 上游示例 URL 的**可读性回退**：统一成 `util.RedactProxy` 后，`xxxxx@host` 被**邮箱规则**认走
+
+- **来源卡**：[X-11](tasks/X-11.md) 执行者行为变化清单第 4 条（协调方验收时复核确认）
+- **位置**：`internal/util/secrets.go` 的 `emailRe` 与 `internal/util/proxyerr.go` 的 URL 脱敏**先后顺序**
+- **事实**：上游的错误文案里常带一个**示例 URL**（如
+  `make sure to specify full url like https://username:password@hostname.com:443/`）：
+  - **X-11 之前**（`internal/imgapi` 的旧实现，用 `redactURL` 抹整个 userinfo）⇒ 输出 `https://hostname.com:443/`；
+  - **X-11 之后**（统一用 `util.RedactProxy`，保留用户名）⇒ 口令先被抹成 `xxxxx`，
+    剩下的 `xxxxx@hostname.com` 又被**邮箱规则**认走 ⇒ 输出 `https://username:***:443/`（**读起来是坏的**）。
+- **为什么重要**：**诊断价值**回退（不涉及任何真实凭据 ⇒ **不是泄漏**）⇒ 只算 Minor。
+  ⚠️ 收窄 `urlInTextRe` 的匹配范围会引入「哪些 URL 是我们自己的」这种**新形状知识** ⇒ 执行者**故意没做**。
+- **处置建议**：若要修，方向是「**代理脱敏之后再跑一遍邮箱规则**」或「让代理脱敏产出的 `xxxxx` 不再进邮箱规则」——
+  **不要**靠收窄 URL 正则来解（那会把形状知识散到第二个地方）。
+- **状态**：todo（**诊断价值**方向，方向安全 ⇒ 不阻塞）
