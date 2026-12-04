@@ -46,9 +46,13 @@ func runUsageCmd(t *testing.T, tokensDB, usageDB string, args ...string) (stdout
 }
 
 // openUsageStoreForTest 打开用量库(测试结束时关库)。
-func openUsageStoreForTest(t *testing.T, path string) *usage.SQLiteStore {
+//
+// ⚠️ **返回 `usageStore` 而不是 `*usage.SQLiteStore`** —— openUsageStore 改返回接口后
+// (DSN 非空 ⇒ Postgres / 为空 ⇒ SQLite),写死具体实现就编译不过。
+// 那几个用例只用了 Record / Summary / Events / Close ⇒ **都在接口里**。
+func openUsageStoreForTest(t *testing.T, path string) usageStore {
 	t.Helper()
-	st, err := openUsageStore(path)
+	st, err := openUsageStore(path, "")
 	if err != nil {
 		t.Fatalf("打开用量库: %v", err)
 	}
@@ -71,7 +75,7 @@ func createTestToken(t *testing.T, svc *token.Service) (token.Token, string) {
 // recordUsage 落一条用量记录。
 //
 // ⚠️ **主体是令牌 id** —— 网关记账时的主体就是令牌 id(见 internal/gateway/usage.go)。
-func recordUsage(t *testing.T, st *usage.SQLiteStore, subject string, images int, ok bool) {
+func recordUsage(t *testing.T, st usageStore, subject string, images int, ok bool) {
 	t.Helper()
 	err := st.Record(context.Background(), usage.Event{
 		At:      time.Now(),

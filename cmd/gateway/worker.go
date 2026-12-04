@@ -270,13 +270,17 @@ func startWorkers(ctx context.Context, p workerParams, deps workerDeps, logger *
 //
 // ⚠️ **只记计数与失败分类,绝不记原文** —— 失败明细里的 Reason
 // 是 `err.Error()` 原文(可能带 token / cookie / 邮箱)⇒ 一律不进日志。
+//
+// ⚠️ **口径是「认领」不是「候选」** —— 报告字段 `Candidates` 的语义
+// 已从「候选数」变成「**真正认领到的**条数」(共享存储下候选可能被别的节点抢走)
+// ⇒ 写「候选」会让看板把「我们动了几个号」误读成「有多少号可续」。
 func refreshReport(logger *log.Logger) func(pool.RefreshSweepReport, error) {
 	return func(rep pool.RefreshSweepReport, err error) {
 		if err != nil {
 			logger.Printf("续期巡检出错: %s", failureKind(err))
 			return
 		}
-		logger.Printf("续期巡检: 候选 %d 续回 %d 判死 %d 跳过 %d 失败 %d",
+		logger.Printf("续期巡检: 认领 %d 续回 %d 判死 %d 跳过 %d 失败 %d",
 			rep.Candidates, rep.Refreshed, rep.Dead, rep.Skipped, rep.Failed)
 	}
 }
@@ -299,13 +303,15 @@ func quotaReport(logger *log.Logger) func(pool.QuotaSweepReport, error) {
 // expiryReport 是到期扫描结果的记录函数。
 //
 // ⚠️ **同 refreshReport** —— 只记计数。
+//
+// ⚠️ **口径是「认领」不是「候选」** —— 同 refreshReport 的理由(M676)。
 func expiryReport(logger *log.Logger) func(pool.ExpirySweepReport, error) {
 	return func(rep pool.ExpirySweepReport, err error) {
 		if err != nil {
 			logger.Printf("到期扫描出错: %s", failureKind(err))
 			return
 		}
-		logger.Printf("到期扫描: 候选 %d 恢复 %d 跳过 %d 失败 %d",
+		logger.Printf("到期扫描: 认领 %d 恢复 %d 跳过 %d 失败 %d",
 			rep.Candidates, rep.Recovered, rep.Skipped, rep.Failed)
 	}
 }

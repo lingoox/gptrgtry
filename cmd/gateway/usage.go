@@ -27,13 +27,13 @@ func runUsage(ctx context.Context, cmd *command, stdout io.Writer) error {
 	}
 
 	// ⚠️ **只开两个库** —— 用量库 + 令牌库;账号库跟这个命令没关系(L6)。
-	usageStore, err := openUsageStore(cmd.opts.usageDB)
+	usageStore, err := openUsageStore(cmd.opts.usageDB, cmd.opts.usageDSN)
 	if err != nil {
 		return err
 	}
 	defer usageStore.Close()
 
-	tokenStore, err := openTokenStore(cmd.opts.tokensDB)
+	tokenStore, err := openTokenStore(cmd.opts.tokensDB, cmd.opts.tokensDSN)
 	if err != nil {
 		return err
 	}

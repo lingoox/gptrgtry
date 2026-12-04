@@ -91,7 +91,7 @@ func runImportCmd(t *testing.T, dbPath, file string, extra ...string) (stdout, s
 //	复用同一个句柄读不到「刚导入的那批」。
 func listImportedAccounts(t *testing.T, dbPath string) []pool.Account {
 	t.Helper()
-	st, err := openPoolStore(dbPath)
+	st, err := openPoolStore(dbPath, "")
 	if err != nil {
 		t.Fatalf("打开账号库: %v", err)
 	}

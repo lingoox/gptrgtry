@@ -1042,3 +1042,187 @@ func TestExpiryScannerReleasesClaimWhenContextCancelledMidFlight(t *testing.T) {
 		}
 	}
 }
+
+// ---- T53.35:归还写库有 10 秒上限(M672)----
+
+// releaseCtxSample 是「归还写库那一刻」的 ctx 快照。
+//
+// ⚠️ **必须快照,不许把 ctx 本身存下来事后再看** ——
+//
+//	归还路径上是 `defer cancel()` ⇒ 函数一返回,派生出来的那个 ctx 就被取消了
+//	⇒ 事后看它永远是「已取消」⇒ 场景 A 会永远红(假红)。
+type releaseCtxSample struct {
+	// err 是写库那一刻的 ctx.Err()(nil = 还活着)。
+	err error
+	// hasDeadline 是写库那一刻有没有 deadline。
+	hasDeadline bool
+	// left 是写库那一刻离 deadline 还有多久。
+	left time.Duration
+}
+
+// releaseCtxCapture 是「记下归还写库那一刻的 ctx 形状」的共享记录。
+//
+// ⚠️ **要加锁** —— 归还写库可能发生在 worker 的协程里。
+type releaseCtxCapture struct {
+	mu   sync.Mutex
+	seen []releaseCtxSample
+}
+
+// record 记下一个归还写库时用的 ctx 的快照。
+func (c *releaseCtxCapture) record(ctx context.Context) {
+	deadline, ok := ctx.Deadline()
+	left := time.Duration(0)
+	if ok {
+		left = time.Until(deadline)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seen = append(c.seen, releaseCtxSample{err: ctx.Err(), hasDeadline: ok, left: left})
+}
+
+// all 返回记下来的那些快照(拷一份)。
+func (c *releaseCtxCapture) all() []releaseCtxSample {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]releaseCtxSample(nil), c.seen...)
+}
+
+// releaseSpyStore 是「把归还写库时用的 ctx 记下来」的假存储层。
+//
+// ⚠️ **它内嵌 pool.Store** —— 其余方法全部转给真库;
+// 只覆写 ReleaseMaintenance(把 ctx 记下来,再返回 nil)。
+//
+// ⚠️ **不许依赖真实数据库来验这条** —— 这条要验的是**ctx 的形状**
+// (有没有被取消、有没有 deadline)⇒ 一个假 Store 就够。
+type releaseSpyStore struct {
+	pool.Store
+	capture *releaseCtxCapture
+}
+
+// ReleaseMaintenance 记下 ctx 并假装归还成功。
+func (s *releaseSpyStore) ReleaseMaintenance(ctx context.Context, token string) error {
+	s.capture.record(ctx)
+	return nil
+}
+
+// cancelOnGuardStore 是「落状态的那一刻取消 ctx」的假存储层(到期扫描器那侧)。
+//
+// ⚠️ **它内嵌 releaseSpyStore** —— 于是「归还写库时用的 ctx」也被记下来了。
+type cancelOnGuardStore struct {
+	*releaseSpyStore
+	shared *cancelSharedState
+}
+
+// WithTx 把事务绑定的那份 Store 也包一层(worker 在事务里调的是**事务绑定的那份**)。
+func (s *cancelOnGuardStore) WithTx(ctx context.Context, fn func(pool.Store) error) error {
+	return s.Store.WithTx(ctx, func(tx pool.Store) error {
+		return fn(&cancelOnGuardStore{
+			releaseSpyStore: &releaseSpyStore{Store: tx, capture: s.capture},
+			shared:          s.shared,
+		})
+	})
+}
+
+// SetStatusGuarded 取消 ctx 并报错(模拟「处理这个号的过程中 ctx 被取消」)。
+func (s *cancelOnGuardStore) SetStatusGuarded(ctx context.Context, id int64, st pool.Status, until time.Time, reason string, leaseToken string) error {
+	if s.shared != nil && !s.shared.fired {
+		s.shared.fired = true
+		s.shared.cancel()
+	}
+	return errors.New("测试:带租约改状态失败")
+}
+
+// assertReleaseCtx 断言「归还写库那一刻的 ctx」既**不被取消**、又**有 10 秒左右的上限**。
+//
+// ⚠️ **场景 A** —— err == nil:钉住 `context.WithoutCancel`
+// (停机时归还**必须**做完 ⇒ 租约不能挂到 TTL)。
+//
+// ⚠️ **场景 B** —— 有 deadline 且剩 10 秒左右:钉住 `context.WithTimeout`
+// (不让停机被一次写库拖住)。**别写死太紧** —— 留 15 秒的余量。
+//
+// ⚠️ **不许用 time.Sleep 等那 10 秒** —— 只看 ctx 上有没有 deadline。
+func assertReleaseCtx(t *testing.T, s releaseCtxSample, where string) {
+	t.Helper()
+	// 场景 A:归还不许被 ctx 取消打掉。
+	if s.err != nil {
+		t.Errorf("%s: 归还用的 ctx 已被取消(%v) —— 归还不许被取消打掉", where, s.err)
+	}
+	// 场景 B:必须有 deadline,且在 10 秒左右。
+	if !s.hasDeadline {
+		t.Errorf("%s: 归还用的 ctx 没有 deadline —— 写库没有上限,停机可能被拖住", where)
+		return
+	}
+	if s.left <= 0 {
+		t.Errorf("%s: 归还用的 ctx 的 deadline 已经过了(剩 %v)", where, s.left)
+	}
+	if s.left > 15*time.Second {
+		t.Errorf("%s: 归还用的 ctx 的上限 = %v,想要 <= 15s(钉住 10 秒上限)", where, s.left)
+	}
+}
+
+// TestRefreshWorkerReleaseWriteHasTimeout —— T53.35(续期 worker 的单条归还路径)。
+//
+// ⚠️ **取消点落在「续期器被调用的那一刻」** —— 此刻租约已经盖上、状态还没落
+//
+//	⇒ worker 走的是**单条归还路径**(releaseClaim)⇒ 正是本条要钉的那条。
+//
+// ⚠️ **场景 A** —— 传入的 ctx 已被取消 ⇒ 归还用的 ctx **必须仍是活的**。
+// ⚠️ **场景 B** —— 那个 ctx 必须有 deadline,且在 10 秒左右。
+func TestRefreshWorkerReleaseWriteHasTimeout(t *testing.T) {
+	st, now, _ := newAdvanceableStore(t, maintBaseTime)
+	insertAccount(t, st, pool.Account{
+		Email:        "t5335@example.invalid",
+		Status:       pool.StatusNeedRefresh,
+		AccessToken:  "old-access-token",
+		RefreshToken: "old-refresh-token",
+	})
+	capture := &releaseCtxCapture{}
+	spy := &releaseSpyStore{Store: st, capture: capture}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	f := &fakeRefresher{refresh: func(ctx context.Context, acc pool.Account) (pool.RefreshOutcome, error) {
+		// ⚠️ **在续期器里取消** —— 那一刻租约已盖、状态未落 ⇒ 单条归还路径。
+		cancel()
+		// ⚠️ 系统级失败(不是账号侧的终态)⇒ worker 走「归还租约」那条路。
+		return pool.RefreshOutcome{}, errors.New("上游续期失败")
+	}}
+
+	w := pool.NewRefreshWorker(spy, f, pool.RefreshWorkerOptions{Now: now})
+	_, _ = w.Sweep(ctx)
+
+	seen := capture.all()
+	if len(seen) != 1 {
+		t.Fatalf("归还写库 %d 次,想要 1(这条要钉的是**单条**归还路径)", len(seen))
+	}
+	assertReleaseCtx(t, seen[0], "续期 worker 的单条归还")
+}
+
+// TestExpiryScannerReleaseWriteHasTimeout —— T53.35(到期扫描器的同款单条归还路径)。
+//
+// ⚠️ **到期扫描器那边也有一份同形的 releaseClaim** ⇒ 不验就等于「改完没人知道对不对」。
+func TestExpiryScannerReleaseWriteHasTimeout(t *testing.T) {
+	st, now, _ := newAdvanceableStore(t, maintBaseTime)
+	insertAccount(t, st, pool.Account{
+		Email:       "t5335-expiry@example.invalid",
+		Status:      pool.StatusCooldown,
+		StatusUntil: maintBaseTime.Add(-time.Minute),
+	})
+	capture := &releaseCtxCapture{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ss := &cancelOnGuardStore{
+		releaseSpyStore: &releaseSpyStore{Store: st, capture: capture},
+		shared:          &cancelSharedState{cancel: cancel},
+	}
+
+	sc := pool.NewExpiryScanner(ss, pool.ExpiryScannerOptions{Now: now})
+	_, _ = sc.Sweep(ctx)
+
+	seen := capture.all()
+	if len(seen) != 1 {
+		t.Fatalf("归还写库 %d 次,想要 1(这条要钉的是**单条**归还路径)", len(seen))
+	}
+	assertReleaseCtx(t, seen[0], "到期扫描器的单条归还")
+}

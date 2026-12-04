@@ -25,6 +25,7 @@ import (
 	"gptrgtry/internal/gateway"
 	"gptrgtry/internal/imgapi"
 	"gptrgtry/internal/pool"
+	poolpostgres "gptrgtry/internal/pool/postgres"
 	poolsqlite "gptrgtry/internal/pool/sqlite"
 	"gptrgtry/internal/token"
 	"gptrgtry/internal/usage"
@@ -1317,5 +1318,428 @@ func TestGatewayStartsUnlimited(t *testing.T) {
 		if ok, _ := parts.Limiter.Allow("k", 1); !ok {
 			t.Fatalf("启动时不限流 ⇒ 第 %d 次应当放行", i+1)
 		}
+	}
+}
+
+// ─── P5-3 Task 5:三个 DSN 开关的接线(T53.22 ~ T53.25)───────────────
+//
+// ⚠️ **本组用例全部离线** —— 一个真实域名都不碰:
+//
+//	唯一的网络目标是 127.0.0.1:1(连不上)⇒ 用来证明「不许悄悄退回 SQLite」。
+//
+// ⚠️ **凭据一律占位** —— DSN 里的口令是 `placeholder-secret-pw`(假值),
+//
+//	邮箱是 `xxx@example.invalid`,token 是 `test-access-token`。
+
+// badDSN 是一个**指向不可达地址**的 DSN。
+//
+// ⚠️ **端口 1 保证连不上** ⇒ 三个 open*Store 都必须报错。
+// ⚠️ **口令是占位值** —— `placeholder-secret-pw` 一个字都不是真口令。
+const badDSN = "postgres://u:placeholder-secret-pw@127.0.0.1:1/nonexistent?sslmode=disable"
+
+// pgDSNOrSkip 取测试用 Postgres 的 DSN;没设就跳过。
+//
+// ⚠️ **判据照抄 Task 3 / Task 4 的套件** —— 环境变量 `GOPTRGTRY_TEST_PG_DSN`。
+func pgDSNOrSkip(t *testing.T) string {
+	t.Helper()
+	dsn := os.Getenv("GOPTRGTRY_TEST_PG_DSN")
+	if dsn == "" {
+		t.Skip("GOPTRGTRY_TEST_PG_DSN 没设 ⇒ 跳过需要 Postgres 的用例")
+	}
+	return dsn
+}
+
+// TestOpenStoresUseSQLiteWhenDSNEmpty —— T53.22:
+//
+//	三个 DSN 开关都不给 ⇒ open*Store 走 SQLite。
+//
+// ⚠️ **不许只断言类型** —— 「行为与今天一字不差」还得**真的能用**:
+//
+//	账号库插一个号再读回来 / 令牌库造一个令牌再按哈希读回来 / 用量库落一条再汇总。
+func TestOpenStoresUseSQLiteWhenDSNEmpty(t *testing.T) {
+	ts := newTestStores(t)
+	ctx := context.Background()
+
+	// ① 账号库
+	poolSt, err := openPoolStore(ts.accounts, "")
+	if err != nil {
+		t.Fatalf("打开账号库: %v", err)
+	}
+	defer func() { _ = poolSt.Close() }()
+	if _, ok := poolSt.(*poolsqlite.Store); !ok {
+		t.Fatalf("账号库实现 = %T,想要 *poolsqlite.Store(DSN 留空 ⇒ 必须走 SQLite)", poolSt)
+	}
+	accID := insertAccount(t, ts.accounts, "t5322@example.invalid", pool.StatusFresh)
+	acc, err := poolSt.GetAccount(ctx, accID)
+	if err != nil {
+		t.Fatalf("GetAccount: %v", err)
+	}
+	if acc.Email != "t5322@example.invalid" {
+		t.Errorf("账号邮箱 = %q,想要 %q", acc.Email, "t5322@example.invalid")
+	}
+	if acc.Status != pool.StatusFresh {
+		t.Errorf("账号 status = %q,想要 %q", acc.Status, pool.StatusFresh)
+	}
+
+	// ② 令牌库
+	tokenSt, err := openTokenStore(ts.tokens, "")
+	if err != nil {
+		t.Fatalf("打开令牌库: %v", err)
+	}
+	defer func() { _ = tokenSt.Close() }()
+	if _, ok := tokenSt.(*token.SQLiteStore); !ok {
+		t.Fatalf("令牌库实现 = %T,想要 *token.SQLiteStore(DSN 留空 ⇒ 必须走 SQLite)", tokenSt)
+	}
+	svc, err := token.NewService(tokenSt, time.Now)
+	if err != nil {
+		t.Fatalf("造令牌服务: %v", err)
+	}
+	tok, secret, err := svc.Create(ctx, "t5322")
+	if err != nil {
+		t.Fatalf("创建令牌: %v", err)
+	}
+	got, err := tokenSt.GetByHash(ctx, token.HashSecret(secret))
+	if err != nil {
+		t.Fatalf("GetByHash: %v", err)
+	}
+	if got.ID != tok.ID {
+		t.Errorf("读回的令牌 id = %q,想要 %q", got.ID, tok.ID)
+	}
+
+	// ③ 用量库
+	usageSt, err := openUsageStore(ts.usage, "")
+	if err != nil {
+		t.Fatalf("打开用量库: %v", err)
+	}
+	defer func() { _ = usageSt.Close() }()
+	if _, ok := usageSt.(*usage.SQLiteStore); !ok {
+		t.Fatalf("用量库实现 = %T,想要 *usage.SQLiteStore(DSN 留空 ⇒ 必须走 SQLite)", usageSt)
+	}
+	if err := usageSt.Record(ctx, usage.Event{
+		At:      time.Now(),
+		Subject: "t5322",
+		Images:  2,
+		OK:      true,
+	}); err != nil {
+		t.Fatalf("落用量: %v", err)
+	}
+	sum, err := usageSt.Summary(ctx, "t5322")
+	if err != nil {
+		t.Fatalf("汇总用量: %v", err)
+	}
+	if sum.Requests != 1 {
+		t.Errorf("requests = %d,想要 1", sum.Requests)
+	}
+	if sum.Images != 2 {
+		t.Errorf("images = %d,想要 2", sum.Images)
+	}
+}
+
+// TestOpenStoresFailWhenDSNNonEmpty —— T53.23 ①:
+//
+//	DSN 非空 ⇒ **必须报错,不许悄悄退回 SQLite**。
+//
+// ⚠️ **这是本轮最有牙的一半** —— 「悄悄退回 SQLite」意味着两个节点
+//
+//	以为自己在共用一个库、其实各写各的 ⇒ 跨节点保证整个失效,而**没有任何报错**。
+//
+// ⚠️ **不许依赖「连不上」的具体错误文案** —— 不同驱动的文案不一样 ⇒ 只断言「有错」。
+func TestOpenStoresFailWhenDSNNonEmpty(t *testing.T) {
+	ts := newTestStores(t)
+
+	poolSt, err := openPoolStore(ts.accounts, badDSN)
+	if err == nil {
+		if poolSt != nil {
+			_ = poolSt.Close()
+		}
+		t.Fatal("账号库: DSN 非空却没报错 —— 不许悄悄退回 SQLite")
+	}
+	if poolSt != nil {
+		t.Fatalf("账号库: DSN 非空却返回了实现 %T —— 不许悄悄退回 SQLite", poolSt)
+	}
+
+	tokenSt, err := openTokenStore(ts.tokens, badDSN)
+	if err == nil {
+		if tokenSt != nil {
+			_ = tokenSt.Close()
+		}
+		t.Fatal("令牌库: DSN 非空却没报错 —— 不许悄悄退回 SQLite")
+	}
+	if tokenSt != nil {
+		t.Fatalf("令牌库: DSN 非空却返回了实现 %T —— 不许悄悄退回 SQLite", tokenSt)
+	}
+
+	usageSt, err := openUsageStore(ts.usage, badDSN)
+	if err == nil {
+		if usageSt != nil {
+			_ = usageSt.Close()
+		}
+		t.Fatal("用量库: DSN 非空却没报错 —— 不许悄悄退回 SQLite")
+	}
+	if usageSt != nil {
+		t.Fatalf("用量库: DSN 非空却返回了实现 %T —— 不许悄悄退回 SQLite", usageSt)
+	}
+}
+
+// TestOpenStoresUsePostgresWhenDSNSet —— T53.23 ②:
+//
+//	DSN 非空 ⇒ 返回的**真的是** Postgres 实现,且**真的能用**。
+//
+// ⚠️ **没有 Postgres 就跳过** —— 判据照抄 Task 3 / Task 4 的套件。
+func TestOpenStoresUsePostgresWhenDSNSet(t *testing.T) {
+	dsn := pgDSNOrSkip(t)
+	ts := newTestStores(t)
+	ctx := context.Background()
+
+	poolSt, err := openPoolStore(ts.accounts, dsn)
+	if err != nil {
+		t.Fatalf("打开账号库(Postgres): %v", err)
+	}
+	defer func() { _ = poolSt.Close() }()
+	if _, ok := poolSt.(*poolpostgres.Store); !ok {
+		t.Fatalf("账号库实现 = %T,想要 *poolpostgres.Store(DSN 非空 ⇒ 必须走 Postgres)", poolSt)
+	}
+	// ⚠️ **真的插一个账号再读回来** —— 只断言类型是「有牙不足」。
+	accID, err := poolSt.InsertAccount(ctx, pool.Account{
+		Email:         "t5323@example.invalid",
+		AccessToken:   "test-access-token",
+		RefreshToken:  "test-refresh-token",
+		Status:        pool.StatusFresh,
+		FingerprintID: browserfp.Templates()[0].ID,
+		DeviceID:      "test-device-id-t5323",
+	})
+	if err != nil {
+		t.Fatalf("插入账号(Postgres): %v", err)
+	}
+	acc, err := poolSt.GetAccount(ctx, accID)
+	if err != nil {
+		t.Fatalf("GetAccount(Postgres): %v", err)
+	}
+	if acc.Email != "t5323@example.invalid" {
+		t.Errorf("账号邮箱 = %q,想要 %q", acc.Email, "t5323@example.invalid")
+	}
+
+	tokenSt, err := openTokenStore(ts.tokens, dsn)
+	if err != nil {
+		t.Fatalf("打开令牌库(Postgres): %v", err)
+	}
+	defer func() { _ = tokenSt.Close() }()
+	if _, ok := tokenSt.(*token.PostgresStore); !ok {
+		t.Fatalf("令牌库实现 = %T,想要 *token.PostgresStore(DSN 非空 ⇒ 必须走 Postgres)", tokenSt)
+	}
+
+	usageSt, err := openUsageStore(ts.usage, dsn)
+	if err != nil {
+		t.Fatalf("打开用量库(Postgres): %v", err)
+	}
+	defer func() { _ = usageSt.Close() }()
+	if _, ok := usageSt.(*usage.PostgresStore); !ok {
+		t.Fatalf("用量库实现 = %T,想要 *usage.PostgresStore(DSN 非空 ⇒ 必须走 Postgres)", usageSt)
+	}
+}
+
+// TestOpenStoreErrorsNeverLeakDSNOrPassword —— T53.24:
+//
+//	DSN / 口令**一个字都不许**进错误文本与日志。
+//
+// ⚠️ **这是本轮最有价值的一条** —— 它**离线**就能跑,且**真的**能抓住泄漏:
+//
+//	DSN 里带着口令 ⇒ 一旦原文进了错误文本,这条错误就会顺着日志、告警、工单流出去。
+//
+// ⚠️ **但原始信息不许被抹光** —— 错误文本里**要**还看得出是「哪个库」出了事。
+func TestOpenStoreErrorsNeverLeakDSNOrPassword(t *testing.T) {
+	ts := newTestStores(t)
+
+	cases := []struct {
+		name   string
+		marker string
+		open   func() error
+	}{
+		{
+			name:   "账号库",
+			marker: "账号库",
+			open:   func() error { _, err := openPoolStore(ts.accounts, badDSN); return err },
+		},
+		{
+			name:   "令牌库",
+			marker: "令牌库",
+			open:   func() error { _, err := openTokenStore(ts.tokens, badDSN); return err },
+		},
+		{
+			name:   "用量库",
+			marker: "用量库",
+			open:   func() error { _, err := openUsageStore(ts.usage, badDSN); return err },
+		},
+	}
+	for _, tc := range cases {
+		err := tc.open()
+		if err == nil {
+			t.Fatalf("%s: DSN 非空却没报错", tc.name)
+		}
+		msg := err.Error()
+		// ① 口令一个字都不许出现。
+		if strings.Contains(msg, "placeholder-secret-pw") {
+			t.Errorf("%s: 错误文本里有口令: %q", tc.name, msg)
+		}
+		// ② DSN 原文一个字都不许出现。
+		if strings.Contains(msg, badDSN) {
+			t.Errorf("%s: 错误文本里有 DSN 原文: %q", tc.name, msg)
+		}
+		// ③ 原始信息不许被抹光 —— 要看得出是「哪个库」出了事。
+		if !strings.Contains(msg, tc.marker) {
+			t.Errorf("%s: 错误文本里看不出是哪个库(想要含 %q): %q", tc.name, tc.marker, msg)
+		}
+	}
+
+	// ⚠️ **日志也要过一遍** —— 起一次 serve(带一个 3 秒的兜底 ctx),
+	//
+	//	把 stderr 收进 buffer ⇒ 断言里面**没有**口令、**没有** DSN 原文。
+	useFakeWorkerDeps(t)
+	logCases := []struct {
+		name string
+		flag string
+	}{
+		{"账号库", "-accounts-dsn="},
+		{"令牌库", "-tokens-dsn="},
+		{"用量库", "-usage-dsn="},
+	}
+	for _, tc := range logCases {
+		dir := t.TempDir()
+		args := []string{"serve",
+			"-addr=127.0.0.1:0",
+			"-accounts-db=" + filepath.Join(dir, "accounts.db"),
+			"-tokens-db=" + filepath.Join(dir, "tokens.db"),
+			"-usage-db=" + filepath.Join(dir, "usage.db"),
+			tc.flag + badDSN,
+		}
+		cmd, err := parseCommand(args, io.Discard)
+		if err != nil {
+			t.Fatalf("解析命令行 %v: %v", args, err)
+		}
+		var buf syncBuffer
+		// ⚠️ **兜底 ctx** —— 万一 DSN 居然连上了,serve 会真的监听 ⇒ 3 秒后自己收工。
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err = run(ctx, cmd, io.Discard, &buf)
+		cancel()
+		if err == nil {
+			t.Fatalf("%s: DSN 非空却没报错(日志检查)", tc.name)
+		}
+		out := buf.String()
+		if strings.Contains(out, "placeholder-secret-pw") {
+			t.Errorf("%s: 日志里有口令: %q", tc.name, out)
+		}
+		if strings.Contains(out, badDSN) {
+			t.Errorf("%s: 日志里有 DSN 原文: %q", tc.name, out)
+		}
+	}
+}
+
+// TestTwoSchedulersShareOnePostgresAccount —— T53.25:
+//
+//	两个调度器共用一个 Postgres ⇒ 同一个号不会被两个节点同时领走。
+//
+// ⚠️ **没有 Postgres 就跳过** —— 判据照抄 Task 3 / Task 4 的套件。
+// ⚠️ **两个独立的 Store** —— 两个连接,不许共用一个 Store(那就不是「两个节点」了)。
+// ⚠️ **用 channel 做同步点** —— 不许用 time.Sleep 撞运气。
+func TestTwoSchedulersShareOnePostgresAccount(t *testing.T) {
+	dsn := pgDSNOrSkip(t)
+	ctx := context.Background()
+
+	st1, err := poolpostgres.Open(dsn)
+	if err != nil {
+		t.Fatalf("打开账号库(节点一): %v", err)
+	}
+	defer func() { _ = st1.Close() }()
+	st2, err := poolpostgres.Open(dsn)
+	if err != nil {
+		t.Fatalf("打开账号库(节点二): %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	accID, err := st1.InsertAccount(ctx, pool.Account{
+		Email:         "t5325@example.invalid",
+		AccessToken:   "test-access-token",
+		RefreshToken:  "test-refresh-token",
+		Status:        pool.StatusFresh,
+		FingerprintID: browserfp.Templates()[0].ID,
+		DeviceID:      "test-device-id-t5325",
+	})
+	if err != nil {
+		t.Fatalf("插入账号: %v", err)
+	}
+	if accID <= 0 {
+		t.Fatalf("插入账号返回的 id = %d,想要 > 0", accID)
+	}
+
+	s1 := pool.NewScheduler(st1, pool.SchedulerOptions{})
+	s2 := pool.NewScheduler(st2, pool.SchedulerOptions{})
+
+	type outcome struct {
+		lease pool.Lease
+		err   error
+	}
+	start := make(chan struct{})
+	out := make(chan outcome, 2)
+	var wg sync.WaitGroup
+	for _, sch := range []*pool.Scheduler{s1, s2} {
+		wg.Add(1)
+		go func(sch *pool.Scheduler) {
+			defer wg.Done()
+			<-start
+			l, err := sch.Acquire(context.Background(), nil)
+			out <- outcome{lease: l, err: err}
+		}(sch)
+	}
+	close(start)
+	wg.Wait()
+	close(out)
+
+	acquired := 0
+	noAccount := 0
+	for r := range out {
+		switch {
+		case r.err == nil:
+			acquired++
+		case errors.Is(r.err, pool.ErrNoAvailableAccount):
+			noAccount++
+		default:
+			t.Fatalf("Acquire 的错误 = %v,想要 nil 或 ErrNoAvailableAccount", r.err)
+		}
+	}
+	// ⚠️ **断言「恰好一个」** —— 两个都拿到才是跨节点保证破了。
+	if acquired != 1 {
+		t.Errorf("拿到租约的调度器数 = %d,想要 1(两个节点不许同时领走同一个号)", acquired)
+	}
+	if noAccount != 1 {
+		t.Errorf("拿到 ErrNoAvailableAccount 的调度器数 = %d,想要 1", noAccount)
+	}
+}
+
+// TestWorkerReportsClaimedNotCandidate —— T53.36:
+//
+//	巡检日志的口径是「**认领**」不是「候选」(M676)。
+//
+// ⚠️ **不许把整行格式逐字断言** —— 只断这两个词。
+func TestWorkerReportsClaimedNotCandidate(t *testing.T) {
+	var buf bytes.Buffer
+	logger := log.New(&buf, "", 0)
+
+	refreshReport(logger)(pool.RefreshSweepReport{Candidates: 3}, nil)
+	out := buf.String()
+	if !strings.Contains(out, "认领") {
+		t.Errorf("续期巡检日志里没有「认领」: %q", out)
+	}
+	if strings.Contains(out, "候选") {
+		t.Errorf("续期巡检日志里还有「候选」: %q", out)
+	}
+
+	buf.Reset()
+	expiryReport(logger)(pool.ExpirySweepReport{Candidates: 3}, nil)
+	out = buf.String()
+	if !strings.Contains(out, "认领") {
+		t.Errorf("到期扫描日志里没有「认领」: %q", out)
+	}
+	if strings.Contains(out, "候选") {
+		t.Errorf("到期扫描日志里还有「候选」: %q", out)
 	}
 }

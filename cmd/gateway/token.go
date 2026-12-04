@@ -17,7 +17,7 @@ import (
 
 // runToken 跑令牌管理面。
 func runToken(ctx context.Context, cmd *command, stdout, stderr io.Writer) error {
-	store, err := openTokenStore(cmd.opts.tokensDB)
+	store, err := openTokenStore(cmd.opts.tokensDB, cmd.opts.tokensDSN)
 	if err != nil {
 		return err
 	}

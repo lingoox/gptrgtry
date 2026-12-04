@@ -37,6 +37,7 @@ import (
 	"gptrgtry/internal/control/agent"
 	"gptrgtry/internal/gateway"
 	"gptrgtry/internal/pool"
+	poolpostgres "gptrgtry/internal/pool/postgres"
 	poolsqlite "gptrgtry/internal/pool/sqlite"
 	"gptrgtry/internal/token"
 	"gptrgtry/internal/usage"
@@ -101,6 +102,14 @@ type options struct {
 	accountsDB string
 	tokensDB   string
 	usageDB    string
+
+	// ---- 共享存储(Postgres)----
+	// ⚠️ **留空 = 用上面的 SQLite 文件** —— 单机默认路径完全不变。
+	//
+	// ⚠️ **DSN 里可能有口令** —— 它**不许**进日志、不许进错误文本、不许进 metrics。
+	accountsDSN string
+	tokensDSN   string
+	usageDSN    string
 
 	// ---- serve ----
 	addr         string
@@ -266,6 +275,13 @@ func registerFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.tokensDB, "tokens-db", defaultTokensDB, "令牌库文件路径")
 	fs.StringVar(&o.usageDB, "usage-db", defaultUsageDB, "用量库文件路径")
 
+	// ⚠️ **三个 DSN 是三个独立开关** —— 一个 DSN 管三个库是不许的
+	// (三个库的 schema、连接参数、生命周期都可能各自不同)。
+	// ⚠️ **默认留空 = 行为与从前一字不差** —— 单机默认路径完全不变。
+	fs.StringVar(&o.accountsDSN, "accounts-dsn", "", "账号库的 PostgreSQL DSN;留空 = 用 -accounts-db 的 SQLite 文件")
+	fs.StringVar(&o.tokensDSN, "tokens-dsn", "", "令牌库的 PostgreSQL DSN;留空 = 用 -tokens-db 的 SQLite 文件")
+	fs.StringVar(&o.usageDSN, "usage-dsn", "", "用量库的 PostgreSQL DSN;留空 = 用 -usage-db 的 SQLite 文件")
+
 	fs.StringVar(&o.addr, "addr", defaultAddr, "网关监听地址")
 	fs.BoolVar(&o.requireToken, "require-token", true, "要求请求带有效的对外访问令牌;-require-token=false 关闭")
 	fs.StringVar(&o.whitelist, "whitelist", "", "白名单条目(逗号分隔);留空 = 不启用白名单")
@@ -337,13 +353,44 @@ func run(ctx context.Context, cmd *command, stdout, stderr io.Writer) error {
 	}
 }
 
+// tokenStore 是令牌库句柄 —— Store + Close。
+//
+// ⚠️ **为什么要本地接口** —— `token.Store` 里**没有** Close(),
+// 而收尾那一步要调 Close ⇒ 只返回 Store 就编译不过。
+type tokenStore interface {
+	token.Store
+	Close() error
+}
+
+// usageStore 是用量库句柄 —— Store + Close。
+//
+// ⚠️ **同 tokenStore** —— `usage.Store` 里也没有 Close()。
+type usageStore interface {
+	usage.Store
+	Close() error
+}
+
 // openPoolStore 开账号库。
-func openPoolStore(path string) (*poolsqlite.Store, error) {
-	dsn, err := dsnWithPath(poolsqlite.DefaultDSN, path)
+//
+// ⚠️ **DSN 非空 ⇒ Postgres，为空 ⇒ SQLite** —— 两条路径共用同一个 pool.Store 契约。
+//
+// ⚠️ **DSN 非空但连不上 ⇒ 必须报错，不许悄悄退回 SQLite** ——
+//
+//	两个节点以为自己在共用一个库、其实各写各的 ⇒ 跨节点保证整个失效。
+func openPoolStore(path, dsn string) (pool.Store, error) {
+	if strings.TrimSpace(dsn) != "" {
+		st, err := poolpostgres.Open(dsn)
+		if err != nil {
+			// ⚠️ **错误文本里不许出现 DSN / 口令** —— err 已被 pgdsn.Scrub 脱敏，直接包即可。
+			return nil, fmt.Errorf("打开账号库: %w", err)
+		}
+		return st, nil
+	}
+	sqliteDSN, err := dsnWithPath(poolsqlite.DefaultDSN, path)
 	if err != nil {
 		return nil, err
 	}
-	st, err := poolsqlite.Open(dsn)
+	st, err := poolsqlite.Open(sqliteDSN)
 	if err != nil {
 		return nil, fmt.Errorf("打开账号库: %w", err)
 	}
@@ -351,12 +398,22 @@ func openPoolStore(path string) (*poolsqlite.Store, error) {
 }
 
 // openTokenStore 开令牌库。
-func openTokenStore(path string) (*token.SQLiteStore, error) {
-	dsn, err := dsnWithPath(token.DefaultDSN, path)
+//
+// ⚠️ **DSN 非空 ⇒ Postgres，为空 ⇒ SQLite** —— 同 openPoolStore。
+func openTokenStore(path, dsn string) (tokenStore, error) {
+	if strings.TrimSpace(dsn) != "" {
+		st, err := token.OpenPostgres(dsn)
+		if err != nil {
+			// ⚠️ **错误文本里不许出现 DSN / 口令** —— err 已被 pgdsn.Scrub 脱敏，直接包即可。
+			return nil, fmt.Errorf("打开令牌库: %w", err)
+		}
+		return st, nil
+	}
+	sqliteDSN, err := dsnWithPath(token.DefaultDSN, path)
 	if err != nil {
 		return nil, err
 	}
-	st, err := token.OpenSQLite(dsn)
+	st, err := token.OpenSQLite(sqliteDSN)
 	if err != nil {
 		return nil, fmt.Errorf("打开令牌库: %w", err)
 	}
@@ -364,12 +421,22 @@ func openTokenStore(path string) (*token.SQLiteStore, error) {
 }
 
 // openUsageStore 开用量库。
-func openUsageStore(path string) (*usage.SQLiteStore, error) {
-	dsn, err := dsnWithPath(usage.DefaultDSN, path)
+//
+// ⚠️ **DSN 非空 ⇒ Postgres，为空 ⇒ SQLite** —— 同 openPoolStore。
+func openUsageStore(path, dsn string) (usageStore, error) {
+	if strings.TrimSpace(dsn) != "" {
+		st, err := usage.OpenPostgres(dsn)
+		if err != nil {
+			// ⚠️ **错误文本里不许出现 DSN / 口令** —— err 已被 pgdsn.Scrub 脱敏，直接包即可。
+			return nil, fmt.Errorf("打开用量库: %w", err)
+		}
+		return st, nil
+	}
+	sqliteDSN, err := dsnWithPath(usage.DefaultDSN, path)
 	if err != nil {
 		return nil, err
 	}
-	st, err := usage.OpenSQLite(dsn)
+	st, err := usage.OpenSQLite(sqliteDSN)
 	if err != nil {
 		return nil, fmt.Errorf("打开用量库: %w", err)
 	}
@@ -543,7 +610,7 @@ func buildServer(o options, logger *log.Logger) (*serverParts, error) {
 	}
 
 	// ① 账号池
-	poolStore, err := openPoolStore(o.accountsDB)
+	poolStore, err := openPoolStore(o.accountsDB, o.accountsDSN)
 	if err != nil {
 		closeAll()
 		return nil, err
@@ -562,7 +629,7 @@ func buildServer(o options, logger *log.Logger) (*serverParts, error) {
 	}
 
 	// ③ 令牌存储与服务
-	tokenStore, err := openTokenStore(o.tokensDB)
+	tokenStore, err := openTokenStore(o.tokensDB, o.tokensDSN)
 	if err != nil {
 		closeAll()
 		return nil, err
@@ -635,7 +702,7 @@ func buildServer(o options, logger *log.Logger) (*serverParts, error) {
 	}
 
 	// ⑦ 用量(L14):usage.SQLiteStore 直接满足 gateway.UsageSink。
-	usageStore, err := openUsageStore(o.usageDB)
+	usageStore, err := openUsageStore(o.usageDB, o.usageDSN)
 	if err != nil {
 		closeAll()
 		return nil, err

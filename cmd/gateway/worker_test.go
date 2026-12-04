@@ -587,7 +587,7 @@ func TestWorkerLoopRunsOnInterval(t *testing.T) {
 // need_refresh(续期循环的周期给一小时 ⇒ 只跑这一轮)。
 //
 // ⚠️ **断言有两层** ——
-// ① **第一轮巡检报告的候选数 == 2**:这钉的是「批量上限真的传给了库」
+// ① **第一轮巡检报告的认领数 == 2**:这钉的是「批量上限真的传给了库」
 // (库里的 ListByStatus 带 limit);后面几轮轮了多少个都不影响这一条。
 // ② **状态:2 个 fresh + 1 个 need_refresh**:这钉的是「第三个号没被续回」。
 //
@@ -619,14 +619,14 @@ func TestWorkerRespectsRefreshBatchLimit(t *testing.T) {
 		prober: &fakeProber{},
 	}, log.New(buf, "", 0))
 
-	// ① 第一轮巡检报告的候选数必须是 2(批量上限传给了库)。
+	// ① 第一轮巡检报告的认领数必须是 2(批量上限传给了库)。
 	waitFor(t, 3*time.Second, "第一轮续期巡检报告", func() bool {
 		_, ok := firstRefreshCandidates(buf.String())
 		return ok
 	})
 	candidates, _ := firstRefreshCandidates(buf.String())
 	if candidates != 2 {
-		t.Fatalf("一轮的候选数不对: %d(要 2)", candidates)
+		t.Fatalf("一轮的认领数不对: %d(要 2)", candidates)
 	}
 
 	// ② 状态:2 个 fresh + 1 个 need_refresh。
@@ -641,11 +641,14 @@ func TestWorkerRespectsRefreshBatchLimit(t *testing.T) {
 	}
 }
 
-// firstRefreshCandidates 从日志里抠出**第一条**续期巡检报告的候选数。
+// firstRefreshCandidates 从日志里抠出**第一条**续期巡检报告的认领数。
 //
-// ⚠️ 只看第一条 —— 后面几轮的候选数与「这一轮的批量上限」无关。
+// ⚠️ 只看第一条 —— 后面几轮的认领数与「这一轮的批量上限」无关。
+//
+// ⚠️ **标记是「认领」不是「候选」** —— M676 把巡检日志的口径从「候选」改成「认领」
+// (报告字段 Candidates 的语义已是「真正认领到的条数」)⇒ 这里跟着改。
 func firstRefreshCandidates(logText string) (int, bool) {
-	const marker = "续期巡检: 候选 "
+	const marker = "续期巡检: 认领 "
 	i := strings.Index(logText, marker)
 	if i < 0 {
 		return 0, false

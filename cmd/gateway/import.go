@@ -21,7 +21,7 @@ func runImport(ctx context.Context, cmd *command, stdout, stderr io.Writer) erro
 	if strings.TrimSpace(cmd.opts.importFile) == "" {
 		return errors.New("import 需要 -file")
 	}
-	store, err := openPoolStore(cmd.opts.accountsDB)
+	store, err := openPoolStore(cmd.opts.accountsDB, cmd.opts.accountsDSN)
 	if err != nil {
 		return err
 	}

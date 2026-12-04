@@ -375,6 +375,20 @@ func (w *RefreshWorker) refreshOne(ctx context.Context, claim Lease) (refreshOut
 	return w.applyTokens(ctx, claim, outcome)
 }
 
+// releaseWriteTimeout 是「归还维护租约」那次写库的上限。
+//
+// ⚠️ **为什么要有上限** —— 归还在**停机路径**上:
+//
+//	SQLite 侧连接被占住、Postgres 侧连接池打满 ⇒ 那次写库可能一直等
+//	⇒ **停机被一次归还拖住** ⇒ 进程迟迟退不出。
+//
+// ⚠️ **为什么是 10 秒** —— 归还只是一条 UPDATE
+//
+//	⇒ 正常是毫秒级 ⇒ 10 秒足够宽 ⇒ 又不会让停机无限期挂着。
+//
+// ⚠️ **两个文件共用这一个** —— 续期与到期两份同形的归还路径必须同一个口径。
+const releaseWriteTimeout = 10 * time.Second
+
 // releaseClaim 归还维护租约(**恰好一次收尾**里「归还」的那一支)。
 //
 // ⚠️ **只在这几种情形下调用** —— 跳过 / 系统级失败 / 上游回了空 token。
@@ -399,12 +413,22 @@ func (w *RefreshWorker) refreshOne(ctx context.Context, claim Lease) (refreshOut
 //	⇒ `database/sql` 的 ctx 检查直接把它拒掉 ⇒ **归还等于没做**
 //	⇒ 那个号的租约挂到 TTL(20 分钟)⇒ **「一次认领 ⇒ 恰好一次收尾」在这一条上不成立**。
 //
+// ⚠️ **但光有 WithoutCancel 不够** —— 归还没有上限 ⇒
+//
+//	一次写库若被卡住(SQLite 连接被占 / Postgres 连接池打满)⇒ **停机被拖住**
+//	⇒ 进程迟迟退不出 ⇒ 所以**还要套一层 WithTimeout(10 秒)**。
+//
 //	⚠️ **为什么套在函数内部而不是逐个改调用点** —— 调用点有 7 处(跳过 / 系统级失败 /
 //	空 token / 事务失败 / 判死 ……),逐个改**迟早会漏一处**;套在内部 ⇒ **一次改动覆盖全部**。
 //	批量路径 `releaseClaims` 的调用点本来就已经套了 `context.WithoutCancel`(上一轮修的),
-//	**不许**再动它。
+//	**不许**再动它 —— 但**内部**也要给每一条的写库套上同一个 10 秒上限。
 func (w *RefreshWorker) releaseClaim(ctx context.Context, claim Lease) error {
-	return w.store.ReleaseMaintenance(context.WithoutCancel(ctx), claim.Token)
+	// ⚠️ **不被取消，但有上限** ——
+	//   WithoutCancel:停机(ctx 取消)时归还**必须**做完 ⇒ 租约不能挂到 TTL;
+	//   WithTimeout(10s):不让停机被一次写库拖住 ⇒ SQLite 侧连接被占住时不会永远等。
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseWriteTimeout)
+	defer cancel()
+	return w.store.ReleaseMaintenance(ctx, claim.Token)
 }
 
 // releaseClaims 归还**一批**维护租约(**逐个**做)。
@@ -414,10 +438,18 @@ func (w *RefreshWorker) releaseClaim(ctx context.Context, claim Lease) error {
 // ⚠️ **ErrLeaseLost 不算失败** —— 那是正常的并发现象(租约已被别人接管)。
 //
 // ⚠️ **返回值只含「真失败」** —— 每个失败带**账号 id**,**不带任何凭据**。
+//
+// ⚠️ **每条写库都套同一个 10 秒上限** —— 调用点已经套了 `context.WithoutCancel`
+//
+//	(上一轮修的)⇒ 这里**在内部**再补上限 ⇒ 上限是「每条 10 秒」,不是「整批 10 秒」。
 func (w *RefreshWorker) releaseClaims(ctx context.Context, claims []Lease) []RefreshFailure {
 	var fails []RefreshFailure
 	for _, claim := range claims {
-		if err := w.store.ReleaseMaintenance(ctx, claim.Token); err != nil && !errors.Is(err, ErrLeaseLost) {
+		// ⚠️ **不被取消，但有上限** —— 同 releaseClaim 的口径。
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseWriteTimeout)
+		err := w.store.ReleaseMaintenance(ctx, claim.Token)
+		cancel()
+		if err != nil && !errors.Is(err, ErrLeaseLost) {
 			fails = append(fails, RefreshFailure{ID: claim.Account.ID, Reason: releaseFailureReason(claim.Account.ID, err)})
 		}
 	}
