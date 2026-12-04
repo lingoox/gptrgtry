@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04 09:31:21",
+  "generated_at": "2026-12-04 09:38:03",
   "counts": {
     "done": 40,
     "doing": 3,
@@ -268,12 +268,12 @@
         "P2-5",
         "P3-5"
       ],
-      "stage": "review",
-      "fix_round": "",
+      "stage": "fix",
+      "fix_round": "1/5",
       "goal": "把 internal/imgapi 与 internal/proxy 里剩下的凭据泄漏面（裸 sig= / transport 错误没脱敏 / 标签形状只认最后一段 / 无协议代理写法）一次收口，并把代理脱敏下沉到共享叶子包。",
       "result": "错误文本里不再出现任何凭据形态（含上游裸回显的 sig=、transport 错误里的 URL 与 token、标签在任意一段的 password_hash/token_value）；代理脱敏只有一份实现，无协议写法也不漏口令。",
       "human_only": false,
-      "agent": "review1=subagent(ab5c0827e79497898)",
+      "agent": "fix1=impl1=subagent(a239c3204d23a1de8)",
       "updated": "2026-12-04",
       "commit": "ffd9e7d",
       "file": "docs/orchestration/tasks/X-6.md"
