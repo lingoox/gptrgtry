@@ -292,3 +292,167 @@ go test ./internal/imgapi/ -run 'TestParseSSE|TestGenerate|TestPostJSON|TestGetJ
 9. **`parseSSE` / `runConversation` 的返回值个数变了**（多一个跳过帧数）。
    这两个函数都是**包内**的（`internal/gateway` 用不到），改动面只在
    `internal/imgapi` 内部；既有 5 处调用点只改了解构方式。
+
+---
+
+# 修复轮 1/5 · Important-1：响应体超限时把状态码与响应头丢了
+
+**评审**：`docs/orchestration/reports/X-15-review.md`（Important-1，**本次改动引入的回归**）
+**修复 commit**：`7c73c66`
+**状态**：DONE_WITH_CONCERNS（顾虑见本节末尾）
+
+## 1. 改了什么
+
+**缺陷**：上一轮把 `postJSON` / `getJSON` 的 `io.ReadAll` 改成 `readLimited` 之后，
+**响应体超上限**时走的是
+
+```go
+return 0, nil, nil, fmt.Errorf("imgapi: read %s: %w", path, safeTransportError(c.BaseURL+path, err))
+```
+
+⇒ **状态码与响应头一起没了**（返回 `0, nil, nil, err`）⇒ 429 退化成一句普通错误
+⇒ `internal/pool/errmap` 的 `From`（`errors.As(err, &*imgapi.Error)` 失败）
+判成 `pool.FailureTransient` ⇒ **限流账号不被冷却，直接换号再打**
+（同一个号可能立刻被重新拉起来）。
+
+改动前是 `io.ReadAll`（无上限但**能读完**）⇒ 10MB 的 429 错误体也能被完整读上来
+⇒ 调用方走 `c.httpError(path, status, header, raw)`
+⇒ 拿到 `*imgapi.Error{Kind: ErrRateLimited, RetryAfter: …}` ⇒ 账号池拿得到冷却时长。
+
+**修法**（`internal/imgapi/imgapi.go` 的 `postJSON`、`internal/imgapi/assets.go` 的 `getJSON`，
+两处**同一个形状**，与 `runConversation` 的错误分支一致）：
+
+```go
+raw, err := readLimited(resp.Body)
+if err != nil {
+	if errors.Is(err, errResponseTooLarge) {
+		return resp.StatusCode, resp.Header, nil, fmt.Errorf("imgapi: read %s: %w: %w", path,
+			errResponseTooLarge,
+			c.httpErrorNoBody(path, resp.StatusCode, resp.Header,
+				fmt.Sprintf("响应体超过 %d 字节上限(内容已丢弃)", maxResponseBytes)))
+	}
+	return 0, nil, nil, fmt.Errorf("imgapi: read %s: %w", path, safeTransportError(c.BaseURL+path, err))
+}
+```
+
+- ⚠️ **两个 `%w`**：错误链里**同时**保留
+  - 「超限」这个事实 —— `errors.Is(err, errResponseTooLarge)`（**既有用例靠它认**，没改）
+  - 分类 —— `errors.As(err, &*imgapi.Error)` ⇒ `errmap` 认得出 ⇒ 冷却时长保得住
+- **没有另写一份错误构造**：用的是**已存在**的 `httpErrorNoBody`
+  （它复用既有的 `kindForStatus` / `retryAfter`）——
+  ⇒ `internal/imgapi` 里「状态码分类只有一份」这条规矩没破。
+- **响应体内容一律丢掉**（可能带凭据）⇒ 错误文本里**只报字节数**。
+- `Status` 保留、`RetryAfter` 从**响应头**取（`retryAfter(header, nil)`）。
+- 顺带把**状态码与响应头也照常返回**给调用方（原来是 `0, nil, nil`）——
+  既有用例在 `err != nil` 时都直接返回，不受影响。
+- ⚠️ **`runConversation` 的错误分支一个字没动**（它本来就对）。
+
+**实测的错误文本**（`429` + `Retry-After: 120` + 超上限响应体）：
+
+```
+imgapi: read /backend-api/f/conversation/prepare: 响应体超过上限: imgapi: 被限流 (HTTP 429) retry_after=2m0s: /backend-api/f/conversation/prepare: 响应体超过 256 字节上限(内容已丢弃)
+```
+
+⇒ 分类、状态码、冷却时长、字节数都在；**响应体内容一个字没有**。
+
+## 2. 新增用例
+
+| 用例 | 文件 | 守的是什么 |
+|---|---|---|
+| `TestPostJSON_OversizedResponseKeepsClassification` | `imgapi_test.go` | 429 + 超上限响应体 ⇒ `Kind` 仍是 `ErrRateLimited`、`Status` = 429、`RetryAfter` 从响应头取到（120s）、`errors.Is(err, errResponseTooLarge)` 仍成立、**错误文本里没有响应体内容**（哨兵占位串 `BODY-CONTENT-MUST-NOT-LEAK` 不出现） |
+| `TestGetJSON_OversizedResponseKeepsClassification` | `imgapi_test.go` | 同上（`getJSON` 那条路，Retry-After 90s） |
+
+- ⚠️ 上限是包内变量 `maxResponseBytes` ⇒ 用例里 `shrinkResponseLimit(t, 256)` 临时改小、
+  `t.Cleanup` 复原；**没有**真造 8MB 响应；**没有** `t.Parallel()`。
+- ⚠️ 断言只查**真实值不出现**（哨兵串）与**该保留的还在**
+  （`isKind(err, ErrRateLimited)` / `e.Status` / `e.RetryAfter`）——
+  **没有**断言「`***` 出现没出现」那种恒真断言。
+
+## 3. 变异自证（2 条，仓库外做）
+
+做法与上一轮相同：`git archive HEAD | tar -x -C <tmp>/repo`（**导出是 CRLF** ⇒ 锚点按 CRLF 写）、
+锚点命中数 = 1 → 编译过 → 对应用例真红 → 逐字节还原 + sha1 校验 → 还原后全量绿。
+临时目录：`C:/Users/admin/AppData/Local/Temp/x15-fix1-mut-8b3d/repo`（用完即删）。
+
+### 变异 A · `postJSON` 的超限分支改回「返回 `0, nil, nil, err`」
+
+```
+start-marker count = 1
+anchor bytes = 960
+orig sha1 = 406a48ee26d726796e9f0c7770c546f0bc258d4f
+mutated sha1 = 9e37675090df34305883c39a6c423e7153978b1b
+BUILD OK
+--- FAIL: TestPostJSON_OversizedResponseKeepsClassification (0.00s)
+    imgapi_test.go:283: 判成了 imgapi: read /backend-api/f/conversation/prepare: 响应体超过上限(256 字节),想要限流(丢了分类 ⇒ 限流账号不被冷却)
+    imgapi_test.go:287: 错误链里没有 *imgapi.Error:imgapi: read /backend-api/f/conversation/prepare: 响应体超过上限(256 字节)
+FAIL	gptrgtry/internal/imgapi	0.248s
+```
+
+（变异后的 sha1 `9e3767…` 与**上一轮修复前**的 `imgapi.go` sha1 **完全相同**
+⇒ 这次变异精确复现了修复前的代码。）
+
+还原 + sha1 校验：
+
+```
+restored sha1 = 406a48ee26d726796e9f0c7770c546f0bc258d4f
+orig     sha1 = 406a48ee26d726796e9f0c7770c546f0bc258d4f
+```
+
+还原后全量绿：`ok  	gptrgtry/internal/imgapi	0.832s`（`go test ./... -count=1` 无 FAIL）。
+
+### 变异 B · `getJSON` 的超限分支改回「返回 `0, nil, nil, err`」
+
+```
+start-marker count = 1
+anchor bytes = 314
+orig sha1 = ecac95797f19e82e36b1d86eeb29ac407986cd22
+mutated sha1 = 0db4f3c6c9d8789cc28f852c7d85e5aa95cbe7dc
+BUILD OK
+--- FAIL: TestGetJSON_OversizedResponseKeepsClassification (0.00s)
+    imgapi_test.go:324: 判成了 imgapi: read /backend-api/files/file_x/download: 响应体超过上限(256 字节),想要限流(丢了分类 ⇒ 限流账号不被冷却)
+    imgapi_test.go:328: 错误链里没有 *imgapi.Error:imgapi: read /backend-api/files/file_x/download: 响应体超过上限(256 字节)
+FAIL	gptrgtry/internal/imgapi	0.217s
+```
+
+还原 + sha1 校验：
+
+```
+restored sha1 = ecac95797f19e82e36b1d86eeb29ac407986cd22
+orig     sha1 = ecac95797f19e82e36b1d86eeb29ac407986cd22
+```
+
+还原后全量绿：`ok  	gptrgtry/internal/imgapi	0.508s`
+
+## 4. 验收命令
+
+```
+unset OPENAI_API_KEY OPENAI_ACCESS_TOKEN OPENAI_BASE_URL OPENAI_SESSION_TOKEN
+go build ./... && go vet ./...          # 通过
+go test ./... -count=1                  # 全绿
+go test ./internal/imgapi/ -run 'TestParseSSE|TestGenerate|TestPostJSON|TestGetJSON|TestDownloadAsset' -count=1
+                                          # 全绿
+```
+
+本轮**只改了三处**：`internal/imgapi/imgapi.go`（`postJSON`）、
+`internal/imgapi/assets.go`（`getJSON`）、`internal/imgapi/imgapi_test.go`（两条新用例）。
+**没碰** `runConversation` 的错误分支、**没碰** 账本上登记的 Important-2 / Minor-1…5、
+**没碰** `internal/util` / `internal/cliconf` / 卡片的 frontmatter。
+
+## 5. 本轮顾虑
+
+1. **错误文本里路径出现两次**（外层 `imgapi: read %s:` 一次、内层 `Error.Message` 一次），
+   且 "imgapi:" 也出现两次。这是**刻意**的：外层前缀是本包既有的读错误形状
+   （`"imgapi: read %s: %w"`），内层 `httpErrorNoBody` 自带路径 ——
+   两个都是给排查的人看的，冗余好过含糊。评审给的形状
+   （`fmt.Errorf("%w: %w", …)`，不带外层前缀）在信息量上等价，
+   本轮选了**与包内既有前缀一致**的写法。
+2. **`postJSON` / `getJSON` 在超限时把状态码与响应头也返回了**（原来返回 `0, nil, nil`）。
+   既有用例在 `err != nil` 时都直接返回，不受影响；但这**是新语义** ——
+   如果将来有调用方在 `err != nil` 时还去读 `status`，行为与修复前不同。
+   （本包现有的 5 个调用点都不这么用。）
+3. **`runConversation` 的错误分支仍然不保留 `errResponseTooLarge`**（它返回的是纯
+   `httpErrorNoBody`）⇒ 那一路上 `errors.Is(err, errResponseTooLarge)` **不成立**。
+   这是上一轮就有的形状，brief 明确说「已经是对的，不要动」，本轮没动 ——
+   但**记一笔**：三条路的错误链形状并不完全一致（分类都有，「超限」这个事实只有两条路有）。
+4. 账本上登记的 Important-2（网关不消费 `Result.SkippedFrames`）与 Minor-1…5
+   **本轮一律没碰**，按 brief 登记待办。
