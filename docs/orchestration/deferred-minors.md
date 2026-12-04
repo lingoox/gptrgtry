@@ -354,7 +354,7 @@
 - **现状**：生图端点的响应本来就有界（额度查询是几 KB、SSE 是流式另算），
   真实风险低。
 - **建议**：`io.LimitReader` 封个上限（例如 8 MB），超了报错。
-- **状态**：todo（`internal/imgapi/imgapi.go` 的 `postJSON` 用 `io.ReadAll` 无上限读响应体；**为什么可以留**：生图端点的响应本来就有界（额度查询几 KB、SSE 另算）⇒ 真实风险低）
+- **状态**：fixed（`9bd3850`（X-15）—— `postJSON` / `getJSON` / `runConversation` 的错误分支全部改成 `readLimited`（`io.LimitReader(上限+1)` + 长度判定 ⇒ **能区分「刚好等于上限」与「超过上限」**），上限 8MB（包内变量 `maxResponseBytes`，用例可临时改小）；超限返回明确错误（`errors.Is(err, errResponseTooLarge)`）且**错误文本里不回显响应体**）
 
 ---
 
@@ -492,7 +492,7 @@
 - **问题**：一帧超长 → `parseSSE` 返回 `(out, err)` → 上层**把已经解析出来的事件整个丢掉**
   → 一次生图白费（连同那个 540 秒有效期的 sentinel token）。
 - **建议**：超限时**跳过该帧**继续解析，而不是放弃整条流。
-- **状态**：todo（`bufio.Scanner` 超 8MB 时 `parseSSE` 把已经解析出来的事件整个丢掉 ⇒ 一次生图白费（连同一个 sentinel token）；**为什么可以留**：属健壮性打磨项，不影响正常路径）
+- **状态**：fixed（`9bd3850`（X-15）—— 弃用 `bufio.Scanner`（它在 `ErrTooLong` 后**无法续读**），改自写 `sseLineReader`（`bufio.Reader.ReadLine` + 64KB 行缓冲）：超长的帧**只丢那一帧的内容**、读到下一个换行继续解析 ⇒ 已解析出来的事件不丢、内存仍有界（8MB 硬上限）；跳过数由 `parseSSE` → `runConversation` → `Result.SkippedFrames` 一路带出（**可观测**），且「**一张图都没拿到 + 有帧被跳过** ⇒ 必须报错」（不许静默返回空结果））
 
 ---
 
@@ -502,7 +502,7 @@
 - **位置**：`internal/imgapi/assets.go` —— `download_url` 缺失时回退到 `url` 字段
 - **问题**：删掉这个回退分支，测试套件仍然全绿（评审做了变异验证）。
   它来自真实探针（有实测依据），但**不是**规格 §9.2 点名的字段。
-- **状态**：todo（`internal/imgapi/assets.go` 的 `meta.URL` 回退分支没有测试覆盖（评审做过变异验证：删掉它全套测试仍绿）；**为什么可以留**：该字段有实测依据，只是没进 spec §9.2 ⇒ 补一条断言即可）
+- **状态**：fixed（`9bd3850`（X-15）—— 补 `TestDownloadAsset_FallsBackToURL`：假服务器的资产元数据**只给 `url`、不给 `download_url`** ⇒ 断言下载请求**确实打到了那个 url** + 拿到图片字节；协调方与评审各自独立做过变异（删掉回退分支 ⇒ 真红））
 
 ---
 
@@ -10287,3 +10287,100 @@
 - **为什么重要**：归档记录与事实不符 ⇒ 读者会被误导（尤其是 ②，它被当成「已经排除回归」的结论）。
 - **处置建议**：订正报告措辞（归档前改即可）。
 - **状态**：fixed（**归档时已订正**，见 `docs/orchestration/reports/X-14-report.md` 第三节与 §四）
+
+## M750 · 网关**不消费** `Result.SkippedFrames` ⇒ 生产日志里看不到「跳过了几帧」
+
+- **来源卡**：[X-15](tasks/X-15.md) 任务评审的 **Important-2**
+- **位置**：`internal/imgapi/conversation.go`（`Result.SkippedFrames` 字段）与
+  `internal/gateway/images.go`（唯一的生产调用方）
+- **事实**：`Result.SkippedFrames` 加上了，但**网关不看它** ⇒
+  ① **成功路径**（拿到图，但有 N 帧被跳过）⇒ 网关日志里一个字都没有 ⇒
+  「跳过了几帧不许丢（要能观测到）」在**生产链路上没有兑现**；
+  ② **失败路径**（0 图 + 跳过）⇒ 新错误是普通 `fmt.Errorf`、**不是** `*imgapi.Error`
+  ⇒ `internal/gateway/server.go` 的 `failureSummary` 判不出来 ⇒ 日志只写「生图失败: id=N unknown」。
+- **为什么不进 X-15 的修复循环**：卡片对这一条给出的**指定做法**（`parseSSE` → `runConversation` →
+  `Result` 字段）实现者一字不差地做了，且「不许改动已有字段的语义」也守住了；
+  缺的是**消费方**（网关）那一行日志 ⇒ 改它会牵动 `internal/gateway` 的既有语义 ⇒ 另开一卡。
+- **建议**：① 网关成功路径加一行
+  `if res.SkippedFrames > 0 { s.logf("生图成功但有 %d 帧超长被跳过: id=%d", res.SkippedFrames, lease.Account.ID) }`；
+  ② 把闸门那个错误改成 `*imgapi.Error`（`Kind: nil` ⇒ `errmap` 仍判 `FailureTransient`，行为不变），
+  `Message` 里带帧数 ⇒ 对外文案与日志都能看到「上游没给图 + 跳过了几帧」。
+- **状态**：todo（`internal/gateway/images.go` 不消费 `Result.SkippedFrames` ⇒ 生产日志里看不到帧数、失败路径也不带帧数；**为什么可以留**：X-15 的指定做法已一字不差地做完，缺的是消费方那一行日志，改它牵动网关既有语义 ⇒ 另开一卡）
+
+---
+
+## M751 · `sseLineReader` **每行新建一个 `bytes.Buffer`** ⇒ 累计分配随帧数线性涨
+
+- **来源卡**：[X-15](tasks/X-15.md) 任务评审的 Minor-1
+- **位置**：`internal/imgapi/sse.go` 的 `sseLineReader.next()`（`var buf bytes.Buffer` 在函数内）
+- **事实**：实测 20 帧 × 8MB ⇒ **累计分配 334MB**（峰值存活堆有界 28.6MB，GC 压力明显）。
+- **建议**：把 `buf` 提到 `sseLineReader` 结构体里复用（`bytes.Buffer.Reset()` 保留容量，
+  且 `buf.String()` 返回的是拷贝 ⇒ 复用安全）。
+- **状态**：todo（`sseLineReader` 每行新建 `bytes.Buffer` ⇒ 超长帧的累计分配随帧数线性涨；**为什么可以留**：峰值内存仍有界（8MB 硬上限），只是 GC 压力 ⇒ 不影响正确性）
+
+---
+
+## M752 · estuary 的**图片字节**仍是无上限 `io.ReadAll`
+
+- **来源卡**：[X-15](tasks/X-15.md) 任务评审的 Minor-2 / 实现者的顾虑 4
+- **位置**：`internal/imgapi/assets.go` 的 `downloadAsset`（取 estuary 字节那一跳）
+- **事实**：X-15 只把**三处 JSON 响应体**改成有上限（8MB）；estuary 回来的**图片字节**仍是
+  `io.ReadAll` 无上限 ⇒ 一个异常上游能把这进程的内存吃光。
+- **为什么不在 X-15 里顺手修**：卡片明确只列了三处 ⇒ 不算越界、不算未完成；
+  且图片字节的上限应当**与 8MB 的 JSON 上限不是一个量级**（图片本来就可能好几 MB）⇒ 要单独定。
+- **建议**：另开一卡，给 estuary 字节定一个独立上限（例如 32MB），同样用
+  `LimitReader(上限+1)` + 长度判定 ⇒ 超限给明确错误。
+- **状态**：todo（estuary 图片字节仍是无上限 `io.ReadAll`；**为什么可以留**：X-15 的范围只含三处 JSON 响应体，且图片字节的上限要另定量级 ⇒ 另开一卡）
+
+---
+
+## M753 · `errResponseTooLarge` **未导出** ⇒ 包外无法用 `errors.Is` 区分「响应体超限」
+
+- **来源卡**：[X-15](tasks/X-15.md) 任务评审的 Minor-3
+- **位置**：`internal/imgapi/imgapi.go` 的 `errResponseTooLarge`
+- **事实**：它是包内变量 ⇒ `internal/gateway` / `internal/pool` 这些包外调用方
+  **分不清**「响应体超限」与其它失败 ⇒ 只能靠错误文本。
+- **建议**：若确实需要包外区分 ⇒ 导出成 `ErrResponseTooLarge`；否则维持现状（包内自用即可）。
+- **状态**：todo（`errResponseTooLarge` 未导出 ⇒ 包外无法用 `errors.Is` 区分「响应体超限」；**为什么可以留**：卡片未要求导出，包内自用足够 ⇒ 整枝评审 triage）
+
+---
+
+## M754 · 跳帧计数**只数 `data:` 行**
+
+- **来源卡**：[X-15](tasks/X-15.md) 任务评审的 Minor-4 / 实现者的顾虑 6
+- **位置**：`internal/imgapi/sse.go` 的 `countSkipped`
+- **事实**：SSE 的「帧」被定义为 `data:` 行 ⇒ 一个超长的 `event:` / `id:` / 注释行**不计数**。
+- **为什么现在是对的**：上游的帧就是 data 行；超长的非 data 行不代表「少了一个事件」。
+- **建议**：若上游将来用超长的 `event:` / `id:` 行承载信息 ⇒ 这个口径要跟着调。
+- **状态**：todo（跳帧计数只数 `data:` 行；**为什么可以留**：语义上站得住 ⇒ 等真实样本显示上游换了承载方式再回来调）
+
+---
+
+## M755 · 三条路的**错误链形状不完全一致**（`runConversation` 不保留 `errResponseTooLarge`）
+
+- **来源卡**：[X-15](tasks/X-15.md) 修复轮 1 的实现者顾虑 3 / 复评的 Minor-R3
+- **位置**：`internal/imgapi/imgapi.go`（`postJSON`）、`internal/imgapi/assets.go`（`getJSON`）、
+  `internal/imgapi/conversation.go`（`runConversation` 的错误分支）
+- **事实**：前两条路返回 `fmt.Errorf("...: %w: %w", errResponseTooLarge, httpErrorNoBody(...))`
+  ⇒ `errors.Is(err, errResponseTooLarge)` **成立**；`runConversation` 那条返回**纯** `httpErrorNoBody`
+  ⇒ 那一路上 `errors.Is(err, errResponseTooLarge)` **不成立**。
+  ⇒ **分类三条路都有**（这点是对的），但「超限」这个事实只有两条路有。
+- **为什么可以留**：今天没有调用方依赖 `runConversation` 那条路的 sentinel；
+  复评判「不是缺陷」。
+- **建议**：将来统一（要么三条路都带 sentinel，要么都不带）——「将来写通用代码会得到三种答案」是个坑。
+- **状态**：todo（三条路的错误链形状不完全一致；**为什么可以留**：分类都在、今天没有调用方依赖 sentinel ⇒ 将来统一即可）
+
+---
+
+## M756 · **X-15 卡片的一处前提与代码不符**（已订正）
+
+- **来源卡**：[X-15](tasks/X-15.md) —— 实现者的顾虑 1 + 任务评审的独立核实
+- **位置**：`docs/orchestration/tasks/X-15.md` 的「项 1 · 第 4 条」
+- **事实**：卡片写「上层网关会把『一个图都没拿到』当成**一次成功**记账」；
+  实测 `internal/gateway/images.go` 早已把 `len(res.Images) == 0` 记成**系统级失败**
+  （`TriggerTransient` + 对外 502「上游没有返回图片」）⇒ **卡片的前提是错的**。
+- **为什么重要**：**归档记录不许与事实不符** —— 留着会让人以为「静默成功」是个真实存在的坑，
+  而它已经被网关挡住了。
+- **处置**：卡片正文已就地订正（标注「协调方 2026-12-05 实测订正」）；
+  实现按卡片的**可执行部分**（「0 图 + 有帧被跳过 ⇒ 必须报错」）照做了 ⇒ **不判实现不合格**。
+- **状态**：fixed（X-15 归档时订正 —— 卡片正文已改；顺带把「网关会把 0 张图当成功记账」这句从卡片里去掉）
