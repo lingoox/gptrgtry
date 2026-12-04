@@ -5957,10 +5957,10 @@
   （这符合 `internal/auth` 自己的契约 —— `Raw` 是给排查用的，不是给日志用的）。
 - **裁定**：**accepted（已知限制）** ⇒ 权威修法在 **`internal/auth` 那一层**
   （给 `sanitizeBody` 加自由文本的兜底脱敏）⇒ **另开一张卡**，本卡不改 `internal/auth`。
-- **状态**：fixed（commit `3bc8dd1`）—— **必须修**：`redactCredentials` 是「**按值抹**」，上游把凭据**拆开**回显（片段化 / 换种编码）就挡不住 ——**为什么可以留**：权威修法在 **`internal/auth` 那一层**统一脱敏，不是本卡能改的 ⇒ 但它直接关系到凭据纪律，必须随那张卡在合入前处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：fixed（commit `3bc8dd1` + `c14c575` —— `internal/auth` / `internal/imgapi` 的**代理**错误分支已统一脱敏（`Error()` 文本 + **错误链**）；「口令拆片 / 换编码」这一层的残余边界见 **M728**）
+- **历史（登记当时的判断，本卡已处置）**：**必须修**：`redactCredentials` 是「**按值抹**」，上游把凭据**拆开**回显（片段化 / 换种编码）就挡不住 ——**为什么可以留**：权威修法在 **`internal/auth` 那一层**统一脱敏，不是本卡能改的 ⇒ 但它直接关系到凭据纪律，必须随那张卡在合入前处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)
 
 ---
-
 ## M399 · 空 token 的错误文案不区分缺哪一个（access 还是 refresh）
 
 - **来源卡**：[P3-13](tasks/P3-13.md)（Task 2 任务评审 · M-5）
@@ -6004,10 +6004,10 @@
   而 `internal/auth` 走的是 `proxy.Normalize` 的**规范形态** ⇒
   两边形态不一致时（四段式 / 含 `@` / 含 `:` 的口令），规范形态里的口令抹不掉。
 - **裁定**：**deferred（加固建议）** ⇒ 修法：清单里同时加 `proxy.Normalize(acc.ProxyURL)` 的结果。
-- **状态**：fixed（commit `3bc8dd1`）—— **必须修**：脱敏清单里的代理 URL 是**原始形态**，而 `internal/auth` 走的是 `proxy.Normalize` 的**规范形态** ⇒ 两边形态不一致时（四段式 / 含 `@` / 含 `:` 的口令）规范形态里的**代理口令抹不掉**、会留在巡检报告里；**为什么可以留**：修法是「清单里同时加 `proxy.Normalize(acc.ProxyURL)` 的结果」，属 `internal/pool/authrefresh` 的一处改动 ⇒ 归入 **M404 / M405 那张脱敏卡**一起处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：fixed（commit `3bc8dd1` + `c14c575` —— `internal/pool/authrefresh` 的脱敏清单已同时覆盖代理地址的**原始形态与规范形态**（`proxy.Normalize`））
+- **历史（登记当时的判断，本卡已处置）**：**必须修**：脱敏清单里的代理 URL 是**原始形态**，而 `internal/auth` 走的是 `proxy.Normalize` 的**规范形态** ⇒ 两边形态不一致时（四段式 / 含 `@` / 含 `:` 的口令）规范形态里的**代理口令抹不掉**、会留在巡检报告里；**为什么可以留**：修法是「清单里同时加 `proxy.Normalize(acc.ProxyURL)` 的结果」，属 `internal/pool/authrefresh` 的一处改动 ⇒ 归入 **M404 / M405 那张脱敏卡**一起处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)
 
 ---
-
 ## M403 · T2.10 只断言「文本含 refresh token」，分不出错误来自哪一层
 
 - **来源卡**：[P3-13](tasks/P3-13.md)（Task 2 scoped re-review · Minor②）
@@ -6029,10 +6029,10 @@
 - **P4-1 里的处置**：网关**自己不回显原始错误**（只给固定文案 / 已脱敏的 `imgapi.Error.Message`）
   ⇒ 这只是**兜底**，**根因还在上游那个包里**。
 - **裁定**：**deferred** ⇒ 根因另开一张卡修（`internal/imgapi` + `internal/auth` 的代理错误分支统一脱敏）。
-- **状态**：fixed（commit `3bc8dd1`）—— **必须修**：`internal/imgapi/imgapi.go:122` 的 `"imgapi: set proxy: %w"` 把**原始代理地址**（可能带 `user:pass@` 的代理口令）原样包进错误文本 ⇒ 网关/池/巡检任何一处把 `imgapi.New` 的错误往上带，口令就进了日志或对外响应；**为什么可以留**：网关侧**自己**不回显原始错误（只给固定文案 / 已脱敏的 `imgapi.Error.Message`）⇒ 这只是**兜底**，**根因还在上游那个包里** ⇒ 必须有一张卡把 `internal/imgapi` 的代理错误分支统一脱敏；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：fixed（commit `3bc8dd1` + `c14c575` —— `internal/imgapi` 的代理错误分支已统一脱敏 —— `Error()` 文本与**错误链**里都不许出现原始代理地址）
+- **历史（登记当时的判断，本卡已处置）**：**必须修**：`internal/imgapi/imgapi.go:122` 的 `"imgapi: set proxy: %w"` 把**原始代理地址**（可能带 `user:pass@` 的代理口令）原样包进错误文本 ⇒ 网关/池/巡检任何一处把 `imgapi.New` 的错误往上带，口令就进了日志或对外响应；**为什么可以留**：网关侧**自己**不回显原始错误（只给固定文案 / 已脱敏的 `imgapi.Error.Message`）⇒ 这只是**兜底**，**根因还在上游那个包里** ⇒ 必须有一张卡把 `internal/imgapi` 的代理错误分支统一脱敏；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)
 
 ---
-
 ## M405 · `internal/auth` 的代理错误分支同样没有脱敏
 
 - **来源卡**：[P4-1](tasks/P4-1.md)（协调方写方案时查代码发现）
@@ -6042,10 +6042,10 @@
   ⚠️ 桥包 `internal/pool/authrefresh` 的 `redactCredentials` **已经按值把 `acc.ProxyURL` 抹掉**了
   ⇒ **续期链这一段是安全的**，但 `internal/auth` 自己被别处直接调用时**没有**这层保护。
 - **裁定**：**deferred** ⇒ 与 M404 合并成一张卡修。
-- **状态**：fixed（commit `3bc8dd1`）—— **必须修**：`internal/auth/auth.go` 的代理错误分支同样没有脱敏 —— `"auth: set proxy: %w"` 与 `"auth: proxy not applied (want %s, got %q)"` 的 `got` 都可能带出口令 ⇒ 续期链（`internal/pool/authrefresh`）会把它带进巡检报告；**为什么可以留**：`"auth: invalid proxy: %w"` 那条**已被兜住**（`proxy.Normalize` 刻意不把原始行拼进错误、`parseReason` 只取内层理由）⇒ 但 `set proxy` / `got` 两条还没脱敏 ⇒ 与 **M404** 合并成一张卡修；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：fixed（commit `3bc8dd1` + `c14c575` —— `internal/auth` 的 `set proxy` 与 `proxy not applied` 的 `got` 已统一脱敏（`Error()` 文本 + **错误链**））
+- **历史（登记当时的判断，本卡已处置）**：**必须修**：`internal/auth/auth.go` 的代理错误分支同样没有脱敏 —— `"auth: set proxy: %w"` 与 `"auth: proxy not applied (want %s, got %q)"` 的 `got` 都可能带出口令 ⇒ 续期链（`internal/pool/authrefresh`）会把它带进巡检报告；**为什么可以留**：`"auth: invalid proxy: %w"` 那条**已被兜住**（`proxy.Normalize` 刻意不把原始行拼进错误、`parseReason` 只取内层理由）⇒ 但 `set proxy` / `got` 两条还没脱敏 ⇒ 与 **M404** 合并成一张卡修；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)
 
 ---
-
 ## M406 · `errmap.Map` 在 `err != nil` 时永远返回 `ok=true` ⇒ 网关里的一个分支不可达
 
 - **来源卡**：[P4-1](tasks/P4-1.md)（协调方写方案时查代码发现）
@@ -10004,3 +10004,31 @@
 - **处置建议**：两处 `⇒` 换成 ASCII（`->`），或给脚本开头加
   `sys.stdout.reconfigure(encoding="utf-8")`；**别**用 `errors="replace"` 糊过去。
 - **状态**：todo（**工具可用性**，不阻塞；账本本身没问题）
+
+## M727 · 「代理错误拼装 + 链上脱敏」现在**抄了三份**（imgapi / auth / proxy 各一份）⇒ 维护隐患
+
+- **来源卡**：[X-10](tasks/X-10.md) 修复轮 1/5 协调方验收时的观察
+- **位置**：`internal/imgapi/imgapi.go`（`proxyErr` / `proxyInnerErr` / `proxyErrText` / `urlInTextRe`）、
+  `internal/auth/auth.go`（**同名四件**）、`internal/proxy/probe.go`（**同名四件**）
+- **事实**：为了让三个包各自不 import 别的包，修复轮 1/5 把同一套「代理错误拼装 + **链上**脱敏」逻辑
+  **抄了三份**（只有**代理形状知识**仍只有 `internal/util` 一份）。
+- **为什么重要**：**这正是 `internal/util` 当初被拆出来的原因** ——
+  `internal/util/redact.go` 的包注释原话：「以前有两份**手工对齐**的实现 ⇒ 两份迟早漂 ⇒
+  漏掉的新写法会被退化成『原样返回』⇒ **口令泄漏**」
+  ⇒ 现在同一类复制又出现了一次，而且是**凭据面**上的（三份里只要有一份漏改，就是一个洞）。
+- **处置建议**：开新卡 [X-11](tasks/X-11.md)：把这套逻辑（连同**凭据词脱敏**）收敛到 `internal/util` 一份，
+  三个包共用 ⇒ 顺带解决 **M725**（三处脱敏形状不一致）。
+- **状态**：todo（**维护隐患 + 凭据面** ⇒ 方向安全 ⇒ 不阻塞）
+
+## M728 · 「口令被拆成碎片 / 换种编码回显」这一层仍挡不住（`internal/auth` 没有凭据词脱敏）
+
+- **来源卡**：[X-10](tasks/X-10.md) 修复轮 1/5 执行者顾虑 3（**M398 的残余面**）
+- **事实**：X-10 把 `internal/auth` / `internal/imgapi` 的**代理**错误分支收口了（原文 + 错误链），
+  但**自由文本**里若出现被**拆片**或**换编码**的凭据（上游把口令拆开回显），
+  `internal/auth` **没有** `internal/imgapi` 那套凭据词脱敏（`token=` / `password=` / 邮箱 / JWT / cookie）⇒ 挡不住。
+- **为什么重要**：巡检报告与网关响应最终吃的就是错误文本 ⇒ 这一层是**残余面**；
+  但识别「拆片」是**无限战线** —— 卡片 M398 的原话：「**不要求**在 `authrefresh` 里实现
+  『拆开回显』的识别（那是无限战线）」⇒ **不要求**现在做拆片识别。
+- **处置建议**：随 [X-11](tasks/X-11.md) 一起做（把**凭据词脱敏**也收敛到 `internal/util` 一份，auth 与 imgapi 共用）⇒
+  「拆片识别」本身**不做**，只把边界写清楚。
+- **状态**：todo（**残余面**，方向安全 ⇒ 不阻塞）

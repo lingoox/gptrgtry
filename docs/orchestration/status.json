@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-04 15:08:25",
+  "generated_at": "2026-12-04 15:25:45",
   "counts": {
-    "done": 42,
-    "doing": 1,
-    "todo": 14,
+    "done": 43,
+    "doing": 0,
+    "todo": 15,
     "blocked": 1,
     "human": 5
   },
-  "next": "X-10",
-  "next_todo": null,
-  "in_flight": [
-    "X-10"
-  ],
+  "next": "X-11",
+  "next_todo": "X-11",
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -905,19 +903,38 @@
       "title": "代理错误分支的凭据面收口（imgapi/auth 的 set proxy 与 got / authrefresh 按值抹 / 拆开回显）",
       "phase": "X",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "X-6"
       ],
-      "stage": "impl",
-      "fix_round": "1/5",
+      "stage": "",
+      "fix_round": "",
       "goal": "把 internal/imgapi、internal/auth、internal/pool/authrefresh 三处的代理错误分支统一脱敏：原始代理地址（可能带 user:pass@ 的代理口令）一个都不许进错误文本与巡检报告。",
       "result": "代理错误文本里只剩脱敏后的代理地址；上游把凭据拆开回显（片段化 / 换种编码）时，巡检报告里也不会留下可还原的片段；authrefresh 的脱敏清单同时覆盖原始形态与规范形态。",
       "human_only": false,
-      "agent": "impl=subagent(a2ffc0c8aa85d39f1)",
+      "agent": "impl=subagent(a2ffc0c8aa85d39f1); fix1=same; review=subagent(ac34a85b0432c2a87)",
+      "updated": "2026-12-04",
+      "commit": "3bc8dd1,c14c575,5b6d4ed",
+      "file": "docs/orchestration/tasks/X-10.md"
+    },
+    {
+      "id": "X-11",
+      "title": "把「代理错误拼装 + 链上脱敏 + 凭据词脱敏」收敛到 internal/util 一份（三处抄写 ⇒ 迟早漂）",
+      "phase": "X",
+      "tier": "next",
+      "status": "todo",
+      "deps": [
+        "X-10"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "把 internal/imgapi、internal/auth、internal/proxy 三处各抄一份的「代理错误拼装 + 错误链脱敏」逻辑，收敛到 internal/util 一份；顺带让 internal/auth 也用上凭据词脱敏。",
+      "result": "代理形状知识与「代理错误怎么拼、链怎么脱敏」都只有一份实现；三个包共用；三处脱敏形状一致（M725）；internal/auth 的自由文本凭据面有兜底（M728 的可做部分）。",
+      "human_only": false,
+      "agent": "",
       "updated": "2026-12-04",
       "commit": "",
-      "file": "docs/orchestration/tasks/X-10.md"
+      "file": "docs/orchestration/tasks/X-11.md"
     },
     {
       "id": "P0-7",
