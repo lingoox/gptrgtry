@@ -590,14 +590,19 @@ func TestWorkerLoopRunsOnInterval(t *testing.T) {
 	mu.Unlock()
 
 	// ⚠️ **真下界**:从启动时刻到第 3 次回调,至少过了 2×interval。
-	// ⚠️ 留 1 毫秒的容差:定时器的触发时刻可能比名义值早一丁点。
+	// ⚠️ 留 1 毫秒的容差:**ticker 不会提前**(这正是下界成立的前提)
+	// ⇒ 这 1 毫秒只是给**测量与取整误差**留的余量(不是给「提前触发」留的)。
+	// ⚠️ **不许放大它** —— 放大容差等于把断言改成恒真(没有牙)。
 	if elapsed+time.Millisecond < 2*interval {
 		t.Fatalf("循环跑得太快:启动到第 3 次只过了 %v(至少要 %v)", elapsed, 2*interval)
 	}
 	// ⚠️ **第 1 次 sweep 立刻发生** —— 若循环体被挪到 tick 之后,
-	// 这一条就会等到接近一整个 interval 才发生 ⇒ 这里红。
+	// 这一条就会等到 ≥ 一整个 interval 才发生 ⇒ 这里红。
+	// ⚠️ **红了有两种成因** —— ① 代码把 sweep 挪到了 tick 之后(真 bug);
+	// ② 代码没改,是**进程被调度冻结 / 机器负载过重** ⇒ 失败信息里要说清是哪一种,
+	//   否则读的人会以为代码坏了。
 	if firstDelay >= interval {
-		t.Fatalf("第 1 次 sweep 来得太晚:启动后过了 %v(不该接近 %v)", firstDelay, interval)
+		t.Fatalf("第 1 次 sweep 来得太晚:启动后过了 %v(不该 ≥ %v;若代码没改,多半是进程被调度冻结或机器负载过重)", firstDelay, interval)
 	}
 	cancel()
 	// ⚠️ **这里不断言「循环退出」** —— 那是 T49.5 的活。
