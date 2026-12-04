@@ -137,19 +137,57 @@ func TestRedactText_NonCredentialTextUnchanged(t *testing.T) {
 	}
 }
 
-// TestRedactText_SameAsProxyErrText —— 自由文本那一档与代理错误那两档**同一口径**。
+// TestRedactText_SameRedactionAsProxyErrText —— 自由文本那一档与代理错误那一档
+// **脱敏口径相同**,但**首尾空白口径不同**。
 //
-// ⚠️ **为什么要这条** —— proxyErrText 的第 2、3 步**复用** RedactText
-// ⇒ 两条路的输出必须逐字相同 ⇒ 否则「同一份实现」就是空话。
+// ⚠️ **为什么改成这条** —— 旧版这条用例拿 `RedactText(text)` 跟
+// `proxyErrText(nil, errString(text))` 比「逐字相同」,而 proxyErrText 的
+// 第 2、3 步**就是**复用 RedactText ⇒ 同一个实现跟同一个实现比
+// ⇒ **近乎恒真**(只能证明「函数是纯的」,证明不了任何别的东西)。
 //
-// ⚠️ 这里**绕开第 1 步**(逐字替换原始地址)—— 那一步是代理错误独有的,
+// ⚠️ **这里断言的是具体行为差,不是「两边一样」** ——
+//   - **脱敏口径相同** —— 真实值(邮箱 / DSN 口令)在**两边**的输出里都不出现;
+//   - **空白口径不同** —— `RedactText` **保留**首尾空白、`proxyErrText`
+//     **去掉**首尾空白(它末尾多一步 TrimSpace)⇒ 两边的输出**必然不同**。
+//
+// ⚠️ **为什么这两条都有牙** ——
+//   - 去掉 `proxyErrText` 末尾的 TrimSpace ⇒ 「空白口径不同」那条断言红;
+//   - 把 `proxyErrText` 里的 `RedactText` 换成 `RedactSecrets`
+//     ⇒ **DSN 口令那档红**(RedactSecrets 不认 DSN 形状 ⇒ 口令会留下)。
+//
+// ⚠️ **这里绕开 proxyErrText 的第 1 步**(逐字替换原始地址)—— 那一步是代理错误独有的,
 // 所以比较时用一个**不在 rawAddrs 里**的地址。
-func TestRedactText_SameAsProxyErrText(t *testing.T) {
-	text := "连库失败: postgres://user:placeholder-pass@127.0.0.1:1/db"
-	want := proxyErrText(nil, errString(text))
+func TestRedactText_SameRedactionAsProxyErrText(t *testing.T) {
+	text := "  连库失败: postgres://user:placeholder-pass@127.0.0.1:1/db, 账号 leaky@example.invalid  "
 	got := RedactText(text)
-	if got != want {
-		t.Fatalf("RedactText(%q) = %q,proxyErrText = %q,两者应逐字相同", text, got, want)
+	want := proxyErrText(nil, errString(text))
+
+	// ⚠️ **脱敏口径:两边的输出里真实值都不许出现**。
+	for name, out := range map[string]string{"RedactText": got, "proxyErrText": want} {
+		for _, leak := range []string{"placeholder-pass", "leaky@example.invalid"} {
+			if strings.Contains(out, leak) {
+				t.Fatalf("%s 的输出里出现了真实值 %q: %q", name, leak, out)
+			}
+		}
+		// ⚠️ **诊断片段还在** —— 错在哪一步要看得见。
+		for _, keep := range []string{"连库失败", "127.0.0.1"} {
+			if !strings.Contains(out, keep) {
+				t.Fatalf("%s 的输出 = %q,里面没有该保留的 %q", name, out, keep)
+			}
+		}
+	}
+
+	// ⚠️ **空白口径:RedactText 保留首尾空白**。
+	if !strings.HasPrefix(got, " ") || !strings.HasSuffix(got, " ") {
+		t.Fatalf("RedactText(%q) = %q,想要保留首尾空白", text, got)
+	}
+	// ⚠️ **空白口径:proxyErrText 去掉首尾空白**(它末尾多一步 TrimSpace)。
+	if strings.HasPrefix(want, " ") || strings.HasSuffix(want, " ") {
+		t.Fatalf("proxyErrText(%q) = %q,想要去掉首尾空白", text, want)
+	}
+	// ⚠️ **两边因此必然不同** —— 若哪天变成逐字相同,说明口径差不见了。
+	if got == want {
+		t.Fatalf("两边的输出逐字相同(%q) —— 空白口径差不见了", got)
 	}
 }
 

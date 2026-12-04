@@ -172,6 +172,59 @@ func TestRefreshFailureReasonHasNoCredentials(t *testing.T) {
 	}
 }
 
+// TestRefreshDeathReasonHasNoCredentials —— 续期工作者**判死理由**不许带凭据。
+//
+// ⚠️ **为什么这条用例必须存在** —— 判死理由(`RefreshSweepReport.Deaths[].Reason`)
+// 是 `internal/pool/refresh.go` 里 `util.RedactText(outcome.reason)` **那一道**
+// 写进去的;而 `outcome.reason` 是**上游拼出来的**
+// (`pool.RefreshOutcome.Reason`,契约上只要求是短标签,实现方可能给别的)
+// ⇒ 那道脱敏是**唯一**的防线 ⇒ 摘掉它,这条用例必须红。
+//
+// ⚠️ **上游理由里的两个真实值都要在** —— 邮箱那一档与 **DSN 口令**那一档:
+// 只放一个的话,另一条形状就没有牙。
+func TestRefreshDeathReasonHasNoCredentials(t *testing.T) {
+	st := newQuotaStore(t)
+	id := insertAccount(t, st, pool.Account{
+		Email:        "x13-death@example.invalid",
+		Status:       pool.StatusNeedRefresh,
+		AccessToken:  "old-access-token",
+		RefreshToken: "old-refresh-token",
+	})
+
+	// ⚠️ **上游拼出来的判死理由** —— 带着邮箱与 DSN 口令(占位值)。
+	const deathReason = "续期凭据已失效: leaky@example.invalid postgres://user:placeholder-pass@127.0.0.1:1/db"
+	f := &fakeRefresher{refresh: func(ctx context.Context, acc pool.Account) (pool.RefreshOutcome, error) {
+		return pool.RefreshOutcome{Dead: true, Reason: deathReason}, nil
+	}}
+
+	rep, err := newRefreshWorker(st, f, pool.RefreshWorkerOptions{}).Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if rep.Dead != 1 {
+		t.Fatalf("Dead=%d,想要 1", rep.Dead)
+	}
+	if len(rep.Deaths) != 1 {
+		t.Fatalf("判死明细条数 = %d,想要 1", len(rep.Deaths))
+	}
+	reason := rep.Deaths[0].Reason
+
+	// ⚠️ **本用例的牙** —— 两个真实值都不许出现。
+	for _, leak := range []string{"leaky@example.invalid", "placeholder-pass"} {
+		if strings.Contains(reason, leak) {
+			t.Fatalf("判死理由里出现了真实值 %q: %q", leak, reason)
+		}
+	}
+	// ⚠️ **诊断信息不许全丢** —— 错在哪一步要看得见。
+	if !strings.Contains(reason, "续期凭据已失效") {
+		t.Fatalf("判死理由 = %q,里面没有该保留的「续期凭据已失效」", reason)
+	}
+	// ⚠️ **账号 id 另在 ID 字段里** —— 诊断信息不丢。
+	if rep.Deaths[0].ID != id {
+		t.Fatalf("判死明细里的账号 id = %d,想要 %d", rep.Deaths[0].ID, id)
+	}
+}
+
 // ---- 修复轮 1(F1):额度巡检的失败明细 ----
 
 // credFailQuotaStore 是「落额度时返回一个**带凭据**的错误」的假存储层。

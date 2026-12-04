@@ -401,6 +401,57 @@ func TestImportMissingFileErrorHasNoPath(t *testing.T) {
 	}
 }
 
+// TestOpenFileReasonFallbackAndNilBranches —— `openFileReason` 的**兜底分支**
+// 与 **nil 分支**。
+//
+// ⚠️ **为什么要有它** —— 兜底分支(os.Open 理论上不会产生「不是 *fs.PathError」
+// 的错误)与 nil 分支**一直没有用例** ⇒ 那两段代码是没人验证过的代码。
+// 兜底分支恰恰是**唯一**会把「路径」从文本里抹掉的地方 ⇒ 它漏了就是漏凭据。
+//
+// ⚠️ **三条断言查的都是「事实」** —— 路径不出现 / 错误分类还在 / 原样返回;
+// 不是「"***" 出现没出现」(后者恒真)。
+func TestOpenFileReasonFallbackAndNilBranches(t *testing.T) {
+	t.Run("兜底分支: 路径从文本里抹掉,错误分类留住", func(t *testing.T) {
+		// ⚠️ **路径要真的像邮箱** —— 用一个普通的 "missing.jsonl" 断言不出问题:
+		// 那种路径本来就不算凭据。
+		path := filepath.Join(t.TempDir(), "leaky@example.invalid.jsonl")
+		orig := errors.New("打不开 " + path)
+
+		got := openFileReason(orig, path)
+		if got == nil {
+			t.Fatal("返回值不该是 nil")
+		}
+		text := got.Error()
+		// ⚠️ **本用例的牙** —— 路径(以及路径里的邮箱)一个字都不许出现。
+		for _, leak := range []string{path, "leaky@example.invalid"} {
+			if strings.Contains(text, leak) {
+				t.Fatalf("错误文本里出现了路径 %q: %q", leak, text)
+			}
+		}
+		// ⚠️ **错误分类不许丢** —— 脱敏很容易顺手把错误**重包成一个新的 errors.New**
+		// ⇒ 错误链断了 ⇒ 调用方分不出「文件不存在」与「权限不足」。
+		if !errors.Is(got, orig) {
+			t.Fatalf("错误 = %q,errors.Is 不成立(错误链被脱敏弄断了)", text)
+		}
+	})
+
+	t.Run("路径本来就不在文本里: 原样返回", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "leaky@example.invalid.jsonl")
+		orig := errors.New("打不开文件: 权限不足")
+
+		got := openFileReason(orig, path)
+		if got != orig {
+			t.Fatalf("返回值 = %v,想要原错误 %v(路径不在文本里就不该重包)", got, orig)
+		}
+	})
+
+	t.Run("nil 分支", func(t *testing.T) {
+		if got := openFileReason(nil, "leaky@example.invalid.jsonl"); got != nil {
+			t.Fatalf("返回值 = %v,想要 nil", got)
+		}
+	})
+}
+
 // ─── T48.28 —— 导入是一个事务 ──────────────────────────────────────
 
 // TestImportRollsBackWholeBatchOnDuplicateEmail —— T48.28:
