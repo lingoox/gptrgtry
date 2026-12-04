@@ -802,6 +802,40 @@ CREATE INDEX IF NOT EXISTS idx_accounts_lease ON accounts(status, lease_expires_
 - ⚠️ **`internal/usage` 的 `COALESCE(SUM(ok), 0)`** —— Postgres 有 `COALESCE` ⇒ 照抄 ✅。
 - ⚠️ **`internal/usage` 的 `Events` 查询带 `ORDER BY at, id`** ⇒ Postgres 的 id 是 IDENTITY ⇒ 顺序语义一致 ✅。
 
+### 3.6a `internal/pgdsn` —— **共享的 DSN 脱敏小包**（⚠️ **第十一轮新增**）
+
+⚠️ **为什么要有它**：本卡有**三个** Postgres 实现（`internal/pool/postgres` · `internal/token` · `internal/usage`）
+⇒ 三处都要做同一件事：**DSN 里有口令 ⇒ 口令与 DSN 一个字都不许进错误文本**（D9）。
+⇒ **不许抄三份**（安全相关的代码抄三份 ⇒ 改一处忘两处）。
+⇒ ⇒ **抽成一个极小的普通包**，三个实现都 import 它。
+
+**接口（就两个函数）**：
+
+```go
+// Package pgdsn 负责把 DSN（及其中的口令）从错误文本里抹掉。
+package pgdsn
+
+// Scrub 返回一个错误：原错误文本里的 DSN 与口令已被抹掉。
+// ⚠️ **故意不保留 %w 链** —— 包裹会把可能含 DSN 的原始文本又拼回去。
+func Scrub(dsn string, err error) error
+
+// Passwords 返回 DSN 里可能出现的口令的**全部形态**
+// （原样 / percent 解码 / keyword=value 形态 / URI query 形态）。
+func Passwords(dsn string) []string
+```
+
+⚠️ **必须覆盖的 DSN 形态**（**评审实测过**）：
+① URL 形态 `postgres://user:password@host/db`；
+② **keyword/value 形态** `host=h user=u password=pw dbname=db`；
+③ **percent 编码**的口令（`p%40ss` ⇒ 解码后 `p@ss`）；
+④ **URI query 形态** `postgres://u@h/db?password=zzz`（libpq 的 URI query 是合法连接参数位置）。
+
+⚠️ **口令解码用 `url.PathUnescape`，不用 `url.QueryUnescape`** ——
+后者把 `+` 当空格 ⇒ 会把 `a b` 也登记成待脱敏口令 ⇒ 不相关文本里的 `a b` 会被误抹。
+
+⚠️ **短口令不参与逐字替换**（长度门槛）—— 但 **DSN 原文**永远要整体替换掉。
+⚠️ 门槛值由执行者定（≥4）⇒ **但「常见词口令」（`error` / `test` / `true`）仍会误伤** ⇒ 记进账本，不阻塞。
+
 ### 3.7 `cmd/gateway` —— DSN 开关与接线
 
 ⚠️ **三个开关留空 = 行为与今天一字不差**（D9）。
@@ -1144,12 +1178,15 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go internal/pool/p
 - [ ] **Step 5**: 变异自证 **P53-M1 / P53-M9 / P53-M10**（⚠️ 后两条**没有 Postgres 就如实写「没做」**）。
 - [ ] **Step 6**: 提交（显式 pathspec）。
 
-### Task 4: `internal/token/postgres.go` 与 `internal/usage/postgres.go`
+### Task 4: `internal/token/postgres.go` 与 `internal/usage/postgres.go`（⚠️ **第十一轮订正：加一个共享的 DSN 脱敏小包**）
 
 **Files:**
+- Create: `internal/pgdsn/pgdsn.go`（**新建的共享小包** —— §3.6a）+ `internal/pgdsn/pgdsn_test.go`
 - Create: `internal/token/postgres.go`（⚠️ **`package token`** —— 与现有实现同一个包，见下）
 - Create: `internal/usage/postgres.go`（⚠️ **`package usage`** —— 同上）
 - Modify: `internal/token/token_test.go` / `internal/usage/usage_test.go`（**把 Postgres 加进现有的套件**）
+- Modify: `internal/pool/postgres/postgres.go`（**改成调用 `internal/pgdsn`** ⇒ 三处不抄三份；
+  ⚠️ **既有用例 T53.32 等必须仍然绿**）
 - Modify: `go.mod` / `go.sum`（pgx 已在 Task 3 加过，这里不再动）
 
 ⚠️ **为什么这两个 Postgres 实现必须放在包里**（不能建 `internal/token/postgres/` 子包）：
@@ -1159,14 +1196,16 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go internal/pool/p
 ⇒ **套件不用重构**，直接往现有套件里加第三种实现即可。
 
 **Interfaces:**
-- Consumes: Task 1/3 的套件形状与 Postgres 实现。
+- Consumes: Task 1/3 的套件形状与 Postgres 实现；§3.6a 的 `internal/pgdsn`。
 - Produces: `token.OpenPostgres(dsn string, ...) (Store, error)` / `usage.OpenPostgres(dsn string, ...) (Store, error)`。
 
-- [ ] **Step 1**: `internal/token/postgres.go` —— 照抄 `internal/token/sqlite.go` + §3.5 的差异（**注意它没有第 4 条**）。
-- [ ] **Step 2**: `internal/usage/postgres.go` —— 照抄 `internal/usage/sqlite.go` + §3.5 的差异。
-- [ ] **Step 3**: 把 Postgres 加进两边的**现有**套件（⚠️ **不许重构套件的形状**；没 DSN 就 `t.Skip`）。
-- [ ] **Step 4**: 跑 `go test ./internal/token/... ./internal/usage/... -count=1`。
-- [ ] **Step 5**: 提交（显式 pathspec）。
+- [ ] **Step 1**: `internal/pgdsn/pgdsn.go` —— §3.6a（**先把共享件做出来**）。
+- [ ] **Step 2**: `internal/token/postgres.go` —— 照抄 `internal/token/sqlite.go` + §3.5 的差异（**注意它没有第 4 条**）。
+- [ ] **Step 3**: `internal/usage/postgres.go` —— 照抄 `internal/usage/sqlite.go` + §3.5 的差异。
+- [ ] **Step 4**: `internal/pool/postgres/postgres.go` 改成调用 `internal/pgdsn`（⚠️ **行为不许变弱**；既有用例必须仍然绿）。
+- [ ] **Step 5**: 把 Postgres 加进两边的**现有**套件（⚠️ **不许重构套件的形状**；没 DSN 就 `t.Skip`）。
+- [ ] **Step 6**: 跑 `go test ./internal/token/... ./internal/usage/... ./internal/pool/... -count=1`。
+- [ ] **Step 7**: 提交（显式 pathspec）。
 
 ### Task 5: 接线 —— DSN 开关 + 端到端
 
@@ -1524,3 +1563,19 @@ git add -- internal/pool/store.go internal/pool/sqlite/sqlite.go internal/pool/p
   ⑤ **F-5**：4 处注释的**技术依据是错的**（pgx v5.13 的 `Conn.exec` 在 **0 参数时走简单协议** ⇒ 多命令 DDL 本来就能跑）⇒ 改对理由（**拆句保留**）。
 - ⚠️ **编号**：T53.31 / T53.32 / T53.33、变异 **P53-M25 / P53-M26 / P53-M27**（**P53-M24** 沿用上一轮的编号）。
 - ⚠️ **本轮不做（记账本）**：**I-4**（PG collation 与 SQLite BINARY 比较语义不同）· Minor 2 / 3 / 4 / 5 / 7。
+### 第十一轮（Task 3 复评通过后的方案订正 —— 2026-12-04）
+
+- **Task 3 的修复轮 1/5 已通过 scoped 复评**（`review7`）⇒ **F-1~F-5 逐条收口、无新的 Critical/Important**
+  ⇒ **Critical C-1（占位符编号错位）已真收口**（复评用假 querier 抓到的真实 SQL：`status IN ($5)` / `status IN ($5, $6, $7)`，参数一一对应）。
+- ⚠️ **Task 4 的方案订正（**先订正方案，再派发**）**：
+  - **新增 §3.6a**：`internal/pgdsn` —— **共享的 DSN 脱敏小包**（`Scrub` + `Passwords`）。
+    ⚠️ **为什么**：本卡有**三个** Postgres 实现（pool / token / usage）⇒ 三处都要脱敏 DSN
+    ⇒ **不许抄三份**（安全相关的代码抄三份 ⇒ 改一处忘两处）。
+    ⚠️ **必须覆盖四种 DSN 形态**：URL · **keyword/value** · **percent 编码** · **URI query**
+    ⇒ 前两种与 percent 编码是 Task 3 评审实测出来的缺口（第四种是复评补的）。
+    ⚠️ **口令解码用 `url.PathUnescape`**（`QueryUnescape` 把 `+` 当空格 ⇒ 会误抹不相关文本里的 `a b`）。
+  - **Task 4 的 Files / Steps 相应扩写**（加 §3.6a 的小包 + 把 `internal/pool/postgres/postgres.go` 改成调用它）。
+- ⚠️ **Task 3 复评的 5 条 Minor**：**两条「说错的注释」**（PG 允许复用 `$1`；`mapWriteError` 那句前后说反了）
+  ⇒ **折进 Task 4**（只改注释，不改行为）；**另三条**（常见词口令误伤 · URI query 形态 · `+` 当空格）
+  ⇒ 其中后两条由**新的共享小包**顺带收口，第一条（常见词误伤）⇒ **记账本，不阻塞**。
+- ⚠️ **编号**：新增用例 **T53.34**（`internal/pgdsn` 的四种 DSN 形态）· 变异 **P53-M28 / P53-M29**。
