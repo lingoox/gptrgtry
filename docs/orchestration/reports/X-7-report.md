@@ -285,6 +285,7 @@ ok  	gptrgtry/internal/util	0.855s
 |---|---|---|
 | ① | `b3f0ea0` | `fix(imgapi): 重试时长加上限钳制,极大值不再溢出成负数`（`internal/imgapi/retry.go` + `internal/imgapi/retry_test.go`） |
 | ② | `2228c0b` | `docs(ledger): M12 标记为 fixed(重试时长上限钳制,commit b3f0ea0)`（`docs/orchestration/deferred-minors.md` 的 M12 一节） |
+| ③ | `fc69ffe` | `docs(orchestration): X-7 报告(...)`（本文件；卡片只要求 ①② 两个提交，③ 是报告文件自身的提交） |
 
 两个提交都带**显式 pathspec**（`git commit --only -F - -- <paths>`），提交信息末尾带
 `Co-Authored-By: Claude Code <noreply@anthropic.com>`。**没有** push、**没有**改写历史。
