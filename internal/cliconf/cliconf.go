@@ -48,6 +48,8 @@ import (
 	"os"
 	"regexp"
 	"strings"
+
+	"gptrgtry/internal/pgdsn"
 )
 
 // envVarRe 匹配 ${NAME} 形式的环境变量引用。
@@ -97,7 +99,11 @@ func ConfigFileArgs(path string) ([]string, error) {
 			continue
 		}
 		if !strings.HasPrefix(line, "-") {
-			return nil, fmt.Errorf("配置文件 %s 第 %d 行不是开关(要以 - 开头): %q", path, lineNo, line)
+			// ⚠️ **不许原样回显整行** —— 配置文件里可能写着带口令的 DSN
+			//   (运维把 `-accounts-dsn=postgres://u:口令@…` 里的 `-` 漏掉时最常见)
+			//   ⇒ 原样回显 = **口令进错误文本** ⇒ 一路走到 stderr ⇒ 进日志/告警/工单。
+			// ⇒ 只回显**脱敏后**的行(行号照旧,诊断价值留住)。
+			return nil, fmt.Errorf("配置文件 %s 第 %d 行不是开关(要以 - 开头): %q", path, lineNo, redactLine(line))
 		}
 		// `--flag` 和 `-flag` 都认。
 		line = strings.TrimPrefix(strings.TrimPrefix(line, "-"), "-")
@@ -111,6 +117,57 @@ func ConfigFileArgs(path string) ([]string, error) {
 		out = append(out, "-"+expanded)
 	}
 	return out, nil
+}
+
+// redactedMarker 是脱敏后替换凭据用的标记。
+const redactedMarker = "[口令已隐藏]"
+
+// redactLine 抹掉一行里可能出现的凭据。
+//
+// ⚠️ **为什么需要它** —— 配置文件里可能写着带口令的 DSN
+// (运维把 `-accounts-dsn=postgres://u:口令@…` 里的 `-` 漏掉时最常见)
+// ⇒ 这一行若被**原样回显**进错误文本 ⇒ 口令一路走到 stderr ⇒ 进日志/告警/工单。
+//
+// ⚠️ **两步,顺序不能反** ——
+//
+//	① URL 形态(`scheme://…@host`):把**整段 userinfo** 抹掉,只留 `scheme://[口令已隐藏]@host`;
+//	   ⚠️ **为什么整段抹** —— 口令里带 '@'(没做 percent 编码)时,
+//	   「第一个 '@' 之前的那一截」**不是**完整的口令 ⇒ 只抹口令会漏掉后半截。
+//	② 其余形态:复用 internal/pgdsn 认出的口令形态
+//	   (keyword=value 形态 / URI query 形态 / percent 编码形态)逐字替换。
+//
+// ⚠️ **「什么算口令」只有一份实现** —— internal/pgdsn 是全仓唯一的 DSN 脱敏器
+// ⇒ 这里**只做替换**,不自己另认形态 ⇒ 抄一份迟早漂。
+//
+// ⚠️ **不成环** —— internal/pgdsn 只依赖标准库(errors / net/url / strings)
+// ⇒ 它不会反过来依赖本包 ⇒ 引这个依赖没有环。
+func redactLine(line string) string {
+	line = redactUserinfo(line)
+	for _, pw := range pgdsn.Passwords(line) {
+		if pw == "" {
+			continue
+		}
+		line = strings.ReplaceAll(line, pw, redactedMarker)
+	}
+	return line
+}
+
+// redactUserinfo 把 URL 形态里的整段 userinfo 抹掉。
+//
+// ⚠️ **只认 `://` 之后、第一个 '@' 之前的那一段** ——
+//
+//	没有 '@' 就没有 userinfo(例如 `postgres://host/db` 这种无凭据的写法)⇒ 原样返回。
+func redactUserinfo(line string) string {
+	i := strings.Index(line, "://")
+	if i < 0 {
+		return line
+	}
+	rest := line[i+3:]
+	at := strings.Index(rest, "@")
+	if at < 0 {
+		return line
+	}
+	return line[:i+3] + redactedMarker + rest[at:]
 }
 
 // ExpandEnv 把 ${NAME} 换成环境变量的值。

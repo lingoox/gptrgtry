@@ -1499,14 +1499,20 @@ func TestOpenStoresUsePostgresWhenDSNSet(t *testing.T) {
 	if _, ok := poolSt.(*poolpostgres.Store); !ok {
 		t.Fatalf("账号库实现 = %T,想要 *poolpostgres.Store(DSN 非空 ⇒ 必须走 Postgres)", poolSt)
 	}
+	// ⚠️ **邮箱与设备 id 每次运行都必须唯一** ——
+	//   Postgres 是**持久**的 ⇒ 固定邮箱第二次跑就撞 `accounts.email` 的 UNIQUE 约束
+	//   ⇒ 直接 fatal ⇒ **假红**(账号表的 `email` 与 `device_id` 都是 UNIQUE)。
+	uniq := fmt.Sprintf("%d", time.Now().UnixNano())
+	email := "t5323-" + uniq + "@example.invalid"
+	deviceID := "test-device-id-t5323-" + uniq
 	// ⚠️ **真的插一个账号再读回来** —— 只断言类型是「有牙不足」。
 	accID, err := poolSt.InsertAccount(ctx, pool.Account{
-		Email:         "t5323@example.invalid",
+		Email:         email,
 		AccessToken:   "test-access-token",
 		RefreshToken:  "test-refresh-token",
 		Status:        pool.StatusFresh,
 		FingerprintID: browserfp.Templates()[0].ID,
-		DeviceID:      "test-device-id-t5323",
+		DeviceID:      deviceID,
 	})
 	if err != nil {
 		t.Fatalf("插入账号(Postgres): %v", err)
@@ -1515,8 +1521,8 @@ func TestOpenStoresUsePostgresWhenDSNSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAccount(Postgres): %v", err)
 	}
-	if acc.Email != "t5323@example.invalid" {
-		t.Errorf("账号邮箱 = %q,想要 %q", acc.Email, "t5323@example.invalid")
+	if acc.Email != email {
+		t.Errorf("账号邮箱 = %q,想要 %q", acc.Email, email)
 	}
 
 	tokenSt, err := openTokenStore(ts.tokens, dsn)
@@ -1639,6 +1645,90 @@ func TestOpenStoreErrorsNeverLeakDSNOrPassword(t *testing.T) {
 	}
 }
 
+// TestConfigFileWithoutDashNeverLeaksDSNPassword —— T53.37:
+//
+//	配置文件里写一行**不带 `-`** 的 DSN 开关(运维最常犯的错)
+//
+// ⇒ 这一行被回显进错误文本 ⇒ **口令一路走到 stderr** ⇒ 进日志/告警/工单。
+//
+// ⚠️ **为什么这条是端到端的** —— 单元层(cliconf)证明的是「解析器不吐口令」;
+//
+//	这一条证明的是**整条链**:配置文件 → 解析报错 → `exitCode` 打到 stderr。
+//
+// ⚠️ **探针只断言「真实值不出现」** —— 不去断言「`[口令已隐藏]` 出现没出现」
+// (那种断言恒真,测不出东西)。
+func TestConfigFileWithoutDashNeverLeaksDSNPassword(t *testing.T) {
+	const secret = "placeholder-secret-pw"
+	conf := filepath.Join(t.TempDir(), "gateway.conf")
+	content := "accounts-dsn=postgres://u:" + secret + "@127.0.0.1:1/db?sslmode=disable\n"
+	if err := os.WriteFile(conf, []byte(content), 0o600); err != nil {
+		t.Fatalf("写配置文件: %v", err)
+	}
+	var buf syncBuffer
+	code := exitCode([]string{"-config", conf, "serve"}, &buf)
+	// ⚠️ **非 0 退出码** —— 证明「确实走到了报错那条路」(不是「配置文件被忽略了」)。
+	if code == 0 {
+		t.Fatal("配置文件里有非法行却启动成功")
+	}
+	out := buf.String()
+	if strings.Contains(out, secret) {
+		t.Errorf("stderr 里有口令: %q", out)
+	}
+}
+
+// acquireOnly 领用「**就这一个号**」。
+//
+// ⚠️ **为什么单独抽出来** —— T53.25(Postgres)与它的**离线镜像**
+// (TestSchedulerRestrictPicksOnlyTheNamedAccount,SQLite)必须**用同一处**「点名」逻辑
+// ⇒ 「点名这一步是不是有牙」可以用**一条离线用例**证明
+// ⇒ 不必等到有 Postgres 的机器上才知道这一步被拿掉了。
+//
+// ⚠️ **点名 = `Acquire` 的第二个参数** —— `internal/pool/lease.go` 的 pickCandidates
+// 与 `internal/pool/loader.go` 的 restricted 分支都认它(allow 列表)。
+func acquireOnly(ctx context.Context, sch *pool.Scheduler, accID int64) (pool.Lease, error) {
+	return sch.Acquire(ctx, []int64{accID})
+}
+
+// TestSchedulerRestrictPicksOnlyTheNamedAccount —— T53.38(**离线镜像**):
+//
+//	「点名要哪个号 ⇒ 就只领那一个号」—— 这正是 T53.25 依赖的语义。
+//
+// ⚠️ **为什么要有这条离线镜像** —— T53.25 需要 Postgres ⇒ 本机是 SKIP
+// ⇒ 它的「有牙」在离线环境里**验不了** ⇒ 用这条 SQLite 版的把同一件事钉住。
+//
+// ⚠️ **探针怎么设计才有牙** —— 号 B 的 used_count 更少
+// ⇒ **不点名**时调度器会挑「最少使用」的 B
+// ⇒ 点名 A 就必须拿到 A ⇒ **去掉「点名」这一步 ⇒ 本条变红**。
+//
+// ⚠️ **本条不碰 Postgres** —— 用的是 t.TempDir() 里的真 SQLite ⇒ 离线、全绿。
+func TestSchedulerRestrictPicksOnlyTheNamedAccount(t *testing.T) {
+	ts := newTestStores(t)
+	ctx := context.Background()
+	st, err := openPoolStore(ts.accounts, "")
+	if err != nil {
+		t.Fatalf("打开账号库: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// 两个 fresh 号。
+	aID := insertAccount(t, ts.accounts, "t5338-a@example.invalid", pool.StatusFresh)
+	bID := insertAccount(t, ts.accounts, "t5338-b@example.invalid", pool.StatusFresh)
+	// ⚠️ **让 A 比 B 更「被用过」** —— 排序规则是「最少使用优先」
+	// ⇒ 不点名时调度器会挑 B ⇒ 点名才是有意义的。
+	if err := st.IncrementUsed(ctx, aID); err != nil {
+		t.Fatalf("记一次使用: %v", err)
+	}
+
+	sched := pool.NewScheduler(st, pool.SchedulerOptions{})
+	lease, err := acquireOnly(ctx, sched, aID)
+	if err != nil {
+		t.Fatalf("点名取号: %v", err)
+	}
+	if lease.Account.ID != aID {
+		t.Errorf("领到的账号 id = %d,想要 %d(点名了就只许领那一个;不点名会挑最少使用的 %d)", lease.Account.ID, aID, bID)
+	}
+}
+
 // TestTwoSchedulersShareOnePostgresAccount —— T53.25:
 //
 //	两个调度器共用一个 Postgres ⇒ 同一个号不会被两个节点同时领走。
@@ -1661,13 +1751,18 @@ func TestTwoSchedulersShareOnePostgresAccount(t *testing.T) {
 	}
 	defer func() { _ = st2.Close() }()
 
+	// ⚠️ **邮箱与设备 id 每次运行都必须唯一** ——
+	//   Postgres 是**持久**的 ⇒ 固定邮箱第二次跑就撞 UNIQUE 约束 ⇒ **假红**。
+	uniq := fmt.Sprintf("%d", time.Now().UnixNano())
+	email := "t5325-" + uniq + "@example.invalid"
+	deviceID := "test-device-id-t5325-" + uniq
 	accID, err := st1.InsertAccount(ctx, pool.Account{
-		Email:         "t5325@example.invalid",
+		Email:         email,
 		AccessToken:   "test-access-token",
 		RefreshToken:  "test-refresh-token",
 		Status:        pool.StatusFresh,
 		FingerprintID: browserfp.Templates()[0].ID,
-		DeviceID:      "test-device-id-t5325",
+		DeviceID:      deviceID,
 	})
 	if err != nil {
 		t.Fatalf("插入账号: %v", err)
@@ -1676,8 +1771,28 @@ func TestTwoSchedulersShareOnePostgresAccount(t *testing.T) {
 		t.Fatalf("插入账号返回的 id = %d,想要 > 0", accID)
 	}
 
-	s1 := pool.NewScheduler(st1, pool.SchedulerOptions{})
-	s2 := pool.NewScheduler(st2, pool.SchedulerOptions{})
+	// ⚠️ **两个节点各有自己的加载器** —— 模拟两个进程,别共用一个。
+	//   （生产接线里 `buildServer` 给每个进程装一个 `pool.Loader`。）
+	s1 := pool.NewScheduler(st1, pool.SchedulerOptions{
+		Candidates: pool.NewLoader(pool.LoaderOptions{Concurrency: 1}),
+	})
+	s2 := pool.NewScheduler(st2, pool.SchedulerOptions{
+		Candidates: pool.NewLoader(pool.LoaderOptions{Concurrency: 1}),
+	})
+
+	// ⚠️ **给两个调度器都点名「就这一个号」** ——
+	//   `Acquire(ctx, candidates)` 的第二个参数就是**候选 id 列表**(restrict),
+	//   `internal/pool/lease.go` 的 pickCandidates 与 `internal/pool/loader.go`
+	//   的 restricted 分支都认它。
+	//
+	//   ⚠️ **为什么必须点名** —— 不点名(= 传 nil)时,`pickCandidates` 会列出
+	//   **全库**的 fresh 号 ⇒ 「全库只有一个 fresh 号」这个前提在
+	//   **持久库 / 共享库**上**不成立**(本轮之前跑过的用例留下的 fresh 号还在)
+	//   ⇒ 两个调度器各领走**不同的**号 ⇒ 「恰好一个」变成「两个」⇒ **确定性假红**。
+	//   ⇒ 点名之后,断言**只考这一个号**,与库里有多少残留号无关。
+	//
+	// ⚠️ **点名那一步走 `acquireOnly`** —— 与它的离线镜像共用同一处逻辑
+	// ⇒ 「点名有没有牙」在离线环境里就验得了(见 TestSchedulerRestrictPicksOnlyTheNamedAccount)。
 
 	type outcome struct {
 		lease pool.Lease
@@ -1691,7 +1806,7 @@ func TestTwoSchedulersShareOnePostgresAccount(t *testing.T) {
 		go func(sch *pool.Scheduler) {
 			defer wg.Done()
 			<-start
-			l, err := sch.Acquire(context.Background(), nil)
+			l, err := acquireOnly(context.Background(), sch, accID)
 			out <- outcome{lease: l, err: err}
 		}(sch)
 	}
@@ -1705,6 +1820,11 @@ func TestTwoSchedulersShareOnePostgresAccount(t *testing.T) {
 		switch {
 		case r.err == nil:
 			acquired++
+			// ⚠️ **领到的必须是「我们点名的那一个号」** ——
+			//   断言收紧:不只是「恰好一个」,还要「就是那个号」。
+			if r.lease.Account.ID != accID {
+				t.Errorf("领到的账号 id = %d,想要 %d(两个调度器点名的是同一个号)", r.lease.Account.ID, accID)
+			}
 		case errors.Is(r.err, pool.ErrNoAvailableAccount):
 			noAccount++
 		default:

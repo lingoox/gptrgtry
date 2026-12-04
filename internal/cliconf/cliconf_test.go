@@ -107,6 +107,46 @@ func TestConfigFileArgs_BadLineReportsLineNumber(t *testing.T) {
 	}
 }
 
+// T53.37 配置文件里写了带口令的 DSN(漏了 `-`)⇒ 错误文本里**不许**有口令。
+//
+// ⚠️ **为什么这条要紧** —— 这一行原本是被 `%q` **原样**回显的
+// ⇒ 口令一路走到 stderr ⇒ 进日志/告警/工单。
+//
+// ⚠️ **探针只断言「真实值不出现」** —— 不去断言「`[口令已隐藏]` 出现没出现」
+// (那种断言恒真,测不出东西)。
+func TestConfigFileArgs_BadLineNeverEchoesDSNPassword(t *testing.T) {
+	const secret = "placeholder-secret-pw"
+	path := writeConf(t, "# 注释\naccounts-dsn=postgres://u:"+secret+"@127.0.0.1:1/db?sslmode=disable\n")
+	_, err := ConfigFileArgs(path)
+	if err == nil {
+		t.Fatal("不是开关的行应该报错")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, secret) {
+		t.Errorf("错误文本里有口令: %q", msg)
+	}
+	// ⚠️ **诊断价值要留住** —— 行号必须在(运维照着行号就能找到那一行)。
+	if !strings.Contains(msg, "第 2 行") {
+		t.Errorf("错误 = %v, want 提到「第 2 行」", err)
+	}
+}
+
+// T53.37 keyword/value 形态的 DSN(`host=… password=…`)也要脱敏。
+//
+// ⚠️ **为什么单开一条** —— PG 的 keyword/value 是**另一种**合法写法
+// ⇒ 只认 URL 形态就会让这种口令原样泄漏。
+func TestConfigFileArgs_BadLineNeverEchoesKeywordValuePassword(t *testing.T) {
+	const secret = "placeholder-secret-pw"
+	path := writeConf(t, "accounts-dsn=host=127.0.0.1 port=5432 password="+secret+" dbname=gptrgtry\n")
+	_, err := ConfigFileArgs(path)
+	if err == nil {
+		t.Fatal("不是开关的行应该报错")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("错误文本里有口令: %q", err.Error())
+	}
+}
+
 // T48.3 空开关(单独一个 -)要报错。
 func TestConfigFileArgs_EmptySwitch(t *testing.T) {
 	path := writeConf(t, "-proxy-file=proxies.txt\n-\n")
