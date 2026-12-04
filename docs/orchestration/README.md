@@ -179,10 +179,10 @@ acceptance:
 | P2 | imgapi 纯协议生图核心 | 6 | 0 | 3 | 0 | 2 | 11 |
 | P3 | 账号池 | 12 | 0 | 1 | 0 | 0 | 13 |
 | P4 | 网关 | 11 | 0 | 0 | 0 | 0 | 11 |
-| P5 | 分布式控制面 | 2 | 1 | 1 | 0 | 0 | 4 |
+| P5 | 分布式控制面 | 2 | 1 | 1 | 0 | 1 | 5 |
 | X | 横切 | 3 | 0 | 6 | 0 | 1 | 10 |
 
-**合计 60 张卡片**：✅ done 40 · 🔄 doing 1 · ⬜ todo 15 · ⚠️ blocked 0 · 👤 human 4
+**合计 61 张卡片**：✅ done 40 · 🔄 doing 1 · ⬜ todo 15 · ⚠️ blocked 0 · 👤 human 5
 
 **正在做（loop 优先处理）**：`P5-3`
 
@@ -253,5 +253,6 @@ acceptance:
 | [`P1-1`](tasks/P1-1.md) | 👤 human | v6-proxy 立项与接口契约 | ⬜ todo | — | 把 IPv6 段代理服务单独立项，约定统一 token 与账号凭证模型：账号+密码作为凭证… |
 | [`P2-7`](tasks/P2-7.md) | 👤 human | 真实账号端到端验收 | 👤 human | P2-6 | 用一个真实账号跑通登录 → 生图 → 下载 PNG，确认线上协议仍然有效。 |
 | [`P2-11`](tasks/P2-11.md) | 👤 human | 25 字段要不要加 platform 槽位（产品决策） | 👤 human | — | 决定 sentinel 的 25 字段里要不要加一个 platform 槽位，并给出结论与… |
+| [`P5-3-V`](tasks/P5-3-V.md) | 👤 human | 在一台有 PostgreSQL 的机器上验证跨节点账号池（契约套件 + 端到端） | 👤 human | P5-3 | 在一台装了 PostgreSQL 的机器上，把 P5-3 的三个 Postgres 实现跑… |
 | [`X-1`](tasks/X-1.md) | 👤 human | git 历史凭据处置 | 👤 human | — | 同 P0-8：处置历史提交里的真实凭据。 |
 <!-- END:SUMMARY -->
