@@ -5230,7 +5230,7 @@
   ① **brief 拍板**（责任划分：存储层负责脱敏）⇒ 不是实施者的自由发挥；
   ② 但全局硬约束与它**有张力** ⇒ 整枝评审要么在扫描器侧加一道**最小脱敏**，
   要么在 `pool.Store` 的接口注释里**写死**「错误文本不得含凭据（邮箱/token/代理口令）」。
-- **状态**：todo（**必须修**：`ExpiryFailure.Reason` 原样存 `err.Error()`（`internal/pool/expiry.go:119`），而扫描报告会进 P4-x 的可观测链路 ⇒ 将来任一存储层把凭据写进错误文本就会**泄凭据**，违反全局硬约束「错误信息里不回显凭据」；**为什么可以留**：现状**安全**（`internal/pool/sqlite` 的错误文本只含 id），且责任按 brief 已划给存储层 ⇒ 但扫描器侧仍需一道最小脱敏，或在 `pool.Store` 接口注释里写死约束；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-4](tasks/X-4.md)（整枝评审拍板））
+- **状态**：fixed（commit `57e3a8e` + `d15a844` —— 失败明细的 `Reason` 写入前一律过 `util.RedactText`；同时在 `pool.Store` 接口注释里写死「返回的错误文本不得含凭据」⇒ **两道防线**；额度巡检那条同类口子（M731 之外的 quota）也在修复轮 1 补上）
 
 ---
 
@@ -8265,7 +8265,7 @@
   （导入器**自己**的报错是干净的：只有行号、没有邮箱。）
 - **建议**：路径不进错误文本，或只保留**文件名**、或对路径做脱敏。
   ⚠️ 本条**要改 `cmd/gateway/import.go`**（逐字照抄方案 §3.5 的文件）⇒ 要改得**先改方案**。
-- **状态**：todo（**必须修**：`cmd/gateway/import.go` 的 `fmt.Errorf("打开导入文件: %w", err)` 的错误文本**含完整路径** ⇒ 运维若用邮箱命名导入文件，**邮箱就进了错误文本**，与全局约束「错误信息里不回显凭据」擦边；**为什么可以留**：导入器**自己**的报错是干净的（只有行号、没有邮箱）⇒ 属边角，但**必须**由整分支评审拍板（路径不进错误文本，或只保留文件名 / 对路径脱敏）；⚠️ 要改 `cmd/gateway/import.go`（逐字照抄方案 §3.5 的文件）⇒ **得先改方案**；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-4](tasks/X-4.md)（整枝评审拍板））
+- **状态**：fixed（commit `57e3a8e` —— `cmd/gateway/import.go` 的错误文本**不再带路径**（取 `*fs.PathError` 的底层原因重包），且 `errors.Is(err, fs.ErrNotExist)` **仍成立**）
 
 ---
 
@@ -10044,7 +10044,7 @@
   ⚠️ 薄转发本身是**卡片明确允许**的（「不许留副本、不许留『薄封装转发』以外的重复逻辑」）⇒ **不是缺陷**。
 - **处置建议**：将来若要连转发一起删（连同本包调用点改成 `util.RedactSecrets`），
   一并把包级注释改成指向 `internal/util`；**不要**只删转发不改注释。
-- **状态**：todo（**文档准确性**，不阻塞）
+- **状态**：fixed（commit `57e3a8e` —— `internal/imgapi` 的包级注释与 `redactSecrets` 薄转发的注释都改成明确指向 `internal/util`；转发按卡片要求保留）
 
 ## M730 · 上游示例 URL 的**可读性回退**：统一成 `util.RedactProxy` 后，`xxxxx@host` 被**邮箱规则**认走
 
@@ -10060,3 +10060,107 @@
 - **处置建议**：若要修，方向是「**代理脱敏之后再跑一遍邮箱规则**」或「让代理脱敏产出的 `xxxxx` 不再进邮箱规则」——
   **不要**靠收窄 URL 正则来解（那会把形状知识散到第二个地方）。
 - **状态**：todo（**诊断价值**方向，方向安全 ⇒ 不阻塞）
+
+## M731 · 裸形态代理地址（`user:pass@host:port` / `host:port:user:pass`）的口令过 `util.RedactText` **仍在**
+
+- **来源卡**：[X-12](tasks/X-12.md) 任务评审 **I-1**（协调方复核确认）
+- **位置**：`internal/util/text.go` 的 `RedactText`（URL 形状走 `urlInTextRe`，其余走 `RedactSecrets`）
+- **事实**：`urlInTextRe` 只认 `scheme://` 开头；`emailRe` 要「字母顶级域」⇒
+  `user:pass@host:port` 这种**裸形态**两道都不认 ⇒ 口令**原样**留在文本里。
+- **为什么重要**：**凭据面**（代理口令是凭据）⇒ 方向上该修。
+  ⚠️ 但**这是卡片自身定的口径留下的洞**（`RedactText` 的定义就是「URL 形状 + 凭据词」），不是实现跑偏。
+- **处置建议**：修它要动 `RedactProxy` 的**形状判据**（它现在只认三种形态）⇒ 会碰 X-6 已归档的语义
+  ⇒ **归整枝评审（X-4）**，且要与 M721（掩码标记硬编码）一起做。
+- **状态**：todo（**必须修**方向；本轮 X-12 明确不碰）
+
+## M732 · 判死理由那处 `util.RedactText` **无用例有牙**
+
+- **来源卡**：[X-12](tasks/X-12.md) 修复轮 1 · 协调方独立验收的变异④
+- **位置**：`internal/pool/refresh.go` 里 `RefreshFailure.Reason` 的**判死（Deaths）**写入点
+- **事实**：把那处 `util.RedactText(outcome.reason)` 去掉 ⇒ **全量测试依然全绿** ⇒ 没有用例钉住它。
+- **为什么重要**：**防御纵深缺护栏**（不是「唯一的防线」—— 判死理由通常是我们自己写的短标签，
+  如 `refresh_token_invalidated` ⇒ 本身不含凭据）⇒ 属 Minor，不进修复循环。
+- **处置建议**：补一条用例（判死理由里带邮箱/DSN 口令 ⇒ 报告里看不到真实值）。
+- **状态**：todo（Minor，方向安全）
+
+## M733 · `internal/pool` 的**包级注释里没写死「报告的每一段文本都要过 `util.RedactText`」**
+
+- **来源卡**：[X-12](tasks/X-12.md) 修复轮 1 · 实现者顾虑 1
+- **位置**：`internal/pool` 的包级注释
+- **事实**：修复轮 1 选了方案 (b) ⇒ `releaseFailureReason` **只拼字符串、不脱敏**，
+  脱敏统一在**写进报告的写入点**做（当前 6 处写入点已全部补齐）。
+  ⇒ **将来新增报告写入点而忘了过 `util.RedactText`，就会漏**（而没有编译期或测试期的提醒）。
+- **为什么重要**：这是**约定没有落到纸面** ⇒ 下一个人加写入点时看不到规则。
+- **处置建议**：在 `internal/pool` 的包级注释里写死这条规则（哪个字段是「产品产物」、写入前必须过哪一道）。
+- **状态**：todo（文档 + 约定固化，方向安全）
+
+## M734 · 扫描器/刷新器的**顶层错误**仍原样返回存储层文本
+
+- **来源卡**：[X-12](tasks/X-12.md) 实现者顾虑 1
+- **位置**：`internal/pool/expiry.go` 与 `internal/pool/refresh.go` 里 `Sweep` 返回的那个顶层 error
+- **事实**：扫描器的**失败明细**已经过了 `util.RedactText`；但 `Sweep` 本身返回的那个 error
+  （来自 `ListExpired` / `ClaimForMaintenanceIDs` 等）**原样**来自存储层。
+- **为什么重要**：这条路径的文本**只受 `pool.Store` 契约**（本卡新写死的那条）保护
+  ⇒ 不是洞，但**少一道**。⇒ **刻意取舍**：给顶层错误脱敏会**破坏 `errors.Is` 分类**
+  （调用方要靠 `ErrLeaseLost` / `ErrNotFound` 判定）⇒ 方向上宁可保留分类。
+- **处置建议**：不单独修；靠 `pool.Store` 契约兜住即可（契约已写死）。
+- **状态**：accepted（**刻意取舍**：错误分类不许丢；契约兜底）
+
+## M735 · `openFileReason` 的**兜底/nil 分支无用例**
+
+- **来源卡**：[X-12](tasks/X-12.md) 任务评审 **m-2**
+- **位置**：`cmd/gateway/import.go` 的 `openFileReason`
+- **事实**：主路径（`*fs.PathError` ⇒ 取底层原因）有用例；**兜底分支**（错误不是 `*fs.PathError`，
+  于是把路径从文本里抹掉再重包）与 **nil 分支**没有用例。
+- **为什么重要**：覆盖率缺口（兜底路径难触发 ⇒ 难测）⇒ Minor。
+- **处置建议**：补一条「错误不是 `*fs.PathError`」的用例（可用一个自定义 error 触发）。
+- **状态**：todo（Minor）
+
+## M736 · `TestRedactText_SameAsProxyErrText` **近乎恒真**，且两边 `TrimSpace` 口径不一致
+
+- **来源卡**：[X-12](tasks/X-12.md) 任务评审 **m-3**
+- **位置**：`internal/util/text_test.go`
+- **事实**：该用例断言 `RedactText` 与 `proxyErrText` 的结果一致，而两者现在**共用**同一个实现
+  ⇒ 断言近乎恒真；且 `proxyErrText` 末尾有 `TrimSpace`、而 `RedactText` 没有 ⇒ 两边口径本就不完全一致。
+- **为什么重要**：**恒真断言没有牙**（项目硬约束：不要恒真断言）⇒ Minor。
+- **处置建议**：要么改成断言**具体行为**（例如「`RedactText` 不做 TrimSpace、`proxyErrText` 做」，
+  把口径差显式写下来），要么删掉这条恒真用例。
+- **状态**：todo（Minor）
+
+## M737 · 实现报告的**措辞**：BASE 写错 + 「`errors.As` 仍成立」说过了
+
+- **来源卡**：[X-12](tasks/X-12.md) 任务评审 **m-1 / m-5**
+- **事实**：
+  ① 报告里 BASE 写成 `fade309`（应是派发那一提交 `a371661`）；
+  ② 报告 §六.3 写「`errors.As` 仍成立」—— 实测 `As(*fs.PathError)` = **false**，
+     卡片只要求 `errors.Is(err, fs.ErrNotExist)` 成立（那条**成立** ✔）。
+- **为什么重要**：**归档记录与事实不符** ⇒ 读者会被误导（以为 `errors.As` 也保住了）。
+- **处置建议**：订正报告措辞（归档前改一句即可）。
+- **状态**：todo（文档准确性）
+
+## M738 · `util.RedactText` 会把 URL 的 **query / fragment 抹掉**
+
+- **来源卡**：[X-12](tasks/X-12.md) 实现者顾虑 4
+- **位置**：`internal/util/text.go` 的 `RedactText`（复用 `RedactProxy` 的既有语义）
+- **事实**：`RedactProxy` 处理整条地址时会连 **query / fragment** 一起重写 ⇒
+  `RedactText` 用在**需要保留 query 的诊断文本**上会丢信息。
+- **为什么重要**：方向对（宁可丢信息），但**将来会踩坑** ⇒ Minor。
+- **处置建议**：用之前先想清楚「这段文本里的 query 还要不要」；
+  若要保留 ⇒ 给 `RedactText` 加一个保留 query 的变体（**不要**改 `RedactProxy` 的既有语义）。
+- **状态**：todo（诊断价值方向）
+
+## M739 · 真实 SDK 会话 id 与三个真实出口 IP 曾硬编码在**受版本控制的文件**里
+
+- **来源卡**：[X-12](tasks/X-12.md) 轮次中另一个会话的脱敏提交（`960de0d`）
+- **位置**：`docs/capture/2026-11-30-auth-openai-registration-flow.md`、
+  `docs/superpowers/plans/2026-11-30-p1-pure-protocol-registration-login.md`、
+  `internal/fingerprint/fingerprint_test.go`、`internal/turnstile/turnstile_test.go`
+- **事实**：那几处硬编码的是**一次真实浏览器会话**的 SDK 会话 id 与作者本机的**真实出口 IP**
+  ⇒ 属「真实标识进仓库」。已由 `960de0d` 脱敏（会话 id → 全零 UUID、IP → RFC 5737 文档网段），
+  且其中一个 fixture 的 requirements 是 **base64(JSON)** ⇒ 明文 grep 搜不到 ⇒ 那一段用**重新加密**处理。
+- **为什么重要**：⚠️ **旧历史已经被推到 GitHub**（私有仓 `lingoox/gptrgtry`）⇒ 真值**仍在远端历史里**
+  ⇒ 残留风险记在 [P0-8](tasks/P0-8.md) / [X-1](tasks/X-1.md)（用户已知情接受）。
+  ⇒ 工作树这一层已干净（`960de0d`）。
+- **处置建议**：若日后要把仓库转**公开** ⇒ 必须先做历史改写（另一个会话已在做）+ force push；
+  且改写后要用「明文 + base64 + base64 内嵌」三路扫描复核（脚本在协调方的临时目录里）。
+- **状态**：todo（**必须修**：真值在远端历史里 ⇒ 公开前必须改写历史并 force push；否则维持知情接受）
