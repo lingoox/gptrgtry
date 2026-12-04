@@ -738,7 +738,7 @@ internal/pool/refresh.go
 |---|---|---|---|
 | 1 | **`d5bfc7c6cf0e5c541677cd5046fa43bcae2ced37`**<br>(短号 `d5bfc7c`) | `feat(gateway): 三个 DSN 开关 + open*Store 改返回接口(DSN 非空=>Postgres);M672/M676` | 实现 + 测试(12 个文件) |
 | 2 | **`f02364e2149f3fbd019283753df9f7c15624080d`**<br>(短号 `f02364e`) | `test(gateway): T53.24 的日志检查改走进程入口(exitCode),让它真的有牙` | 只改 `cmd/gateway/main_test.go` |
-| 3 | (本报告的提交号见下方) | `docs: P5-3 Task 5 报告` | 只改 `docs/orchestration/reports/P5-3-task5-report.md` |
+| 3 | **`8e1d925`** | `docs: P5-3 Task 5 报告` | 只改 `docs/orchestration/reports/P5-3-task5-report.md` |
 
 ⚠️ **为什么是三个提交而不是简报 §11 说的两个** ——
 §11 的提交 1 写完之后,本卡**自查发现 T53.24 的日志检查是假牙**
