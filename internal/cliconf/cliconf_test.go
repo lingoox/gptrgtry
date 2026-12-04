@@ -294,9 +294,29 @@ func TestConfigFileArgs_BadLineWithSpacesAroundEquals(t *testing.T) {
 			secret: "placeholder-tab-secret",
 		},
 		{
-			name:   "凭据值里带空格",
+			// ⚠️ **这条的尾巴自带 `secret`** ⇒ 即便「值不吃到行尾」,
+			//   尾巴也会被**另一条规则**（孤零零的含凭据词片段 ⇒ 整段抹掉）顺手抹掉
+			//   ⇒ **这条断言恒真,测不到「值吃到行尾」那一层**
+			//   ⇒ 有牙的是下面两条尾巴**不含凭据词**的用例。
+			name:   "凭据值里带空格(尾巴自带凭据词)",
 			line:   "control-secret=my placeholder-space-secret",
 			secret: "placeholder-space-secret",
+		},
+		{
+			// ⚠️ **尾巴不许含任何凭据词**（secret/token/password/passwd/
+			//   passphrase/apikey/api-key/key/credential/auth）
+			//   —— 否则尾巴会被**另一条规则**顺手抹掉 ⇒ 断言又变成恒真。
+			name:   "凭据值里带空格(尾巴不含凭据词)",
+			line:   "control-secret=my placeholder-tail-value",
+			secret: "placeholder-tail-value",
+		},
+		{
+			// ⚠️ **同一层、没有 `=` 的那一支** —— 「值吃到行尾」在
+			//   `scanFragments` 里有**两处**（有 `=` 的分支 / 没有 `=` 的分支）
+			//   ⇒ 两处都要有用例钉住。
+			name:   "凭据值里带空格(没有等号,尾巴不含凭据词)",
+			line:   "control-secret my placeholder-tail-value",
+			secret: "placeholder-tail-value",
 		},
 		{
 			name:   "带空格的代理口令(四段式)",
@@ -311,6 +331,107 @@ func TestConfigFileArgs_BadLineWithSpacesAroundEquals(t *testing.T) {
 		{
 			name:   "带空格的代理口令(URL 形态)",
 			line:   "proxy = http://bob:placeholder-proxy-pw@1.2.3.4:8080",
+			secret: "placeholder-proxy-pw",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, c.secret) {
+				t.Errorf("错误文本里有凭据: %q", msg)
+			}
+			// ⚠️ **诊断价值要留住** —— 行号在、「不是开关」这个提示在。
+			if !strings.Contains(msg, "第 1 行") {
+				t.Errorf("错误 = %v, want 提到「第 1 行」", err)
+			}
+			if !strings.Contains(msg, "不是开关") {
+				t.Errorf("错误 = %v, want 提到「不是开关」", err)
+			}
+		})
+	}
+}
+
+// T53.45 孤零零的一个含凭据词片段（F6 · N4）—— 它自己更可能是那个值。
+//
+// ⚠️ **为什么单开这一组** —— 运维把**值**单独写一行（`-` 漏了、键也漏了）
+// ⇒ 这一行正好会被回显 ⇒ 那就是**整条凭据**进 stderr ⇒ 进日志/告警/工单。
+// ⇒ 这一层（`maskAll`：孤零零的含凭据词片段整段抹掉）是上一轮新加的，
+// 但**没有用例钉住** ⇒ 摘掉它 `go test ./internal/cliconf/` 仍然全绿。
+//
+// ⚠️ **断言挑「真正会被摘掉的那一段」** —— 断言 `control-secret` 不出现；
+// **不**断言「`***` 出现没出现」（那种断言恒真，测不出东西）。
+//
+// ⚠️ **每个用例一个文件** —— `ConfigFileArgs` 遇到**第一个**非法行就返回。
+func TestConfigFileArgs_BadLineMasksLoneSensitiveFragment(t *testing.T) {
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+	}{
+		{
+			name:   "孤零零的凭据键名",
+			line:   "control-secret",
+			secret: "control-secret",
+		},
+		{
+			name:   "孤零零的凭据值",
+			line:   "placeholder-credential",
+			secret: "placeholder-credential",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, c.secret) {
+				t.Errorf("错误文本里有凭据: %q", msg)
+			}
+			// ⚠️ **诊断价值要留住** —— 行号在、「不是开关」这个提示在。
+			if !strings.Contains(msg, "第 1 行") {
+				t.Errorf("错误 = %v, want 提到「第 1 行」", err)
+			}
+			if !strings.Contains(msg, "不是开关") {
+				t.Errorf("错误 = %v, want 提到「不是开关」", err)
+			}
+		})
+	}
+}
+
+// T53.46 裸代理地址（F6 · N6）—— 一行里只有一个代理地址时，它自己就是值。
+//
+// ⚠️ **为什么单开这一组** —— 规则 B 原本只在「键 = 值」的片段上生效
+// ⇒ 一行里**只有一个**裸代理地址（运维把 `-proxy=…` 的开关名整段漏了）时
+// ⇒ 代理口令**原文**进 stderr。
+// ⇒ 这一层（裸片段也走规则 B）是上一轮新加的，但**没有用例钉住**
+// ⇒ 摘掉它 `go test ./internal/cliconf/` 仍然全绿。
+//
+// ⚠️ **断言挑「真正会被摘掉的那一段」** —— 断言 `placeholder-proxy-pw` 不出现；
+// **不**断言「`xxxxx` 出现没出现」（那种断言恒真）。
+//
+// ⚠️ **每个用例一个文件** —— `ConfigFileArgs` 遇到**第一个**非法行就返回。
+func TestConfigFileArgs_BadLineMasksBareProxyCredentials(t *testing.T) {
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+	}{
+		{
+			name:   "裸的四段式代理地址",
+			line:   "1.2.3.4:8080:bob:placeholder-proxy-pw",
+			secret: "placeholder-proxy-pw",
+		},
+		{
+			name:   "裸的 user:pass@host:port",
+			line:   "bob:placeholder-proxy-pw@1.2.3.4:8080",
 			secret: "placeholder-proxy-pw",
 		},
 	}
