@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-05 02:43:15",
+  "generated_at": "2026-12-05 02:59:14",
   "counts": {
     "done": 47,
-    "doing": 0,
+    "doing": 1,
     "todo": 14,
     "blocked": 1,
     "human": 5
   },
-  "next": null,
+  "next": "X-15",
   "next_todo": null,
-  "in_flight": [],
+  "in_flight": [
+    "X-15"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -986,6 +988,23 @@
       "updated": "2026-12-05",
       "commit": "6cc07df",
       "file": "docs/orchestration/tasks/X-14.md"
+    },
+    {
+      "id": "X-15",
+      "title": "生图链路的读取要有界、超限不丢整次调用（M28 + M21 + M29）",
+      "phase": "X",
+      "tier": "next",
+      "status": "doing",
+      "deps": [],
+      "stage": "impl",
+      "fix_round": "",
+      "goal": "把 internal/imgapi 里三处「读取没有边界 / 边界没有牙」的口子收掉：① SSE 一帧超 8MB 时整条流连同已解析的事件一起被丢掉（一次生图白费，连同那个 540 秒有效期的 sentinel token）（M28）② postJSON / getJSON / runConversation 的错误分支都用 io.ReadAll 无上限读响应体（M21）③ 资产元数据 download_url 缺失时的 url 回退分支没有用例钉住（删掉它全套测试仍绿）（M29）。",
+      "result": "SSE 超长帧只跳那一帧、不丢已解析的事件、并且「一张图都没拿到」时必须报错而不是静默返回空结果；所有响应体读取都有上限且超限时给出明确错误；url 回退分支有用例有牙。",
+      "human_only": false,
+      "agent": "impl=subagent(a89be0a35ca6636e3)",
+      "updated": "2026-12-05",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-15.md"
     },
     {
       "id": "P0-7",
