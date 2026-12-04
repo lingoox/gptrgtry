@@ -1,6 +1,7 @@
 package imgapi
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -45,7 +46,7 @@ func TestRedactProxy_NeverEchoesPassword(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := redactProxy(tc.raw)
+			got := util.RedactProxy(tc.raw)
 			if strings.Contains(got, secret) {
 				t.Fatalf("输出泄漏了口令:%q", got)
 			}
@@ -67,11 +68,11 @@ func TestRedactProxy_NeverEchoesPassword(t *testing.T) {
 
 // 口令里带冒号/带 @ 时也不能漏。
 func TestRedactProxy_ObfuscatedPassword(t *testing.T) {
-	got := redactProxy("1.2.3.4:8080:bob:super:secret")
+	got := util.RedactProxy("1.2.3.4:8080:bob:super:secret")
 	if strings.Contains(got, "super") || strings.Contains(got, "secret") {
 		t.Fatalf("输出泄漏了口令:%q", got)
 	}
-	got = redactProxy("bob:super@secret@1.2.3.4:8080")
+	got = util.RedactProxy("bob:super@secret@1.2.3.4:8080")
 	if strings.Contains(got, "super") || strings.Contains(got, "secret") {
 		t.Fatalf("输出泄漏了口令:%q", got)
 	}
@@ -79,7 +80,7 @@ func TestRedactProxy_ObfuscatedPassword(t *testing.T) {
 
 // 空串不该变成 "***"(那是「有东西但看不懂」的意思)。
 func TestRedactProxy_Empty(t *testing.T) {
-	if got := redactProxy(""); got != "" {
+	if got := util.RedactProxy(""); got != "" {
 		t.Fatalf("空串脱敏=%q", got)
 	}
 }
@@ -98,8 +99,10 @@ func TestRedactProxy_IsTheSharedImplementation(t *testing.T) {
 		"1.2.3.4:8080",
 		"这不是一个代理地址",
 	} {
-		if got, want := redactProxy(raw), util.RedactProxy(raw); got != want {
-			t.Errorf("redactProxy(%q)=%q,共享实现给的是 %q", raw, got, want)
+		// 代理错误文本里的地址必须与共享实现给的一模一样。
+		err := proxyError("set proxy", raw, errors.New("boom"))
+		if want := util.RedactProxy(raw); !strings.Contains(err.Error(), want) {
+			t.Errorf("代理错误文本=%q,应该含共享实现给的地址 %q", err.Error(), want)
 		}
 	}
 }

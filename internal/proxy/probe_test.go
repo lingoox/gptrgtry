@@ -40,13 +40,39 @@ func TestProber_ProbeErrorDoesNotLeakPassword(t *testing.T) {
 	}
 	msg := err.Error()
 
-	// 口令必须已经被抹成 xxxxx(Redact 的行为)。
-	if !strings.Contains(msg, "xxxxx") {
-		t.Errorf("错误文本里没有 xxxxx(脱敏痕迹): %v", err)
+	// ⚠️ **不许断言 util 的掩码字面量**("xxxxx"):那是 internal/util 的
+	// **实现细节** ⇒ util 哪天改标记,这个用例就假红(账本 **M721**)。
+	// 改成断言「**host:port 还在**」—— 诊断价值才是本用例真正要钉的东西。
+	if !strings.Contains(msg, "127.0.0.1:9") {
+		t.Errorf("错误文本里没有代理地址的 host:port: %v", err)
 	}
 	// ⚠️ 口令本身绝不许出现。
 	if strings.Contains(msg, password) {
 		t.Errorf("错误文本里出现了口令: %v", err)
+	}
+}
+
+// 「无协议写法」的代理地址(上游原样回显)⇒ 口令不许出现在文本里。
+//
+// ⚠️ 这一条钉的是「**原始地址逐字替换**」那一步 ——
+// 裸形态(`user:pass@host:port`)**不是 URL** ⇒ 「文本里像 URL 的片段」那条规则
+// 认不出来 ⇒ **只有逐字替换能挡住它**。
+// 而上游(tls-client)是**原样回显**地址的 ⇒ 少了这一步,口令就出去了。
+func TestProxySetErrorBareAddressCarriesNoPassword(t *testing.T) {
+	// ⚠️ 占位口令不带任何凭据词(否则别的规则会顺手抹掉 ⇒ 断言恒真);
+	// 主机用 127.0.0.1(域名会被邮箱规则认走 ⇒ 同样恒真)。
+	const password = "not-a-real-pw-4821"
+	const bare = "testuser:" + password + "@127.0.0.1:18081"
+
+	upstream := errors.New("invalid url `" + bare + "`")
+	err := proxySetError(bare, upstream)
+	text := err.Error()
+
+	if strings.Contains(text, password) {
+		t.Fatalf("错误文本里出现了代理口令:%q", text)
+	}
+	if strings.Contains(text, bare) {
+		t.Fatalf("错误文本里出现了原始代理地址:%q", text)
 	}
 }
 

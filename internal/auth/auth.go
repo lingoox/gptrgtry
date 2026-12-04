@@ -8,12 +8,9 @@ package auth
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"regexp"
-	"strings"
 	"time"
 
 	"gptrgtry/internal/browserfp"
@@ -202,11 +199,13 @@ func NewClient(cfg Config) (*Client, error) {
 
 // proxyNotAppliedError 拼「代理没生效」那条错误 —— want 与 got **都**脱敏。
 //
-// ⚠️ 口径必须一致:want 走 proxy.Redact,got 也必须走 ——
+// ⚠️ 口径必须一致:want 脱敏,got 也必须脱敏 ——
 // got 是上游 GetProxy() 给回来的值(回滚后可能是空串,也可能是别的地址),
 // 它同样可能带 `user:pass@` 的**代理口令** ⇒ 原样拼进去就漏了。
+//
+// ⚠️ **实现已下沉到 internal/util.ProxyNotAppliedError** —— 三个包共用一份。
 func proxyNotAppliedError(want, got string) error {
-	return fmt.Errorf("auth: proxy not applied (want %s, got %q)", proxy.Redact(want), proxy.Redact(got))
+	return util.ProxyNotAppliedError("auth: ", want, got)
 }
 
 // proxySetError 拼「代理设置失败」那条错误 —— 文本里**不许**出现原始地址。
@@ -215,117 +214,19 @@ func proxyNotAppliedError(want, got string) error {
 // `invalid url `<地址>`, make sure to specify full url like …`,
 // url.Parse 的 *url.Error 里是 `parse "<地址>": <理由>` —— 都是**原样回显**。
 //
-// ⚠️ 形状知识只有一份 —— 脱敏走 proxy.Redact(= internal/util.RedactProxy)。
+// ⚠️ **实现已下沉到 internal/util.NewProxyError** —— 它是全仓**唯一**的一份
+// 「代理错误拼装 + 链上脱敏 + 凭据词脱敏」(internal/imgapi 与 internal/proxy
+// 也用它,账本 **M727**)⇒ 三处不会漂。
+//
+// ⚠️ **形状知识只有一份** —— 脱敏走 internal/util.RedactProxy(账本 **M725**)。
+//
+// ⚠️ 展示的是**规范形态**(norm)—— 那才是本包真正发出去的地址;
+// 逐字替换时**两种形态都换**(rawProxy 在前、norm 在后):
+// 规范形态 `http://user:pass@host:port` 里**含有**裸形态
+// `user:pass@host:port` ⇒ 先换哪一个,占位符的形状不一样。
 func proxySetError(rawProxy, norm string, err error) error {
-	return &proxyErr{
-		addr: proxy.Redact(norm),
-		text: proxyErrText(rawProxy, norm, err),
-		raw:  rawProxy,
-		norm: norm,
-		err:  err,
-	}
+	return util.NewProxyError("auth: set proxy", norm, []string{rawProxy, norm}, err)
 }
-
-// proxyErr 是「代理相关」的错误:文本里只有脱敏后的地址与抹过的理由。
-//
-// ⚠️ **Unwrap 交回的是「脱敏副本」,不是原错误** ——
-// 顶层文本干净**不代表错误链干净**:调用方若写
-// `var ue *url.Error; errors.As(err, &ue)`,再打印 ue.Error() 或 ue.URL,
-// **代理口令就又出来了**。
-type proxyErr struct {
-	addr string
-	text string
-	// raw / norm 是**原始**与**规范**两种形态的代理地址 ——
-	// 只用于「逐字替换」时命中,**绝不**进任何文本。
-	raw  string
-	norm string
-	err  error
-}
-
-// Error 给出脱敏后的文本。
-func (e *proxyErr) Error() string {
-	if e.text == "" {
-		return fmt.Sprintf("auth: set proxy: %s", e.addr)
-	}
-	return fmt.Sprintf("auth: set proxy: %s: %s", e.addr, e.text)
-}
-
-// Unwrap 交回内层错误的**脱敏副本** —— 绝不交回原错误。
-//
-// 两条分支:
-//  1. 内层是 *url.Error ⇒ 交回**副本**:URL 走脱敏(util.RedactProxy ——
-//     全仓唯一的代理形状知识),内层理由走 proxyErrText;
-//  2. 内层不是 *url.Error(上游 newConnectDialer 的 `invalid url …` 是 errors.New,
-//     **复制不了**)⇒ 原文本本来就干净就交回原错误(保住 errors.Is / errors.As);
-//     不干净就交回一份「文本已脱敏、**不再往下 Unwrap**」的包装
-//     —— 宁可丢语义,也不能把口令留在错误链里。
-func (e *proxyErr) Unwrap() error {
-	if e.err == nil {
-		return nil
-	}
-	var ue *url.Error
-	if errors.As(e.err, &ue) && ue != nil {
-		ue2 := *ue
-		ue2.URL = util.RedactProxy(ue.URL)
-		if ue2.Err != nil {
-			ue2.Err = &proxyInnerErr{err: ue2.Err, text: proxyErrText(e.raw, e.norm, ue2.Err)}
-		}
-		return &ue2
-	}
-	if e.text == strings.TrimSpace(e.err.Error()) {
-		return e.err
-	}
-	return &proxyInnerErr{err: e.err, text: e.text}
-}
-
-// proxyInnerErr 是「文本已脱敏、**不再往下 Unwrap**」的内层错误。
-//
-// 为什么要有它:内层错误有时**不可复制**(上游的 errors.New),
-// 而它的文本又**带凭据** ⇒ 交回原错误就等于把口令留在错误链里。
-type proxyInnerErr struct {
-	err  error
-	text string
-}
-
-// Error 给出脱敏后的文本。
-func (e *proxyInnerErr) Error() string { return e.text }
-
-// Unwrap 返 nil —— 链到此为止(原错误不许再进链)。
-func (e *proxyInnerErr) Unwrap() error { return nil }
-
-// proxyErrText 把代理相关的底层错误文本抹成「不带凭据」的形状。
-//
-// 两步(从严):
-//  1. **原始地址逐字**换成占位符 —— 上游是**原样回显**的,逐字替换就命中。
-//     两种形态都换:cfg.Proxy 的原始写法与 Normalize 之后的规范形态
-//     (上游拿到的是规范形态那一串);
-//  2. 文本里夹带的 **URL** 走 util.RedactProxy(全仓唯一的代理脱敏实现)
-//     —— 兜住「换种写法」(例如密码里的 @ / : 被转义后逐字替换落空的那种)。
-//
-// ⚠️ 代价:地址在**理由**里被抹成占位符(诊断价值少一点)——
-// 但消息里另外带着**脱敏后的地址**(host / 端口 / 用户名的形状都还在)。
-func proxyErrText(rawProxy, norm string, err error) string {
-	if err == nil {
-		return ""
-	}
-	text := err.Error()
-	for _, addr := range []string{rawProxy, norm} {
-		// ⚠️ 空串不能进 ReplaceAll —— 那会把每个字符之间都插上占位符。
-		if addr == "" {
-			continue
-		}
-		text = strings.ReplaceAll(text, addr, "<proxy>")
-	}
-	text = urlInTextRe.ReplaceAllStringFunc(text, util.RedactProxy)
-	return strings.TrimSpace(text)
-}
-
-// urlInTextRe 认出错误文本里夹带的 URL。
-//
-// ⚠️ 与 internal/imgapi 里的同名规则一样,但**各写各的** ——
-// imgapi 是纯协议库(不许 import internal/proxy),auth 也不许 import internal/imgapi
-// ⇒ 两边只能各有一份。脱敏本身仍然只有一份(util.RedactProxy)。
-var urlInTextRe = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]+`)
 
 // setDeviceCookie 设置 oai-did cookie(Domain=.openai.com),
 // auth.openai.com 与 sentinel.openai.com 都要带它(抓包实测)。

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"gptrgtry/internal/httpclient"
+	"gptrgtry/internal/util"
 )
 
 // downloadAsset 下载一个图片资产。
@@ -207,14 +208,17 @@ func transportErrText(rawURL string, err error) string {
 	text = urlInTextRe.ReplaceAllStringFunc(text, redactURL)
 	// 兜底:按**键名**抹键值对(见 secretKVRe 的注释)。
 	text = secretKVRe.ReplaceAllString(text, "${1}=***")
-	// 最后再过一遍 redactSecrets:cookie / Bearer / JWT / 邮箱 / `token: xxx`
+	// 最后再过一遍凭据词脱敏:cookie / Bearer / JWT / 邮箱 / `token: xxx`
 	// 这些形态**不是「键=值」**,上面的规则一条都认不出来。
-	// (redactSecrets 原来只在「构造上游错误消息」时被调用 ⇒ transport 文本
+	// (凭据词脱敏原来只在「构造上游错误消息」时被调用 ⇒ transport 文本
 	//  一条都没过 ⇒ 与「邮箱一律不进错误文本」这条硬约束擦边。)
+	//
+	// ⚠️ **实现已下沉到 internal/util.RedactSecrets**(全仓唯一的一份,
+	// internal/auth 与 internal/proxy 现在也用它,账本 **M728**)。
 	//
 	// ⚠️ **幂等**:已经是 "***" 的值不会被二次破坏
 	// (labelledSecretRe 的值字符集不含 "*" ⇒ "sig=***" 匹配不上)。
-	text = redactSecrets(text)
+	text = util.RedactSecrets(text)
 	return strings.TrimSpace(text)
 }
 

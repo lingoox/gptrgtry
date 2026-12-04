@@ -112,6 +112,35 @@ func TestNewClient_ProxyErrorCarriesNoProxyPassword(t *testing.T) {
 	}
 }
 
+// 凭据词(token= / 邮箱 / JWT / cookie)在代理错误文本里必须被兜住。
+//
+// ⚠️ 这是 X-11 给 internal/auth **新加**的行为(账本 **M728**):
+// 以前 internal/auth **没有**凭据词脱敏 ⇒ 上游在错误文本里回显
+// `token=…` / 邮箱 / `Bearer …` 这类自由文本时,那些东西会一路带进
+// 巡检报告 ⇒ 现在一律被抹掉。
+//
+// ⚠️ 断言查的是**真实值**不出现,不是「"***" 出现没出现」(后者恒真)。
+func TestProxySetErrorRedactsCredentialWords(t *testing.T) {
+	clearOpenAIEnv(t)
+
+	upstream := errors.New("invalid url `" + testProxyNorm +
+		"`, upstream said token=abc123XYZ and mail leaky@example.invalid")
+
+	err := proxySetError(testProxyRaw, testProxyNorm, upstream)
+	text := err.Error()
+
+	if strings.Contains(text, "abc123XYZ") {
+		t.Fatalf("错误文本里出现了 token 的值:%q", text)
+	}
+	if strings.Contains(text, "leaky@example.invalid") {
+		t.Fatalf("错误文本里出现了邮箱:%q", text)
+	}
+	// ⚠️ 诊断价值必须留住:上游的理由还在。
+	if !strings.Contains(text, "invalid url") {
+		t.Fatalf("错误文本里丢了上游的理由:%q", text)
+	}
+}
+
 // 错误**链**里也不许出现代理口令。
 //
 // ⚠️ 顶层文本干净**不代表错误链干净**:调用方若写

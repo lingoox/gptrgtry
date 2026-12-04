@@ -98,6 +98,29 @@ func TestNew_ProxyErrorCarriesNoProxyPassword(t *testing.T) {
 	}
 }
 
+// 「无协议写法」的代理地址(上游原样回显)⇒ 口令不许出现在文本里。
+//
+// ⚠️ 这一条钉的是「**原始地址逐字替换**」那一步 ——
+// 裸形态(`user:pass@host:port`)**不是 URL** ⇒ 「文本里像 URL 的片段」那条规则
+// 认不出来 ⇒ **只有逐字替换能挡住它**。
+// 而上游(tls-client)是**原样回显**地址的 ⇒ 少了这一步,口令就出去了。
+func TestProxyErrorBareAddressCarriesNoProxyPassword(t *testing.T) {
+	clearOpenAIEnv(t)
+
+	bare := "testuser:" + testProxyPass + "@127.0.0.1:18080"
+	upstream := errors.New("invalid url `" + bare + "`")
+
+	err := proxyError("set proxy", bare, upstream)
+	text := err.Error()
+
+	if strings.Contains(text, testProxyPass) {
+		t.Fatalf("错误文本里出现了代理口令:%q", text)
+	}
+	if strings.Contains(text, bare) {
+		t.Fatalf("错误文本里出现了原始代理地址:%q", text)
+	}
+}
+
 // 错误**链**里也不许出现代理口令。
 //
 // ⚠️ 顶层文本干净**不代表错误链干净**:调用方若写
