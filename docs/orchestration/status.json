@@ -1,18 +1,15 @@
 {
-  "generated_at": "2026-12-04 13:50:08",
+  "generated_at": "2026-12-04 14:11:46",
   "counts": {
-    "done": 41,
-    "doing": 2,
+    "done": 42,
+    "doing": 0,
     "todo": 15,
-    "blocked": 0,
+    "blocked": 1,
     "human": 5
   },
-  "next": "P5-3",
+  "next": "X-10",
   "next_todo": "X-10",
-  "in_flight": [
-    "P5-3",
-    "X-7"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -786,12 +783,12 @@
       "title": "跨节点账号分配",
       "phase": "P5",
       "tier": "next",
-      "status": "doing",
+      "status": "blocked",
       "deps": [
         "P3-4",
         "P5-1"
       ],
-      "stage": "review",
+      "stage": "",
       "fix_round": "5/5",
       "goal": "账号池跨节点共享，保证同一账号不被两个节点同时使用。",
       "result": "跨节点场景下账号不被重复借出。",
@@ -867,18 +864,18 @@
       "title": "重试时长加上限钳制（time.Duration 溢出成负数 ⇒ 正在被限流的号被立刻重试）",
       "phase": "X",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [
         "P2-3"
       ],
-      "stage": "impl",
+      "stage": "",
       "fix_round": "",
       "goal": "让 internal/imgapi 解析出来的重试时长有一个上限，极大值不再溢出成负数。",
       "result": "上游给出荒谬的重试秒数时，账号池拿到的是一个**有上限的正数**（不是负数、不是乱值），正在被限流的号不会被立刻再打一次。",
       "human_only": false,
       "agent": "impl1=subagent(a2c65840ddf144d4f)",
       "updated": "2026-12-04",
-      "commit": "",
+      "commit": "b3f0ea0,2228c0b,fc69ffe,a95a18e",
       "file": "docs/orchestration/tasks/X-7.md"
     },
     {
@@ -1223,5 +1220,7 @@
     "P5-3-V",
     "X-1"
   ],
-  "blocked_queue": []
+  "blocked_queue": [
+    "P5-3"
+  ]
 }
