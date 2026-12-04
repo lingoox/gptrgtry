@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04 14:25:58",
+  "generated_at": "2026-12-04 14:54:04",
   "counts": {
     "done": 42,
     "doing": 1,
@@ -909,12 +909,12 @@
       "deps": [
         "X-6"
       ],
-      "stage": "impl",
+      "stage": "review",
       "fix_round": "",
       "goal": "把 internal/imgapi、internal/auth、internal/pool/authrefresh 三处的代理错误分支统一脱敏：原始代理地址（可能带 user:pass@ 的代理口令）一个都不许进错误文本与巡检报告。",
       "result": "代理错误文本里只剩脱敏后的代理地址；上游把凭据拆开回显（片段化 / 换种编码）时，巡检报告里也不会留下可还原的片段；authrefresh 的脱敏清单同时覆盖原始形态与规范形态。",
       "human_only": false,
-      "agent": "impl=subagent(a2ffc0c8aa85d39f1)",
+      "agent": "review=subagent(ac34a85b0432c2a87)",
       "updated": "2026-12-04",
       "commit": "",
       "file": "docs/orchestration/tasks/X-10.md"
