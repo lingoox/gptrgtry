@@ -17,6 +17,7 @@
 // ⇒ 两套实现读回的时刻完全相等。
 //
 // ⚠️ **DSN 里有口令 ⇒ DSN 一个字都不许进错误文本** —— 走 internal/pgdsn。
+
 package usage
 
 import (

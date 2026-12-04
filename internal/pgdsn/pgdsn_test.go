@@ -86,9 +86,16 @@ func TestScrub_CoversAllDSNShapes(t *testing.T) {
 
 	// ⚠️ **不含 DSN 的错误原样返回** —— 别误伤。
 	t.Run("无关错误原样返回", func(t *testing.T) {
-		err := Scrub("postgres://u:p@h/db", errors.New("语法错误"))
+		orig := errors.New("语法错误")
+		err := Scrub("postgres://u:p@h/db", orig)
 		if err.Error() != "语法错误" {
 			t.Errorf("错误文本 = %q,想要原样返回", err.Error())
+		}
+		// ⚠️ **身份也要保住** —— 不只是文本一样:
+		//   一个「无论改没改都 errors.New(msg)」的写法**文本照样对**
+		//   ⇒ 少了这一句,「原样返回」这条断言**没有牙**。
+		if !errors.Is(err, orig) {
+			t.Errorf("原样返回时丢了错误身份:errors.Is 不认得出原错误")
 		}
 		if Scrub("postgres://u:p@h/db", nil) != nil {
 			t.Errorf("nil 错误不该被包成非 nil")
