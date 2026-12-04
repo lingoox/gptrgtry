@@ -407,6 +407,9 @@ func TestGenerate_NoAssetsWithSkippedFramesIsError(t *testing.T) {
 	if err == nil {
 		t.Fatalf("一张图都没拿到 + 有帧被跳过,必须报错,却拿到 res=%+v", res)
 	}
+	if res == nil {
+		t.Fatal("报错时也该把 res 带回来(跳过的帧数在里面)")
+	}
 	if len(res.Images) != 0 {
 		t.Errorf("不该有图:%d 张", len(res.Images))
 	}
@@ -415,9 +418,6 @@ func TestGenerate_NoAssetsWithSkippedFramesIsError(t *testing.T) {
 		t.Errorf("错误文本里带出了被跳过的帧内容:%s", err.Error())
 	}
 	// 跳过的帧数仍然要能观测到(它在 res 里)。
-	if res == nil {
-		t.Fatal("报错时也该把 res 带回来(跳过的帧数在里面)")
-	}
 	if res.SkippedFrames != 1 {
 		t.Errorf("SkippedFrames=%d,想要 1", res.SkippedFrames)
 	}
