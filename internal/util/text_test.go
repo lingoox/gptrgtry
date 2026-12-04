@@ -145,15 +145,19 @@ func TestRedactText_NonCredentialTextUnchanged(t *testing.T) {
 // 第 2、3 步**就是**复用 RedactText ⇒ 同一个实现跟同一个实现比
 // ⇒ **近乎恒真**(只能证明「函数是纯的」,证明不了任何别的东西)。
 //
-// ⚠️ **这里断言的是具体行为差,不是「两边一样」** ——
-//   - **脱敏口径相同** —— 真实值(邮箱 / DSN 口令)在**两边**的输出里都不出现;
+// ⚠️ **这里断言的是「脱敏口径一致」+「空白口径不同」两件事** ——
+//   - **脱敏口径一致** —— 真实值(邮箱 / DSN 口令)在**两边**的输出里都不出现;
+//   - **口径一致的可观察点** —— 取一个**没有首尾空白**的输入,两边的输出必须**逐字相同**
+//     (`proxyErrText` 末尾那步 TrimSpace 对这种输入是**空操作**)⇒ 这才是
+//     「脱敏口径一致」的**可观察点**;
 //   - **空白口径不同** —— `RedactText` **保留**首尾空白、`proxyErrText`
-//     **去掉**首尾空白(它末尾多一步 TrimSpace)⇒ 两边的输出**必然不同**。
+//     **去掉**首尾空白(它末尾多一步 TrimSpace)⇒ 带首尾空白的输入,两边的输出**必然不同**。
 //
-// ⚠️ **为什么这两条都有牙** ——
-//   - 去掉 `proxyErrText` 末尾的 TrimSpace ⇒ 「空白口径不同」那条断言红;
+// ⚠️ **为什么这几条都有牙** ——
 //   - 把 `proxyErrText` 里的 `RedactText` 换成 `RedactSecrets`
-//     ⇒ **DSN 口令那档红**(RedactSecrets 不认 DSN 形状 ⇒ 口令会留下)。
+//     ⇒ **「逐字相同」那条红**(RedactSecrets 不认 DSN 形状 ⇒ DSN 口令会留下)
+//     且「真实值不出现」那条也红;
+//   - 去掉 `proxyErrText` 末尾的 TrimSpace ⇒ 「空白口径不同」那条红。
 //
 // ⚠️ **这里绕开 proxyErrText 的第 1 步**(逐字替换原始地址)—— 那一步是代理错误独有的,
 // 所以比较时用一个**不在 rawAddrs 里**的地址。
@@ -161,6 +165,18 @@ func TestRedactText_SameRedactionAsProxyErrText(t *testing.T) {
 	text := "  连库失败: postgres://user:placeholder-pass@127.0.0.1:1/db, 账号 leaky@example.invalid  "
 	got := RedactText(text)
 	want := proxyErrText(nil, errString(text))
+
+	// ⚠️ **「逐字相同」这条放在最前** —— 变异把 proxyErrText 里的 RedactText
+	// 换成 RedactSecrets 时,红的就是它 ⇒ 一眼能看出它有牙。
+	//
+	// ⚠️ **为什么必然逐字相同** —— 输入**没有首尾空白** ⇒ proxyErrText 末尾
+	// 那步 TrimSpace 是**空操作** ⇒ 两边走的是同一份脱敏实现 ⇒ 输出逐字相同。
+	plain := "连库失败: postgres://user:placeholder-pass@127.0.0.1:1/db, 账号 leaky@example.invalid"
+	gotPlain := RedactText(plain)
+	wantPlain := proxyErrText(nil, errString(plain))
+	if gotPlain != wantPlain {
+		t.Fatalf("无首尾空白时两边的输出不逐字相同:\n RedactText     = %q\n proxyErrText   = %q", gotPlain, wantPlain)
+	}
 
 	// ⚠️ **脱敏口径:两边的输出里真实值都不许出现**。
 	for name, out := range map[string]string{"RedactText": got, "proxyErrText": want} {
@@ -184,10 +200,6 @@ func TestRedactText_SameRedactionAsProxyErrText(t *testing.T) {
 	// ⚠️ **空白口径:proxyErrText 去掉首尾空白**(它末尾多一步 TrimSpace)。
 	if strings.HasPrefix(want, " ") || strings.HasSuffix(want, " ") {
 		t.Fatalf("proxyErrText(%q) = %q,想要去掉首尾空白", text, want)
-	}
-	// ⚠️ **两边因此必然不同** —— 若哪天变成逐字相同,说明口径差不见了。
-	if got == want {
-		t.Fatalf("两边的输出逐字相同(%q) —— 空白口径差不见了", got)
 	}
 }
 

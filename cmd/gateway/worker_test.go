@@ -545,14 +545,28 @@ func TestWorkerLogsCarryNoUpstreamText(t *testing.T) {
 
 // T49.10:循环按间隔跑。
 //
-// ⚠️ **ticker 不会提前** ⇒ 「跑到第 N 次经过的时间 >= (N-1) × interval」
-// 是确定的下界 ⇒ 间隔被写死成毫秒级时这条断言必红。
+// ⚠️ **下界从「worker 启动时刻」起算** —— ticker 是在 runWorker **内部**创建的
+// (`time.NewTicker(interval)`)⇒ ticker 的创建时刻**晚于**启动时刻
+// ⇒ 第 N 次 tick 不早于 `start + N×interval`
+// ⇒ 第 3 次 sweep 回调(= stamps[2])不早于 `start + 2×interval`
+// ⇒ **这条下界与调度延迟无关**(负载再高也只是**更晚**,不会更早)。
+//
+// ⚠️ **为什么不能量「相邻两次回调之差」** ——
+// stamps[2] − stamps[0] = 2×interval + d2 − d0,
+// 其中 d0 =「goroutine 起步到第 1 次 sweep」的延迟、d2 = 后一次的延迟
+// ⇒ **d0 > d2 时这个差值就短于 2×interval** ⇒ 负载一高就**假红**
+// (X-13 评审撞到过一次)。
+//
+// ⚠️ **容差只留 1 毫秒** —— 放大容差等于把断言改成恒真(**没有牙**)。
 func TestWorkerLoopRunsOnInterval(t *testing.T) {
 	const interval = 50 * time.Millisecond
 	var mu sync.Mutex
 	var stamps []time.Time
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	// ⚠️ **start 在起 goroutine 之前取** —— 它是下界的起点
+	// (晚于它的时刻才可能建出 ticker ⇒ ticker 的创建时刻也晚于它)。
+	start := time.Now()
 	go func() {
 		defer close(done)
 		runWorker(ctx, interval, time.Second, func(context.Context) (int, error) {
@@ -569,12 +583,21 @@ func TestWorkerLoopRunsOnInterval(t *testing.T) {
 		return len(stamps) >= 3
 	})
 	mu.Lock()
-	elapsed := stamps[2].Sub(stamps[0])
+	// ⚠️ stamps[0] 留着:它钉的是「第 1 次 sweep **立刻**发生」
+	// (循环体是「先 sweep、再等 tick」⇒ 第 1 次回调不该等上一个完整的 interval)。
+	firstDelay := stamps[0].Sub(start)
+	elapsed := stamps[2].Sub(start)
 	mu.Unlock()
 
+	// ⚠️ **真下界**:从启动时刻到第 3 次回调,至少过了 2×interval。
 	// ⚠️ 留 1 毫秒的容差:定时器的触发时刻可能比名义值早一丁点。
 	if elapsed+time.Millisecond < 2*interval {
-		t.Fatalf("循环跑得太快:第 1 次到第 3 次只过了 %v(至少要 %v)", elapsed, 2*interval)
+		t.Fatalf("循环跑得太快:启动到第 3 次只过了 %v(至少要 %v)", elapsed, 2*interval)
+	}
+	// ⚠️ **第 1 次 sweep 立刻发生** —— 若循环体被挪到 tick 之后,
+	// 这一条就会等到接近一整个 interval 才发生 ⇒ 这里红。
+	if firstDelay >= interval {
+		t.Fatalf("第 1 次 sweep 来得太晚:启动后过了 %v(不该接近 %v)", firstDelay, interval)
 	}
 	cancel()
 	// ⚠️ **这里不断言「循环退出」** —— 那是 T49.5 的活。
