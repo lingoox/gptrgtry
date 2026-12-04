@@ -135,7 +135,7 @@
      用同一套判据（协议形式 / `user:pass@host:port` / `host:port:user:pass` / `host:port`）；
   2. 或者至少在注释里写明「**只对已规范化的 URL 有效**」，并在 `Normalize` 的
      文档里把这条依赖关系点明。
-- **状态**：todo（**必须修**：`internal/proxy.Redact` 对无协议写法（`user:pass@host:port`）原样返回口令 —— 它是项目里「打印代理就一定安全」的 canonical helper，一旦有人拿它打印原始行就漏；**为什么可以留**：当前所有调用方传的都是 `Normalize` 规范化过的 URL ⇒ 生产不可达）
+- **状态**：fixed（commit ffd9e7d）—— 代理脱敏已下沉到叶子包 `internal/util.RedactProxy`，`internal/proxy.Redact` 改调它 ⇒ 四种写法（`scheme://…` / `user:pass@host:port` / `host:port:user:pass` / `host:port`）都只留 `xxxxx`，认不出来的一律 `***` ⇒ 无协议写法不再漏口令。
 
 ---
 
@@ -198,7 +198,7 @@
      M8 那个同源漏洞一起解决；
   2. 或者在 `internal/proxy.Normalize` 的文档里写明「新增写法时要同步 `redactProxy`」，
      并在两处各留一条互相指认的注释。
-- **状态**：todo（`internal/imgapi.redactProxy` 与 `internal/proxy.Normalize` 是两份手工对齐的代码，`Normalize` 加新写法时 `redactProxy` 不会跟着变；**为什么可以留**：消重要动 import 边界（`internal/imgapi` 是纯库、不引 `internal/proxy`）⇒ 属跨卡结构决定，与 M8 建议合到同一张卡里做）
+- **状态**：fixed（commit ffd9e7d）—— 脱敏实现下沉到 `internal/util.RedactProxy`（stdlib-only 的叶子包，不引入新依赖边、不成环），`internal/proxy.Redact` 与 `internal/imgapi.redactProxy` **都调它** ⇒ 全仓只剩一份实现，`Normalize` 以后加新写法不会再漂。
 
 ---
 
@@ -417,7 +417,7 @@
   （commit `321c03b`）。scoped re-review 实测：5 种凭据形态 + 端到端 + 边界半截凭据
   全部通过，「去掉脱敏」「脱敏与截断对调」两个变异各自变红。
   **本条剩下的**：只有「按错误码归一化」那套大改（等 P2-7 实测）。
-- **状态**：todo（**必须修**：HTTP 错误链路仍原样回显上游 body（`httpError` 的 `Message` 没过 `redactSecrets`）⇒ 凭据泄漏面；**为什么可以留**：剩下的大改（「按错误码归一化、只留可判定的信号」）依赖上游 4xx body 的形状 ⇒ 阻塞在 [P2-7](tasks/P2-7.md)（`human` 卡，未交付））
+- **状态**：fixed（commit ffd9e7d）—— `httpError` 的 body 链路仍过 `redactSecrets`（**顺序不变**：先脱敏、后截断；`raw` 本身不动，`retryAfter` 照旧用原始 body），并补一条用例钉住「HTTP 错误链路必须过 `redactSecrets`」+ 包级规则写进 `internal/imgapi` 包注释；「按错误码归一化 + 只留可判定的信号」仍等 P2-7 的真实抓包样本。
   **已被三轮评审独立指出，优先度最高**）
 
 ---
@@ -584,7 +584,7 @@
 - **将来怎么修**：`ue2 := *ue; ue2.URL = redactURL(ue.URL)` ——
   复制一份脱敏的 `*url.Error` 再包进去，`errors.As` 照样认得出 `*url.Error`，
   但它自己的 `Error()` 里已经没有 `sig=`。**改的时候别忘了 `errors.Is(context.Canceled)` 仍要成立。**
-- **状态**：todo（**必须修**：`internal/imgapi/assets.go` 的 `safeErr.Unwrap()` 交回原始 `*url.Error` ⇒ 它的 `URL` 字段里 `sig=` 还在，调用方 `errors.As` 之后再打印就漏；**为什么可以留**：目前没有任何调用方去 `errors.As` 掏 `*url.Error` 再单独渲染 ⇒ 是**潜在**路径不是正在漏）
+- **状态**：fixed（commit ffd9e7d）—— `safeErr.Unwrap()` 交回的是 `*url.Error` 的**脱敏副本**（`URL` 的 query / userinfo 与内层错误文本都抹掉），`errors.As` 照样认得出 `*url.Error`，`errors.Is(context.Canceled)` 与 `Timeout()` / `Temporary()` 语义不变。
 
 ---
 
@@ -610,7 +610,7 @@
 - **将来怎么修**：在 `transportErrText` 末尾加一条针对 `sig=` / `token=` / `key=`
   这类**键名**的兜底替换（只抹键值对，不动其余文本）——
   两条漏网路径都要被这一条兜住。
-- **状态**：todo（**必须修**：`transportErrText` 的兜底正则只认完整 URL ⇒ 上游错误文本里裸的 `sig=xxx` 挡不住（复审实测出两条漏网路径）；**为什么可以留**：漏的形态要求上游自己先泄漏，但方向是**不安全**的 ⇒ 该加一条按键名的兜底替换）
+- **状态**：fixed（commit ffd9e7d）—— `transportErrText` 末尾加了一条**按键名**的兜底替换（`sig=` / `token=` / `key=` / `secret=` / `password=` 等）⇒ 上游错误文本里裸的键值对（含 `*url.Error` 的**内层**错误）一律抹掉，且只抹键值对、其余诊断文本一个字不动。
 
 ---
 
@@ -629,7 +629,7 @@
 - **将来怎么修**：给 `postJSON` 也套上 `safeTransportError`，
   顺手在 `internal/imgapi` 放一条包级注释说明「**凡是把 transport 错误拼进文本的地方，
   一律走 `safeTransportError`**」。
-- **状态**：todo（**必须修**：`internal/imgapi/imgapi.go` 的 `postJSON` 没套 `safeTransportError` ⇒ 包内「凡是把 transport 错误拼进文本的地方一律走 `safeTransportError`」这条规则只落实了一半；**为什么可以留**：当前 `postJSON` 的 URL 里没有凭据（凭据在 header 里）⇒ 无实际泄漏，是规则缺口）
+- **状态**：fixed（commit ffd9e7d）—— `postJSON` 的两处 transport 错误都套上了 `safeTransportError`，并在 `internal/imgapi` 的包注释里写下包级规则「凡是把 transport 错误拼进文本的地方，一律走 `safeTransportError`」⇒ 包内规则不再只落实一半。
 
 ---
 
@@ -730,7 +730,7 @@
   **不含 URL**，所以**没有实际泄漏**。纯粹是规则不统一。
 - **将来怎么修**：跟 M37 一起改 —— 在 `internal/imgapi` 放一条包级注释说明这条规则，
   然后把剩下两处（`postJSON`、`io.ReadAll`）补齐。
-- **状态**：todo（**必须修**：`internal/imgapi/assets.go` 里 estuary 的 `io.ReadAll` 错误未经 `safeTransportError` ⇒ 与 M37 同源（规则只落实了一半）；**为什么可以留**：该错误是读 body 时的错、不含 URL ⇒ 没有实际泄漏）
+- **状态**：fixed（commit ffd9e7d）—— estuary 的 `io.ReadAll` 错误已套上 `safeTransportError`（`getJSON` 的那一处一并统一）⇒ 与 M37 同源的两处都补齐，包级规则在包内完全落地。
 
 ---
 
@@ -1158,7 +1158,7 @@
   - 允许关键词出现在标签的**任意一段**（`password_hash` 的 `password` 在**前**）；
   - 或把「后缀型」关键词（`_value` / `_hash` / `_id` / `_secret`）也纳入；
   - 或改成「先按分隔符切词，再看**任一段**是否命中关键词」。
-- **状态**：todo（**必须修**：`secretLabelPattern` 的关键词只认标签的**最后一段** ⇒ `password_hash` / `token_value` / `sig_value` 这类形态**不脱敏** —— 与已定的「宁可丢诊断信息也不能漏凭据」取舍方向相反，属设计缺口而不是取舍；**为什么可以留**：修法（允许关键词落在任意一段 / 纳入后缀型关键词）会显著扩大误抹面 ⇒ 要先定口径）
+- **状态**：fixed（commit ffd9e7d）—— `secretLabelPattern` 改成「标签按分隔符切词、**任一段以关键词结尾**」⇒ `password_hash` / `token_value` / `sig_value`（后缀型）与 `mysig` / `xsignature`（粘连型）都认得出；同时把 cookie 规则排到带标签规则**前面**（否则带标签的 `***` 会把 cookie 的整串值截断、后半截留在错误文本里）。
 
 ---
 
@@ -2564,7 +2564,7 @@
 - **为什么不在本卡修**：`internal/proxy` 的既有行为不在 P3-5 的交付物里
   （方案「明确不做的事」写了不改 `internal/proxy` 的既有行为）。
 - **归属**：新建卡 [P3-12](tasks/P3-12.md)「`renderIdentity` 的错误文本不带邮箱」。
-- **状态**：todo（**必须修**：`internal/proxy/sticky.go` 的 `renderIdentity` 错误文本把渲染结果带出来 ⇒ 占位符拼错时**原始邮箱**进错误文本，违反全局硬约束「邮箱一律不进错误文本」；**归属 [P3-12](tasks/P3-12.md)**，但它是 `tier: later`、不在自动队列 ⇒ 建议提级）
+- **状态**：fixed（commit ffd9e7d）—— `renderIdentity` 的错误文本**不再带渲染结果**，只说模板与**未识别的占位符名**（占位符名从**模板**里取，不从渲染结果里取）⇒ 模板写成 `{email}{acc` 这种时原始邮箱不进错误文本；模板本身仍保留（它是配置文本，不含真实邮箱）。
 
 ---
 
