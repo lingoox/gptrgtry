@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 )
@@ -188,6 +189,31 @@ func TestSQLiteStore(t *testing.T) {
 			t.Fatalf("开 sqlite: %v", err)
 		}
 		t.Cleanup(func() { _ = s.Close() })
+		return s
+	})
+}
+
+// TestPostgresStore 跑共享用例套(Postgres 实现)。
+//
+// ⚠️ **没有 DSN 就 SKIP,不许 FAIL** —— 开发机上通常没有 Postgres。
+func TestPostgresStore(t *testing.T) {
+	dsn := os.Getenv("GOPTRGTRY_TEST_PG_DSN")
+	if dsn == "" {
+		t.Skip("GOPTRGTRY_TEST_PG_DSN 没设 ⇒ 跳过 Postgres 实现")
+	}
+	runStoreSuite(t, func(t *testing.T) Store {
+		s, err := OpenPostgres(dsn)
+		if err != nil {
+			t.Fatalf("开 postgres: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		// ⚠️ **必须清表** —— 用量库的 id 是自增的,表里**永远有旧数据**
+		//   ⇒ 而套件里每个子用例都 newStore 一次
+		//   ⇒ 「记一次成功请求」的计数会随子用例累加 ⇒ **假红**。
+		//   ⚠️ `RESTART IDENTITY` 让 id 也从头开始 ⇒ 顺序语义与 SQLite 侧一致。
+		if _, err := s.db.Exec(`TRUNCATE TABLE usage_event RESTART IDENTITY`); err != nil {
+			t.Fatalf("清空用量表: %v", err)
+		}
 		return s
 	})
 }

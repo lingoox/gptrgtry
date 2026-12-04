@@ -21,10 +21,10 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 	"time"
 
+	"gptrgtry/internal/pgdsn"
 	"gptrgtry/internal/pool"
 	"gptrgtry/internal/util"
 
@@ -185,129 +185,13 @@ func schemaStatements() []string {
 // 就等于进了日志、进了监控、进了工单 ⇒ 凭据泄漏。
 // ⚠️ 驱动本身一般不把口令写进错误文本(pgx 的连接错误只报 host/user/database),
 // 但**不能靠驱动守规矩** —— 这道防线在**我们自己**这一侧。
+//
+// ⚠️ **实现在 internal/pgdsn** —— 本卡有**三个** Postgres 实现
+// (internal/pool/postgres · internal/token · internal/usage)
+// ⇒ 脱敏逻辑**只写一份** ⇒ 「改了一处忘了另两处」的事故不会发生。
+// 本函数保留下来,是为了**本包的调用点与既有用例一个字都不用改**。
 func scrubDSN(dsn string, err error) error {
-	if err == nil {
-		return nil
-	}
-	msg := err.Error()
-	changed := false
-	// ⚠️ **DSN 原文的整体替换不受长度门槛限制** ——
-	//   它是一整段,不会误伤 ⇒ 短口令的 DSN 也照样不进错误文本。
-	if dsn != "" && strings.Contains(msg, dsn) {
-		msg = strings.ReplaceAll(msg, dsn, "[DSN 已隐藏]")
-		changed = true
-	}
-	// ⚠️ **口令逐字替换要过长度门槛** —— 见 minScrubPasswordLen。
-	for _, secret := range dsnSecrets(dsn) {
-		if len(secret) < minScrubPasswordLen {
-			continue
-		}
-		if strings.Contains(msg, secret) {
-			msg = strings.ReplaceAll(msg, secret, "[口令已隐藏]")
-			changed = true
-		}
-	}
-	if !changed {
-		return err
-	}
-	// ⚠️ 这里**故意不再用 %w 包裹** —— 包裹会把原始文本(可能含 DSN)又拼回去。
-	return errors.New(msg)
-}
-
-// minScrubPasswordLen 是「口令太短 ⇒ 不做逐字替换」的门槛。
-//
-// ⚠️ **为什么要有门槛** —— 口令短到一两个字符时,`strings.ReplaceAll` 会把
-// 整条消息打成碎片(例如 "syntax error" 里的 "a" 被替换掉 ⇒ 错误信息全毁,
-// 没法排查)。⇒ 短口令**不参与逐字替换**;
-// ⚠️ 但**DSN 原文的整体替换照旧** ⇒ DSN 仍然一个字都不许进错误文本。
-const minScrubPasswordLen = 4
-
-// dsnSecrets 返回**所有**要脱敏的口令形态:DSN 里的原样形态 + percent 解码形态。
-//
-// ⚠️ **percent 编码的口令两种形态都要脱敏** ——
-// 解码形态(`p@ss`)才是真正的口令;编码形态(`p%40ss`)是它在 DSN 里的样子,
-// 同样可能出现在错误文本里(驱动回显原始 DSN 时)。
-func dsnSecrets(dsn string) []string {
-	pw := dsnPassword(dsn)
-	if pw == "" {
-		return nil
-	}
-	out := []string{pw}
-	if dec, err := url.QueryUnescape(pw); err == nil && dec != pw {
-		out = append(out, dec)
-	}
-	return out
-}
-
-// dsnPassword 从 DSN 里抠出口令部分(没有就返回空串)。
-//
-// ⚠️ **认两种形态** ——
-//   - URL 形态:`postgres://user:password@host/db`
-//   - keyword/value 形态:`host=h user=u password=xxx dbname=db`
-//     (PG 的另一种连接串写法;运维给的 DSN 可能是这种)
-//
-// ⚠️ 返回的是**原样**的口令(percent 编码的不解码)——
-// 解码形态由 dsnSecrets 负责。
-func dsnPassword(dsn string) string {
-	// 形态一:URL —— postgres://user:password@host/db
-	if i := strings.Index(dsn, "://"); i >= 0 {
-		rest := dsn[i+3:]
-		if at := strings.Index(rest, "@"); at >= 0 {
-			userinfo := rest[:at]
-			if colon := strings.Index(userinfo, ":"); colon >= 0 {
-				return userinfo[colon+1:]
-			}
-		}
-	}
-	// 形态二:keyword/value —— host=h user=u password=xxx dbname=db
-	return keywordValuePassword(dsn)
-}
-
-// keywordValuePassword 从 keyword/value 形态的 DSN 里抠出 `password=` 的值。
-//
-// ⚠️ **为什么不能只靠 URL 形态** —— keyword/value 是 PG 官方支持的另一种写法
-// (`psql "host=... password=..."`),运维给的 DSN 可能是这种
-// ⇒ 只认 `://` 就会让口令**原样泄漏**进错误文本。
-func keywordValuePassword(dsn string) string {
-	for _, field := range splitDSNFields(dsn) {
-		v, ok := strings.CutPrefix(field, "password=")
-		if !ok {
-			continue
-		}
-		// ⚠️ PG 的 keyword/value 允许单引号包裹的值 ⇒ 去掉外层引号。
-		if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
-			v = v[1 : len(v)-1]
-		}
-		return v
-	}
-	return ""
-}
-
-// splitDSNFields 按空格切开 keyword/value 形态的 DSN。
-//
-// ⚠️ **单引号里的空格不算分隔符** —— PG 允许 `password='a b'`。
-func splitDSNFields(dsn string) []string {
-	var out []string
-	var cur strings.Builder
-	inQuote := false
-	for _, r := range dsn {
-		switch {
-		case r == '\'':
-			inQuote = !inQuote
-			cur.WriteRune(r)
-		case (r == ' ' || r == '\t') && !inQuote:
-			if cur.Len() > 0 {
-				out = append(out, cur.String())
-				cur.Reset()
-			}
-		default:
-			cur.WriteRune(r)
-		}
-	}
-	if cur.Len() > 0 {
-		out = append(out, cur.String())
-	}
-	return out
+	return pgdsn.Scrub(dsn, err)
 }
 
 // ---- 时间与空值的转换 ----
@@ -888,7 +772,11 @@ func maintenanceCandidateIDs(ctx context.Context, q querier, statuses []pool.Sta
 // SQLite 版生成 `?,?,?`,Postgres 版生成 `$1, $2, $3`。
 // ⇒ 其余 SQL 语句**只改占位符**、语句本身照抄。
 //
-// ⚠️ **编号必须从 1 开始、严格递增** —— Postgres 不允许复用同一个编号。
+// ⚠️ **编号必须从 1 开始、严格递增** —— ⚠️ **这是**本项目的约定**,不是 PG 的限制**:
+//
+//	PostgreSQL **允许**同一个编号被引用多次(例如 `WHERE a=$1 OR b=$1` 是合法 SQL)。
+//	本项目**约定不复用**,是为了让离线的编号审计用例(T53.31)一眼看出错位
+//	⇒ 真要写复用时,那条用例也得一起改。
 func placeholders(n int) string {
 	return placeholdersFrom(1, n)
 }
@@ -1507,8 +1395,11 @@ func mapWriteError(err error) error {
 // `accounts_email_key` / `accounts_device_id_key` / `accounts_session_id_key`。
 // ⚠️ **判据一是「全等 / 带 schema 前缀的后缀匹配」,不是子串匹配** ——
 //
-//	子串匹配会让将来出现的 `accounts_email_norm_key` **误判**成邮箱冲突
-//	⇒ 邮箱冲突被报成「设备 id 已被占用」,调用方拿不到 `pool.ErrEmailExists`。
+//	旧实现用 `strings.Contains(name,"email")` ⇒ **邮箱先命中**
+//	⇒ 撞的是设备 id / 会话 id 也一律报成 `pool.ErrEmailExists`,
+//	**根本走不到 device_id 分支** ⇒ 调用方拿到的错误是错的。
+//	同理,将来出现的 `accounts_email_norm_key` 这类约束名
+//	也会被**子串匹配**误判成邮箱冲突。
 //
 // ⚠️ **判据二(兜底):`pe.Detail`** —— PG 对 unique_violation 会填
 // `Key (email)=(…) already exists.`;⚠️ **`ColumnName` 是不填的** ⇒ 别指望它。

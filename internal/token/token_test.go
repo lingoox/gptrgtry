@@ -3,6 +3,7 @@ package token
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -94,6 +95,29 @@ func TestStoreSuite(t *testing.T) {
 				t.Fatalf("开 sqlite: %v", err)
 			}
 			t.Cleanup(func() { _ = s.Close() })
+			return s
+		})
+	})
+	// ⚠️ **Postgres 实现** —— 同一套用例跑第三个实现(跨节点共享的前提)。
+	//
+	// ⚠️ **没有 DSN 就 SKIP,不许 FAIL** —— 开发机上通常没有 Postgres。
+	t.Run("Postgres 实现", func(t *testing.T) {
+		dsn := os.Getenv("GOPTRGTRY_TEST_PG_DSN")
+		if dsn == "" {
+			t.Skip("GOPTRGTRY_TEST_PG_DSN 没设 ⇒ 跳过 Postgres 实现")
+		}
+		runStoreSuite(t, func(t *testing.T) Store {
+			s, err := OpenPostgres(dsn)
+			if err != nil {
+				t.Fatalf("开 postgres: %v", err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			// ⚠️ **必须清表** —— 套件里有一条断言是「列出了 1 个令牌」
+			//   ⇒ 上一次跑(或者别的库)剩下的令牌会让它变成 N 个 ⇒ **假红**。
+			//   令牌库只有一张表 ⇒ 清空它就够了。
+			if _, err := s.db.Exec(`TRUNCATE TABLE access_token`); err != nil {
+				t.Fatalf("清空令牌表: %v", err)
+			}
 			return s
 		})
 	})
