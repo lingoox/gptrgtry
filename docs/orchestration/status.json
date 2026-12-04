@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04 17:47:53",
+  "generated_at": "2026-12-04 17:56:36",
   "counts": {
     "done": 45,
     "doing": 1,
@@ -962,12 +962,12 @@
       "tier": "next",
       "status": "doing",
       "deps": [],
-      "stage": "impl",
+      "stage": "review",
       "fix_round": "",
       "goal": "把 X-12 留下的四条「没有牙 / 没写下来」的小口子收掉：① 判死理由那处脱敏没有用例钉住（M732）② openFileReason 的兜底与 nil 分支没有用例（M735）③ util 里那条「同一实现比同一实现」的恒真断言（M736）④ internal/pool 的包级注释没写死「报告文本必过 util.RedactText」（M733）⑤ X-12 报告里两处措辞与事实不符（M737）。",
       "result": "上轮那条凭据面收尾的每一道防线都有用例钉住；恒真断言消失；「报告文本必过 RedactText」写进 internal/pool 的包级注释；X-12 报告与事实一致。",
       "human_only": false,
-      "agent": "impl=subagent(aa6b7cb58f0fa12a4)",
+      "agent": "review=subagent(a40077ac3665d19fb)",
       "updated": "",
       "commit": "",
       "file": "docs/orchestration/tasks/X-13.md"
