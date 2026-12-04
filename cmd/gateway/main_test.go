@@ -1591,9 +1591,14 @@ func TestOpenStoreErrorsNeverLeakDSNOrPassword(t *testing.T) {
 		}
 	}
 
-	// ⚠️ **日志也要过一遍** —— 起一次 serve(带一个 3 秒的兜底 ctx),
+	// ⚠️ **日志也要过一遍** —— 走**真的进程入口**(exitCode)起一次 serve,
 	//
 	//	把 stderr 收进 buffer ⇒ 断言里面**没有**口令、**没有** DSN 原文。
+	//
+	// ⚠️ **必须走 exitCode 而不是 run()** —— exitCode 会把启动失败的错误**打到 stderr**
+	//
+	//	(`error: …`)⇒ 那才是 DSN 真正会漏出去的地方;
+	//	run() 只是把错误**返回**给调用方,一个字都不写进 stderr ⇒ 查不出泄漏。
 	useFakeWorkerDeps(t)
 	logCases := []struct {
 		name string
@@ -1612,17 +1617,17 @@ func TestOpenStoreErrorsNeverLeakDSNOrPassword(t *testing.T) {
 			"-usage-db=" + filepath.Join(dir, "usage.db"),
 			tc.flag + badDSN,
 		}
-		cmd, err := parseCommand(args, io.Discard)
-		if err != nil {
-			t.Fatalf("解析命令行 %v: %v", args, err)
-		}
 		var buf syncBuffer
-		// ⚠️ **兜底 ctx** —— 万一 DSN 居然连上了,serve 会真的监听 ⇒ 3 秒后自己收工。
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err = run(ctx, cmd, io.Discard, &buf)
-		cancel()
-		if err == nil {
-			t.Fatalf("%s: DSN 非空却没报错(日志检查)", tc.name)
+		done := make(chan int, 1)
+		go func() { done <- exitCode(args, &buf) }()
+		select {
+		case code := <-done:
+			if code == 0 {
+				t.Fatalf("%s: DSN 非空却启动成功(日志检查)", tc.name)
+			}
+		case <-time.After(20 * time.Second):
+			// ⚠️ **兜底** —— 万一 DSN 居然连上了,serve 会真的监听 ⇒ 20 秒后自己收工。
+			t.Fatalf("%s: 启动没在超时内返回(DSN 居然连上了?)", tc.name)
 		}
 		out := buf.String()
 		if strings.Contains(out, "placeholder-secret-pw") {
