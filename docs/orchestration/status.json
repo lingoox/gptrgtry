@@ -1,17 +1,18 @@
 {
-  "generated_at": "2026-12-04 08:41:45",
+  "generated_at": "2026-12-04 08:56:37",
   "counts": {
     "done": 40,
-    "doing": 2,
-    "todo": 16,
+    "doing": 3,
+    "todo": 15,
     "blocked": 0,
     "human": 5
   },
   "next": "X-6",
-  "next_todo": "X-7",
+  "next_todo": null,
   "in_flight": [
     "X-6",
-    "P5-3"
+    "P5-3",
+    "X-7"
   ],
   "tasks": [
     {
@@ -867,16 +868,16 @@
       "title": "重试时长加上限钳制（time.Duration 溢出成负数 ⇒ 正在被限流的号被立刻重试）",
       "phase": "X",
       "tier": "next",
-      "status": "todo",
+      "status": "doing",
       "deps": [
         "P2-3"
       ],
-      "stage": "",
+      "stage": "impl",
       "fix_round": "",
       "goal": "让 internal/imgapi 解析出来的重试时长有一个上限，极大值不再溢出成负数。",
       "result": "上游给出荒谬的重试秒数时，账号池拿到的是一个**有上限的正数**（不是负数、不是乱值），正在被限流的号不会被立刻再打一次。",
       "human_only": false,
-      "agent": "",
+      "agent": "impl1=subagent(a2c65840ddf144d4f)",
       "updated": "2026-12-04",
       "commit": "",
       "file": "docs/orchestration/tasks/X-7.md"

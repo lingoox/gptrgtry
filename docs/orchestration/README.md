@@ -180,15 +180,13 @@ acceptance:
 | P3 | 账号池 | 12 | 0 | 1 | 0 | 0 | 13 |
 | P4 | 网关 | 11 | 0 | 0 | 0 | 0 | 11 |
 | P5 | 分布式控制面 | 2 | 1 | 1 | 0 | 1 | 5 |
-| X | 横切 | 3 | 1 | 7 | 0 | 1 | 12 |
+| X | 横切 | 3 | 2 | 6 | 0 | 1 | 12 |
 
-**合计 63 张卡片**：✅ done 40 · 🔄 doing 2 · ⬜ todo 16 · ⚠️ blocked 0 · 👤 human 5
+**合计 63 张卡片**：✅ done 40 · 🔄 doing 3 · ⬜ todo 15 · ⚠️ blocked 0 · 👤 human 5
 
-**正在做（loop 优先处理）**：`X-6`, `P5-3`
+**正在做（loop 优先处理）**：`X-6`, `P5-3`, `X-7`
 
 **下一个该干的任务**：`X-6`
-
-（队列里排在下一个的待办卡：`X-7`）
 
 ## 全量任务表
 
@@ -238,7 +236,7 @@ acceptance:
 | [`X-4a`](tasks/X-4a.md) | 🟡 next | 遗留 Minor 的合并前分诊（前半 M1~M340） | ✅ done | P4-8 | 把 deferred-minors.md 里前一半（M1~M340）的每一条 Minor … |
 | [`X-4b`](tasks/X-4b.md) | 🟡 next | 遗留 Minor 的合并前分诊（后半 M341~M669） | ✅ done | P4-8, X-4a | 把 deferred-minors.md 里后一半（M341~M669）的每一条 Mino… |
 | [`X-4`](tasks/X-4.md) | 🟡 next | 分支整枝评审 + 遗留 Minor 的合并前 triage | ⬜ todo | P4-8, P5-3, X-4a, X-4b | 在把这条分支合回主干之前，对全分支的改动做一次整体评审，并把 deferred-minor… |
-| [`X-7`](tasks/X-7.md) | 🟡 next | 重试时长加上限钳制（time.Duration 溢出成负数 ⇒ 正在被限流的号被立刻重试） | ⬜ todo | P2-3 | 让 internal/imgapi 解析出来的重试时长有一个上限，极大值不再溢出成负数。 |
+| [`X-7`](tasks/X-7.md) | 🟡 next | 重试时长加上限钳制（time.Duration 溢出成负数 ⇒ 正在被限流的号被立刻重试） | 🔄 doing | P2-3 | 让 internal/imgapi 解析出来的重试时长有一个上限，极大值不再溢出成负数。 |
 | [`X-8`](tasks/X-8.md) | 🟡 next | pool.Store.SetStatus 不许把状态置成 in_use（否则能造出永久回收不掉的号） | ⬜ todo | P3-4, P5-3 | 在存储层挡住 SetStatus(id, in_use)，杜绝造出「status=in_u… |
 | [`X-10`](tasks/X-10.md) | 🟡 next | 代理错误分支的凭据面收口（imgapi/auth 的 set proxy 与 got / authrefresh 按值抹 / 拆开回显） | ⬜ todo | X-6 | 把 internal/imgapi、internal/auth、internal/pool… |
 | [`P0-7`](tasks/P0-7.md) | ⚪ later | 浏览器画像池修正（DeviceMemory 与 Platform/UA 矛盾） | ⬜ todo | P0-6 | 修掉既有画像池里真实 Chrome 不存在的字段，以及 UA 池与 navigator.p… |
