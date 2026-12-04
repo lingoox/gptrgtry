@@ -212,7 +212,7 @@ Set-Cookie：`__Host-usc_<random>=<JWT>`、`__Host-unified_session_manifest=<JWT
 [11] "__reactContainer$pwahaaz4c8"          jPt(Object.keys(document))
 [12] "parent"                               jPt(Object.keys(window))
 [13] 33360.09999999404                      performance.now()
-[14] "ac19109d-9ea9-4159-8aa2-fe3d436da4e1" this.sid（SDK 会话 id）
+[14] "00000000-0000-4000-8000-000000000000" this.sid（SDK 会话 id）
 [15] "auth_page"                            URLSearchParams(location.search).keys().join(',')
 [16] 8                                      navigator.hardwareConcurrency
 [17] 1796014520684.3                        performance.timeOrigin
@@ -734,7 +734,7 @@ access_token `expires_in=864000`（**10 天**）、id_token **14 天**（JWT `ex
 连「**只登录、不再注册**」都保不住它 —— 所以问题不在「注册太快」，
 而在**这个出口 IP 上建出来的号会被回溯杀掉**。
 
-各号在同一出口 IP（`156.229.165.170`，美国 LA 机房段 AS213169 Catixs Ltd）上的存活时长：
+各号在同一出口 IP（`203.0.113.170`，美国 LA 机房段 AS213169 Catixs Ltd）上的存活时长：
 
 | 池 index | 从建好到被停用 |
 |---|---|
@@ -749,10 +749,10 @@ access_token `expires_in=864000`（**10 天**）、id_token **14 天**（JWT `ex
 而且**间隔拉长并不解决问题**（index 5 隔了 6 小时照样死）。
 
 **换出口 IP 的实验（不注册新号，只登录 index 5）**：
-本机 Clash 有两个节点，切到第二个后出口变成 `154.83.86.116`（香港，AS61112 AkileCloud），
+本机 Clash 有两个节点，切到第二个后出口变成 `203.0.113.116`（香港，AS61112 AkileCloud），
 用这个 IP 登录 index 5 → **连 `authorize` 这一步就 403**。
 但这个 403 是**地区限制**（ChatGPT 不支持 HK 地区），**不是**风控，
-所以这条实验**没有测到账号层面**（直连出口是广东移动 `223.74.62.121`，ChatGPT 同样不支持 CN 地区，
+所以这条实验**没有测到账号层面**（直连出口是广东移动 `203.0.113.121`，ChatGPT 同样不支持 CN 地区，
 且不应把本人的家宽 IP 送进这套流程）。
 
 ⇒ **要把「账号死了」和「IP 死了」彻底分开，需要第三个美国出口（最好是住宅 IP）** ——
@@ -772,7 +772,7 @@ access_token `expires_in=864000`（**10 天**）、id_token **14 天**（JWT `ex
 所以那个盲区一直没被看见。本轮把浏览器从注册页一路点到**聊天窗口**，全程抓包。
 
 **工具**：js-reverse MCP 自带浏览器（Patchright + cloak-profile 反检测），出口走系统代理
-`127.0.0.1:7890`（`156.229.165.170`，美国 LA 机房段）。
+`127.0.0.1:7890`（`203.0.113.170`，美国 LA 机房段）。
 **被测账号**：`outlook.txt` 池子 **index 7**（此前从未使用过；index 0 是**旧的、已停用**的账号，
 本轮顺带确认了它走的是「登录」而不是「注册」路径 —— 见 §10.4）。
 
@@ -983,7 +983,7 @@ Origin: https://auth.openai.com
 index 9 反而是加固最全、却最短命的一个。
 ⇒ **停用是账号级的，不是单个 token 的问题**：index 9 停用后，
 浏览器里也是「登录会话已过期 / 无法加载你的账户」。
-⇒ **出口 IP 是主因**（同一台美国机房出口 `156.229.165.170`）。
+⇒ **出口 IP 是主因**（同一台美国机房出口 `203.0.113.170`）。
 
 **顺带一条实测（新发现，对存活巡检很重要）**：
 **同一账号第二次登录会把上一次登录拿到的 token 吊销掉** ——

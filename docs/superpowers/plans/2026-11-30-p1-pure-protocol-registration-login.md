@@ -438,7 +438,7 @@ git commit -m "feat(totp): add RFC 6238 TOTP (HMAC-SHA1, 30s, 6 digits)"
 // [6] null、[13] 真实 performance.now()、[14] SDK 会话 id、[15] query keys。
 func TestBuild25_AuthDomainFields(t *testing.T) {
 	opts := DefaultOptions()
-	opts.SessionID = "ac19109d-9ea9-4159-8aa2-fe3d436da4e1"
+	opts.SessionID = "00000000-0000-4000-8000-000000000000"
 	opts.SearchKeys = "auth_page"
 	opts.NullBuildID = true
 	opts.PageOpenedSeconds = 33.5

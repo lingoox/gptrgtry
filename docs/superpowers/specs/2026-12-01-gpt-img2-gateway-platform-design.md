@@ -30,7 +30,7 @@
 | **gptrgtry** | `D:/lingoox_workspace/gptrgtry` | 纯协议注册/登录 + 代理池(池文件/池API/粘性网关)+ 出口探活去重。~14 个内部包 |
 | **new_aurora** | `D:/lingoox_workspace/new_aurora` | **用户自己的 fork**(`lingoox/new_aurora`,基于 `aurora-develop/aurora`)。ChatGPT→OpenAI 兼容网关,16000 行 Go |
 | **cpt2api** | `D:/lingoox_workspace/cpt2api` | 非 git。chatgpt.com 侧 sentinel prepare/finalize 的 Go 实现 + 逆向文档 + 指纹 profile 库 |
-| 出口代理 | 本机 clash `127.0.0.1:7890`(控制口 9090) | 出口 `156.229.165.170` 美国 LA(AS213169 Catixs Ltd)—— **已跑过多个号** |
+| 出口代理 | 本机 clash `127.0.0.1:7890`(控制口 9090) | 出口 `203.0.113.170` 美国 LA(AS213169 Catixs Ltd)—— **已跑过多个号** |
 
 ### 2.1 gptrgtry 已有
 
@@ -283,7 +283,7 @@ status, latency_ms, bytes, upstream_error_code, created_at
 ## 9. P2 验证结果(2026-12-01 实测)
 
 **结论:纯协议生图链路 100% 跑通。** 用 `gptfree.txt` 第一个账号(邮箱+密码+TOTP MFA),
-出口 `156.229.165.170`(clash `Misaka-Hysteria2-US`),**gptrgtry 现有组件全部复用**,
+出口 `203.0.113.170`(clash `Misaka-Hysteria2-US`),**gptrgtry 现有组件全部复用**,
 生成出一张 2.3 MB 的 PNG(提示词 "a red apple on a wooden table",图完全对得上)。
 
 ### 9.1 验证链路(全部 HTTP 200)

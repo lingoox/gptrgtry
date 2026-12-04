@@ -251,8 +251,8 @@ func TestParseTurnstileRequirementsProfile(t *testing.T) {
 	if profile.PerformanceNow != 2114 {
 		t.Fatalf("PerformanceNow = %v, want 2114", profile.PerformanceNow)
 	}
-	if profile.SessionID != "ac19109d-9ea9-4159-8aa2-fe3d436da4e1" {
-		t.Fatalf("SessionID = %q, want ac19109d-9ea9-4159-8aa2-fe3d436da4e1", profile.SessionID)
+	if profile.SessionID != "00000000-0000-4000-8000-000000000000" {
+		t.Fatalf("SessionID = %q, want 00000000-0000-4000-8000-000000000000", profile.SessionID)
 	}
 	if profile.HardwareConcurrency != 8 {
 		t.Fatalf("HardwareConcurrency = %d, want 8", profile.HardwareConcurrency)
