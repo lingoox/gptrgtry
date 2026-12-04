@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"gptrgtry/internal/browserfp"
 	"gptrgtry/internal/httpclient/bogdanfinn"
@@ -245,6 +246,95 @@ func TestGetJSON_RejectsOversizedResponse(t *testing.T) {
 	}
 	if !errors.Is(err, errResponseTooLarge) {
 		t.Errorf("错误=%v,应该认得出是「响应体超上限」", err)
+	}
+}
+
+// 响应体超过上限时,**状态码分类必须留着**。
+//
+// 为什么这是硬要求:丢了分类 ⇒ errmap 的 errors.As 认不出 *imgapi.Error
+// ⇒ 429 被判成 transient ⇒ **限流账号不被冷却,直接换号再打**
+// (同一个号可能立刻被重新拉起来)—— 这正是 errors.go 里写着的
+// 「最坏误判」。
+//
+// ⚠️ 上限是包内变量 ⇒ 这里临时改小并复原,**不许**真造 8MB 响应。
+func TestPostJSON_OversizedResponseKeepsClassification(t *testing.T) {
+	shrinkResponseLimit(t, 256)
+	const marker = "BODY-CONTENT-MUST-NOT-LEAK"
+
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"detail":"` + marker + `","pad":"` + strings.Repeat("p", 512) + `"}`))
+	}))
+
+	_, _, raw, err := c.postJSON(context.Background(), "/backend-api/f/conversation/prepare", c.headers("application/json"), map[string]any{})
+	if err == nil {
+		t.Fatal("超上限的响应体应该报错")
+	}
+	if len(raw) != 0 {
+		t.Errorf("超限时不该返回内容:%d 字节", len(raw))
+	}
+	// ⚠️ 「超限」这个事实要留在错误链里(既有用例靠 errors.Is 认它)。
+	if !errors.Is(err, errResponseTooLarge) {
+		t.Errorf("错误=%v,应该认得出是「响应体超上限」", err)
+	}
+	// ⚠️ **分类必须留着** —— 用包内既有的判定方式。
+	if !isKind(err, ErrRateLimited) {
+		t.Errorf("判成了 %v,想要限流(丢了分类 ⇒ 限流账号不被冷却)", err)
+	}
+	var e *Error
+	if !errors.As(err, &e) {
+		t.Fatalf("错误链里没有 *imgapi.Error:%v", err)
+	}
+	if e.Status != http.StatusTooManyRequests {
+		t.Errorf("Status=%d,想要 429", e.Status)
+	}
+	// ⚠️ 冷却时长从**响应头**取到了 —— 账号池靠它决定这个号凉多久。
+	if e.RetryAfter != 120*time.Second {
+		t.Errorf("RetryAfter=%v,想要 120s", e.RetryAfter)
+	}
+	// ⚠️ 响应体内容**不许**进错误文本(它可能带凭据)⇒ 只报字节数。
+	if strings.Contains(err.Error(), marker) {
+		t.Errorf("错误文本里带出了响应体内容:%s", err.Error())
+	}
+}
+
+// getJSON 的超限分支同样必须保住状态码分类(与 postJSON 同一个形状)。
+func TestGetJSON_OversizedResponseKeepsClassification(t *testing.T) {
+	shrinkResponseLimit(t, 256)
+	const marker = "BODY-CONTENT-MUST-NOT-LEAK"
+
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "90")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"detail":"` + marker + `","pad":"` + strings.Repeat("p", 512) + `"}`))
+	}))
+
+	_, _, raw, err := c.getJSON(context.Background(), "/backend-api/files/file_x/download", c.headers("application/json"))
+	if err == nil {
+		t.Fatal("超上限的响应体应该报错")
+	}
+	if len(raw) != 0 {
+		t.Errorf("超限时不该返回内容:%d 字节", len(raw))
+	}
+	if !errors.Is(err, errResponseTooLarge) {
+		t.Errorf("错误=%v,应该认得出是「响应体超上限」", err)
+	}
+	if !isKind(err, ErrRateLimited) {
+		t.Errorf("判成了 %v,想要限流(丢了分类 ⇒ 限流账号不被冷却)", err)
+	}
+	var e *Error
+	if !errors.As(err, &e) {
+		t.Fatalf("错误链里没有 *imgapi.Error:%v", err)
+	}
+	if e.Status != http.StatusTooManyRequests {
+		t.Errorf("Status=%d,想要 429", e.Status)
+	}
+	if e.RetryAfter != 90*time.Second {
+		t.Errorf("RetryAfter=%v,想要 90s", e.RetryAfter)
+	}
+	if strings.Contains(err.Error(), marker) {
+		t.Errorf("错误文本里带出了响应体内容:%s", err.Error())
 	}
 }
 

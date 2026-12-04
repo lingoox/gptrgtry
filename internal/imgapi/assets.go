@@ -112,6 +112,19 @@ func (c *Client) getJSON(ctx context.Context, path string, h httpclient.AuroraHe
 	defer resp.Body.Close()
 	raw, err := readLimited(resp.Body)
 	if err != nil {
+		// ⚠️ 响应体超上限 ⇒ 内容一律丢掉,**状态码分类必须留着**
+		// (429 → 限流;账号池靠它算冷却时长)——
+		// 退化成一句普通的 fmt.Errorf ⇒ errmap 判成 transient
+		// ⇒ **限流账号不被冷却,直接换号再打**。
+		//
+		// ⚠️ **两个 %w**:"超限"这个事实与分类**同时**留在错误链里
+		// (与 postJSON 同一个形状)。
+		if errors.Is(err, errResponseTooLarge) {
+			return resp.StatusCode, resp.Header, nil, fmt.Errorf("imgapi: read %s: %w: %w", path,
+				errResponseTooLarge,
+				c.httpErrorNoBody(path, resp.StatusCode, resp.Header,
+					fmt.Sprintf("响应体超过 %d 字节上限(内容已丢弃)", maxResponseBytes)))
+		}
 		// ⚠️ 同一包规则:transport 错误一律走 safeTransportError(见包级注释)。
 		return 0, nil, nil, fmt.Errorf("imgapi: read %s: %w", path, safeTransportError(c.BaseURL+path, err))
 	}
