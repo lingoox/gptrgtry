@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strings"
 	"time"
 
 	"gptrgtry/internal/browserfp"
@@ -156,10 +158,13 @@ func NewClient(cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("auth: invalid proxy: %w", err)
 		}
 		if err := httpClient.SetProxy(norm); err != nil {
-			return nil, fmt.Errorf("auth: set proxy: %w", err)
+			// ⚠️ **不许 %w 直接拼**:上游(tls-client)的报错里**带着原始代理地址**
+			// (可能是 `user:pass@host:port` 这种带**代理口令**的形态)
+			// ⇒ 走 proxySetError 统一脱敏(地址只以脱敏形态出现)。
+			return nil, proxySetError(cfg.Proxy, norm, err)
 		}
 		if got := httpClient.GetProxy(); got != norm {
-			return nil, fmt.Errorf("auth: proxy not applied (want %s, got %q)", proxy.Redact(norm), got)
+			return nil, proxyNotAppliedError(norm, got)
 		}
 	}
 
@@ -193,6 +198,82 @@ func NewClient(cfg Config) (*Client, error) {
 	c.setDeviceCookie()
 	return c, nil
 }
+
+// proxyNotAppliedError 拼「代理没生效」那条错误 —— want 与 got **都**脱敏。
+//
+// ⚠️ 口径必须一致:want 走 proxy.Redact,got 也必须走 ——
+// got 是上游 GetProxy() 给回来的值(回滚后可能是空串,也可能是别的地址),
+// 它同样可能带 `user:pass@` 的**代理口令** ⇒ 原样拼进去就漏了。
+func proxyNotAppliedError(want, got string) error {
+	return fmt.Errorf("auth: proxy not applied (want %s, got %q)", proxy.Redact(want), proxy.Redact(got))
+}
+
+// proxySetError 拼「代理设置失败」那条错误 —— 文本里**不许**出现原始地址。
+//
+// 为什么上游的报错会带地址:tls-client v1.15.1 的 newConnectDialer 里是
+// `invalid url `<地址>`, make sure to specify full url like …`,
+// url.Parse 的 *url.Error 里是 `parse "<地址>": <理由>` —— 都是**原样回显**。
+//
+// ⚠️ 形状知识只有一份 —— 脱敏走 proxy.Redact(= internal/util.RedactProxy)。
+func proxySetError(rawProxy, norm string, err error) error {
+	return &proxyErr{
+		addr: proxy.Redact(norm),
+		text: proxyErrText(rawProxy, norm, err),
+		err:  err,
+	}
+}
+
+// proxyErr 是「代理相关」的错误:文本里只有脱敏后的地址与抹过的理由。
+type proxyErr struct {
+	addr string
+	text string
+	err  error
+}
+
+// Error 给出脱敏后的文本。
+func (e *proxyErr) Error() string {
+	if e.text == "" {
+		return fmt.Sprintf("auth: set proxy: %s", e.addr)
+	}
+	return fmt.Sprintf("auth: set proxy: %s: %s", e.addr, e.text)
+}
+
+// Unwrap 交回原始错误,保住 errors.Is / errors.As 的语义。
+func (e *proxyErr) Unwrap() error { return e.err }
+
+// proxyErrText 把代理相关的底层错误文本抹成「不带凭据」的形状。
+//
+// 两步(从严):
+//  1. **原始地址逐字**换成占位符 —— 上游是**原样回显**的,逐字替换就命中。
+//     两种形态都换:cfg.Proxy 的原始写法与 Normalize 之后的规范形态
+//     (上游拿到的是规范形态那一串);
+//  2. 文本里夹带的 **URL** 走 util.RedactProxy(全仓唯一的代理脱敏实现)
+//     —— 兜住「换种写法」(例如密码里的 @ / : 被转义后逐字替换落空的那种)。
+//
+// ⚠️ 代价:地址在**理由**里被抹成占位符(诊断价值少一点)——
+// 但消息里另外带着**脱敏后的地址**(host / 端口 / 用户名的形状都还在)。
+func proxyErrText(rawProxy, norm string, err error) string {
+	if err == nil {
+		return ""
+	}
+	text := err.Error()
+	for _, addr := range []string{rawProxy, norm} {
+		// ⚠️ 空串不能进 ReplaceAll —— 那会把每个字符之间都插上占位符。
+		if addr == "" {
+			continue
+		}
+		text = strings.ReplaceAll(text, addr, "<proxy>")
+	}
+	text = urlInTextRe.ReplaceAllStringFunc(text, util.RedactProxy)
+	return strings.TrimSpace(text)
+}
+
+// urlInTextRe 认出错误文本里夹带的 URL。
+//
+// ⚠️ 与 internal/imgapi 里的同名规则一样,但**各写各的** ——
+// imgapi 是纯协议库(不许 import internal/proxy),auth 也不许 import internal/imgapi
+// ⇒ 两边只能各有一份。脱敏本身仍然只有一份(util.RedactProxy)。
+var urlInTextRe = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]+`)
 
 // setDeviceCookie 设置 oai-did cookie(Domain=.openai.com),
 // auth.openai.com 与 sentinel.openai.com 都要带它(抓包实测)。

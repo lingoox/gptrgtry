@@ -132,7 +132,10 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.Proxy != "" {
 		if err := httpClient.SetProxy(cfg.Proxy); err != nil {
-			return nil, fmt.Errorf("imgapi: set proxy: %w", err)
+			// ⚠️ **不许 %w 直接拼**:上游(tls-client)的报错里**带着原始代理地址**
+			// (可能是 `user:pass@host:port` 这种带**代理口令**的形态)
+			// ⇒ 走 proxyError 统一脱敏(地址只以脱敏形态出现)。
+			return nil, proxyError("set proxy", cfg.Proxy, err)
 		}
 		// 上游 SetProxy 解析失败会**静默回退直连**并返回 nil,
 		// 所以必须核对真正生效的代理是不是它 —— 不一致就直接报错。
@@ -235,6 +238,73 @@ func acceptLanguage(code string) string {
 // 出口探活),而 imgapi 是纯协议库 —— **不许** import 它(账本 M11)。
 func redactProxy(raw string) string {
 	return util.RedactProxy(raw)
+}
+
+// proxyError 拼「代理相关」的错误 —— 文本里**不许**出现原始代理地址。
+//
+// 为什么不能就地 fmt.Errorf("%w"):代理地址里可能带 `user:pass@` 的
+// **代理口令**,而上游(tls-client v1.15.1)的报错是**原样回显**代理地址的:
+//   - newConnectDialer 里:`invalid url `<地址>`, make sure to specify full url like …`
+//   - url.Parse 的 *url.Error 里:`parse "<地址>": <理由>`
+//
+// ⇒ 直接 %w 拼进去等于把口令抄进错误文本
+// (网关 / 账号池 / 巡检任何一处把 imgapi.New 的错误往上带,口令就进日志了)。
+//
+// ⚠️ **形状知识只有一份** —— 脱敏走 redactProxy(= internal/util.RedactProxy),
+// 本包**不**另写一份地址判定。
+func proxyError(op, rawProxy string, err error) error {
+	return &proxyErr{
+		op:   op,
+		addr: redactProxy(rawProxy),
+		text: proxyErrText(rawProxy, err),
+		err:  err,
+	}
+}
+
+// proxyErr 是「代理相关」的错误:文本里只有脱敏后的地址与抹过的理由。
+//
+// Unwrap 交回原始错误 ⇒ errors.Is / errors.As 的语义不变。
+type proxyErr struct {
+	op   string
+	addr string
+	text string
+	err  error
+}
+
+// Error 给出脱敏后的文本。
+func (e *proxyErr) Error() string {
+	if e.text == "" {
+		return fmt.Sprintf("imgapi: %s: %s", e.op, e.addr)
+	}
+	return fmt.Sprintf("imgapi: %s: %s: %s", e.op, e.addr, e.text)
+}
+
+// Unwrap 交回原始错误,保住 errors.Is / errors.As 的语义。
+func (e *proxyErr) Unwrap() error { return e.err }
+
+// proxyErrText 把代理相关的底层错误文本抹成「不带凭据」的形状。
+//
+// 三步(从严):
+//  1. **原始地址逐字**换成占位符 —— 上游是**原样回显**的,逐字替换就命中;
+//  2. 文本里夹带的 **URL** 抹掉 userinfo(口令在 userinfo 里)
+//     —— 兜住「换种写法」(地址被转义后逐字替换落空的那种);
+//  3. 长得像凭据的东西(token= / password= / 邮箱 / JWT / cookie)
+//     —— 复用包内 redactSecrets。
+//
+// ⚠️ 代价:地址在**理由**里被抹成占位符(诊断价值少一点)——
+// 但消息里另外带着**脱敏后的地址**(host / 端口 / 用户名的形状都还在)
+// ⇒ 排查时该看得到的信息一条没丢。
+func proxyErrText(rawProxy string, err error) string {
+	if err == nil {
+		return ""
+	}
+	text := err.Error()
+	if rawProxy != "" {
+		text = strings.ReplaceAll(text, rawProxy, "<proxy>")
+	}
+	text = urlInTextRe.ReplaceAllStringFunc(text, redactURL)
+	text = redactSecrets(text)
+	return strings.TrimSpace(text)
 }
 
 // postJSON 发一个 JSON POST,返回状态码、响应头和原始响应体。

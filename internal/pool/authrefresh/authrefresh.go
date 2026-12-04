@@ -17,6 +17,7 @@ import (
 
 	"gptrgtry/internal/auth"
 	"gptrgtry/internal/pool"
+	"gptrgtry/internal/proxy"
 )
 
 // Refresher 用 internal/auth 续期。
@@ -130,8 +131,13 @@ func deadCode(err error) (string, bool) {
 // 做脱敏(见 auth.sanitizeBody)⇒ 上游把邮箱或 token 值塞进 message
 // 这类自由文本时,原样就会躺在错误里,而错误最终会进巡检报告。
 //
-// ⚠️ **代理地址也在清单里**:acc.ProxyURL 里可能带代理口令,
-// 而 internal/auth 的代理错误分支有一处 `got %q` 打的是**未脱敏**的地址。
+// ⚠️ **代理地址也在清单里**:acc.ProxyURL 里可能带代理口令 ——
+// internal/auth 的代理错误分支现在**自己已经脱敏**(X-10),
+// 但这一层是**兜底**:别的形状(上游把地址换种写法回显)仍旧要靠按值抹。
+//
+// ⚠️ **清单里同时有代理地址的原始形态与规范形态**(见 normalizedProxy)——
+// internal/auth 走的是 proxy.Normalize 的结果,那与 acc.ProxyURL
+// **不是同一串** ⇒ 只抹原始形态会漏掉规范形态里的代理口令。
 //
 // ⚠️ **T2.7 断言了邮箱也不在错误文本里** —— internal/auth 的 sanitizeBody
 // **不脱敏 email 字段**,这一层是唯一的兜底 ⇒ 删本函数必须同步放宽 T2.7。
@@ -143,7 +149,7 @@ func redactCredentials(err error, acc pool.Account) error {
 	}
 	text := err.Error()
 	clean := text
-	for _, secret := range []string{acc.Email, acc.RefreshToken, acc.AccessToken, acc.ProxyURL} {
+	for _, secret := range []string{acc.Email, acc.RefreshToken, acc.AccessToken, acc.ProxyURL, normalizedProxy(acc.ProxyURL)} {
 		// ⚠️ 空串不能进 ReplaceAll —— 那会把每个字符之间都塞上 "***"。
 		if secret == "" {
 			continue
@@ -154,6 +160,28 @@ func redactCredentials(err error, acc pool.Account) error {
 		return err
 	}
 	return &redactedError{err: err, text: clean}
+}
+
+// normalizedProxy 给代理地址的**规范形态** —— internal/auth 实际用的那一串。
+//
+// 为什么清单里要同时有原始形态与规范形态:
+// internal/auth 走的是 proxy.Normalize 的结果 —— 四段式(`host:port:user:pass`)
+// 与 `user:pass@host:port` 都会被规范化成 `scheme://user:pass@host:port`,
+// 那**不是** acc.ProxyURL 的字符串 ⇒ 只抹原始形态,规范形态里的**代理口令**
+// 就抹不掉 ⇒ 会留在巡检报告里。
+//
+// ⚠️ Normalize 出错时**跳过**:它刻意不把原始行拼进错误
+// (那正是 "auth: invalid proxy" 那条**已经安全**的唯一原因)
+// ⇒ 这里也不要把错误文本拼进来 —— 错误文本里不许出现原始地址。
+func normalizedProxy(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	norm, err := proxy.Normalize(raw)
+	if err != nil {
+		return ""
+	}
+	return norm
 }
 
 // redactedError 是「文本被抹过凭据」的错误。
