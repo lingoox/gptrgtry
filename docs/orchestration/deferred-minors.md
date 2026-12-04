@@ -9698,3 +9698,30 @@
   但清单不准会让协调方**误判影响面**。
 - **处置建议**：**以本条为准**；报告是历史记录不改 ⇒ 引用误抹面时用本条清单。
 - **状态**：fixed（本条就是订正 ⇒ **以本条清单为准**）
+
+## M706 · `internal/cliconf` 的 `redactLine` 只认 **DSN** 形态 ⇒ 配置文件里的**代理口令 / 节点注册密钥**会原样进错误文本
+
+- **来源卡**：[P5-3](tasks/P5-3.md) —— 修复轮 1/5 的**协调方独立验收**（探针打到真实 `internal/cliconf` 代码上测出来的）
+- **位置**：`internal/cliconf/cliconf.go` 的 `redactLine` 与 `redactUserinfo`
+- **事实**：`redactLine` 只做两件事 ——
+  ① `redactUserinfo`：把 `://…@…` 的整段 userinfo 换成 `[口令已隐藏]`；
+  ② 用 `internal/pgdsn.Passwords` 把 **DSN 形态**（URL / 关键字-值 / query）的口令换成 `[口令已隐藏]`。
+  ⇒ **它只认识 DSN** ⇒ 配置文件里写成 **`proxy=1.2.3.4:8080:bob:<代理口令>`** 的行，
+  **口令原样留在错误文本里** ⇒ 一路进 `cmd/gateway/main.go` 的 `fmt.Fprintln(stderr, "error:", err)`。
+  ⚠️ **触发条件恰好是最容易出事的那种**：这一行之所以被回显，是因为它**漏了 `-` 前缀**
+  （配置文件要求每行以 `-` 开头）⇒ 运维漏写一个横杠 ⇒ 整行（含真实口令）被打印出来。
+  同族形态还有 `-proxy-token`（粘性网关口令）与 **`-control-secret`（节点注册密钥）** ——
+  `control-secret=<密钥>` 这一行漏了 `-` ⇒ **节点注册密钥**进 stderr ⇒ 进了日志 / 告警 / 工单。
+- **探针实测**（真实 `internal/cliconf` 代码，仓库外临时探针，跑完即删）：
+  `proxy=1.2.3.4:8080:bob:placeholder-proxy-pw` ⇒ 输出里 `placeholder-proxy-pw` **原样在**；
+  而 DSN 的五种形态（URL / 关键字-值 / 带引号 / query / percent 编码）**都已被抹掉** ✔。
+- **为什么重要**：与 P5-3 那个修复轮要解决的是**同一类**泄漏（凭据进错误文本），
+  只是**凭据种类**不同；而节点注册密钥的泄露后果**比 DSN 口令更重**
+  （拿到就能冒充节点注册进控制面）。
+- **处置建议**：`redactLine` 再过一遍 **`internal/util.RedactProxy`** ——
+  它**已经认四段式**（`host:port:user:pass`）与 URL 形态，是 X-6 刚落地的 canonical helper；
+  `internal/util` 是 **stdlib-only 叶子包** ⇒ `internal/cliconf` 引它**不成环**（引之前照例确认一下）。
+  另外**敏感键名**（`control-secret` / `proxy-token` / `*-password` / `*-secret` / `*-token`）的
+  `key=value` 形态也该抹 —— 光靠「认出地址形态」盖不住 `control-secret=xxx`。
+- **状态**：todo（**凭据泄漏** ⇒ 必须修 ⇒ 归 **P5-3 的下一个修复轮**处理；
+  ⚠️ **不许**并进 X-6 —— X-6 的范围是 `internal/imgapi` + `internal/proxy` + `internal/util`，不含 `internal/cliconf`）
