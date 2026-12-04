@@ -1,9 +1,9 @@
 {
-  "generated_at": "2026-12-04 08:02:19",
+  "generated_at": "2026-12-04 08:35:03",
   "counts": {
     "done": 40,
     "doing": 1,
-    "todo": 15,
+    "todo": 16,
     "blocked": 0,
     "human": 5
   },
@@ -795,9 +795,9 @@
       "goal": "账号池跨节点共享，保证同一账号不被两个节点同时使用。",
       "result": "跨节点场景下账号不被重复借出。",
       "human_only": false,
-      "agent": "impl4=subagent(acb0518c69e797245)",
+      "agent": "impl5=subagent(a0c4dae1075efad55)",
       "updated": "2026-12-04",
-      "commit": "932296b,fc646a6,a4d21bd,753ba05,7a294ee,aac7f2f,a437987,efbba21,d545d19,0b39314,69ebc2f,af2062c,9f62f8d,799d1b0,2d6edac,aad6c37,dbe36a4,165c688",
+      "commit": "932296b,fc646a6,a4d21bd,753ba05,7a294ee,aac7f2f,a437987,efbba21,d545d19,0b39314,69ebc2f,af2062c,9f62f8d,799d1b0,2d6edac,aad6c37,dbe36a4,165c688,58f50a4,fd6cd8e,1020ed2,4cc74b2,a437da6,5caa058",
       "file": "docs/orchestration/tasks/P5-3.md"
     },
     {
@@ -1050,6 +1050,25 @@
       "updated": "2026-12-01",
       "commit": "",
       "file": "docs/orchestration/tasks/X-3.md"
+    },
+    {
+      "id": "X-9",
+      "title": "维护租约的批内保护（TTL 只覆盖「一次调用」⇒ 批量巡检靠后的号可能漏保护）",
+      "phase": "X",
+      "tier": "later",
+      "status": "todo",
+      "deps": [
+        "P5-3"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "让维护租约覆盖「整批跑完」的时间，不再出现「排在后面的号，它的租约在还没轮到时就已经过期」。",
+      "result": "批量巡检中，任何一个被认领的号，其维护租约在它被处理完之前都不会过期；跨节点不会有两个 worker 同时续期同一个号。",
+      "human_only": false,
+      "agent": "",
+      "updated": "2026-12-04",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-9.md"
     },
     {
       "id": "P1-2",
