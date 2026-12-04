@@ -405,6 +405,8 @@ internal/cliconf/cliconf_test.go
    ⇒ 极短口令在 **keyword/value 形态**下**可能**不被逐字替换；
    URL 形态因为**整段抹 userinfo**，不受该门槛影响。
    本轮**没有**为极短口令补用例（属已知边界，未登记账本 ⇒ 建议协调方裁决是否登记）。
+   ⚠️⚠️ **【更正 · 见 §9.8】这一条是我读错了门槛的作用范围**：长度门槛只管 `Scrub`，
+   `Passwords` **没有门槛** ⇒ 极短口令**不会漏** ⇒ **不是缺口**。
 7. ⚠️ **本轮没有 `go test -race`**（本机没有 gcc，简报已说明）。
 8. ⚠️ **没有 push、没有改写 git 历史、没有 `git reset`/`git add -A`/`git commit -a`/`--amend`**
    —— 本轮只有一个提交 `32dfd1c`（代码）+ 一个提交（本报告文件）。
@@ -419,3 +421,292 @@ internal/cliconf/cliconf_test.go
 | `internal/cliconf/cliconf.go` | F2：`%q` 回显改成回显 `redactLine(line)`；新增 `redactedMarker` / `redactLine` / `redactUserinfo`；引入 `internal/pgdsn` |
 | `internal/cliconf/cliconf_test.go` | F2：新增两条脱敏用例（URL 形态 / keyword=value 形态） |
 | `docs/orchestration/reports/P5-3-task5-fix1-report.md` | 本报告 |
+
+---
+
+## 9. F3 补充（协调方验收时发现的缺口 · M706）
+
+> 本节是**补充派发**（`task-5-fix1-addendum-brief.md`）的内容。
+> 协调方对 F1 / F2 的**独立验收已通过**（自己复做了两条变异、探针打到真实代码上）
+> ⇒ 本节**不回退** F1 / F2，只补上 F3 那个缺口。
+> 本轮提交：`122c9f4`（代码）+ 本节（报告文件）。
+> 本轮**只改两个文件**：`internal/cliconf/cliconf.go` + `internal/cliconf/cliconf_test.go`。
+
+### 9.1 改动形状 + 为什么选这个方向
+
+#### 病根（协调方探针实测）
+
+`internal/cliconf` 的 `redactLine` 只做两件事：① 抹 URL 形态的 userinfo；
+② 用 `internal/pgdsn.Passwords` 抹 **DSN** 形态的口令。
+⇒ **它只认识 DSN** ⇒ 别的一律原样留着：
+
+| 漏了 `-` 的配置行 | 修之前 | 修之后 |
+|---|---|---|
+| `proxy=1.2.3.4:8080:bob:placeholder-proxy-pw` | **原样回显（代理口令在）** | `proxy=1.2.3.4:8080:bob:xxxxx` |
+| `control-secret=placeholder-control-secret` | **原样回显（节点注册密钥在）** | `control-secret=***` |
+| `proxy-token=placeholder-proxy-token` | **原样回显（粘性网关口令在）** | `proxy-token=***` |
+| `accounts-dsn=postgres://u:placeholder-secret-pw@127.0.0.1:1/db` | `accounts-dsn=postgres://[口令已隐藏]@…` | **不变**（F2 没退） |
+| `proxy-file=proxies.txt`（**不是**凭据） | 原样 | **原样**（没被误抹） |
+
+⚠️ 触发条件恰好是最容易出事的那种：这一行之所以被回显，就是因为它**漏了 `-` 前缀**
+⇒ 运维漏写一个横杠 ⇒ **整行连口令一起**进 stderr ⇒ 进日志/告警/工单。
+
+#### 改法
+
+**① 敏感键名表放在 `internal/cliconf` 本包里**：
+
+```go
+var sensitiveKeyNames = map[string]bool{
+	"proxy":          true, // 代理地址（可能带 user:pass）
+	"proxy-token":    true, // 粘性网关口令
+	"proxy-sticky":   true, // 粘性网关地址（可能带 user:pass@host）
+	"control-secret": true, // 节点注册密钥
+	"apikey":         true, // 第三方服务的 api key
+}
+
+// sensitiveKeySuffixes 是「以这些后缀结尾 ⇒ 值是凭据」的开关名后缀。
+var sensitiveKeySuffixes = []string{"-password", "-secret", "-token", "-key"}
+```
+
+**② 值的脱敏统一走 `internal/util.RedactProxy`**：
+
+```go
+func redactSensitiveValue(line string) string {
+	i := strings.Index(line, "=")
+	if i < 0 {
+		return line
+	}
+	key, val := line[:i], line[i+1:]
+	if !isSensitiveKey(key) {
+		return line
+	}
+	return key + "=" + util.RedactProxy(val)
+}
+```
+
+`redactLine` 变成**三步**（顺序不能反）：① 敏感开关的值 → `util.RedactProxy`；
+② URL 形态的 userinfo → `[口令已隐藏]`；③ 其余 DSN 形态 → `pgdsn.Passwords` 逐字替换。
+
+#### 为什么选这个方向
+
+- **代理口令的形态不许自己另认** ⇒ 复用 `internal/util.RedactProxy`：
+  它是 X-6 刚落地的**全仓唯一**的代理脱敏实现（`internal/proxy` 与 `internal/imgapi` 都调它）
+  ⇒ 这里再认一份形态 ⇒ **迟早漂**（X-6 那次修复的起因就是两份手工对齐的实现漂了）。
+- **键名表为什么放 `internal/cliconf`** —— 这张表认的是「**配置文件的结构化 `key=value`**」
+  （开关名 ⇒ 值）；`internal/imgapi` 那个 `secretLabelPattern` 认的是「**上游正文里的任意文本**」
+  ⇒ 两者不是一回事 ⇒ **不许**把 `internal/cliconf` 挂到 `internal/imgapi` 上
+  （imgapi 是纯协议包，反向依赖一个配置解析器不合适）。
+  ⚠️ **将来怎么收敛**（已写进代码注释）：若别的包也要认「开关名 ⇒ 值是凭据」，
+  这张表应当**上移**到一个共同的配置层（例如 `internal/config`），
+  而不是让各处各抄一份。
+- **依赖成不成环** —— `internal/util` 是 **stdlib-only 的叶子包**
+  （只依赖标准库 + 一个外部 tokenizer 库 `github.com/pkoukk/tiktoken-go`）：
+  `go list -deps ./internal/util | grep gptrgtry` 的输出**只有 `gptrgtry/internal/util` 自己**
+  ⇒ 它**不 import 任何 internal 包** ⇒ `internal/cliconf → internal/util` **不成环**；
+  `internal/util` 也没有反过来 import `internal/cliconf`。
+- **值的处理统一走 `RedactProxy`** ⇒ 认得出来的形态（`host:port:user:pass`）**保住 host:port、
+  只抹口令**；认不出来的（`control-secret=…` 这种不是地址的值）⇒ **整段 `***`** ⇒ **安全方向**。
+- **不许为了少抹而收窄** ⇒ 键名表带**后缀规则**（`*-password` / `*-secret` / `*-token` / `*-key`），
+  新增同类开关不必记得往表里加一行。
+- **诊断价值留住** ⇒ **键名照旧回显**（能认出是哪个开关）+ **行号**照旧 + **「不是开关」提示**照旧；
+  放弃的只是**值里的凭据**本身。
+
+### 9.2 新用例的真实输出
+
+新增用例 `TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials`
+（`internal/cliconf/cliconf_test.go`）—— **三个用例一个文件**：
+
+> ⚠️ **为什么三个用例各写一个文件** —— `ConfigFileArgs` 遇到**第一个**非法行就返回
+> ⇒ 三个非法行写同一个文件时,后两个根本不会被回显 ⇒ 断言会**恒真**、测不出东西。
+
+**干净拷贝上的真实运行输出：**
+
+```
+$ go test ./internal/cliconf/ -count=1 -v -run 'TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials'
+=== RUN   TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials
+=== RUN   TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials/代理口令(四段式)
+=== RUN   TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials/节点注册密钥
+=== RUN   TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials/粘性网关口令
+--- PASS: TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials (0.01s)
+    --- PASS: TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials/代理口令(四段式) (0.00s)
+    --- PASS: TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials/节点注册密钥 (0.01s)
+    --- PASS: TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials/粘性网关口令 (0.01s)
+PASS
+ok  	gptrgtry/internal/cliconf	0.827s
+```
+
+**打到真实代码上的探针输出（脱敏后的真实错误文本）：**
+
+```
+原文: proxy=1.2.3.4:8080:bob:placeholder-proxy-pw
+错误: 配置文件 …\gateway.conf 第 1 行不是开关(要以 - 开头): "proxy=1.2.3.4:8080:bob:xxxxx"
+
+原文: control-secret=placeholder-control-secret
+错误: 配置文件 …\gateway.conf 第 1 行不是开关(要以 - 开头): "control-secret=***"
+
+原文: proxy-token=placeholder-proxy-token
+错误: 配置文件 …\gateway.conf 第 1 行不是开关(要以 - 开头): "proxy-token=***"
+
+原文: accounts-dsn=postgres://u:placeholder-secret-pw@127.0.0.1:1/db
+错误: 配置文件 …\gateway.conf 第 1 行不是开关(要以 - 开头): "accounts-dsn=postgres://[口令已隐藏]@127.0.0.1:1/db"
+
+原文: proxy-file=proxies.txt
+错误: 配置文件 …\gateway.conf 第 1 行不是开关(要以 - 开头): "proxy-file=proxies.txt"
+```
+
+⇒ 三个占位值**都不在**错误文本里；行号、「不是开关」提示、键名都还在；
+**F2 的 DSN 脱敏没退**；**非凭据的 `proxy-file` 没被误抹**。
+
+⚠️ 探针/用例**只断言「真实值不出现」**，**不**断言「`***` / `xxxxx` 出现没出现」（后者恒真）。
+
+### 9.3 变异证据表（本轮 1 条）
+
+变异**在「仓库外的干净拷贝」上做**：`git archive HEAD | tar -x -C <临时目录>/repo`
+（⚠️ **多套了一层 `repo`** —— `go` 在系统临时根目录下会忽略 `go.mod`，golang.org/issue/26708）。
+还原用**重新导出**（**绝不用** `git checkout --` / `git restore`），临时目录**用完即删**。
+
+| 项 | 内容 |
+|---|---|
+| 锚点原文 | `k := strings.ToLower(strings.TrimSpace(key))`（`isSensitiveKey` 的第一行） |
+| 锚点命中数 | **1** |
+| 改成了什么 | `k := "" // 变异:让敏感键名表整体失效`（⇒ `isSensitiveKey` 恒为 false ⇒ F3 那一步失效） |
+| 编译 | `go build ./...` → **BUILD_OK**（编译退出码 0） |
+| 红在哪个用例 | `internal/cliconf` 的 `TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials` —— **三个子用例全红** |
+| 失败输出行 | ① `cliconf_test.go:144: 错误文本里有凭据: "… 第 1 行不是开关(要以 - 开头): \"proxy=1.2.3.4:8080:bob:placeholder-proxy-pw\""`<br>② `cliconf_test.go:144: 错误文本里有凭据: "… \"control-secret=placeholder-control-secret\""`<br>③ `cliconf_test.go:144: 错误文本里有凭据: "… \"proxy-token=placeholder-proxy-token\""`<br>`--- FAIL: TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials (0.01s)`（三个子用例均 `--- FAIL`） |
+| 还原后 sha1 | `internal/cliconf/cliconf.go` = `84d1d28f86b7da6ef968aaa1c302159d37433537`（改前 = 改后，**一致**）<br>`internal/cliconf/cliconf_test.go` = `e4bd056d65edc382b3ed6a7c0a6e34ccf5b670be`（**一致**） |
+
+⚠️ 本机 `git archive` 导出的是 **LF**（`grep -c $'\r'` = 0），与简报里说的 CRLF 不同
+⇒ 本次锚点是**单行**、不含换行符 ⇒ 行尾差异不影响命中数（命中数仍是 1）。
+
+### 9.4 验收命令的真实输出
+
+```
+$ unset OPENAI_API_KEY OPENAI_ACCESS_TOKEN OPENAI_BASE_URL OPENAI_SESSION_TOKEN OPENAI_ACCOUNT_ID
+$ go build ./...
+(无输出 = 成功)
+
+$ go vet ./...
+(无输出 = 成功)
+
+$ go test ./... -count=1
+ok  	gptrgtry/cmd/control	3.738s
+ok  	gptrgtry/cmd/gateway	5.870s
+ok  	gptrgtry/cmd/regtest	0.483s
+ok  	gptrgtry/internal/auth	0.225s
+ok  	gptrgtry/internal/browserfp	0.647s
+ok  	gptrgtry/internal/cliconf	0.942s
+ok  	gptrgtry/internal/control	0.743s
+ok  	gptrgtry/internal/control/agent	2.689s
+ok  	gptrgtry/internal/control/master	2.959s
+ok  	gptrgtry/internal/fingerprint	0.638s
+ok  	gptrgtry/internal/gateway	0.443s
+ok  	gptrgtry/internal/httpclient	0.917s
+?   	gptrgtry/internal/httpclient/bogdanfinn	[no test files]
+ok  	gptrgtry/internal/imgapi	0.614s
+ok  	gptrgtry/internal/mailbox	1.756s
+?   	gptrgtry/internal/mailbox/mailclient	[no test files]
+ok  	gptrgtry/internal/pgdsn	0.690s
+ok  	gptrgtry/internal/pkce	0.680s
+ok  	gptrgtry/internal/pool	5.802s
+ok  	gptrgtry/internal/pool/authrefresh	0.314s
+ok  	gptrgtry/internal/pool/errmap	0.814s
+ok  	gptrgtry/internal/pool/imgquota	0.309s
+?   	gptrgtry/internal/pool/pooltest	[no test files]
+ok  	gptrgtry/internal/pool/postgres	0.194s
+ok  	gptrgtry/internal/pool/sqlite	3.718s
+ok  	gptrgtry/internal/prooftoken	1.210s
+ok  	gptrgtry/internal/proxy	0.220s
+ok  	gptrgtry/internal/register	0.364s
+ok  	gptrgtry/internal/sentinel	0.412s
+ok  	gptrgtry/internal/so	0.593s
+ok  	gptrgtry/internal/token	0.266s
+ok  	gptrgtry/internal/totp	0.545s
+ok  	gptrgtry/internal/turnstile	1.057s
+ok  	gptrgtry/internal/usage	0.204s
+ok  	gptrgtry/internal/util	0.856s
+```
+
+**全绿。**
+
+### 9.5 `git show :<file> | gofmt -d` 的结果
+
+```
+$ git show :internal/cliconf/cliconf.go | gofmt -d
+(无输出)
+$ git show :internal/cliconf/cliconf_test.go | gofmt -d
+(无输出)
+```
+
+⇒ 两个文件的**索引版**全部 gofmt 干净（工作区 CRLF、索引 LF ⇒ 一律看索引版）。
+⚠️ 过程记录：本轮第一版注释里用了「`//` + 三空格缩进」的续行写法，
+`gofmt -d` **有真实差异**（Go 1.19+ 的文档注释重排会把缩进行当成代码块重排）
+⇒ 依简报「只有显示真实差异时才格式化」，把续行改成「`//` + 单空格」的写法，
+**没有对全仓跑 `gofmt -w`**。
+
+### 9.6 改动边界自检
+
+```
+$ git diff --name-only b70824d..HEAD
+docs/orchestration/logs/2026-12-04.md
+docs/orchestration/status.json
+docs/orchestration/tasks/P5-3.md
+internal/cliconf/cliconf.go
+internal/cliconf/cliconf_test.go
+```
+
+⚠️ 清单里的三个 `docs/orchestration/*` 来自**协调方自己**在我之前落的提交
+（`3059e77`「P5-3 修复轮 1/5 验收 ⇒ 发现 F3 缺口 ⇒ 派补充派发」）
+⇒ **不是我改的**。按协调方那个提交再收一次窗口：
+
+```
+$ git show --name-only --oneline 122c9f4
+122c9f4 fix(p5-3): Task 5 修复轮 1/5 补充 F3 —— 非 DSN 凭据（代理口令 / 节点注册密钥）也不进错误文本
+internal/cliconf/cliconf.go
+internal/cliconf/cliconf_test.go
+```
+
+⇒ **本轮代码改动边界干净**：只有简报允许的那 2 个文件（＋本报告文件）。
+⚠️ `internal/imgapi/**`、`internal/proxy/**`、`internal/pool/**`、`internal/util/**`、
+`cmd/gateway/main.go`、账本状态行、卡片状态 —— **一个都没动**。
+
+### 9.7 本轮**没有**验证过的部分
+
+1. ⚠️ **端到端层（`cmd/gateway` 的 `exitCode` → stderr）本轮没有补用例** ——
+   简报 §2 只许改 `internal/cliconf` 那两个文件 ⇒ 端到端那一条仍由上一轮的
+   `TestConfigFileWithoutDashNeverLeaksDSNPassword` 覆盖（它只覆盖 DSN 形态）。
+   ⇒ **非 DSN 凭据目前只在解析器层（`internal/cliconf`）验过**，
+   「解析错误 → `cmd/gateway` 的 `exitCode` → stderr」这条链在 F3 上**未加新断言**
+   （但那条链本身已被上一轮那条端到端用例证明过）。
+2. ⚠️ **敏感键名表是「白名单 + 后缀」** ⇒ **新造的、名字不含这些特征的凭据开关**
+   （例如叫 `-credential` / `-auth` 的）**不会被这张表覆盖** ⇒ 仍会原样回显。
+   ⇒ 这是**已知边界**（按协调方裁决的方向做），**未登记账本** ⇒
+   是否补一条「未知键名 ⇒ 一律抹」的更保守策略，请协调方裁决。
+3. ⚠️ **过度脱敏的边界没穷举** —— 例如 `proxy=<某个本地路径>` 会变成 `proxy=***`
+   （`RedactProxy` 认不出来的写法一律 `***`）⇒ 诊断价值略降，但方向是安全的那一侧。
+   ⇒ 未逐个开关枚举验证。
+4. ⚠️ **`internal/util.RedactProxy` 的行为由 X-6 保证**，本轮**没有**为它补用例
+   （`internal/util/**` 本轮不许动）⇒ 本轮只做了「引用它」的集成。
+5. ⚠️ **本轮没有 Postgres 相关改动** ⇒ T53.23 ② / T53.25 仍是 **SKIP**（依旧**没验过**）。
+6. ⚠️ **本轮没有 `go test -race`**（本机没有 gcc）。
+7. ⚠️ **没有 push、没有改写 git 历史、没有 `git reset` / `git add -A` / `git commit -a` / `--amend`**
+   —— 本轮只有两个提交：`122c9f4`（代码）+ 本报告文件。
+
+### 9.8 对「短口令」那条顾虑的答复 —— **已复核，不是缺口**
+
+上一轮我提的顾虑是「keyword/value 形态下口令很短时会不会漏」。
+**协调方已独立复核，结论与我一致：不是缺口。** 我自己也复核了一遍：
+
+- `internal/pgdsn` 的长度门槛 `minScrubPasswordLen = 4` **只用在 `Scrub` 里**
+  （`internal/pgdsn/pgdsn.go:47`），**`Passwords` 没有门槛**；
+  而 `internal/cliconf` 用的正是 `Passwords` ⇒ **短口令也会被逐字替换**。
+- 实测（打到真实代码上）：
+
+```
+pgdsn.Passwords(2 字符口令)      = [ab]
+pgdsn.Passwords(keyword 形态)    = [ab]
+cliconf 错误: … 第 1 行不是开关(要以 - 开头): "accounts-dsn=postgres://[口令已隐藏]@127.0.0.1:1/db"
+```
+
+⇒ **2 个字符**的口令在 URL 形态与 keyword/value 形态下**都被抹掉了**。
+⇒ 这条**不进本轮**，上一轮报告 §7 第 6 点那句「极短口令可能不被逐字替换」是**我读错了门槛的作用范围**，在此更正。
+
