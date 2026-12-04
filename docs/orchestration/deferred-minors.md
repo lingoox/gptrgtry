@@ -9988,7 +9988,7 @@
   诊断价值更高，且**形状知识仍只有 `internal/util` 一份**）；
   上游示例 URL 的 userinfo 属**误伤** ⇒ 可以把 `urlInTextRe` 的匹配范围收窄
   （只抹**我们自己传进去**的那个地址，不动别的 URL）。
-- **状态**：todo（**一致性 / 诊断价值**，不漏凭据 ⇒ 不阻塞）
+- **状态**：fixed（commit `6ad6a6f` —— 三处脱敏形状统一成 `util.RedactProxy`（保留用户名、只抹口令）：代理错误那条路全部走 `internal/util` 一份，`internal/imgapi` 不再抹掉整个 userinfo）
 
 ## M726 · `docs/orchestration/check_minor_status.py` 在 **GBK 控制台**上打印 `⇒` 会 `UnicodeEncodeError` 崩掉 ⇒ **退出码恒为 1**
 
@@ -10018,7 +10018,7 @@
   ⇒ 现在同一类复制又出现了一次，而且是**凭据面**上的（三份里只要有一份漏改，就是一个洞）。
 - **处置建议**：开新卡 [X-11](tasks/X-11.md)：把这套逻辑（连同**凭据词脱敏**）收敛到 `internal/util` 一份，
   三个包共用 ⇒ 顺带解决 **M725**（三处脱敏形状不一致）。
-- **状态**：todo（**维护隐患 + 凭据面** ⇒ 方向安全 ⇒ 不阻塞）
+- **状态**：fixed（commit `6ad6a6f` —— 「代理错误拼装 + 链上脱敏 + 凭据词脱敏」收敛到 `internal/util/proxyerr.go` + `internal/util/secrets.go` 一份，`internal/imgapi` / `internal/auth` / `internal/proxy` 三处本地副本已删）
 
 ## M728 · 「口令被拆成碎片 / 换种编码回显」这一层仍挡不住（`internal/auth` 没有凭据词脱敏）
 
@@ -10031,4 +10031,4 @@
   『拆开回显』的识别（那是无限战线）」⇒ **不要求**现在做拆片识别。
 - **处置建议**：随 [X-11](tasks/X-11.md) 一起做（把**凭据词脱敏**也收敛到 `internal/util` 一份，auth 与 imgapi 共用）⇒
   「拆片识别」本身**不做**，只把边界写清楚。
-- **状态**：todo（**残余面**，方向安全 ⇒ 不阻塞）
+- **状态**：fixed（commit `6ad6a6f` —— 凭据词脱敏收敛到 `internal/util.RedactSecrets`，`internal/auth` / `internal/proxy` 的代理错误文本**新增**了这一层兜底；「口令被拆片 / 换编码」的识别这一层**仍不做**（无限战线，见本条「处置建议」））
