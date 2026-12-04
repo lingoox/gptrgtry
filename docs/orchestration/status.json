@@ -1,17 +1,15 @@
 {
-  "generated_at": "2026-12-04 17:56:36",
+  "generated_at": "2026-12-04 18:05:15",
   "counts": {
-    "done": 45,
-    "doing": 1,
+    "done": 46,
+    "doing": 0,
     "todo": 14,
     "blocked": 1,
     "human": 5
   },
-  "next": "X-13",
+  "next": null,
   "next_todo": null,
-  "in_flight": [
-    "X-13"
-  ],
+  "in_flight": [],
   "tasks": [
     {
       "id": "P0-1",
@@ -960,16 +958,16 @@
       "title": "给上轮的凭据面收尾补上「用例的牙」，并把约定写进注释（M732 + M735 + M736 + M733 + M737）",
       "phase": "X",
       "tier": "next",
-      "status": "doing",
+      "status": "done",
       "deps": [],
-      "stage": "review",
+      "stage": "",
       "fix_round": "",
       "goal": "把 X-12 留下的四条「没有牙 / 没写下来」的小口子收掉：① 判死理由那处脱敏没有用例钉住（M732）② openFileReason 的兜底与 nil 分支没有用例（M735）③ util 里那条「同一实现比同一实现」的恒真断言（M736）④ internal/pool 的包级注释没写死「报告文本必过 util.RedactText」（M733）⑤ X-12 报告里两处措辞与事实不符（M737）。",
       "result": "上轮那条凭据面收尾的每一道防线都有用例钉住；恒真断言消失；「报告文本必过 RedactText」写进 internal/pool 的包级注释；X-12 报告与事实一致。",
       "human_only": false,
-      "agent": "review=subagent(a40077ac3665d19fb)",
-      "updated": "",
-      "commit": "",
+      "agent": "impl=subagent(aa6b7cb58f0fa12a4); review=subagent(a40077ac3665d19fb)",
+      "updated": "2026-12-04",
+      "commit": "42dae8e,4f52d9f,253e2b0",
       "file": "docs/orchestration/tasks/X-13.md"
     },
     {

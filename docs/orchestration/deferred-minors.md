@@ -10081,7 +10081,7 @@
 - **为什么重要**：**防御纵深缺护栏**（不是「唯一的防线」—— 判死理由通常是我们自己写的短标签，
   如 `refresh_token_invalidated` ⇒ 本身不含凭据）⇒ 属 Minor，不进修复循环。
 - **处置建议**：补一条用例（判死理由里带邮箱/DSN 口令 ⇒ 报告里看不到真实值）。
-- **状态**：todo（Minor，方向安全）
+- **状态**：fixed（commit `42dae8e` —— 新增 `TestRefreshDeathReasonHasNoCredentials`：上游判死理由带邮箱 + DSN 口令 ⇒ 报告的 `Deaths` 里两个真实值都不出现；协调方独立复现：摘掉 `util.RedactText(outcome.reason)` ⇒ **真红**）
 
 ## M733 · `internal/pool` 的**包级注释里没写死「报告的每一段文本都要过 `util.RedactText`」**
 
@@ -10092,7 +10092,7 @@
   ⇒ **将来新增报告写入点而忘了过 `util.RedactText`，就会漏**（而没有编译期或测试期的提醒）。
 - **为什么重要**：这是**约定没有落到纸面** ⇒ 下一个人加写入点时看不到规则。
 - **处置建议**：在 `internal/pool` 的包级注释里写死这条规则（哪个字段是「产品产物」、写入前必须过哪一道）。
-- **状态**：todo（文档 + 约定固化，方向安全）
+- **状态**：fixed（commit `42dae8e` —— `internal/pool` 的**包级注释**（`store.go`）写死「本包产出的报告 / 失败明细里的每一段文本，写入前必须过 `util.RedactText`」+ 四条「为什么」；只加注释，未重构本包）
 
 ## M734 · 扫描器/刷新器的**顶层错误**仍原样返回存储层文本
 
@@ -10114,7 +10114,7 @@
   于是把路径从文本里抹掉再重包）与 **nil 分支**没有用例。
 - **为什么重要**：覆盖率缺口（兜底路径难触发 ⇒ 难测）⇒ Minor。
 - **处置建议**：补一条「错误不是 `*fs.PathError`」的用例（可用一个自定义 error 触发）。
-- **状态**：todo（Minor）
+- **状态**：fixed（commit `42dae8e` —— 新增 `TestOpenFileReasonFallbackAndNilBranches`：兜底分支（路径与路径里的邮箱都不出现 + `errors.Is` 仍成立）、路径不在文本里（原样返回）、nil 分支；协调方独立复现：兜底改原样返回 ⇒ **真红**、`Unwrap` 返 nil ⇒ **真红**）
 
 ## M736 · `TestRedactText_SameAsProxyErrText` **近乎恒真**，且两边 `TrimSpace` 口径不一致
 
@@ -10125,7 +10125,7 @@
 - **为什么重要**：**恒真断言没有牙**（项目硬约束：不要恒真断言）⇒ Minor。
 - **处置建议**：要么改成断言**具体行为**（例如「`RedactText` 不做 TrimSpace、`proxyErrText` 做」，
   把口径差显式写下来），要么删掉这条恒真用例。
-- **状态**：todo（Minor）
+- **状态**：fixed（commit `42dae8e` —— 恒真断言换成 `TestRedactText_SameRedactionAsProxyErrText`：断言**具体行为差**（`RedactText` 保留首尾空白 / `proxyErrText` 去掉）+ 两边真实值都不出现 + 诊断片段都在；协调方独立复现：去掉 `proxyErrText` 末尾的 `TrimSpace` ⇒ **真红**）
 
 ## M737 · 实现报告的**措辞**：BASE 写错 + 「`errors.As` 仍成立」说过了
 
@@ -10136,7 +10136,7 @@
      卡片只要求 `errors.Is(err, fs.ErrNotExist)` 成立（那条**成立** ✔）。
 - **为什么重要**：**归档记录与事实不符** ⇒ 读者会被误导（以为 `errors.As` 也保住了）。
 - **处置建议**：订正报告措辞（归档前改一句即可）。
-- **状态**：todo（文档准确性）
+- **状态**：fixed（commit `4f52d9f` —— X-12 报告的 BASE 订正为 `a371661`；「`errors.As` 仍成立」订正为「**只有** `errors.Is(err, fs.ErrNotExist)` 成立」（协调方实测：`errors.As(err, &*fs.PathError)` = **false**））
 
 ## M738 · `util.RedactText` 会把 URL 的 **query / fragment 抹掉**
 
@@ -10164,3 +10164,62 @@
 - **处置建议**：若日后要把仓库转**公开** ⇒ 必须先做历史改写（另一个会话已在做）+ force push；
   且改写后要用「明文 + base64 + base64 内嵌」三路扫描复核（脚本在协调方的临时目录里）。
 - **状态**：todo（**必须修**：真值在远端历史里 ⇒ 公开前必须改写历史并 force push；否则维持知情接受）
+
+## M740 · 「两边输出必然不同」那条断言**被前两条逻辑蕴含** ⇒ 死分支
+
+- **来源卡**：[X-13](tasks/X-13.md) 任务评审 **Minor-1**
+- **位置**：`internal/util/text_test.go` 的 `TestRedactText_SameRedactionAsProxyErrText`
+- **事实**：该用例先断言「`RedactText` 的输出**保留**首尾空白」，再断言「`proxyErrText` 的输出**没有**首尾空白」，
+  随后的 `if got == want { t.Fatalf(...) }` ⇒ 在前两条都成立的前提下**永远不可能触发** ⇒ 死分支。
+- **为什么重要**：项目硬约束是「不要恒真断言」⇒ 一条**永远不会红**的断言等于没有断言
+  （还会让人误以为「两边口径差」被钉住了）。⇒ 方向安全（前面两条已把牙装上）⇒ **Minor**。
+- **处置建议**：删掉那一条（牙在前两条），或改成**能真正触发**的断言（例如给一个两边输出**必然相同**的输入，
+  断言它们逐字相同 —— 那才是「口径一致」的可观察点）。
+- **状态**：todo（Minor）
+
+## M741 · M736 的 (a) 方案把「`TrimSpace` 空白口径差」**这个实现事实**钉进了用例
+
+- **来源卡**：[X-13](tasks/X-13.md) 任务评审 **Minor-2**
+- **位置**：`internal/util/text_test.go` 的 `TestRedactText_SameRedactionAsProxyErrText`
+- **事实**：`proxyErrText` 末尾多一步 `TrimSpace`、`RedactText` 没有 ⇒ 用例把这条**当前实现事实**钉住了。
+  ⇒ 将来若**有意**统一两边的空白口径（例如给 `RedactText` 也加 trim），这条用例会红，
+  而「红了就改弱断言」正是我们要防的反应。
+- **为什么重要**：不是缺陷（卡片明文允许这个方向，评审也判 (a) 站得住），
+  但它把「口径差」从**实现细节**升格成**契约** ⇒ 将来动它要有意识地决定。
+- **处置建议**：与 **M738**（`RedactText` 会抹掉 URL 的 query/fragment，同属「诊断价值方向」）一起处理 ——
+  要么接受并把「两边口径差」写进 `internal/util` 的包级注释，要么改用 (b) 方案（只钉 `proxyErrText` 自己的脱敏保证）。
+- **状态**：todo（诊断价值方向，与 M738 同级）
+
+## M742 · `cmd/gateway/worker_test.go` 的 `TestWorkerLoopRunsOnInterval` **偶发假红**
+
+- **来源卡**：[X-13](tasks/X-13.md) 任务评审 **Minor-3**（协调方本轮未撞到）
+- **位置**：`cmd/gateway/worker_test.go` 的 `TestWorkerLoopRunsOnInterval`
+- **事实**：该用例是**计时敏感**的（靠 ticker 的真实间隔断言）⇒ 在负载高时会偶发红。
+  评审在一次「还原后全量」时撞到；单跑 `-count=10` 全绿；当时文件字节已按 sha1 还原为 HEAD ⇒ **不是**变异残留。
+- **为什么重要**：**影响任何「还原后全量绿」的验收** ⇒ 变异自证若撞到它，
+  就要多花一轮区分「真红」与「假红」⇒ 验收的可信度受损。
+- **处置建议**：把它改成**不依赖真实时钟**的形态（例如注入可控的 ticker / 用足够宽的容差并显式注释为什么），
+  或至少在卡片里写明「撞到这条 ⇒ 先单跑 `-count=10` 再判」。
+- **状态**：todo（既有 flake，影响验收判定）
+
+## M743 · `internal/pool` 的**新包级注释**与三处既有注释**内容重叠**
+
+- **来源卡**：[X-13](tasks/X-13.md) 任务评审 **Minor-4**
+- **位置**：`internal/pool/store.go` 的新包级注释 ↔ `expiry.go` / `quota.go` / `refresh.go` 三处既有注释
+- **事实**：四处都在讲「报告文本写入前要过 `util.RedactText`」⇒ 同一句规则说四遍。
+- **为什么重要**：**不是缺陷**（包级那处是「规则的总纲」，函数级那几处是「这一处的提醒」），
+  但四份措辞将来会漂 ⇒ 漂的是**凭据面**上的东西。
+- **处置建议**：包级那处写「规则 + 为什么」，函数级那几处**只留一句指回包级**（`// 见包注释：报告文本写入前必过 util.RedactText`），
+  避免同一句话四处各写各的。
+- **状态**：todo（Minor，措辞收敛）
+
+## M744 · X-13 报告的「32 个包 ok」与评审的「29 ok + 3 无测试」**说法不一致**
+
+- **来源卡**：[X-13](tasks/X-13.md) 任务评审 **Minor-5**
+- **事实**：协调方实测（`go test ./... -count=1`）：**32 个有测试的包全 ok、0 FAIL**，
+  另有 **3 个包本身没有测试文件**（`internal/httpclient/bogdanfinn`、`internal/mailbox/mailclient`、`internal/pool/pooltest`）
+  ⇒ 报告写的「32 个包 ok」**是对的**，评审的「29 个 ok + 3 个 [no test files]」**数错了**（把 32 写成 29）。
+  ⇒ 报告措辞**不必改**。
+- **为什么重要**：记录一下，免得下一轮有人照着评审的数字改报告、把对的改成错的。
+- **处置建议**：不改报告；「包数」的口径统一按「有测试的包 = 32，另有 3 个包无测试文件」记。
+- **状态**：accepted（**报告措辞正确**，评审数字有误）
