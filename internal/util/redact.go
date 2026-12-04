@@ -73,8 +73,19 @@ func RedactProxy(raw string) string {
 	}
 
 	// 裸写法。IPv6([::1]:8080)里面全是冒号,不能按四段式切。
+	//
+	// ⚠️ **只放行「[ipv6]:port」**——后半截没有凭据的写法。
+	// 厂商也导出「[ipv6]:port:user:pass」这种四段式(方括号 + 四段),
+	// 那一支若原样返回 ⇒ **口令整条出去** ⇒ 与本函数自己的承诺矛盾。
+	// ⇒ 判据是「`]:` 后面是不是只剩端口」,**不是**切四段式。
 	if strings.HasPrefix(s, "[") {
-		return s
+		if i := strings.Index(s, "]:"); i > 0 {
+			if isPortDigits(s[i+2:]) {
+				return s
+			}
+		}
+		// 后半截还有东西(多半是凭据)⇒ 可能藏着口令,不说。
+		return "***"
 	}
 	parts := strings.SplitN(s, ":", 4)
 	// 四段式 host:port:user:pass —— 口令里可以带 ':'(只切前三个冒号)。

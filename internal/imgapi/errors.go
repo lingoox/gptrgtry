@@ -329,7 +329,7 @@ var bearerSecretRe = regexp.MustCompile(`(?i)\b(bearer|basic|digest)\s+([A-Za-z0
 // 关键词:authorization / token / secret / password / passwd / key / id / bearer /
 // signature / sig。
 //
-// ⚠️ 形状为什么是「**任一段以关键词结尾**」而不是「关键词落在标签的**最后一段**」
+// ⚠️ 形状为什么是「**关键词必须结束一段**」而不是「关键词落在标签的**最后一段**」
 // (旧形状是 `(?:[a-z0-9]+[_\-])*(关键词)`):
 //
 //   - **后缀型**:`password_hash=abc` / `token_value=abc` / `sig_value=abc`
@@ -338,7 +338,11 @@ var bearerSecretRe = regexp.MustCompile(`(?i)\b(bearer|basic|digest)\s+([A-Za-z0
 //     —— 旧形状也认不出来(关键词与前词之间**没有分隔符**,没有词边界)。
 //
 // 新形状:标签先按分隔符(`_` / `-` / 其它非字母数字)切词,
-// **任一段以关键词结尾**就算命中 —— 上面两种形态一起解决。
+// **关键词必须结束一段**(段内可以粘连前缀,如 `mysig`)才算命中
+// —— 上面两种形态一起解决。
+//
+// ⚠️ 「结束一段」是**硬要求**:关键词后面若还有别的词(段内的粘连后缀,
+// 如 `signaturevalue=abc`),就**认不出来** —— 那是本形状的已知边界。
 //
 // ⚠️ 「sig」是 estuary 的**资产级一次性下载签名** ——
 // `internal/imgapi/assets.go` 自己写着它「等同资产级 bearer capability」,

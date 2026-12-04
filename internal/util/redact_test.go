@@ -81,6 +81,39 @@ func TestRedactProxy_UnknownFormIsMasked(t *testing.T) {
 	}
 }
 
+// IPv6 方括号写法的**四段式**不许整串回显。
+//
+// 旧实现对任何以 "[" 开头的写法**原样返回** ⇒ 厂商导出的
+// 「[2001:db8::1]:8080:user:pass」整条吐出去 ⇒ **口令没抹**。
+//
+// ⚠️ 断言查的是**口令的真实值**不出现 —— 不是「"***" 出现没出现」
+// (后者对「整条被抹成 ***」也是恒真的)。
+func TestRedactProxy_IPv6FourPartNeverEchoesPassword(t *testing.T) {
+	const secret = "placeholder-pass"
+
+	for _, raw := range []string{
+		"[::1]:8080:bob:" + secret,
+		"[2001:db8::1]:8080:bob:" + secret,
+		// 只有用户名、没有口令的四段式:同样不许整条回显
+		// (后半截的形态认不出来 ⇒ 宁可少说)。
+		"[::1]:8080:bob",
+	} {
+		got := RedactProxy(raw)
+		if strings.Contains(got, secret) {
+			t.Errorf("%q 的输出泄漏了口令:%q", raw, got)
+		}
+	}
+}
+
+// 「[ipv6]:port」这种**没有凭据**的写法仍然原样放行(诊断信息要留着)。
+func TestRedactProxy_IPv6WithoutCredentialsIsKept(t *testing.T) {
+	for _, raw := range []string{"[::1]:8080", "[2001:db8::1]:8080"} {
+		if got := RedactProxy(raw); got != raw {
+			t.Errorf("RedactProxy(%q)=%q,应该原样放行", raw, got)
+		}
+	}
+}
+
 // 空串不该变成 "***"(那是「有东西但看不懂」的意思)。
 func TestRedactProxy_Empty(t *testing.T) {
 	if got := RedactProxy(""); got != "" {

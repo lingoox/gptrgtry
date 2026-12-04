@@ -50,6 +50,35 @@ func TestHTTPError_MessageGoesThroughRedactSecrets(t *testing.T) {
 	}
 }
 
+// F2 · transport 错误文本也必须过 redactSecrets。
+//
+// `redactSecrets` 原来只在「构造上游错误消息」时被调用(errors.go 的三处),
+// transport 文本**一条都没过** ⇒ `token: SECRET`(冒号形态)、
+// JSON 形态 `{"token":"SECRET"}`、`Authorization: Bearer SECRET` 与**邮箱**
+// 在 transport 错误文本里原样留着 ——
+// 与全局硬约束「上游返回的 token / cookie / 邮箱一律不进错误文本」擦边。
+//
+// ⚠️ 断言查的是**真实值不出现**,不是「"***" 出现没出现」。
+func TestTransportErrText_GoesThroughRedactSecrets(t *testing.T) {
+	const secret = "SUPERSECRET"
+	const email = "user@example.com"
+
+	err := errors.New(`Get "http://127.0.0.1:1/backend-api/estuary/content": ` +
+		`upstream said {"token":"` + secret + `"} for ` + email)
+	got := transportErrText("http://127.0.0.1:1/backend-api/estuary/content", err)
+
+	if strings.Contains(got, secret) {
+		t.Errorf("错误文本里还留着凭据 %q:%s", secret, got)
+	}
+	if strings.Contains(got, email) {
+		t.Errorf("错误文本里还留着邮箱 %q:%s", email, got)
+	}
+	// 诊断信息必须留着 —— 抹成 "***" 等于把排查线索也毁掉。
+	if !strings.Contains(got, "upstream said") {
+		t.Errorf("诊断信息没了:%s", got)
+	}
+}
+
 // M36 · transport 错误文本里的**裸键值对**必须被抹掉。
 //
 // 兜底正则只认**完整 URL**(scheme://…)—— 上游自己在错误文本里回显
