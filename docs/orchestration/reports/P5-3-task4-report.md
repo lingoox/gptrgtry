@@ -457,7 +457,11 @@ ok  	gptrgtry/internal/pool/postgres	0.202s
 | 提交 | 内容 |
 |---|---|
 | `58f50a4` | `feat(pgdsn,token,usage): 抽出共享 DSN 脱敏包 + 令牌库/用量库的 Postgres 实现` —— `internal/pgdsn/{pgdsn.go,pgdsn_test.go}` · `internal/token/postgres.go` · `internal/usage/postgres.go` · `internal/token/token_test.go` · `internal/usage/usage_test.go` · `internal/pool/postgres/postgres.go` |
-| (本报告的提交号见下) | `docs(orchestration): P5-3 Task 4 报告(令牌库/用量库的 Postgres 实现 + 未验证清单)` —— 只含 `docs/orchestration/reports/P5-3-task4-report.md` |
+| `fd6cd8e` | `docs(orchestration): P5-3 Task 4 报告(令牌库/用量库的 Postgres 实现 + 未验证清单)` —— 只含 `docs/orchestration/reports/P5-3-task4-report.md` |
+
+⚠️ 报告**自身**的提交号(`fd6cd8e`)是在提交之后才知道的 ⇒ 由**紧接着的一个补填提交**
+(`docs(orchestration): P5-3 Task 4 报告 —— 补填报告自身的提交号`,只改本文件里的这一行)写进来 ——
+与 P5-3 Task 3 的先例一致(那个报告也是这么处理的)。
 
 ⚠️ 两个提交**都用显式 pathspec**(`git commit --only -F - -- <paths>`),
 **没有** `git add -A` / `git commit -a` / `git commit --amend`
