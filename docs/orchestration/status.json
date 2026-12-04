@@ -1,11 +1,11 @@
 {
-  "generated_at": "2026-12-04 07:14:45",
+  "generated_at": "2026-12-04 08:02:19",
   "counts": {
     "done": 40,
     "doing": 1,
     "todo": 15,
     "blocked": 0,
-    "human": 4
+    "human": 5
   },
   "next": "P5-3",
   "next_todo": "X-6",
@@ -795,9 +795,9 @@
       "goal": "账号池跨节点共享，保证同一账号不被两个节点同时使用。",
       "result": "跨节点场景下账号不被重复借出。",
       "human_only": false,
-      "agent": "impl3=subagent(a8da4ee14fc2729df)",
+      "agent": "impl4=subagent(acb0518c69e797245)",
       "updated": "2026-12-04",
-      "commit": "932296b,fc646a6,a4d21bd,753ba05,7a294ee,aac7f2f,a437987,efbba21,d545d19,0b39314,69ebc2f,af2062c,9f62f8d",
+      "commit": "932296b,fc646a6,a4d21bd,753ba05,7a294ee,aac7f2f,a437987,efbba21,d545d19,0b39314,69ebc2f,af2062c,9f62f8d,799d1b0,2d6edac,aad6c37,dbe36a4,165c688",
       "file": "docs/orchestration/tasks/P5-3.md"
     },
     {
@@ -1141,6 +1141,25 @@
       "file": "docs/orchestration/tasks/P2-11.md"
     },
     {
+      "id": "P5-3-V",
+      "title": "在一台有 PostgreSQL 的机器上验证跨节点账号池（契约套件 + 端到端）",
+      "phase": "P5",
+      "tier": "human",
+      "status": "human",
+      "deps": [
+        "P5-3"
+      ],
+      "stage": "",
+      "fix_round": "",
+      "goal": "在一台装了 PostgreSQL 的机器上，把 P5-3 的三个 Postgres 实现跑一遍契约套件与端到端，确认「同一个账号不会被两个节点同时领走」这条核心目标成立。",
+      "result": "契约套件在真实 Postgres 上全绿（不是 SKIP），端到端用例 T53.25 通过；失败则贴出真实失败输出。",
+      "human_only": true,
+      "agent": "",
+      "updated": "2026-12-04",
+      "commit": "",
+      "file": "docs/orchestration/tasks/P5-3-V.md"
+    },
+    {
       "id": "X-1",
       "title": "git 历史凭据处置",
       "phase": "X",
@@ -1162,6 +1181,7 @@
     "P0-8",
     "P2-7",
     "P2-11",
+    "P5-3-V",
     "X-1"
   ],
   "blocked_queue": []

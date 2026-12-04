@@ -9399,3 +9399,139 @@
 - **处置建议**：改文案为「认领 %d」（或把字段名与文案一起对齐）。
 - **状态**：todo（显示口径问题，不影响生产路径；**为什么可以留**：P5-3 各轮的卡片都**明令不许改 `cmd/**`**
   ⇒ 归 **Task 5** 处置）
+
+## M677 · Postgres 的文本比较语义与 SQLite 的 BINARY 比较不同（collation）
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 任务评审的 Important 4
+- **位置**：`internal/pool/postgres/schema.sql` 的 `accounts` 表（`status` / `email` / `device_id` / `session_id` / `lease_token` 列）
+- **事实**：SQLite 的 TEXT 比较默认逐字节（BINARY）；Postgres 用**库默认 collation**（非 C locale 时对大小写/变音符号的敏感度不同）。
+- **为什么重要**：**已核过**：租约令牌是 `util.NewUUID()` 产出的**小写 hex**、邮箱已小写 ⇒ ABA 守卫与邮箱唯一性**不受影响**；
+  但 `device_id` / `session_id` 的 UNIQUE 在非 C collation 下可能比 SQLite **更严**（多拒一部分本该允许的取值）。
+- **处置建议**：将来在 DSN 里固定 `client_encoding` / 建库时选 `C` collation，或给相关列加 `COLLATE "C"`。
+- **状态**：todo（schema 逐字照抄方案 ⇒ 本轮不可改；**为什么可以留**：已核过两个最敏感的列（令牌/邮箱）不受影响 ⇒ 属口径差，不影响正确性）
+
+## M678 · `scrubDSN` 会把「常见词口令」误抹成一堆碎片
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 评审的 Minor 1 与修复轮复评的 Minor 3
+- **位置**：`internal/pool/postgres/postgres.go` 的 `scrubDSN` / `dsnSecrets`（⇒ Task 4 会抽到 `internal/pgdsn`）
+- **事实**：`minScrubPasswordLen = 4` 只挡 1~3 字符的口令 ⇒ 口令是 `error` / `test` / `true` 这类常见词时，
+  错误文本里**每一个出现该词的地方**都会被替换成 `[口令已隐藏]` ⇒ 实测输出如 `[口令已隐藏]: something bad happened`。
+- **为什么重要**：只影响**错误文本的可读性**，不影响安全性（口令反而被抹得更彻底）⇒ **不是泄漏**。
+- **处置建议**：抬门槛（≥6~8）或改成**整词/边界匹配**（只在「像凭据的位置」替换）。
+- **状态**：todo（**不是安全缺陷** —— 宁可多抹不可少抹；**为什么可以留**：影响面只是排障时的可读性 ⇒ 记账本，与 Task 4 的 `pgdsn` 一起处置）
+
+## M679 · `scrubDSN` 故意丢掉 `%w` 链 ⇒ `Open` 的错误不能再被 `errors.Is` 匹配
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 评审的 Minor 2
+- **位置**：`internal/pool/postgres/postgres.go` 的 `scrubDSN`
+- **事实**：为避免 `%w` 把可能含 DSN 的原始文本又拼回去，实现**故意不保留错误链** ⇒ `errors.Is(err, 某个哨兵)` 不再成立。
+- **为什么重要**：当前**没有人**匹配这些错误 ⇒ 无实际影响；但将来想按错误类型分支就会踩坑。
+- **处置建议**：若要保留链，得改成「先脱敏再 `%w` 包裹脱敏后的文本」；或显式定义一个 `ErrConnect` 哨兵。
+- **状态**：todo（当前无人匹配；**为什么可以留**：不影响正确性 ⇒ 合入前统一处置）
+
+## M680 · `schemaStatements()` 在运行时解析 SQL 文本（去 `--` 注释 + 按 `;` 拆）
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 评审的 Minor 3
+- **位置**：`internal/pool/postgres/postgres.go` 的 `schemaStatements`
+- **事实**：PG 的准备语句不接受多条命令 ⇒ 实现把 `schema.sql` 按分号拆开逐条 Exec（⚠️ 拆句**保留** —— 更稳，且错误能定位到是哪一条 DDL）。
+  但拆分是**运行时解析文本** ⇒ 若 `schema.sql` 里出现「字符串字面量含 `;` 或 `--`」就会拆错。
+- **为什么重要**：当前 schema 无此风险（已有离线用例钉住「恰好 5 条、每条不含分号」）⇒ 只在**将来改 schema** 时才会咬人。
+- **处置建议**：改 schema 时避免在字面量里出现分号/连字符；或改用迁移工具。
+- **状态**：todo（当前 schema 安全且有离线用例钉住；**为什么可以留**：只在将来改 schema 时才可能出问题 ⇒ 记账本）
+
+## M681 · PG 的「事务一旦出错即中止」与 SQLite 的「只中止那一条语句」不同
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 评审的 Minor 4
+- **位置**：`internal/pool/postgres/postgres.go` 的 `WithTx` / 事务内的各原语
+- **事实**：SQLite 里 UNIQUE 冲突后**事务仍可用**；PG 里整笔事务进入 **aborted** 状态，后续语句全部失败，直到回滚。
+- **为什么重要**：当前所有写路径**遇错即返回**（⇒ 事务回滚）⇒ **观测不到差异**；
+  但**将来任何「吞掉错误继续用 tx」的写法会在 PG 上炸、在 SQLite 上不炸** ⇒ 两套实现会出现「只在生产炸」的差异。
+- **处置建议**：在两个包里都遵守「事务内遇错即返回」；写新代码时不要在事务里吞错。
+- **状态**：todo（当前代码没有触发路径；**为什么可以留**：不影响正确性 ⇒ 但**新写事务代码时必须记得这条** ⇒ 记账本提醒）
+
+## M682 · `fingerprint_id` 在 Postgres 是 `INTEGER`（32 位），SQLite 侧是 64 位
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 评审的 Minor 5
+- **位置**：`internal/pool/postgres/schema.sql`
+- **事实**：schema 逐字照抄方案 ⇒ `fingerprint_id INTEGER`（int4）；SQLite 的 INTEGER 是 64 位。
+- **为什么重要**：指纹模板 id 是小整数 ⇒ 32 位绰绰有余 ⇒ **实际无风险**；只是两套实现的**口径不同**。
+- **处置建议**：不必改（模板库 id 不会到 2^31）。
+- **状态**：todo（口径差；**为什么可以留**：无实际风险 ⇒ 记账本，免得后人以为两套实现等价）
+
+## M683 · `mapWriteError` 的约束名判据从「子串匹配」改成「全等/前缀匹配」
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 评审的 Minor 6（唯一性冲突的列判定）
+- **事实**：旧实现用 `strings.Contains(name, "email")` ⇒ 将来出现 `accounts_email_norm_key` 这类约束名会被**误判**成邮箱冲突。
+- **为什么重要**：误判会把「设备 id 冲突」报成 `ErrEmailExists` ⇒ 调用方的重试/提示口径错。
+- **处置建议**：已改（`constraintMatches` 用全等 / `.` 前缀 + `columnFromDetail` 兜底）。
+- **状态**：fixed（`internal/pool/postgres/postgres.go` · Task 3 修复轮 1/5 · commit `aad6c37`；配套离线用例 `TestMapWriteError_UniqueViolationColumnDetection`）
+
+## M684 · 运行期连接池扩容时的连接错误不经过 `scrubDSN`
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 评审的 Minor 7
+- **位置**：`internal/pool/postgres/postgres.go` 的 `Open` / 各原语的错误路径
+- **事实**：`Open` 阶段的错误都过了 `scrubDSN`；但**运行期**（连接池要新建连接时）的连接错误是 pgx 自己产生的，没过我们的脱敏。
+- **为什么重要**：pgx 的 `ConnectError.Error()` 只打 `user=` / `database=` ⇒ **不含口令** ⇒ 不构成泄漏。
+- **处置建议**：若将来发现 pgx 的错误文本会带口令，再在运行期路径上补脱敏。
+- **状态**：accepted（驱动侧已自带 redaction ⇒ **无泄漏路径**；**为什么现在不用改**：没有可复现的泄漏 ⇒ 加一层只会掩盖未来驱动行为的变化）
+
+## M685 · 注释「编号必须从 1 开始、严格递增 —— Postgres 不允许复用同一个编号」是事实错误
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 修复轮 1/5 的 scoped 复评的 Minor 1
+- **位置**：`internal/pool/postgres/postgres.go` 的 `placeholders` 附近注释
+- **事实**：**PostgreSQL 允许同一个 `$1` 被引用多次**；「不复用」是**本项目的约定**（为了让编号审计用例能一眼看出错位），不是 PG 的限制。
+- **为什么重要**：写错的注释会误导后人（例如让人以为 `WHERE a=$1 OR b=$1` 是非法 SQL）⇒ 而**离线审计用例**正把「不复用」当硬规则 ⇒ 将来真要写复用时会被误报红。
+- **处置建议**：把注释改成「PG 允许复用，但**本项目约定不复用**（编号审计用例按这个约定写）」。
+- **状态**：todo（**已在 Task 4 派发中一并处理** —— 同一处文件的注释修正；**为什么可以留**：只影响注释的可信度，不影响行为）
+
+## M686 · `mapWriteError` 附近那条注释的后半句说反了
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 修复轮 1/5 的 scoped 复评的 Minor 2
+- **位置**：`internal/pool/postgres/postgres.go` 的 `mapWriteError` 注释
+- **事实**：注释说「`accounts_email_norm_key` 误判成邮箱冲突 ⇒ 邮箱冲突被报成『设备 id 已被占用』」——
+  实际**旧代码先命中 `Contains(name,"email")`** ⇒ 报的是 `ErrEmailExists`，**根本走不到 device_id 分支** ⇒ 后半句说反了。
+- **为什么重要**：注释说反 ⇒ 后人会照着它判断「哪些冲突会被误报」⇒ 判断错。
+- **处置建议**：把前后半句改对（旧实现报的是 `ErrEmailExists`）。
+- **状态**：todo（**已在 Task 4 派发中一并处理** —— 只改注释，不改行为）
+
+## M687 · `url.QueryUnescape` 把 `+` 当空格 ⇒ 会把不相关文本里的 `a b` 也抹掉
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 修复轮 1/5 的 scoped 复评的 Minor 4
+- **位置**：`internal/pool/postgres/postgres.go` 的 `dsnSecrets`（⇒ Task 4 会抽到 `internal/pgdsn`）
+- **事实**：口令 `a+b` 用 `QueryUnescape` 解码成 `a b` ⇒ `a b` 也被登记成待脱敏口令 ⇒ 错误文本里的 `a b` 会被误抹。
+- **为什么重要**：只影响错误文本可读性（误抹），**不构成泄漏**。
+- **处置建议**：改用 `url.PathUnescape`（`+` 不特殊）。
+- **状态**：todo（**已在 Task 4 派发中一并处理** —— Task 4 的 `internal/pgdsn` 明文要求用 `PathUnescape`）
+
+## M688 · URI query 形态的口令（`postgres://u@h/db?password=zzz`）没有被脱敏
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 修复轮 1/5 的 scoped 复评的 Minor 5
+- **位置**：`internal/pool/postgres/postgres.go` 的 `dsnPassword`（⇒ Task 4 会抽到 `internal/pgdsn`）
+- **事实**：libpq 的 URI **query 部分是合法的连接参数位置** ⇒ `?password=zzz` 里的口令抠不出来 ⇒ 不脱敏。
+- **为什么重要**：**这是真的脱敏缺口**（虽然 pgx 自己的 `ParseConfigError` 会 redacts，但那是驱动侧的最后一道防线）。
+- **处置建议**：Task 4 的 `internal/pgdsn` 明文要求覆盖**四种形态**（含 URI query）。
+- **状态**：todo（**已在 Task 4 派发中一并处理** —— `internal/pgdsn` 的四种形态要求里就包含它）
+
+## M689 · 短口令（长度 < 门槛）本身仍可能留在错误文本里
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 修复轮 1/5 执行者的顾虑 6
+- **位置**：`internal/pgdsn`（Task 4 抽出来后）
+- **事实**：短口令**不参与逐字替换**（避免大面积误伤）⇒ 只保证「DSN 原文不出现」，**不保证「短口令这个串不出现」**。
+- **为什么重要**：短口令（如 3 位）本来就弱 ⇒ 风险有限；且真实口令通常更长。
+- **处置建议**：若要更严，可对短口令改用「整词边界匹配」而不是「全局替换」。
+- **状态**：accepted（**简报明确认可的折中** —— 短口令既是弱口令、又是误伤高发区 ⇒ 宁可不抹，也不把错误文本打碎）
+
+## M690 · Postgres 实现的所有 SQL 从未在真实 Postgres 上执行过（**验证缺口**）
+
+- **来源卡**：[P5-3](tasks/P5-3.md) · Task 3 的执行者顾虑 1 与评审结论、Task 4 的同一缺口
+- **位置**：`internal/pool/postgres/postgres.go`（全部 SQL）· `internal/token/postgres.go` · `internal/usage/postgres.go`
+- **事实**：开发机**没有 Postgres**（无 `psql` / `docker` / 5432 端口）⇒ **契约套件在 PG 上全部 SKIP**
+  ⇒ 三个实现的 SQL **一次都没在真实 PG 上跑过**。
+- **为什么重要**：**这是本卡最大的验证缺口** —— 「跨节点共享账号」这个核心目标**还没被实证**。
+  ⇒ 已用**离线手段**补了一部分（假 querier 抓 SQL + 占位符编号审计 ⇒ 抓出了 Critical C-1），
+  但**离线手段证明不了 PG 接受这条 SQL**。
+- **处置建议**：**需要一台有 PostgreSQL 的机器** ⇒ 设 `GOPTRGTRY_TEST_PG_DSN` ⇒
+  跑 `go test ./internal/pool/... ./internal/token/... ./internal/usage/... -count=1 -v` ⇒ **契约套件必须全绿**；
+  再跑 Task 5 的端到端（T53.25：两个调度器共用一个 Postgres ⇒ 同一个号不会被两个节点同时领走）。
+- **状态**：todo（**必须修**：这是**唯一的未验证路径**；**为什么可以留**：不是代码问题而是**环境问题**
+  ⇒ 需要人工提供一台有 Postgres 的机器 ⇒ 已列入「需要人工介入」清单）
