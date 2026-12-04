@@ -50,6 +50,7 @@ import (
 	"strings"
 
 	"gptrgtry/internal/pgdsn"
+	"gptrgtry/internal/util"
 )
 
 // envVarRe 匹配 ${NAME} 形式的环境变量引用。
@@ -128,20 +129,26 @@ const redactedMarker = "[口令已隐藏]"
 // (运维把 `-accounts-dsn=postgres://u:口令@…` 里的 `-` 漏掉时最常见)
 // ⇒ 这一行若被**原样回显**进错误文本 ⇒ 口令一路走到 stderr ⇒ 进日志/告警/工单。
 //
-// ⚠️ **两步,顺序不能反** ——
+// ⚠️ **三步,顺序不能反** ——
 //
-//	① URL 形态(`scheme://…@host`):把**整段 userinfo** 抹掉,只留 `scheme://[口令已隐藏]@host`;
+//	① **敏感开关的值**:键名在表里（proxy / proxy-token / proxy-sticky /
+//	   control-secret / apikey / *-password / *-secret / *-token / *-key）
+//	   ⇒ 值统一走 util.RedactProxy（认得出来的保住 host:port、只抹口令；
+//	   认不出来的一律 ***）;
+//	② URL 形态(`scheme://…@host`):把**整段 userinfo** 抹掉,只留 `scheme://[口令已隐藏]@host`;
 //	   ⚠️ **为什么整段抹** —— 口令里带 '@'(没做 percent 编码)时,
 //	   「第一个 '@' 之前的那一截」**不是**完整的口令 ⇒ 只抹口令会漏掉后半截。
-//	② 其余形态:复用 internal/pgdsn 认出的口令形态
+//	③ 其余形态:复用 internal/pgdsn 认出的口令形态
 //	   (keyword=value 形态 / URI query 形态 / percent 编码形态)逐字替换。
 //
 // ⚠️ **「什么算口令」只有一份实现** —— internal/pgdsn 是全仓唯一的 DSN 脱敏器
 // ⇒ 这里**只做替换**,不自己另认形态 ⇒ 抄一份迟早漂。
 //
-// ⚠️ **不成环** —— internal/pgdsn 只依赖标准库(errors / net/url / strings)
-// ⇒ 它不会反过来依赖本包 ⇒ 引这个依赖没有环。
+// ⚠️ **不成环** —— internal/pgdsn 只依赖标准库(errors / net/url / strings)；
+// internal/util 也是 stdlib-only 的叶子包(只多依赖一个外部 tokenizer 库)
+// ⇒ 两者都不依赖本包 ⇒ 引这两个依赖没有环。
 func redactLine(line string) string {
+	line = redactSensitiveValue(line)
 	line = redactUserinfo(line)
 	for _, pw := range pgdsn.Passwords(line) {
 		if pw == "" {
@@ -150,6 +157,74 @@ func redactLine(line string) string {
 		line = strings.ReplaceAll(line, pw, redactedMarker)
 	}
 	return line
+}
+
+// sensitiveKeyNames 是「**值本身就是凭据**」的开关名（精确匹配，忽略大小写）。
+//
+// ⚠️ **为什么表放在本包** —— 这张表认的是「**配置文件的结构化 key=value**」
+// （开关名 ⇒ 值），与 internal/imgapi 那个「上游正文里的任意文本」不是一回事
+// ⇒ **不许**把 cliconf 挂到 imgapi 上（纯协议包，反向依赖不合适）。
+// ⚠️ **将来怎么收敛** —— 若别的包也要认「开关名 ⇒ 值是凭据」，
+// 这张表应当**上移**到一个共同的配置层（例如 internal/config），
+// 而不是让各处各抄一份 ⇒ 抄一份迟早漂。
+var sensitiveKeyNames = map[string]bool{
+	"proxy":          true, // 代理地址（可能带 user:pass）
+	"proxy-token":    true, // 粘性网关口令
+	"proxy-sticky":   true, // 粘性网关地址（可能带 user:pass@host）
+	"control-secret": true, // 节点注册密钥
+	"apikey":         true, // 第三方服务的 api key
+}
+
+// sensitiveKeySuffixes 是「**以这些后缀结尾 ⇒ 值是凭据**」的开关名后缀。
+//
+// ⚠️ **为什么要后缀规则** —— 具体开关名永远列不全
+// （将来还会加 `*-password` / `*-secret` / `*-token` / `*-key`）
+// ⇒ 后缀规则**兜住新增的同类开关**，不许靠「记得往表里加一行」。
+var sensitiveKeySuffixes = []string{"-password", "-secret", "-token", "-key"}
+
+// isSensitiveKey 判断一个开关名的**值**是不是凭据。
+func isSensitiveKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	// ⚠️ **前缀的 `-` 不参与判断** —— 这一行本来就该以 `-` 开头，
+	//   而「漏了 `-`」正是这里被回显的原因 ⇒ 两种形态要一样对待。
+	k = strings.TrimLeft(k, "-")
+	if sensitiveKeyNames[k] {
+		return true
+	}
+	for _, suffix := range sensitiveKeySuffixes {
+		if strings.HasSuffix(k, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactSensitiveValue 把「敏感开关」的值换成脱敏形态。
+//
+// ⚠️ **为什么必须有这一步** —— `redactLine` 原本只认 **DSN** 形态
+// ⇒ 配置文件里的**代理口令**（`proxy=host:port:user:pass`）与
+// **节点注册密钥**（`control-secret=…`）会**原样**进错误文本
+// ⇒ 而这一行之所以被回显，恰恰是因为它**漏了 `-` 前缀**
+// ⇒ 运维漏写一个横杠 ⇒ 整行连口令一起进 stderr ⇒ 进日志/告警/工单。
+//
+// ⚠️ **值的脱敏统一走 util.RedactProxy** ——
+// 它是全仓**唯一**的代理脱敏实现（internal/proxy 与 internal/imgapi 都调它）
+// ⇒ 代理口令的形态**不许在这里另认**（认一份迟早漂）
+// ⇒ 认得出来的形态保住 host:port、只抹口令；
+// **认不出来的一律 `***`**（`control-secret=…` 这种不是地址的值）⇒ 安全方向。
+//
+// ⚠️ **键名照旧回显** —— 诊断价值要留住「认出是哪个开关」。
+func redactSensitiveValue(line string) string {
+	i := strings.Index(line, "=")
+	if i < 0 {
+		// 不是 key=value（少写 `=`）⇒ 没有「键」可判 ⇒ 原样交给后面的步骤。
+		return line
+	}
+	key, val := line[:i], line[i+1:]
+	if !isSensitiveKey(key) {
+		return line
+	}
+	return key + "=" + util.RedactProxy(val)
 }
 
 // redactUserinfo 把 URL 形态里的整段 userinfo 抹掉。

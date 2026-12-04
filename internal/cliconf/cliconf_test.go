@@ -95,6 +95,69 @@ func TestConfigFileArgs(t *testing.T) {
 	}
 }
 
+// T53.39 **非 DSN 的凭据**也不能进错误文本（协调方验收时发现的缺口 · M706）。
+//
+// ⚠️ **为什么单开这一组** —— `redactLine` 原本只认 **DSN** 形态
+// ⇒ 配置文件里的**代理口令**与**节点注册密钥**会**原样**被回显
+// ⇒ 而这一行之所以被回显，恰恰是因为它**漏了 `-` 前缀**
+// ⇒ 运维漏写一个横杠 ⇒ 整行连口令一起进 stderr ⇒ 进日志/告警/工单。
+//
+// ⚠️ **每个用例一个文件** —— `ConfigFileArgs` 遇到**第一个**非法行就返回
+// ⇒ 三个非法行写同一个文件时,后两个根本不会被回显 ⇒ 断言会**恒真**、测不出东西。
+//
+// ⚠️ **探针只断言「真实值不出现」** —— 不去断言「`***` / `xxxxx` 出现没出现」。
+func TestConfigFileArgs_BadLineNeverEchoesNonDSNCredentials(t *testing.T) {
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+		key    string
+	}{
+		{
+			name:   "代理口令(四段式)",
+			line:   "proxy=1.2.3.4:8080:bob:placeholder-proxy-pw",
+			secret: "placeholder-proxy-pw",
+			key:    "proxy",
+		},
+		{
+			name:   "节点注册密钥",
+			line:   "control-secret=placeholder-control-secret",
+			secret: "placeholder-control-secret",
+			key:    "control-secret",
+		},
+		{
+			name:   "粘性网关口令",
+			line:   "proxy-token=placeholder-proxy-token",
+			secret: "placeholder-proxy-token",
+			key:    "proxy-token",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := writeConf(t, c.line+"\n")
+			_, err := ConfigFileArgs(path)
+			if err == nil {
+				t.Fatal("不是开关的行应该报错")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, c.secret) {
+				t.Errorf("错误文本里有凭据: %q", msg)
+			}
+			// ⚠️ **诊断价值要留住** —— 行号在、「不是开关」这个提示在。
+			if !strings.Contains(msg, "第 1 行") {
+				t.Errorf("错误 = %v, want 提到「第 1 行」", err)
+			}
+			if !strings.Contains(msg, "不是开关") {
+				t.Errorf("错误 = %v, want 提到「不是开关」", err)
+			}
+			// ⚠️ **还要认得出是哪个开关** —— 键名照旧回显，值被抹。
+			if !strings.Contains(msg, c.key) {
+				t.Errorf("错误 = %v, want 还能认出开关名 %q", err, c.key)
+			}
+		})
+	}
+}
+
 // T48.2 不是开关的行要报错,行号从 1 开始(第 2 行 ⇒ 说「第 2 行」)。
 func TestConfigFileArgs_BadLineReportsLineNumber(t *testing.T) {
 	path := writeConf(t, "# 注释\nproxy-file=proxies.txt\n")
