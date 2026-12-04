@@ -1,15 +1,17 @@
 {
-  "generated_at": "2026-12-04 16:04:41",
+  "generated_at": "2026-12-04 16:17:43",
   "counts": {
     "done": 44,
-    "doing": 0,
+    "doing": 1,
     "todo": 14,
     "blocked": 1,
     "human": 5
   },
-  "next": null,
+  "next": "X-12",
   "next_todo": null,
-  "in_flight": [],
+  "in_flight": [
+    "X-12"
+  ],
   "tasks": [
     {
       "id": "P0-1",
@@ -935,6 +937,23 @@
       "updated": "2026-12-04",
       "commit": "6ad6a6f,df3457f",
       "file": "docs/orchestration/tasks/X-11.md"
+    },
+    {
+      "id": "X-12",
+      "title": "凭据面收尾：失败明细的 Reason、导入文件路径、imgapi 注释指向 util（M347 + M564 + M729）",
+      "phase": "X",
+      "tier": "next",
+      "status": "doing",
+      "deps": [],
+      "stage": "impl",
+      "fix_round": "",
+      "goal": "把三处「凭据可能进错误文本 / 报告」的小口子收掉：① 账号池失败明细的 Reason 原样存 err.Error()（M347）② 导入文件打不开时错误文本里带着完整路径（M564）③ internal/imgapi 的包级注释与薄转发仍指向本包实现（M729）。",
+      "result": "失败明细与导入错误里不再出现邮箱 / token / 代理口令 / DSN 口令 / 文件路径；pool.Store 的接口注释把「错误文本不得含凭据」写死；imgapi 的注释指向 internal/util。",
+      "human_only": false,
+      "agent": "impl=subagent(a91b1949bb329ee99)",
+      "updated": "2026-12-04",
+      "commit": "",
+      "file": "docs/orchestration/tasks/X-12.md"
     },
     {
       "id": "P0-7",
