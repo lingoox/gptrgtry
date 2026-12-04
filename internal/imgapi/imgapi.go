@@ -250,6 +250,39 @@ func proxyError(op, rawProxy string, err error) error {
 	return util.NewProxyError("imgapi: "+op, rawProxy, []string{rawProxy}, err)
 }
 
+// maxResponseBytes 是响应体的读取上限(8MB,与 SSE 帧上限一致)。
+//
+// ⚠️ **它是包内变量(不是常量)** —— 用例要能临时改小,
+// 才能在测试里造出「超大的响应体」而不必真的发 8MB;改了必须复原。
+var maxResponseBytes int64 = 8 << 20
+
+// errResponseTooLarge 表示响应体超过了上限。
+//
+// 用例靠 errors.Is 认它 —— 「是不是超限了」是**结构事实**,
+// 比去错误文本里找某个字眼可靠。
+var errResponseTooLarge = errors.New("响应体超过上限")
+
+// readLimited 读一个响应体,最多 maxResponseBytes 字节。
+//
+// 为什么必须有上限:响应体多大都全读进内存 ⇒
+// 一个异常上游(或被劫持的中间层)能把进程内存吃光。
+//
+// ⚠️ **必须能区分「刚好等于上限」与「超过上限」** ——
+// 经典做法:`io.LimitReader(r, 上限+1)`,读完后看长度有没有超过上限。
+// 用 `LimitReader(上限)` 的话,超限的响应会被**静默截断**成一份
+// 「合法但错误」的 JSON —— 更难查。
+func readLimited(r io.Reader) ([]byte, error) {
+	limit := maxResponseBytes
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w(%d 字节)", errResponseTooLarge, limit)
+	}
+	return data, nil
+}
+
 // postJSON 发一个 JSON POST,返回状态码、响应头和原始响应体。
 //
 // 响应头要一起带出来:429 的 Retry-After 只在头里,
@@ -269,7 +302,7 @@ func (c *Client) postJSON(ctx context.Context, path string, h httpclient.AuroraH
 		return 0, nil, nil, fmt.Errorf("imgapi: post %s: %w", path, safeTransportError(c.BaseURL+path, err))
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := readLimited(resp.Body)
 	if err != nil {
 		return 0, nil, nil, fmt.Errorf("imgapi: read %s: %w", path, safeTransportError(c.BaseURL+path, err))
 	}

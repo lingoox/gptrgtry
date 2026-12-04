@@ -111,6 +111,52 @@ func TestDownloadAsset_FallsBackToContentType(t *testing.T) {
 	}
 }
 
+// 元数据**只给 url、没给 download_url** ⇒ 必须回退到 url 去下载。
+//
+// ⚠️ 这条用例守的是 assets.go 里那条回退分支 ——
+// 评审做过变异验证:**把回退分支删掉,全套测试仍然全绿**
+// ⇒ 这条分支之前没有任何用例钉住。
+//
+// 断言查**可观察事实**:下载请求确实打到了那个 url、且拿到了图片字节。
+func TestDownloadAsset_FallsBackToURL(t *testing.T) {
+	pngBytes := []byte("\x89PNG\r\n\x1a\nfallback")
+	var estuaryHit bool
+
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/files/file_u/download":
+			w.Header().Set("Content-Type", "application/json")
+			// ⚠️ **只给 url**,不给 download_url。
+			_, _ = w.Write([]byte(`{"url":"http://` + r.Host +
+				`/backend-api/estuary/content?id=file_u&sig=s","file_name":"u.png","mime_type":"image/png"}`))
+		case "/backend-api/estuary/content":
+			estuaryHit = true
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		default:
+			t.Errorf("打错了端点:%s", r.URL.Path)
+		}
+	}))
+
+	img, err := c.downloadAsset(context.Background(), "conv-1", assetPointer{Scheme: "file-service", ID: "file_u"})
+	if err != nil {
+		t.Fatalf("downloadAsset: %v", err)
+	}
+	// ⚠️ 断言「请求确实发出去了」—— 不是断言某个字面量出现没出现。
+	if !estuaryHit {
+		t.Error("下载请求没打到 url 指向的那个端点")
+	}
+	if string(img.Data) != string(pngBytes) {
+		t.Errorf("图片字节不对:%q", img.Data)
+	}
+	if img.Filename != "u.png" {
+		t.Errorf("Filename=%q", img.Filename)
+	}
+	if img.MIME != "image/png" {
+		t.Errorf("MIME=%q", img.MIME)
+	}
+}
+
 func TestDownloadAsset_URLError(t *testing.T) {
 	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)

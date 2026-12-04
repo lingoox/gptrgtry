@@ -2,6 +2,7 @@ package imgapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -157,6 +158,93 @@ func TestPostJSON_RespectsContext(t *testing.T) {
 	cancel()
 	if _, _, _, err := c.postJSON(ctx, "/backend-api/conversation/init", c.headers("application/json"), map[string]any{}); err == nil {
 		t.Error("ctx 取消后应该报错")
+	}
+}
+
+// shrinkSSELimit 临时把 SSE 帧上限改小,用例结束后复原。
+//
+// ⚠️ **不许 t.Parallel()** —— 改的是包内变量,和别的用例并行就打架了。
+func shrinkSSELimit(t *testing.T, n int64) {
+	t.Helper()
+	old := maxSSEFrameBytes
+	maxSSEFrameBytes = n
+	t.Cleanup(func() { maxSSEFrameBytes = old })
+}
+
+// shrinkResponseLimit 临时把响应体上限改小,用例结束后复原。
+//
+// ⚠️ **不许 t.Parallel()** —— 同上。
+func shrinkResponseLimit(t *testing.T, n int64) {
+	t.Helper()
+	old := maxResponseBytes
+	maxResponseBytes = n
+	t.Cleanup(func() { maxResponseBytes = old })
+}
+
+// 响应体超过上限 ⇒ 必须**明确报错**,不许静默截断成一份「合法但错误」的 JSON。
+func TestPostJSON_RejectsOversizedResponse(t *testing.T) {
+	shrinkResponseLimit(t, 256)
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"pad":"` + strings.Repeat("p", 512) + `"}`))
+	}))
+
+	_, _, raw, err := c.postJSON(context.Background(), "/backend-api/f/conversation/prepare", c.headers("application/json"), map[string]any{})
+	if err == nil {
+		t.Fatal("超上限的响应体应该报错")
+	}
+	// ⚠️ 超限时**不许**把截断的内容交出去 ——
+	// 截断点正好落在对象外面时,那会是一份「解析成功但内容是错的」JSON。
+	if len(raw) != 0 {
+		t.Errorf("超限时不该返回内容:%d 字节", len(raw))
+	}
+	// 「是不是超限了」是**结构事实** —— 用 errors.Is 认,
+	// 不去错误文本里找字眼(那种断言容易恒真)。
+	if !errors.Is(err, errResponseTooLarge) {
+		t.Errorf("错误=%v,应该认得出是「响应体超上限」", err)
+	}
+}
+
+// 响应体**刚好等于上限** ⇒ 不许报错。
+//
+// 为什么要有这条:必须能区分「刚好等于上限」与「超过上限」——
+// 用 LimitReader(上限) 的话,超限的响应会被**静默截断**,
+// 截断出来的内容可能还是一份能解析的 JSON ⇒ 更难查。
+func TestPostJSON_AcceptsResponseAtLimit(t *testing.T) {
+	const limit = 256
+	shrinkResponseLimit(t, limit)
+	body := strings.Repeat("x", limit)
+
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+
+	_, _, raw, err := c.postJSON(context.Background(), "/backend-api/f/conversation/prepare", c.headers("application/json"), map[string]any{})
+	if err != nil {
+		t.Fatalf("刚好等于上限不该报错:%v", err)
+	}
+	if len(raw) != limit {
+		t.Errorf("拿到 %d 字节,想要 %d", len(raw), limit)
+	}
+}
+
+// getJSON 的响应体超上限 ⇒ 同样必须明确报错。
+func TestGetJSON_RejectsOversizedResponse(t *testing.T) {
+	shrinkResponseLimit(t, 256)
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"pad":"` + strings.Repeat("p", 512) + `"}`))
+	}))
+
+	_, _, raw, err := c.getJSON(context.Background(), "/backend-api/files/file_x/download", c.headers("application/json"))
+	if err == nil {
+		t.Fatal("超上限的响应体应该报错")
+	}
+	if len(raw) != 0 {
+		t.Errorf("超限时不该返回内容:%d 字节", len(raw))
+	}
+	if !errors.Is(err, errResponseTooLarge) {
+		t.Errorf("错误=%v,应该认得出是「响应体超上限」", err)
 	}
 }
 

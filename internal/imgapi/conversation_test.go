@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -320,6 +321,142 @@ func TestGenerate_QuotaTextWithoutAssetsIsClassified(t *testing.T) {
 	}
 	if e.ResetAt.IsZero() {
 		t.Error("ResetAt 没解析出来")
+	}
+}
+
+// SSE 里有一帧超长,但**后面那帧出了图** ⇒ 必须成功,且跳过的帧数可观测。
+//
+// 为什么重要:超长的帧被跳过后,**已经解析出来的事件不许丢**
+// (丢一次生图 = 白扔一次额度 + 白费那个 540 秒有效期的 sentinel token)。
+func TestGenerate_ReportsSkippedFrames(t *testing.T) {
+	shrinkSSELimit(t, 512)
+	pngBytes := []byte("\x89PNG\r\n\x1a\nfake-image-bytes")
+
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/sentinel/chat-requirements/prepare":
+			_, _ = w.Write([]byte(`{"persona":"chatgpt-freeaccount","prepare_token":"pt","proofofwork":{"required":false},"turnstile":{"required":false}}`))
+		case "/backend-api/sentinel/chat-requirements/finalize":
+			_, _ = w.Write([]byte(`{"token":"crt","expire_after":540}`))
+		case "/backend-api/f/conversation/prepare":
+			_, _ = w.Write([]byte(`{"conduit_token":"conduit-abc"}`))
+		case "/backend-api/f/conversation":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(
+				"data: " + strings.Repeat("A", 600) + "\n\n" +
+					"data: {\"conversation_id\":\"conv-s\",\"message\":{\"content\":{\"content_type\":\"image_asset_pointer\",\"asset_pointer\":\"sediment://file_s\"}}}\n\n" +
+					"data: [DONE]\n\n"))
+		case "/backend-api/conversation/conv-s/attachment/file_s/download":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"download_url":"http://` + r.Host +
+				`/backend-api/estuary/content?id=file_s&sig=s"}`))
+		case "/backend-api/estuary/content":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		default:
+			t.Errorf("打错了端点:%s", r.URL.Path)
+		}
+	}))
+
+	res, err := c.Generate(context.Background(), GenerateOptions{Prompt: "a cat"})
+	if err != nil {
+		t.Fatalf("有一帧超长但后面出了图,不该报错:%v", err)
+	}
+	// ⚠️ **跳过必须可观测** —— 静默跳过等于「上游少给了一张图」。
+	if res.SkippedFrames != 1 {
+		t.Errorf("SkippedFrames=%d,想要 1", res.SkippedFrames)
+	}
+	if len(res.Images) != 1 {
+		t.Fatalf("拿到 %d 张图,想要 1", len(res.Images))
+	}
+	if string(res.Images[0].Data) != string(pngBytes) {
+		t.Errorf("图片字节不对:%q", res.Images[0].Data)
+	}
+}
+
+// 一张图都没拿到 **且** 有帧被跳过 ⇒ **必须报错**。
+//
+// 为什么:静默返回空结果会被上层网关当成**一次成功**记账
+// ⇒ 生图链路看起来是通的,而实际上被跳过的那一帧里
+// 可能正带着资产指针 ⇒ 这次生图其实失败了。
+//
+// 守的是 Generate 里那道闸门:去掉它,这里就会绿(而线上是静默失败)。
+func TestGenerate_NoAssetsWithSkippedFramesIsError(t *testing.T) {
+	shrinkSSELimit(t, 512)
+	// 被跳过的帧里放一个占位标记 —— 错误文本里**不许**出现它。
+	const marker = "FRAME-CONTENT-MUST-NOT-LEAK"
+	long := strings.Repeat("A", 300) + marker + strings.Repeat("B", 300)
+
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/sentinel/chat-requirements/prepare":
+			_, _ = w.Write([]byte(`{"persona":"chatgpt-freeaccount","prepare_token":"pt","proofofwork":{"required":false},"turnstile":{"required":false}}`))
+		case "/backend-api/sentinel/chat-requirements/finalize":
+			_, _ = w.Write([]byte(`{"token":"crt","expire_after":540}`))
+		case "/backend-api/f/conversation/prepare":
+			_, _ = w.Write([]byte(`{"conduit_token":"conduit-abc"}`))
+		case "/backend-api/f/conversation":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: " + long + "\n\ndata: [DONE]\n\n"))
+		default:
+			t.Errorf("打错了端点:%s", r.URL.Path)
+		}
+	}))
+
+	res, err := c.Generate(context.Background(), GenerateOptions{Prompt: "a cat"})
+	if err == nil {
+		t.Fatalf("一张图都没拿到 + 有帧被跳过,必须报错,却拿到 res=%+v", res)
+	}
+	if len(res.Images) != 0 {
+		t.Errorf("不该有图:%d 张", len(res.Images))
+	}
+	// ⚠️ 错误文本里**不许**回显被跳过的帧内容(它可能带凭据)。
+	if strings.Contains(err.Error(), marker) {
+		t.Errorf("错误文本里带出了被跳过的帧内容:%s", err.Error())
+	}
+	// 跳过的帧数仍然要能观测到(它在 res 里)。
+	if res == nil {
+		t.Fatal("报错时也该把 res 带回来(跳过的帧数在里面)")
+	}
+	if res.SkippedFrames != 1 {
+		t.Errorf("SkippedFrames=%d,想要 1", res.SkippedFrames)
+	}
+}
+
+// 错误分支的响应体超上限 ⇒ 必须**明确报错**,且**状态码分类要留着**。
+//
+// 为什么分类要留着:429 → 限流,账号池靠它算冷却时长
+// ⇒ 把 429 降级成一句普通的错误 = 冷却时长没了 = 同一个号被立刻再打一次。
+func TestGenerate_OversizedErrorBodyKeepsClassification(t *testing.T) {
+	shrinkResponseLimit(t, 256)
+	const marker = "BODY-CONTENT-MUST-NOT-LEAK"
+
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/sentinel/chat-requirements/prepare":
+			_, _ = w.Write([]byte(`{"persona":"chatgpt-freeaccount","prepare_token":"pt","proofofwork":{"required":false},"turnstile":{"required":false}}`))
+		case "/backend-api/sentinel/chat-requirements/finalize":
+			_, _ = w.Write([]byte(`{"token":"crt","expire_after":540}`))
+		case "/backend-api/f/conversation/prepare":
+			_, _ = w.Write([]byte(`{"conduit_token":"conduit-abc"}`))
+		case "/backend-api/f/conversation":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"detail":"` + marker + `","pad":"` + strings.Repeat("p", 512) + `"}`))
+		default:
+			t.Errorf("打错了端点:%s", r.URL.Path)
+		}
+	}))
+
+	_, err := c.Generate(context.Background(), GenerateOptions{Prompt: "a cat"})
+	if err == nil {
+		t.Fatal("429 应该报错")
+	}
+	if !isKind(err, ErrRateLimited) {
+		t.Fatalf("判成了 %v,想要限流(状态码分类必须留着)", err)
+	}
+	// ⚠️ 响应体内容**不许**进错误文本(它可能带凭据)。
+	if strings.Contains(err.Error(), marker) {
+		t.Errorf("错误文本里带出了响应体内容:%s", err.Error())
 	}
 }
 

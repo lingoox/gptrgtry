@@ -110,7 +110,7 @@ func (c *Client) getJSON(ctx context.Context, path string, h httpclient.AuroraHe
 		return 0, nil, nil, fmt.Errorf("imgapi: get %s: %w", path, safeTransportError(c.BaseURL+path, err))
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := readLimited(resp.Body)
 	if err != nil {
 		// ⚠️ 同一包规则:transport 错误一律走 safeTransportError(见包级注释)。
 		return 0, nil, nil, fmt.Errorf("imgapi: read %s: %w", path, safeTransportError(c.BaseURL+path, err))

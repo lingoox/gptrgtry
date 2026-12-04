@@ -124,6 +124,20 @@ func (c *Client) httpError(path string, status int, header http.Header, raw []by
 	}
 }
 
+// httpErrorNoBody 是「响应体被丢弃」时的 httpError。
+//
+// 为什么要有:响应体超上限时,内容一律丢掉(**诊断信息让位给凭据安全**),
+// 但**状态码分类必须留着**(429 → 限流;账号池靠它算冷却时长)
+// ⇒ 不能退化成一句普通的 fmt.Errorf。
+func (c *Client) httpErrorNoBody(path string, status int, header http.Header, reason string) error {
+	return &Error{
+		Kind:       kindForStatus(status),
+		Status:     status,
+		RetryAfter: retryAfter(header, nil),
+		Message:    fmt.Sprintf("%s: %s", path, reason),
+	}
+}
+
 // snippet 截断响应体,按 rune 切(不劈 UTF-8)。
 func snippet(b []byte, n int) string {
 	s := strings.TrimSpace(string(b))

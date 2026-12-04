@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -32,6 +32,17 @@ type Result struct {
 	Images []Image
 	// Text 是上游返回的文本(正常是空的;被拒绝时是拒绝说明)。
 	Text string
+	// SkippedFrames 是**被跳过的超长 SSE 帧数**。
+	//
+	// ⚠️ 上游的某一帧超过上限时,那一帧被丢弃(**内容不保留**),
+	// 但**流继续解析** —— 已经解析出来的事件不会丢。
+	//
+	// 为什么要有这个字段:跳过必须**可观测** —— 静默跳过等于
+	// 「上游少给了一张图」,调用方无从判断。
+	//
+	// ⚠️ **>0 不保证图齐了**:被跳过的那一帧里可能正带着资产指针
+	// (所以「一张图都没拿到 + 有帧被跳过」必须报错,见 Generate)。
+	SkippedFrames int
 }
 
 // Image 是一张生成好的图片。
@@ -71,12 +82,12 @@ func (c *Client) Generate(ctx context.Context, opts GenerateOptions) (*Result, e
 		return nil, err
 	}
 
-	events, err := c.runConversation(ctx, h, conduit, opts)
+	events, skipped, err := c.runConversation(ctx, h, conduit, opts)
 	if err != nil {
 		return nil, err
 	}
 
-	res := &Result{}
+	res := &Result{SkippedFrames: skipped}
 	var assets []assetPointer
 	for _, ev := range events {
 		if res.ConversationID == "" && ev.ConversationID != "" {
@@ -106,6 +117,18 @@ func (c *Client) Generate(ctx context.Context, opts GenerateOptions) (*Result, e
 	if len(assets) == 0 {
 		if err := classifyText(res.Text); err != nil {
 			return res, err
+		}
+		// ⚠️ **一张图都没拿到 + 有帧被跳过 ⇒ 必须报错**。
+		//
+		// 为什么:静默返回空结果会被上层网关当成**一次成功**记账
+		// ⇒ 生图链路看起来是通的,而实际上被跳过的那一帧里
+		// 可能正带着资产指针 ⇒ 这次生图其实**失败了**。
+		// 静默失败比报错更糟。
+		//
+		// ⚠️ 错误文本里**不许**回显被跳过的帧内容(它可能带凭据)——
+		// 这里只报**帧数**。
+		if res.SkippedFrames > 0 {
+			return res, fmt.Errorf("imgapi: 没有拿到任何图片(SSE 有 %d 帧超长被跳过)", res.SkippedFrames)
 		}
 	}
 
@@ -160,7 +183,9 @@ func (c *Client) prepareConversation(ctx context.Context, h httpclient.AuroraHea
 }
 
 // runConversation 调 /f/conversation,读 SSE。
-func (c *Client) runConversation(ctx context.Context, h httpclient.AuroraHeaders, conduit string, opts GenerateOptions) ([]streamEvent, error) {
+//
+// 返回:事件列表、**被跳过的超长帧数**、错误。
+func (c *Client) runConversation(ctx context.Context, h httpclient.AuroraHeaders, conduit string, opts GenerateOptions) ([]streamEvent, int, error) {
 	h = cloneHeaders(h)
 	h.Set("Accept", "text/event-stream")
 	h.Set("X-Conduit-Token", conduit)
@@ -203,19 +228,27 @@ func (c *Client) runConversation(ctx context.Context, h httpclient.AuroraHeaders
 	}
 	buf, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("imgapi: marshal conversation: %w", err)
+		return nil, 0, fmt.Errorf("imgapi: marshal conversation: %w", err)
 	}
 	resp, err := c.HTTP.Request(httpclient.POST, c.BaseURL+"/backend-api/f/conversation", h, nil, bytes.NewReader(buf))
 	if err != nil {
 		// 这一跳的 URL 里没有凭据(只有 chatgpt.com 的路径),
 		// 但统一按「地址不进错误文本」处理更干净。
-		return nil, fmt.Errorf("imgapi: f/conversation: %w",
+		return nil, 0, fmt.Errorf("imgapi: f/conversation: %w",
 			safeTransportError(c.BaseURL+"/backend-api/f/conversation", err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		return nil, c.httpError("/backend-api/f/conversation", resp.StatusCode, resp.Header, raw)
+		// ⚠️ 响应体也要**有上限**地读(见 readLimited 的理由)——
+		// 错误分支同样可能撞上一个巨大的响应体。
+		raw, readErr := readLimited(resp.Body)
+		if errors.Is(readErr, errResponseTooLarge) {
+			// 响应体超上限 ⇒ 内容一律丢掉(**诊断信息让位给凭据安全**),
+			// 但**状态码分类必须留着**(429 → 限流;账号池靠它算冷却时长)。
+			return nil, 0, c.httpErrorNoBody("/backend-api/f/conversation", resp.StatusCode, resp.Header,
+				fmt.Sprintf("响应体超过 %d 字节上限(内容已丢弃)", maxResponseBytes))
+		}
+		return nil, 0, c.httpError("/backend-api/f/conversation", resp.StatusCode, resp.Header, raw)
 	}
 	return parseSSE(resp.Body)
 }
