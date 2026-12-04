@@ -5957,7 +5957,7 @@
   （这符合 `internal/auth` 自己的契约 —— `Raw` 是给排查用的，不是给日志用的）。
 - **裁定**：**accepted（已知限制）** ⇒ 权威修法在 **`internal/auth` 那一层**
   （给 `sanitizeBody` 加自由文本的兜底脱敏）⇒ **另开一张卡**，本卡不改 `internal/auth`。
-- **状态**：done（commit `3bc8dd1` —— **必须修**：`redactCredentials` 是「**按值抹**」，上游把凭据**拆开**回显（片段化 / 换种编码）就挡不住 ——**为什么可以留**：权威修法在 **`internal/auth` 那一层**统一脱敏，不是本卡能改的 ⇒ 但它直接关系到凭据纪律，必须随那张卡在合入前处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：fixed（commit `3bc8dd1`）—— **必须修**：`redactCredentials` 是「**按值抹**」，上游把凭据**拆开**回显（片段化 / 换种编码）就挡不住 ——**为什么可以留**：权威修法在 **`internal/auth` 那一层**统一脱敏，不是本卡能改的 ⇒ 但它直接关系到凭据纪律，必须随那张卡在合入前处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
 
 ---
 
@@ -6004,7 +6004,7 @@
   而 `internal/auth` 走的是 `proxy.Normalize` 的**规范形态** ⇒
   两边形态不一致时（四段式 / 含 `@` / 含 `:` 的口令），规范形态里的口令抹不掉。
 - **裁定**：**deferred（加固建议）** ⇒ 修法：清单里同时加 `proxy.Normalize(acc.ProxyURL)` 的结果。
-- **状态**：done（commit `3bc8dd1` —— **必须修**：脱敏清单里的代理 URL 是**原始形态**，而 `internal/auth` 走的是 `proxy.Normalize` 的**规范形态** ⇒ 两边形态不一致时（四段式 / 含 `@` / 含 `:` 的口令）规范形态里的**代理口令抹不掉**、会留在巡检报告里；**为什么可以留**：修法是「清单里同时加 `proxy.Normalize(acc.ProxyURL)` 的结果」，属 `internal/pool/authrefresh` 的一处改动 ⇒ 归入 **M404 / M405 那张脱敏卡**一起处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：fixed（commit `3bc8dd1`）—— **必须修**：脱敏清单里的代理 URL 是**原始形态**，而 `internal/auth` 走的是 `proxy.Normalize` 的**规范形态** ⇒ 两边形态不一致时（四段式 / 含 `@` / 含 `:` 的口令）规范形态里的**代理口令抹不掉**、会留在巡检报告里；**为什么可以留**：修法是「清单里同时加 `proxy.Normalize(acc.ProxyURL)` 的结果」，属 `internal/pool/authrefresh` 的一处改动 ⇒ 归入 **M404 / M405 那张脱敏卡**一起处置；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
 
 ---
 
@@ -6029,7 +6029,7 @@
 - **P4-1 里的处置**：网关**自己不回显原始错误**（只给固定文案 / 已脱敏的 `imgapi.Error.Message`）
   ⇒ 这只是**兜底**，**根因还在上游那个包里**。
 - **裁定**：**deferred** ⇒ 根因另开一张卡修（`internal/imgapi` + `internal/auth` 的代理错误分支统一脱敏）。
-- **状态**：done（commit `3bc8dd1` —— **必须修**：`internal/imgapi/imgapi.go:122` 的 `"imgapi: set proxy: %w"` 把**原始代理地址**（可能带 `user:pass@` 的代理口令）原样包进错误文本 ⇒ 网关/池/巡检任何一处把 `imgapi.New` 的错误往上带，口令就进了日志或对外响应；**为什么可以留**：网关侧**自己**不回显原始错误（只给固定文案 / 已脱敏的 `imgapi.Error.Message`）⇒ 这只是**兜底**，**根因还在上游那个包里** ⇒ 必须有一张卡把 `internal/imgapi` 的代理错误分支统一脱敏；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：fixed（commit `3bc8dd1`）—— **必须修**：`internal/imgapi/imgapi.go:122` 的 `"imgapi: set proxy: %w"` 把**原始代理地址**（可能带 `user:pass@` 的代理口令）原样包进错误文本 ⇒ 网关/池/巡检任何一处把 `imgapi.New` 的错误往上带，口令就进了日志或对外响应；**为什么可以留**：网关侧**自己**不回显原始错误（只给固定文案 / 已脱敏的 `imgapi.Error.Message`）⇒ 这只是**兜底**，**根因还在上游那个包里** ⇒ 必须有一张卡把 `internal/imgapi` 的代理错误分支统一脱敏；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
 
 ---
 
@@ -6042,7 +6042,7 @@
   ⚠️ 桥包 `internal/pool/authrefresh` 的 `redactCredentials` **已经按值把 `acc.ProxyURL` 抹掉**了
   ⇒ **续期链这一段是安全的**，但 `internal/auth` 自己被别处直接调用时**没有**这层保护。
 - **裁定**：**deferred** ⇒ 与 M404 合并成一张卡修。
-- **状态**：done（commit `3bc8dd1` —— **必须修**：`internal/auth/auth.go` 的代理错误分支同样没有脱敏 —— `"auth: set proxy: %w"` 与 `"auth: proxy not applied (want %s, got %q)"` 的 `got` 都可能带出口令 ⇒ 续期链（`internal/pool/authrefresh`）会把它带进巡检报告；**为什么可以留**：`"auth: invalid proxy: %w"` 那条**已被兜住**（`proxy.Normalize` 刻意不把原始行拼进错误、`parseReason` 只取内层理由）⇒ 但 `set proxy` / `got` 两条还没脱敏 ⇒ 与 **M404** 合并成一张卡修；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
+- **状态**：fixed（commit `3bc8dd1`）—— **必须修**：`internal/auth/auth.go` 的代理错误分支同样没有脱敏 —— `"auth: set proxy: %w"` 与 `"auth: proxy not applied (want %s, got %q)"` 的 `got` 都可能带出口令 ⇒ 续期链（`internal/pool/authrefresh`）会把它带进巡检报告；**为什么可以留**：`"auth: invalid proxy: %w"` 那条**已被兜住**（`proxy.Normalize` 刻意不把原始行拼进错误、`parseReason` 只取内层理由）⇒ 但 `set proxy` / `got` 两条还没脱敏 ⇒ 与 **M404** 合并成一张卡修；⚠️ **协调方 2026-12-04 分配**：归新卡 [X-10](tasks/X-10.md)）
 
 ---
 
@@ -9941,3 +9941,66 @@
 - **处置建议**：随 **M712** 一起更新；将来若**拆掉或重构**那条安全网，
   **必须同时给这一层补一条能观测它的用例**，否则会静默退化成「谁在兜底说不清」。
 - **状态**：todo（**测试牙观察**，方向安全 ⇒ 不阻塞）
+
+## M723 · 四段式代理**形态不同**的回显挡不住 —— 脱敏只对「逐字相同」的地址与「像 URL 的片段」生效
+
+- **来源卡**：[X-10](tasks/X-10.md) 修复轮 1/5 的独立评审（2026-12-04）· 评审报告 §Q3
+- **位置**：`internal/imgapi/imgapi.go` 与 `internal/auth/auth.go` 的 `proxyErrText`
+  （`strings.ReplaceAll(text, addr, "<proxy>")` + URL 形态的那条正则）
+- **事实**：脱敏只对「**逐字相同**」的地址与「**像 URL 的片段**」生效；
+  上游若回显**四段式**（`host:port:user:pass`，没有 `://`）但**形态与我们传进去的不同**，
+  `Error()` 文本里就会带口令（评审探针第 ② 行实测）。
+- **为什么重要**：**今天不可达** —— 已复核 `tls-client@v1.15.1 connect.go:99-105`
+  是**逐字回显**我们传进去的那一串（`url.Error.URL` 字段与 `invalid url \`…\`` 都是原样）
+  ⇒ 我们逐字替换**必然命中** ⇒ 属**形态边界**，不是活漏洞。
+- **处置建议**：**触发条件**写清 —— 上游一旦改写回显形态（例如把 userinfo 拆开、
+  或先 `url.Parse` 再 `u.String()`），第 ② 行那种漏就会变成活的；
+  那时再开一轮收口（把「四段式」也纳入逐字替换的候选形态即可），今天不必猜。
+- **状态**：todo（**形态边界**，今天不可达 ⇒ 不阻塞）
+
+## M724 · 卡片要求的变异①（只改 `set proxy` 分支的**调用点**）**不会**让任何用例变红
+
+- **来源卡**：[X-10](tasks/X-10.md) 修复轮 1/5 的独立评审（2026-12-04）· 评审报告 §Q4
+- **位置**：卡片《验收》的「变异自证」第一条；`internal/imgapi/proxy_test.go`（钉的是 `proxyError` 纯函数）
+- **事实**：只改 `internal/imgapi/imgapi.go` 的**调用点**
+  （`proxyError(...)` → `fmt.Errorf("imgapi: set proxy: %w", err)`）⇒ **全仓仍绿**；
+  真正变红的是**连 `proxyError` 的 helper 体一起改**（那才是「恢复原样」）。
+- **为什么重要**：**不是执行者造假** —— 那条分支**今天不可达**
+  （上游 `tls-client` 把「地址解析失败」这个错误**吞掉**并返回 nil ⇒ `SetProxy` 不报错），
+  且 `imgapi.New` 用的 HTTP 客户端**不可注入** ⇒ 按协调方「不许伪造上游行为」的口径，
+  **调用点钉不住** ⇒ 这是**验收条款的措辞问题**，不是实现缺陷。
+- **处置建议**：写清「**形状由纯函数用例钉住**；调用点不可达 ⇒ 无调用点用例」；
+  将来若要让调用点有牙，得先让 HTTP 客户端**可注入**（那是另一次重构）。
+- **状态**：todo（**验收条款措辞问题**，不阻塞）
+
+## M725 · `internal/imgapi` 与 `internal/auth` 的**脱敏形状不一致**；`urlInTextRe` 会把上游自带示例 URL 的 userinfo 一起抹掉
+
+- **来源卡**：[X-10](tasks/X-10.md) 修复轮 1/5 的独立评审（2026-12-04）· 评审报告 §Q2 / §Q6
+- **位置**：`internal/imgapi/imgapi.go` 的 `proxyErrText`（用包内 `redactURL` —— **抹掉整个 userinfo**）
+  vs `internal/auth/auth.go` 的 `proxyErrText`（用 `util.RedactProxy` —— **保留用户名**）；
+  两边的 `urlInTextRe` 都会把上游**自带示例 URL** 的 userinfo 一起抹掉
+  （`make sure to specify full url like https://username:password@hostname.com:443/`）
+- **事实**：同义错误文本的脱敏形状**不一致**
+  （`http://user:pass@host` ⇒ imgapi 给 `http://host`，auth 给 `http://user:xxxxx@host`）；
+  上游示例 URL 里的 `username:password` 形状被抹掉 ⇒ 读者看不到上游期望的写法。
+- **为什么重要**：**不漏凭据** ⇒ 只是**一致性 / 诊断价值**问题 ⇒ Minor。
+- **处置建议**：统一成一种形状（建议都用 `util.RedactProxy` —— 保留用户名、只抹口令，
+  诊断价值更高，且**形状知识仍只有 `internal/util` 一份**）；
+  上游示例 URL 的 userinfo 属**误伤** ⇒ 可以把 `urlInTextRe` 的匹配范围收窄
+  （只抹**我们自己传进去**的那个地址，不动别的 URL）。
+- **状态**：todo（**一致性 / 诊断价值**，不漏凭据 ⇒ 不阻塞）
+
+## M726 · `docs/orchestration/check_minor_status.py` 在 **GBK 控制台**上打印 `⇒` 会 `UnicodeEncodeError` 崩掉 ⇒ **退出码恒为 1**
+
+- **来源卡**：[X-10](tasks/X-10.md) 修复轮 1/5 的独立评审（2026-12-04）· 评审报告 §I-2 复现
+- **位置**：`docs/orchestration/check_minor_status.py` 的两处 `print("\n\u21d2 …")`
+- **事实**：Windows 默认控制台编码是 **GBK** ⇒ 打印 `⇒`（U+21D2）抛
+  `UnicodeEncodeError: 'gbk' codec can't encode character '\u21d2'`
+  ⇒ 脚本**在最后一行崩掉** ⇒ **退出码恒为 1**（哪怕账本一条未分诊都没有）。
+  实测：`PYTHONIOENCODING=utf-8 python docs/orchestration/check_minor_status.py` ⇒ 退出码 **0**；
+  不设时 ⇒ 退出码 **1**。
+- **为什么重要**：这个脚本是账本的**一致性闸门** ⇒ 在 Windows 上它**永远红**
+  ⇒ 闸门等于没有（后来人会以为账本有问题，其实是控制台编码）。
+- **处置建议**：两处 `⇒` 换成 ASCII（`->`），或给脚本开头加
+  `sys.stdout.reconfigure(encoding="utf-8")`；**别**用 `errors="replace"` 糊过去。
+- **状态**：todo（**工具可用性**，不阻塞；账本本身没问题）
